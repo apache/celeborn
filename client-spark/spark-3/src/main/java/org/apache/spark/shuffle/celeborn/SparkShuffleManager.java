@@ -102,7 +102,7 @@ public class SparkShuffleManager implements ShuffleManager {
   // either be "{appId}_{appAttemptId}" or "{appId}"
   private String appUniqueId;
 
-  private LifecycleManager lifecycleManager;
+  private volatile LifecycleManager lifecycleManager;
   private ShuffleAssignmentListener shuffleAssignmentListener;
   private ShuffleCommitListener shuffleCommitListener;
   private ShuffleMappingListener shuffleMappingListener;
@@ -646,7 +646,6 @@ public class SparkShuffleManager implements ShuffleManager {
     return partitionReviveListener;
   }
 
-  // for testing
   public LifecycleManager getLifecycleManager() {
     return this.lifecycleManager;
   }
