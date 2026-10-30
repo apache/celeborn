@@ -80,8 +80,10 @@ public class MemoryFileInfo extends FileInfo {
       }
       buffer = null;
     }
-
-    sortedBuffer = null;
+    if (sortedBuffer != null) {
+      sortedBuffer.release();
+      sortedBuffer = null;
+    }
     sortedIndexes = null;
     logger.info("Memory File Info {} expire, removed {}", this, bufferSize);
     return bufferSize;
