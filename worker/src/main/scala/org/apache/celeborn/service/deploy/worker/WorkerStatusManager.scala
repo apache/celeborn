@@ -123,8 +123,11 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
       case _ => // ignore
     }
 
-    startExitThread()
+    systemExitAction()
   }
+
+  // Tests replace it to avoid a real System.exit.
+  @volatile private[worker] var systemExitAction: () => Unit = () => startExitThread()
 
   // Stop taking new writes and tell the master right away, instead of waiting for the shutdown
   // hook that only starts after the exit delay. The hook reports to the master again.
