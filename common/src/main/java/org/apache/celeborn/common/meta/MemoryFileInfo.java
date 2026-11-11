@@ -71,20 +71,27 @@ public class MemoryFileInfo extends FileInfo {
     this.sortedIndexes = sortedIndexes;
   }
 
-  public synchronized int releaseMemoryBuffers() {
+  public int releaseMemoryBuffers() {
     int bufferSize = 0;
-    if (buffer != null) {
-      if (buffer.refCnt() > 0) {
-        bufferSize = buffer.writerIndex();
-        buffer.release();
+    // Synchronize on the sort lock so cleanup cannot interleave with sortMemoryShuffleFile
+    // building the sorted buffer: either the sort completes first and this method releases
+    // the completed sorted buffer, or this method runs first and the sort fails cleanly
+    // instead of leaking the sorted buffer's references forever. The buffers are nulled
+    // out so a later reader observes the cleaned-up state rather than freed memory.
+    synchronized (((ReduceFileMeta) getFileMeta()).getSorted()) {
+      if (buffer != null) {
+        if (buffer.refCnt() > 0) {
+          bufferSize = buffer.writerIndex();
+          buffer.release();
+        }
+        buffer = null;
       }
-      buffer = null;
+      if (sortedBuffer != null) {
+        sortedBuffer.release();
+        sortedBuffer = null;
+      }
+      sortedIndexes = null;
     }
-    if (sortedBuffer != null) {
-      sortedBuffer.release();
-      sortedBuffer = null;
-    }
-    sortedIndexes = null;
     logger.info("Memory File Info {} expire, removed {}", this, bufferSize);
     return bufferSize;
   }
