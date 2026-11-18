@@ -75,9 +75,10 @@ package_binary() {
 
   echo "Creating binary release tarball ${BIN_TGZ_FILE}"
 
-  # Bundle the ADLS Gen2 (hadoop-azure) connector so the release and the Docker image built
-  # from it can use abfs:// / abfss:// as remote storage without a custom build.
-  ${PROJECT_DIR}/build/make-distribution.sh --sbt-enabled --release -Pazure
+  # Bundle the S3 (hadoop-aws) and ADLS Gen2 (hadoop-azure) connectors so the release and the
+  # Docker image built from it can use s3a:// and abfs:// / abfss:// as remote storage without
+  # a custom build.
+  ${PROJECT_DIR}/build/make-distribution.sh --sbt-enabled --release -Paws -Pazure
 
   cp "${BIN_TGZ_FILE}" "${RELEASE_DIR}"
 
