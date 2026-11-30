@@ -1106,12 +1106,17 @@ message PbPendingScaleOperation {
   bool removesWorkerIndices = 5;
 }
 
+message PbScaleWorkerMembership {
+  repeated int32 workerIndices = 1;
+}
+
 message PbScaleCheckpoint {
   int64 revision = 1;
   int32 accountedExclWorkerCnt = 2;
   PbScaleOperationRequest lastOperation = 3;
   PbPendingScaleOperation pending = 4;
   string workloadUid = 5;
+  PbScaleWorkerMembership confirmedWorkerMembership = 6;
 }
 
 message PbCompareAndSetScaleCheckpointRequest {

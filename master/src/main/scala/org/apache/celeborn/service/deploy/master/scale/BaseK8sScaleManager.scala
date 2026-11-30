@@ -29,7 +29,7 @@ import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.internal.config.ConfigEntry
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.metrics.WorkerStats
-import org.apache.celeborn.common.protocol.{PbPendingScaleOperation, PbScaleCheckpoint, PbScaleOperationRequest, PbScaleType, PbWorkerStatus, WorkerEventType}
+import org.apache.celeborn.common.protocol.{PbPendingScaleOperation, PbScaleCheckpoint, PbScaleOperationRequest, PbScaleType, PbScaleWorkerMembership, PbWorkerStatus, WorkerEventType}
 import org.apache.celeborn.server.common.service.config.DynamicConfigServiceFactory
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.HAHelper
 
@@ -90,7 +90,8 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     val upEnabled = setting(AUTO_SCALE_UP_ENABLED)
     val downEnabled = setting(AUTO_SCALE_DOWN_ENABLED)
     val enabled = upEnabled || downEnabled
-    if (!enabled && !statusSystem.getScaleCheckpoint.hasPending) {
+    val state = statusSystem.getScaleCheckpoint
+    if (!enabled && !state.hasPending && !state.hasConfirmedWorkerMembership) {
       return
     }
 
@@ -135,7 +136,8 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     }.toMap
     val registeredIndices = workers.iterator.map(_.workerIndex).toSet
     val canPlan = registeredIndices.size == workers.size && workerStats.size == workers.size
-    if (!canPlan && !checkpoint.current.hasPending) {
+    if (!canPlan && !checkpoint.current.hasPending &&
+      !checkpoint.current.hasConfirmedWorkerMembership) {
       return
     }
     lazy val currentPlan = planScaleOperation(
@@ -148,6 +150,7 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       !recoverOperation(
         checkpoint,
         clusterInfo,
+        expectedIndices,
         result,
         upEnabled,
         downEnabled,
@@ -218,6 +221,7 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
   private def recoverOperation(
       checkpoint: Checkpoint,
       cluster: ClusterInfo,
+      expectedIndices: Seq[Int],
       poll: Option[Try[OperationResult]],
       upEnabled: Boolean,
       downEnabled: Boolean,
@@ -226,8 +230,13 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     if (state.getWorkloadUid.nonEmpty && state.getWorkloadUid != cluster.workloadUid) {
       return checkpoint.save(PbScaleCheckpoint.newBuilder().setWorkloadUid(cluster.workloadUid))
     }
+    lazy val confirmedMembership = PbScaleWorkerMembership.newBuilder()
+      .addAllWorkerIndices(expectedIndices.map(Int.box).asJava)
+      .build()
     if (!state.hasPending) {
-      return true
+      return !state.hasConfirmedWorkerMembership || !cluster.isInRunningStatus ||
+        state.getConfirmedWorkerMembership == confirmedMembership ||
+        checkpoint.save(state.toBuilder.setConfirmedWorkerMembership(confirmedMembership))
     }
     val pending = state.getPending
     val result = poll.map(_.get)
@@ -257,6 +266,9 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     if (unconfirmedStatus.contains(Applied) ||
       (operationId.nonEmpty && cluster.matchesSpec(operation))) {
       next.setLastOperation(operationRecord(operationId, operation.copy(isFinished = true)))
+      if (pending.getRemovesWorkerIndices || state.hasConfirmedWorkerMembership) {
+        next.setConfirmedWorkerMembership(confirmedMembership)
+      }
       if (pending.hasAccountedExclWorkerCnt) {
         next.setAccountedExclWorkerCnt(pending.getAccountedExclWorkerCnt)
       }

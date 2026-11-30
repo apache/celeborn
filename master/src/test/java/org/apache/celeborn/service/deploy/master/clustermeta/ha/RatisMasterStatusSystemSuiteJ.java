@@ -64,6 +64,7 @@ import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo;
 import org.apache.celeborn.common.network.sasl.registration.RegistrationServerBootstrap;
 import org.apache.celeborn.common.network.util.TransportConf;
 import org.apache.celeborn.common.protocol.PbScaleCheckpoint;
+import org.apache.celeborn.common.protocol.PbScaleWorkerMembership;
 import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcAddress;
@@ -350,7 +351,13 @@ public class RatisMasterStatusSystemSuiteJ {
     assertTrue(oldTerm >= 0);
     PbScaleCheckpoint before = leader.getScaleCheckpoint();
     PbScaleCheckpoint compensated =
-        before.toBuilder().setWorkloadUid("workload").setAccountedExclWorkerCnt(1).build();
+        before
+            .toBuilder()
+            .setWorkloadUid("workload")
+            .setAccountedExclWorkerCnt(1)
+            .setConfirmedWorkerMembership(
+                PbScaleWorkerMembership.newBuilder().addAllWorkerIndices(Arrays.asList(0, 1)))
+            .build();
     assertTrue(
         leader.handleCompareAndSetScaleCheckpoint(oldTerm, before.getRevision(), compensated));
 

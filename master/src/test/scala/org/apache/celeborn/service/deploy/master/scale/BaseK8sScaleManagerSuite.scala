@@ -702,6 +702,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
           next.cluster = next.cluster.copy(isInRunningStatus = true)
           next.tick()
           assert(!meta.getScaleCheckpoint.hasPending)
+          assert(!meta.availableWorkers.contains(f.workerId(2)))
         }
       f.manager.tick()
     }
@@ -1076,14 +1077,14 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
           next.result = OperationResult(true, true)
           next.tick()
           assert(!meta.getScaleCheckpoint.hasPending)
-          assert(meta.availableWorkers.contains(f.workerId(2)))
+          assert(!meta.availableWorkers.contains(f.workerId(2)))
         }
       }
     }
   }
 
   Seq("completed", "rejected", "disabled", "cancelled").foreach { outcome =>
-    test(s"late workers are ineligible during a platform removal and released when $outcome") {
+    test(s"slot admission for a late registration after a platform removal is $outcome") {
       withManager(3, 2) { f =>
         f.register(0, 1)
         val meta = f.meta
@@ -1113,12 +1114,13 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
             f.manager.target = 3
             f.manager.tick()
         }
-        assert(meta.availableWorkers.contains(f.workerId(2)))
+        assert(!meta.getScaleCheckpoint.hasPending)
+        assert(meta.availableWorkers.contains(f.workerId(2)) == (outcome != "completed"))
       }
     }
   }
 
-  test("disabled scaling reconciles an already submitted removal before releasing its ordinal") {
+  test("disabled scaling confirms a submitted removal without readmitting its ordinal") {
     withManager(3, 2) { f =>
       f.register(0, 1)
       f.manager.tick()
@@ -1132,8 +1134,59 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.manager.result = OperationResult(true, true)
       f.manager.tick()
       assert(!f.meta.getScaleCheckpoint.hasPending)
-      assert(f.meta.availableWorkers.contains(f.workerId(2)))
+      assert(!f.meta.availableWorkers.contains(f.workerId(2)))
       assert(f.manager.operations.size == 1)
+    }
+  }
+
+  test("a confirmed removal blocks new addresses until a later expansion is confirmed") {
+    withManager(3, 2) { f =>
+      f.register(0, 1, -1)
+      f.manager.tick()
+      f.manager.tick()
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      val replacement = new WorkerInfo("new-pod-ip", 1, 2, 3, 4)
+      f.registerIn(f.meta, replacement, 2)
+      assert(!f.meta.availableWorkers.contains(replacement))
+      assert(f.meta.availableWorkers.contains(f.workerId(-1)))
+
+      f.manager.target = 3
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.hasPending)
+      assert(!f.meta.availableWorkers.contains(replacement))
+      f.manager.tick()
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      assert(f.meta.availableWorkers.contains(replacement))
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2, 3))
+    }
+  }
+
+  test("a disabled scaler refreshes confirmed membership from a settled platform change") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      f.manager.tick()
+      f.manager.tick()
+      f.register(2)
+      f.meta.workerStats.get(f.worker(2)).set(null)
+      f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
+      assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+
+      f.manager.cluster = f.manager.cluster.copy(
+        specWorkerCnt = 3,
+        isInRunningStatus = false,
+        platformVersion = "manual-expansion")
+      f.manager.tick()
+      assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+
+      f.manager.cluster = f.manager.cluster.copy(isInRunningStatus = true)
+      f.manager.tick()
+      assert(f.meta.availableWorkers.contains(f.workerId(2)))
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+
+      f.manager.cluster = f.manager.cluster.copy(workloadUid = "replacement")
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.getWorkloadUid == "replacement")
+      assert(!f.meta.getScaleCheckpoint.hasConfirmedWorkerMembership)
     }
   }
 

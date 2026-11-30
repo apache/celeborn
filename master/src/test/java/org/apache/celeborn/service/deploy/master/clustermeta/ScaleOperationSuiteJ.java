@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
@@ -46,6 +47,7 @@ import org.apache.celeborn.common.protocol.PbScaleCheckpoint;
 import org.apache.celeborn.common.protocol.PbScaleOperation;
 import org.apache.celeborn.common.protocol.PbScaleOperationRequest;
 import org.apache.celeborn.common.protocol.PbScaleType;
+import org.apache.celeborn.common.protocol.PbScaleWorkerMembership;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
@@ -145,6 +147,9 @@ public class ScaleOperationSuiteJ {
               assertTrue(checkpoint.getPending().hasAccountedExclWorkerCnt());
               assertEquals(0, checkpoint.getPending().getAccountedExclWorkerCnt());
               assertTrue(checkpoint.getPending().getRemovesWorkerIndices());
+              assertEquals(
+                  Arrays.asList(0, 2),
+                  checkpoint.getConfirmedWorkerMembership().getWorkerIndicesList());
               assertEquals(sent, PbMetaRequest.parseFrom(resource.toByteArray()));
               return ResourceProtos.ResourceResponse.parseFrom(
                   handler.handleWriteRequest(sent, 2L).toByteArray());
@@ -191,8 +196,38 @@ public class ScaleOperationSuiteJ {
       assertEquals(1, restored.workersMap.get(reserved.toUniqueId()).workerIndex());
       assertEquals(-1, restored.workersMap.get(unmanaged.toUniqueId()).workerIndex());
       assertEquals(metaManager.availableWorkers, restored.availableWorkers);
-      assertTrue(restored.compareAndSetScaleCheckpoint(1, PbScaleCheckpoint.getDefaultInstance()));
-      assertTrue(restored.availableWorkers.contains(reserved));
+      PbScaleCheckpoint confirmed =
+          restored
+              .getScaleCheckpoint()
+              .toBuilder()
+              .clearPending()
+              .setConfirmedWorkerMembership(
+                  PbScaleWorkerMembership.newBuilder().addAllWorkerIndices(Arrays.asList(0, 2)))
+              .build();
+      assertTrue(restored.compareAndSetScaleCheckpoint(1, confirmed));
+      assertFalse(restored.availableWorkers.contains(reserved));
+
+      restored.writeMetaInfoToFile(snapshot.toFile());
+      restored.restoreMetaFromFile(snapshot.toFile());
+      assertFalse(restored.getScaleCheckpoint().hasPending());
+      assertFalse(restored.availableWorkers.contains(reserved));
+      WorkerInfo replacement = new WorkerInfo("worker-b-new-ip", 1, 2, 3, 4);
+      restored.updateRegisterWorkerMeta(
+          replacement.host(), 1, 2, 3, 4, 5, "/rack", Collections.emptyMap(), 1);
+      assertFalse(restored.availableWorkers.contains(replacement));
+      assertTrue(restored.availableWorkers.containsAll(Arrays.asList(zero, two, unmanaged)));
+
+      PbScaleCheckpoint replace =
+          confirmed
+              .toBuilder()
+              .setPending(
+                  pending.toBuilder().setOperation(target.toBuilder().clearReserveWorkerNumbers()))
+              .build();
+      assertTrue(restored.compareAndSetScaleCheckpoint(2, replace));
+      assertEquals(new HashSet<>(Arrays.asList(zero, unmanaged)), restored.availableWorkers);
+      assertTrue(restored.compareAndSetScaleCheckpoint(3, confirmed));
+      assertTrue(restored.availableWorkers.contains(two));
+      assertFalse(restored.availableWorkers.contains(replacement));
 
       PbSnapshotMetaInfo.Builder legacy =
           PbSnapshotMetaInfo.parseFrom(Files.readAllBytes(snapshot)).toBuilder();
@@ -232,6 +267,13 @@ public class ScaleOperationSuiteJ {
                 .setPending(pending.setRemovesWorkerIndices(false))
                 .build()));
     assertTrue(metaManager.availableWorkers.containsAll(Arrays.asList(managed, unmanaged)));
+    assertTrue(
+        metaManager.compareAndSetScaleCheckpoint(
+            2,
+            PbScaleCheckpoint.newBuilder()
+                .setConfirmedWorkerMembership(PbScaleWorkerMembership.getDefaultInstance())
+                .build()));
+    assertEquals(Collections.singleton(unmanaged), metaManager.availableWorkers);
   }
 
   private WorkerInfo registerWorker(String host, int index) {
@@ -243,6 +285,8 @@ public class ScaleOperationSuiteJ {
   private PbScaleCheckpoint checkpoint() {
     return PbScaleCheckpoint.newBuilder()
         .setWorkloadUid("workload")
+        .setConfirmedWorkerMembership(
+            PbScaleWorkerMembership.newBuilder().addAllWorkerIndices(Arrays.asList(0, 2)))
         .setAccountedExclWorkerCnt(2)
         .setLastOperation(
             PbScaleOperationRequest.newBuilder()

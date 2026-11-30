@@ -701,10 +701,20 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   private void updateScaleCheckpoint(PbScaleCheckpoint next) {
-    scaleAllowedWorkerIndices =
-        next.hasPending() && next.getPending().getRemovesWorkerIndices()
-            ? ClusterInfo$.MODULE$.expectedWorkerIndices(next.getPending().getOperation())
+    Set<Integer> allowedIndices =
+        next.hasConfirmedWorkerMembership()
+            ? new HashSet<>(next.getConfirmedWorkerMembership().getWorkerIndicesList())
             : null;
+    if (next.hasPending() && next.getPending().getRemovesWorkerIndices()) {
+      Set<Integer> pendingIndices =
+          ClusterInfo$.MODULE$.expectedWorkerIndices(next.getPending().getOperation());
+      if (allowedIndices == null) {
+        allowedIndices = pendingIndices;
+      } else {
+        allowedIndices.retainAll(pendingIndices);
+      }
+    }
+    scaleAllowedWorkerIndices = allowedIndices;
     workersMap.values().forEach(this::updateAvailableWorkers);
     scaleCheckpoint = next;
   }

@@ -110,12 +110,17 @@ message PendingScaleOperation {
   bool removesWorkerIndices = 5;
 }
 
+message ScaleWorkerMembership {
+  repeated int32 workerIndices = 1;
+}
+
 message ScaleCheckpoint {
   int64 revision = 1;
   int32 accountedExclWorkerCnt = 2;
   ScaleOperationRequest lastOperation = 3;
   PendingScaleOperation pending = 4;
   string workloadUid = 5;
+  ScaleWorkerMembership confirmedWorkerMembership = 6;
 }
 
 message CompareAndSetScaleCheckpointRequest {
