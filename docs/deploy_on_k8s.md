@@ -56,6 +56,15 @@ The configuration in `./charts/celeborn/values.yaml` you should focus on modifyi
 * volumes - How and where to mount volumes
 (For more information, [Volumes](https://kubernetes.io/docs/concepts/storage/volumes))
 
+### Autoscaling compatibility
+
+The `BaseK8sScaleManager` passes the observed workload UID and platform version from the
+checkpoint to the adapter's platform update. An adapter that uses a version change as proof
+that an earlier request is stale must enforce the original UID and version together in the
+platform write. Adapters using a different recovery mechanism must confirm the outcome of
+unacknowledged requests or report them as unresolved. Successful cancellation means the
+platform can no longer apply the outstanding request.
+
 ### [Optional] Build Celeborn Docker Image
 
 Maybe you want to make your own celeborn docker image, you can use `docker build . -f docker/Dockerfile` in Celeborn
