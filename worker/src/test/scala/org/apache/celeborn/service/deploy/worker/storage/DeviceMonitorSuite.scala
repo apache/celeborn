@@ -18,6 +18,8 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.File
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
 import java.util.{ArrayList => jArrayList}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -32,7 +34,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DISK_MONITOR_CHECK_INTERVAL
 import org.apache.celeborn.common.meta.{DeviceInfo, DiskInfo, DiskStatus}
 import org.apache.celeborn.common.protocol.StorageInfo
-import org.apache.celeborn.common.util.{ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 
 class DeviceMonitorSuite extends AnyFunSuite {
@@ -145,13 +147,19 @@ class DeviceMonitorSuite extends AnyFunSuite {
       java.util.Map[String, DeviceInfo],
       java.util.Map[String, DiskInfo]) = (null, null)
 
+  // Non-existent paths make device names come from df instead of the test host's mounts.
+  val missingMountInfo = Paths.get("/nonexistent/proc/self/mountinfo")
+  val missingSysDevBlock = Paths.get("/nonexistent/sys/dev/block")
+
   withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
     when(Utils.runCommand(dfCmd)) thenReturn dfOut
     when(Utils.runCommand(lsCmd)) thenReturn lsOut
     val (tdeviceInfos, tdiskInfos) = DeviceInfo.getDeviceAndDiskInfos(
       dirs.asScala.toArray.map(f =>
         (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
-      conf)
+      conf,
+      mountInfoPath = missingMountInfo,
+      sysDevBlockDir = missingSysDevBlock)
     deviceInfos = tdeviceInfos
     diskInfos = tdiskInfos
     when(Utils.runCommand(dfCmd)) thenReturn dfOut2
@@ -159,7 +167,9 @@ class DeviceMonitorSuite extends AnyFunSuite {
       DeviceInfo.getDeviceAndDiskInfos(
         dirs2.asScala.toArray.map(f =>
           (f, Int.MaxValue.toLong, 8, StorageInfo.Type.SSD)),
-        conf)
+        conf,
+        mountInfoPath = missingMountInfo,
+        sysDevBlockDir = missingSysDevBlock)
     deviceInfos2 = tdeviceInfos2
     diskInfos2 = tdiskInfos2
   }
@@ -512,5 +522,134 @@ class DeviceMonitorSuite extends AnyFunSuite {
       diskInfos2.get("/mnt/disk3").setStatus(DiskStatus.HEALTHY)
       assertEquals(0, unhealthyDiskCountMetrics.head.gauge.getValue)
     }
+  }
+
+  val dfMapperOut =
+    """
+      |Filesystem      Size  Used Avail  Use% Mounted on
+      |/dev/vda1       118G   43G   71G   38% /
+      |/dev/mapper/vg0-lv0  1.8T   91G  1.7T    6% /mnt/disk1
+      |/dev/mapper/vg1-lv1  1.8T   91G  1.7T    6% /mnt/disk2
+      |""".stripMargin
+  val dfVgLvOut =
+    """
+      |Filesystem      Size  Used Avail  Use% Mounted on
+      |/dev/vda1       118G   43G   71G   38% /
+      |/dev/vg0/lv0    1.8T   91G  1.7T    6% /mnt/disk1
+      |/dev/vg1/lv1    1.8T   91G  1.7T    6% /mnt/disk2
+      |""".stripMargin
+  val dfPartitionOut =
+    """
+      |Filesystem      Size  Used Avail  Use% Mounted on
+      |/dev/vda1       118G   43G   71G   38% /
+      |/dev/disk/by-label/data1  1.8T   91G  1.7T    6% /mnt/disk1
+      |/dev/disk/by-label/data2  1.8T   91G  1.7T    6% /mnt/disk2
+      |""".stripMargin
+  val lsMapperOut = "loop0  loop1  vda  vdb  dm-0  dm-1"
+  val mountInfoOut =
+    """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+      |30 22 253:0 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/mapper/vg0-lv0 rw
+      |31 22 253:1 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/mapper/vg1-lv1 rw
+      |""".stripMargin
+  val partitionMountInfoOut =
+    """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+      |30 22 252:17 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/vdb1 rw
+      |31 22 252:18 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/vdb2 rw
+      |""".stripMargin
+  val sysDevBlockLinks: Seq[(String, String)] = Seq(
+    "252:0" -> "../../devices/pci0000:00/0000:00:04.0/virtio1/block/vda",
+    "252:1" -> "../../devices/pci0000:00/0000:00:04.0/virtio1/block/vda/vda1",
+    "252:16" -> "../../devices/pci0000:00/0000:00:05.0/virtio2/block/vdb",
+    "252:17" -> "../../devices/pci0000:00/0000:00:05.0/virtio2/block/vdb/vdb1",
+    "252:18" -> "../../devices/pci0000:00/0000:00:05.0/virtio2/block/vdb/vdb2",
+    "253:0" -> "../../devices/virtual/block/dm-0",
+    "253:1" -> "../../devices/virtual/block/dm-1")
+
+  private def getDeviceAndDiskInfosWith(
+      df: String,
+      mountInfo: Option[String],
+      sysDevBlock: Seq[(String, String)])
+      : (java.util.Map[String, DeviceInfo], java.util.Map[String, DiskInfo]) = {
+    val root = Files.createTempDirectory("celeborn-device-info")
+    try {
+      val mountInfoPath = root.resolve("mountinfo")
+      mountInfo.foreach(content => Files.write(mountInfoPath, content.getBytes(UTF_8)))
+      val sysDevBlockDir = Files.createDirectory(root.resolve("sys-dev-block"))
+      sysDevBlock.foreach { case (majorMinor, target) =>
+        Files.createSymbolicLink(sysDevBlockDir.resolve(majorMinor), Paths.get(target))
+      }
+      var result: (java.util.Map[String, DeviceInfo], java.util.Map[String, DiskInfo]) = null
+      withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
+        when(Utils.runCommand(dfCmd)) thenReturn df
+        when(Utils.runCommand(lsCmd)) thenReturn lsMapperOut
+        result = DeviceInfo.getDeviceAndDiskInfos(
+          dirs.asScala.toArray.map(f => (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
+          conf,
+          mountInfoPath = mountInfoPath,
+          sysDevBlockDir = sysDevBlockDir)
+      }
+      result
+    } finally {
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  private def assertDmDevicesResolved(
+      deviceInfos: java.util.Map[String, DeviceInfo],
+      diskInfos: java.util.Map[String, DiskInfo]): Unit = {
+    assertEquals(2, deviceInfos.size())
+    val dm0DeviceInfo = deviceInfos.get("dm-0")
+    val dm1DeviceInfo = deviceInfos.get("dm-1")
+    assert(dm0DeviceInfo != null && dm0DeviceInfo.deviceStatAvailable)
+    assert(dm1DeviceInfo != null && dm1DeviceInfo.deviceStatAvailable)
+    assertEquals(dm0DeviceInfo, diskInfos.get("/mnt/disk1").deviceInfo)
+    assertEquals(dm1DeviceInfo, diskInfos.get("/mnt/disk2").deviceInfo)
+  }
+
+  test("device mapper mounts resolve to dm block devices by major:minor") {
+    val (dmDeviceInfos, dmDiskInfos) =
+      getDeviceAndDiskInfosWith(dfMapperOut, Some(mountInfoOut), sysDevBlockLinks)
+    assertDmDevicesResolved(dmDeviceInfos, dmDiskInfos)
+  }
+
+  test("LVM VG/LV mounts resolve to dm block devices by major:minor") {
+    val (dmDeviceInfos, dmDiskInfos) =
+      getDeviceAndDiskInfosWith(dfVgLvOut, Some(mountInfoOut), sysDevBlockLinks)
+    assertDmDevicesResolved(dmDeviceInfos, dmDiskInfos)
+  }
+
+  test("partition mounts via udev aliases resolve to parent block device by major:minor") {
+    val (partDeviceInfos, partDiskInfos) =
+      getDeviceAndDiskInfosWith(dfPartitionOut, Some(partitionMountInfoOut), sysDevBlockLinks)
+    assertEquals(1, partDeviceInfos.size())
+    val vdbDeviceInfo = partDeviceInfos.get("vdb")
+    assert(vdbDeviceInfo != null && vdbDeviceInfo.deviceStatAvailable)
+    assertEquals(vdbDeviceInfo, partDiskInfos.get("/mnt/disk1").deviceInfo)
+    assertEquals(vdbDeviceInfo, partDiskInfos.get("/mnt/disk2").deviceInfo)
+  }
+
+  test("mounts without a block device major:minor fall back to df device name") {
+    val (dmDeviceInfos, dmDiskInfos) = getDeviceAndDiskInfosWith(
+      dfMapperOut,
+      Some(mountInfoOut),
+      sysDevBlockLinks.filterNot(_._1 == "253:1"))
+    val dm0DeviceInfo = dmDeviceInfos.get("dm-0")
+    assert(dm0DeviceInfo != null && dm0DeviceInfo.deviceStatAvailable)
+    assertEquals(dm0DeviceInfo, dmDiskInfos.get("/mnt/disk1").deviceInfo)
+    val unresolvedDeviceInfo = dmDeviceInfos.get("vg1-lv1")
+    assert(unresolvedDeviceInfo != null && !unresolvedDeviceInfo.deviceStatAvailable)
+    assertEquals(unresolvedDeviceInfo, dmDiskInfos.get("/mnt/disk2").deviceInfo)
+  }
+
+  test("unreadable mountinfo falls back to df device names") {
+    val (dmDeviceInfos, dmDiskInfos) =
+      getDeviceAndDiskInfosWith(dfMapperOut, None, sysDevBlockLinks)
+    assertEquals(2, dmDeviceInfos.size())
+    val vg0DeviceInfo = dmDeviceInfos.get("vg0-lv0")
+    val vg1DeviceInfo = dmDeviceInfos.get("vg1-lv1")
+    assert(vg0DeviceInfo != null && !vg0DeviceInfo.deviceStatAvailable)
+    assert(vg1DeviceInfo != null && !vg1DeviceInfo.deviceStatAvailable)
+    assertEquals(vg0DeviceInfo, dmDiskInfos.get("/mnt/disk1").deviceInfo)
+    assertEquals(vg1DeviceInfo, dmDiskInfos.get("/mnt/disk2").deviceInfo)
   }
 }

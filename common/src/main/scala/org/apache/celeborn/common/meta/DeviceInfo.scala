@@ -17,7 +17,9 @@
 
 package org.apache.celeborn.common.meta
 
-import java.io.File
+import java.io.{File, IOException}
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path, Paths}
 import java.util
 
 import scala.collection.JavaConverters._
@@ -222,6 +224,9 @@ class DeviceInfo(val name: String) extends Serializable {
 object DeviceInfo {
   val logger = LoggerFactory.getLogger(classOf[DeviceInfo])
 
+  private val MOUNT_INFO_PATH = "/proc/self/mountinfo"
+  private val SYS_DEV_BLOCK_DIR = "/sys/dev/block"
+
   /**
    * @param workingDirs array of (workingDir, max usable space, flush thread count, storage type)
    * @return it will return two maps
@@ -231,6 +236,18 @@ object DeviceInfo {
   def getDeviceAndDiskInfos(
       workingDirs: Seq[(File, Long, Int, StorageInfo.Type)],
       conf: CelebornConf): (util.Map[String, DeviceInfo], util.Map[String, DiskInfo]) = {
+    getDeviceAndDiskInfos(
+      workingDirs,
+      conf,
+      mountInfoPath = Paths.get(MOUNT_INFO_PATH),
+      sysDevBlockDir = Paths.get(SYS_DEV_BLOCK_DIR))
+  }
+
+  private[celeborn] def getDeviceAndDiskInfos(
+      workingDirs: Seq[(File, Long, Int, StorageInfo.Type)],
+      conf: CelebornConf,
+      mountInfoPath: Path,
+      sysDevBlockDir: Path): (util.Map[String, DeviceInfo], util.Map[String, DiskInfo]) = {
     val deviceNameToDeviceInfo = new util.HashMap[String, DeviceInfo]()
     val mountPointToDeviceInfo = new util.HashMap[String, DeviceInfo]()
 
@@ -250,8 +267,16 @@ object DeviceInfo {
     logger.info(s"ls block\n$lsBlockResult")
     val blocks = lsBlockResult.split("[ \n\r\t]+")
 
+    val mountPointToMajorMinor = getMountPointToMajorMinor(mountInfoPath)
+
     fsMounts.foreach { case (fileSystem, mountPoint) =>
-      val deviceName = fileSystem.substring(fileSystem.lastIndexOf('/') + 1)
+      // df reports whichever path the filesystem was mounted from, e.g.
+      // /dev/mapper/vg0-lv0 or /dev/vg0/lv0 for LVM, which need not match the
+      // kernel name (dm-0) listed in /sys/block. The mount's major:minor
+      // identifies the block device regardless of the alias used.
+      val deviceName = mountPointToMajorMinor.get(mountPoint)
+        .flatMap(getKernelName(sysDevBlockDir, _))
+        .getOrElse(fileSystem.substring(fileSystem.lastIndexOf('/') + 1))
       var index = -1
       var maxLength = -1
       blocks.zipWithIndex.foreach(block => {
@@ -321,6 +346,53 @@ object DeviceInfo {
       s"$retDeviceInfos \n $retDiskInfos")
 
     (retDeviceInfos, retDiskInfos)
+  }
+
+  /**
+   * @return mount point -> major:minor of the device backing it, e.g. (/mnt/disk1 -> 253:0).
+   *         When a mount point is mounted over, the last (visible) mount wins.
+   */
+  private def getMountPointToMajorMinor(mountInfoPath: Path): Map[String, String] = {
+    try {
+      // Decoding with new String replaces malformed bytes instead of failing the whole read.
+      new String(Files.readAllBytes(mountInfoPath), StandardCharsets.UTF_8)
+        .split("[\n\r]")
+        .flatMap { line =>
+          // 36 35 253:0 / /mnt/disk1 rw,noatime shared:1 - xfs /dev/mapper/vg0-lv0 rw
+          val tokens = line.trim.split("[ \t]+")
+          if (tokens.length > 4) Some(tokens(4) -> tokens(2)) else None
+        }
+        .toMap
+    } catch {
+      case e: IOException =>
+        logger.warn(
+          s"Failed to read $mountInfoPath, falling back to device names reported by df.",
+          e)
+        Map.empty
+    }
+  }
+
+  /**
+   * Resolves /sys/dev/block/<major:minor> rather than anything under /dev, so it
+   * also works in containers that do not expose the device aliases.
+   *
+   * @return kernel block device name, e.g. dm-0 for 253:0 or sda1 for 8:1; None for
+   *         devices without a block device, such as tmpfs, overlay or btrfs subvolumes
+   */
+  private def getKernelName(sysDevBlockDir: Path, majorMinor: String): Option[String] = {
+    val link = sysDevBlockDir.resolve(majorMinor)
+    if (!majorMinor.matches("\\d+:\\d+") || !Files.isSymbolicLink(link)) {
+      None
+    } else {
+      try {
+        // 253:0 -> ../../devices/virtual/block/dm-0
+        Option(Files.readSymbolicLink(link).getFileName).map(_.toString)
+      } catch {
+        case e: IOException =>
+          logger.warn(s"Failed to resolve $link, falling back to device name reported by df.", e)
+          None
+      }
+    }
   }
 
   def getMountPoint(absPath: String, mountPoints: util.Set[String]): String = {
