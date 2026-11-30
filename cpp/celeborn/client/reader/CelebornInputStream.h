@@ -30,6 +30,7 @@
 
 namespace celeborn {
 namespace network {
+class TransportClient;
 class TransportClientFactory;
 } // namespace network
 
@@ -80,10 +81,12 @@ class CelebornInputStream {
   void moveToNextReader();
 
   std::shared_ptr<PartitionReader> createReaderWithRetry(
-      const protocol::PartitionLocation& location);
+      const protocol::PartitionLocation& location,
+      std::shared_ptr<network::TransportClient> fallbackClient = nullptr);
 
   std::shared_ptr<PartitionReader> createReader(
-      const protocol::PartitionLocation& location);
+      const protocol::PartitionLocation& location,
+      std::shared_ptr<network::TransportClient> networkClient);
 
   bool isExcluded(const protocol::PartitionLocation& location);
 

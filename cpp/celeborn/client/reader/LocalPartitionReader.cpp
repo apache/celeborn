@@ -24,7 +24,7 @@
 namespace celeborn {
 namespace client {
 
-std::shared_ptr<LocalPartitionReader> LocalPartitionReader::create(
+std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
     const std::shared_ptr<const conf::CelebornConf>& conf,
     const std::string& shuffleKey,
     const protocol::PartitionLocation& location,
@@ -43,9 +43,15 @@ std::shared_ptr<LocalPartitionReader> LocalPartitionReader::create(
       reader->client_->sendRpcRequestSync(request, conf->clientFetchTimeout());
   reader->streamHandler_ = protocol::StreamHandler::fromTransportMessage(
       protocol::TransportMessage(response.body()));
-  // Once the handler is set, the destructor also closes the worker stream if
-  // opening the local file fails.
-  reader->openFile();
+  try {
+    reader->openFile();
+  } catch (const utils::CelebornException& e) {
+    LOG(WARNING) << "Cannot use local shuffle file "
+                 << reader->streamHandler_->fullPath
+                 << ", falling back to network reads: " << e.what();
+    // Destroying the reader sends BUFFER_STREAM_END before the network open.
+    return nullptr;
+  }
   return reader;
 }
 

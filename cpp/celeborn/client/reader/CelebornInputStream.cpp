@@ -216,8 +216,9 @@ bool CelebornInputStream::moveToNextChunk() {
 std::unique_ptr<memory::ReadOnlyByteBuffer>
 CelebornInputStream::getNextChunk() {
   while (fetchChunkRetryCnt_ < fetchChunkMaxRetry_) {
+    const bool excluded = isExcluded(currReader_->getLocation());
     try {
-      if (isExcluded(currReader_->getLocation())) {
+      if (excluded) {
         CELEBORN_FAIL(
             "Fetch data from excluded worker! {}",
             currReader_->getLocation().hostAndFetchPort());
@@ -230,6 +231,17 @@ CelebornInputStream::getNextChunk() {
       return std::move(chunk);
     } catch (const std::exception& e) {
       auto failedLocation = currReader_->getLocation();
+      auto* localReader =
+          dynamic_cast<LocalPartitionReader*>(currReader_.get());
+      if (localReader && !excluded) {
+        LOG(WARNING) << "Local shuffle read failed for "
+                     << failedLocation.hostAndFetchPort()
+                     << ", falling back to network reads: " << e.what();
+        auto client = localReader->getClient();
+        currReader_.reset(); // Close the local stream before opening a new one.
+        currReader_ = createReaderWithRetry(failedLocation, std::move(client));
+        continue;
+      }
       shuffleClient_->excludeFailedFetchLocation(
           failedLocation.hostAndFetchPort(), e);
       fetchChunkRetryCnt_++;
@@ -306,11 +318,14 @@ void CelebornInputStream::moveToNextReader() {
 }
 
 std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
-    const protocol::PartitionLocation& location) {
+    const protocol::PartitionLocation& location,
+    std::shared_ptr<network::TransportClient> fallbackClient) {
   const protocol::PartitionLocation* currentLocation = &location;
   std::exception_ptr lastException;
 
   while (fetchChunkRetryCnt_ < fetchChunkMaxRetry_) {
+    // The local reader's connection is valid only for the original location.
+    auto networkClient = std::move(fallbackClient);
     // TODO (Investigate): When a location is already in the exclusion list, the
     // code throws and then retries/sleeps (especially in the no-peer branch).
     // Since isExcluded(*currentLocation) will keep returning true until the
@@ -325,8 +340,7 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
             "Fetch data from excluded worker! {}",
             currentLocation->hostAndFetchPort());
       }
-      auto reader = createReader(*currentLocation);
-      return reader;
+      return createReader(*currentLocation, std::move(networkClient));
     } catch (const std::exception& e) {
       lastException = std::current_exception();
       shuffleClient_->excludeFailedFetchLocation(
@@ -366,32 +380,38 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
 }
 
 std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
-    const protocol::PartitionLocation& location) {
+    const protocol::PartitionLocation& location,
+    std::shared_ptr<network::TransportClient> networkClient) {
   switch (location.storageInfo->type) {
     case protocol::StorageInfo::HDD:
     case protocol::StorageInfo::SSD: {
-      CELEBORN_CHECK_NOT_NULL(clientFactory_);
-      // A worker alias can resolve to several IPs. Select the reader and open
-      // the stream using the same connection.
-      auto client =
-          clientFactory_->createClient(location.host, location.fetchPort);
-      CELEBORN_CHECK_NOT_NULL(client);
-      if (conf_->clientReadLocalShuffleFileEnabled() && client->isLocalPeer()) {
-        return LocalPartitionReader::create(
-            conf_,
-            shuffleKey_,
-            location,
-            startMapIndex_,
-            endMapIndex_,
-            std::move(client));
+      if (!networkClient) {
+        CELEBORN_CHECK_NOT_NULL(clientFactory_);
+        networkClient =
+            clientFactory_->createClient(location.host, location.fetchPort);
+        CELEBORN_CHECK_NOT_NULL(networkClient);
+        if (conf_->clientReadLocalShuffleFileEnabled() &&
+            networkClient->isLocalPeer()) {
+          auto localReader = LocalPartitionReader::tryCreate(
+              conf_,
+              shuffleKey_,
+              location,
+              startMapIndex_,
+              endMapIndex_,
+              networkClient);
+          if (localReader) {
+            return localReader;
+          }
+        }
       }
+      // Reuse the connection: a worker alias can resolve to multiple IPs.
       return WorkerPartitionReader::create(
           conf_,
           shuffleKey_,
           location,
           startMapIndex_,
           endMapIndex_,
-          std::move(client));
+          std::move(networkClient));
     }
     case protocol::StorageInfo::HDFS:
     default:

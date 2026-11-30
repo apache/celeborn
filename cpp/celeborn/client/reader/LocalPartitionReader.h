@@ -38,7 +38,8 @@ namespace client {
 
 class LocalPartitionReader : public PartitionReader {
  public:
-  static std::shared_ptr<LocalPartitionReader> create(
+  // Returns nullptr if the worker's file cannot be read locally.
+  static std::shared_ptr<LocalPartitionReader> tryCreate(
       const std::shared_ptr<const conf::CelebornConf>& conf,
       const std::string& shuffleKey,
       const protocol::PartitionLocation& location,
@@ -47,6 +48,10 @@ class LocalPartitionReader : public PartitionReader {
       std::shared_ptr<network::TransportClient> client);
 
   ~LocalPartitionReader() override;
+
+  std::shared_ptr<network::TransportClient> getClient() const {
+    return client_;
+  }
 
   bool hasNext() override;
 
