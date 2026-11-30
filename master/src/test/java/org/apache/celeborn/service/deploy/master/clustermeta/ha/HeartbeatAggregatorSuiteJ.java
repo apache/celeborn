@@ -29,9 +29,11 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
@@ -280,6 +282,122 @@ public class HeartbeatAggregatorSuiteJ {
     Map<String, Long> forwarded = captor.getValue();
     Assert.assertEquals(Long.valueOf(8), forwarded.get("counter-a"));
     Assert.assertEquals(Long.valueOf(3), forwarded.get("counter-b"));
+  }
+
+  @Test
+  public void testTerminalAppHeartbeatIsCommittedBeforeReturning() throws Exception {
+    Map<String, Long> counters = Collections.singletonMap("counter-a", 7L);
+    Map<String, String> labels = Collections.singletonMap("env", "test");
+
+    metaSystem.handleTerminalAppHeartbeat(
+        "app-terminal",
+        0,
+        0,
+        0,
+        0,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        new HashMap<>(),
+        counters,
+        labels,
+        UUID.randomUUID().toString() + "#1");
+
+    Mockito.verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq("app-terminal"), Mockito.eq(labels), Mockito.anyMap(), Mockito.eq(counters));
+  }
+
+  @Test
+  public void testTerminalAppHeartbeatFailsInsteadOfBeingDroppedAfterLeaderChange()
+      throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_ENABLED().key(), "true");
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), "1h");
+    HARaftServer notLeader = Mockito.mock(HARaftServer.class);
+    Mockito.when(notLeader.isLeader()).thenReturn(false);
+    Mockito.when(notLeader.submitRequest(Mockito.any()))
+        .thenThrow(new CelebornRuntimeException("not leader"));
+    HAMasterMetaManager manager = new HAMasterMetaManager(null, conf, null, metricsSource);
+    manager.setRatisServer(notLeader);
+    try {
+      Map<String, Long> counters = Collections.singletonMap("counter-a", 7L);
+      Map<String, String> labels = Collections.singletonMap("env", "test");
+      Assert.assertThrows(
+          CelebornRuntimeException.class,
+          () ->
+              manager.handleTerminalAppHeartbeat(
+                  "app-terminal",
+                  0,
+                  0,
+                  0,
+                  0,
+                  new HashMap<>(),
+                  new HashMap<>(),
+                  System.currentTimeMillis(),
+                  new HashMap<>(),
+                  counters,
+                  labels,
+                  UUID.randomUUID().toString() + "#1"));
+      Mockito.verify(metricsSource, Mockito.never())
+          .updateApplicationMetrics(
+              Mockito.eq("app-terminal"), Mockito.any(), Mockito.any(), Mockito.any());
+    } finally {
+      manager.getHeartbeatAggregator().stop();
+    }
+  }
+
+  @Test
+  public void testTerminalHeartbeatIsReplicatedBeforeAppLost() throws Exception {
+    Map<String, Long> counters = Collections.singletonMap("counter-a", 7L);
+    Map<String, String> labels = Collections.singletonMap("env", "test");
+    String appId = "app-terminal-then-lost";
+
+    metaSystem.handleAppHeartbeat(
+        appId,
+        100,
+        10,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        new HashMap<>(),
+        Collections.singletonMap("counter-a", 3L),
+        labels,
+        UUID.randomUUID().toString() + "#1");
+    metaSystem.handleTerminalAppHeartbeat(
+        appId,
+        0,
+        0,
+        0,
+        0,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        new HashMap<>(),
+        counters,
+        labels,
+        UUID.randomUUID().toString() + "#2");
+
+    Assert.assertTrue(metaSystem.appHeartbeatTime.containsKey(appId));
+    Assert.assertEquals(100, metaSystem.partitionTotalWritten.sum());
+    InOrder inOrder = Mockito.inOrder(metricsSource);
+    inOrder
+        .verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq(appId),
+            Mockito.eq(labels),
+            Mockito.anyMap(),
+            Mockito.eq(Collections.singletonMap("counter-a", 3L)));
+    inOrder
+        .verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq(appId), Mockito.eq(labels), Mockito.anyMap(), Mockito.eq(counters));
+
+    metaSystem.handleAppLost(appId, UUID.randomUUID().toString() + "#3");
+    Assert.assertFalse(metaSystem.appHeartbeatTime.containsKey(appId));
+    inOrder.verify(metricsSource).removeApplicationMetrics(appId);
   }
 
   @Test

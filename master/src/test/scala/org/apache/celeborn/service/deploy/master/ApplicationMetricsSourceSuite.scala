@@ -347,6 +347,50 @@ class ApplicationMetricsSourceSuite extends CelebornFunSuite {
     assert(source.getMetrics.contains("metrics_ClientReviveCount_Count"))
   }
 
+  /** One scrape of the exposition text: the exported value of a series, if present. */
+  private def scrape(
+      source: ApplicationMetricsSource,
+      metric: String,
+      label: (String, String)): Option[Long] =
+    source.getMetrics.split("\n")
+      .find(l => l.startsWith(metric + "{") && l.contains(s"""${label._1}="${label._2}""""))
+      .map(_.split("\\s+")(1).toDouble.toLong)
+
+  private val CounterSeries = "metrics_ClientReviveCount_Count"
+
+  // The dashboard adds the first exported value of a newly appearing series to increase(),
+  // because Prometheus cannot see growth from an absent series. That only recovers the full
+  // growth if the first exported value is the complete cumulative total.
+  test("scrape: app that starts and finishes between scrapes first exports its full total") {
+    val source = newSource(enabledConf())
+    val labels = Map("team" -> "data-eng")
+    val label = "team" -> "data-eng"
+    assert(scrape(source, CounterSeries, label).isEmpty)
+
+    // Initial and final heartbeats both land before the next scrape.
+    updateCounter(source, 0, labels)
+    updateCounter(source, 1, labels)
+
+    // Raw scrapes are absent -> 1 -> 1: increase() sees 0, the first value carries the 1.
+    assert(scrape(source, CounterSeries, label).contains(1L))
+    assert(scrape(source, CounterSeries, label).contains(1L))
+  }
+
+  test("scrape: series recreated after idle eviction first exports its full new total") {
+    val source = newInspectableSource(enabledConf())
+    val labels = Map("team" -> "data-eng")
+    val label = "team" -> "data-eng"
+
+    updateCounter(source, 3, labels)
+    assert(scrape(source, CounterSeries, label).contains(3L))
+    source.removeApplicationMetrics("app-1")
+    source.removeIdleCounters(System.currentTimeMillis() + 1)
+    assert(scrape(source, CounterSeries, label).isEmpty)
+
+    updateCounter(source, 4, labels, appId = "app-2")
+    assert(scrape(source, CounterSeries, label).contains(4L))
+  }
+
   test("duplicated counter heartbeats are not double counted") {
     val source = newSource(enabledConf())
     val labels = Map("team" -> "data-eng")

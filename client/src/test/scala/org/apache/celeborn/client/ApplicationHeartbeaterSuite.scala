@@ -45,6 +45,26 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
     assert(heartbeats.size == 2)
     assert(messages.dropRight(1).last eq heartbeats.last)
     assert(heartbeats.last.clientMetrics.get("counter").value == 5L)
+    assert(heartbeats.last.terminal && !heartbeats.head.terminal)
+  }
+
+  test("stop sends no final heartbeat when client metrics are disabled") {
+    val messages = runStopAfterIncrement(unregisterEnabled = false, clientMetricsEnabled = false)
+    assert(messages.collect { case h: HeartbeatFromApplication => h }.size == 1)
+  }
+
+  test("stop sends no final heartbeat when no app labels are set") {
+    val messages = runStopAfterIncrement(unregisterEnabled = true, labels = "")
+    assert(messages.collect { case h: HeartbeatFromApplication => h }.size == 1)
+    assert(messages.last.isInstanceOf[ApplicationLost])
+  }
+
+  test("stop bounds the final heartbeat when the master is unresponsive") {
+    val start = System.nanoTime()
+    val messages = runStopAfterIncrement(unregisterEnabled = true, finalHeartbeatBlocksMs = 60000L)
+    val elapsedMs = (System.nanoTime() - start) / 1000000
+    assert(elapsedMs < 20000L)
+    assert(messages.last.isInstanceOf[ApplicationLost])
   }
 
   test("stop sends a final heartbeat without ApplicationLost when unregister is disabled") {
@@ -60,14 +80,19 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
    * Starts a heartbeater, waits for the first heartbeat, bumps the counter to 5 and stops it.
    * Returns all messages sent to the master, in order.
    */
-  private def runStopAfterIncrement(unregisterEnabled: Boolean): List[AnyRef] = {
+  private def runStopAfterIncrement(
+      unregisterEnabled: Boolean,
+      clientMetricsEnabled: Boolean = true,
+      labels: String = "env=test",
+      finalHeartbeatBlocksMs: Long = 0L): List[AnyRef] = {
     val conf = new CelebornConf()
     conf.set(CelebornConf.APPLICATION_UNREGISTER_ENABLED.key, unregisterEnabled.toString)
     // Only the immediate first heartbeat fires; later increments must be flushed by stop().
     conf.set(CelebornConf.APPLICATION_HEARTBEAT_INTERVAL.key, "1h")
     conf.set(CelebornConf.METRICS_ENABLED.key, "true")
-    conf.set(CelebornConf.CLIENT_METRICS_ENABLED.key, "true")
-    conf.set(CelebornConf.CLIENT_METRICS_APP_LABELS.key, "env=test")
+    conf.set(CelebornConf.CLIENT_METRICS_ENABLED.key, clientMetricsEnabled.toString)
+    if (labels.nonEmpty) conf.set(CelebornConf.CLIENT_METRICS_APP_LABELS.key, labels)
+    conf.set(CelebornConf.CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT.key, "500ms")
 
     val sent = new CopyOnWriteArrayList[AnyRef]()
     val masterClient = mock(classOf[MasterClient])
@@ -76,7 +101,8 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
         val message = invocation.getArgument[AnyRef](0)
         sent.add(message)
         message match {
-          case _: HeartbeatFromApplication =>
+          case h: HeartbeatFromApplication =>
+            if (h.terminal && finalHeartbeatBlocksMs > 0) Thread.sleep(finalHeartbeatBlocksMs)
             HeartbeatFromApplicationResponse(
               StatusCode.SUCCESS,
               Collections.emptyList(),

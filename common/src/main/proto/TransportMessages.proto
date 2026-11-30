@@ -536,6 +536,7 @@ message PbHeartbeatFromApplication {
   PbHeartbeatInfo heartbeatInfo = 11;
   map<string, PbClientMetric> clientMetrics = 12;
   map<string, string> metricLabels = 13;
+  bool terminal = 14;
 }
 
 enum PbMetricType {

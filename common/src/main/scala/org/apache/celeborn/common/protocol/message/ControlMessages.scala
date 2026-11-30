@@ -400,7 +400,8 @@ object ControlMessages extends Logging {
       shouldResponse: Boolean = false,
       clientMetrics: util.Map[String, ClientMetric] =
         java.util.Collections.emptyMap[String, ClientMetric](),
-      metricLabels: util.Map[String, String] = java.util.Collections.emptyMap[String, String]())
+      metricLabels: util.Map[String, String] = java.util.Collections.emptyMap[String, String](),
+      terminal: Boolean = false)
     extends MasterRequestMessage
 
   case class HeartbeatFromApplicationResponse(
@@ -893,7 +894,8 @@ object ControlMessages extends Logging {
           requestId,
           shouldResponse,
           clientMetrics,
-          metricLabels) =>
+          metricLabels,
+          terminal) =>
       val payload = PbHeartbeatFromApplication.newBuilder()
         .setAppId(appId)
         .setRequestId(requestId)
@@ -914,6 +916,7 @@ object ControlMessages extends Logging {
           name -> PbClientMetric.newBuilder().setValue(metric.value).setType(pbType).build()
         }.asJava)
         .putAllMetricLabels(metricLabels)
+        .setTerminal(terminal)
         .build().toByteArray
       new TransportMessage(MessageType.HEARTBEAT_FROM_APPLICATION, payload)
 
@@ -1423,7 +1426,8 @@ object ControlMessages extends Logging {
                     None
                 }
             }.asJava),
-          new util.HashMap[String, String](pbHeartbeatFromApplication.getMetricLabelsMap))
+          new util.HashMap[String, String](pbHeartbeatFromApplication.getMetricLabelsMap),
+          pbHeartbeatFromApplication.getTerminal)
 
       case HEARTBEAT_FROM_APPLICATION_RESPONSE_VALUE =>
         val pbHeartbeatFromApplicationResponse =

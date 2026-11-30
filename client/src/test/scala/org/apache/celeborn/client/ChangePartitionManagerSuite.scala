@@ -98,23 +98,31 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
   test("revive count is not incremented when slot reservation fails") {
     val (lifecycleManager, manager) = reviveFixture(reserveResult = false)
 
-    requestRevive(manager, epoch = 0)
+    val context = requestRevive(manager, epoch = 0)
 
     verify(lifecycleManager, never()).incClientCounter(anyString(), anyLong())
+    verify(context).reply(
+      org.mockito.ArgumentMatchers.eq(0),
+      org.mockito.ArgumentMatchers.eq(StatusCode.RESERVE_SLOTS_FAILED),
+      org.mockito.ArgumentMatchers.eq(None),
+      anyBoolean())
   }
 
   test("revive count is incremented after successful slot reservation") {
     val (lifecycleManager, manager) = reviveFixture(reserveResult = true)
 
-    requestRevive(manager, epoch = 0)
+    val context = requestRevive(manager, epoch = 0)
+
+    assertReplacementReply(context, nextEpoch = 1)
     verify(lifecycleManager).incClientCounter(CelebornClientSource.REVIVE_COUNT, 1L)
   }
 
   test("revive count includes successful soft splits with no cause") {
     val (lifecycleManager, manager) = reviveFixture(reserveResult = true)
 
-    requestRevive(manager, epoch = 0, cause = None)
+    val context = requestRevive(manager, epoch = 0, cause = None)
 
+    assertReplacementReply(context, nextEpoch = 1)
     verify(lifecycleManager).incClientCounter(CelebornClientSource.REVIVE_COUNT, 1L)
   }
 
@@ -151,27 +159,61 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
         util.concurrent.ConcurrentHashMap[Int, PartitionLocation]]())
     when(lifecycleManager.commitManager).thenReturn(mock(classOf[CommitManager]))
     when(lifecycleManager.workerSnapshots(1)).thenReturn(snapshot(worker("w1")))
+    // allocateFromCandidates is a no-op on the mock, so the stub places the replacement location
+    // (next epoch) into the slots, as a successful reservation would.
     when(lifecycleManager.reserveSlotsWithRetry(
       anyInt(),
       any[util.HashSet[WorkerInfo]](),
       any[WorkerResource](),
       anyBoolean(),
-      anyBoolean())).thenReturn(reserveResult)
+      anyBoolean())).thenAnswer(new Answer[Boolean] {
+      override def answer(invocation: InvocationOnMock): Boolean = {
+        if (reserveResult) {
+          val slots = invocation.getArgument[WorkerResource](2)
+          val replacement = new PartitionLocation(
+            0,
+            1,
+            "host",
+            1,
+            2,
+            3,
+            4,
+            PartitionLocation.Mode.PRIMARY)
+          slots.put(
+            worker("w1"),
+            (util.Collections.singletonList(replacement), new util.ArrayList[PartitionLocation]()))
+        }
+        reserveResult
+      }
+    })
     (lifecycleManager, new ChangePartitionManager(conf, lifecycleManager))
   }
 
   private def requestRevive(
       manager: ChangePartitionManager,
       epoch: Int,
-      cause: Option[StatusCode] = Some(StatusCode.PUSH_DATA_WRITE_FAIL_PRIMARY)): Unit = {
+      cause: Option[StatusCode] = Some(StatusCode.PUSH_DATA_WRITE_FAIL_PRIMARY))
+      : RequestLocationCallContext = {
+    val context = mock(classOf[RequestLocationCallContext])
     manager.handleRequestPartitionLocation(
-      mock(classOf[RequestLocationCallContext]),
+      context,
       1,
       0,
       epoch,
       new PartitionLocation(0, epoch, "host", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY),
       cause,
       isSegmentGranularityVisible = false)
+    context
+  }
+
+  private def assertReplacementReply(context: RequestLocationCallContext, nextEpoch: Int): Unit = {
+    val location = org.mockito.ArgumentCaptor.forClass(classOf[Option[PartitionLocation]])
+    verify(context).reply(
+      org.mockito.ArgumentMatchers.eq(0),
+      org.mockito.ArgumentMatchers.eq(StatusCode.SUCCESS),
+      location.capture(),
+      anyBoolean())
+    assert(location.getValue.exists(_.getEpoch == nextEpoch))
   }
 
   private def dynamicResourceConf(): CelebornConf = {

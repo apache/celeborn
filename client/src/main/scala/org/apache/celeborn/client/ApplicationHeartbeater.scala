@@ -18,7 +18,7 @@
 package org.apache.celeborn.client
 
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, ScheduledFuture, TimeoutException, TimeUnit}
 import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
@@ -49,6 +49,7 @@ class ApplicationHeartbeater(
 
   private var stopped = false
   private val reviseLostShuffles = conf.reviseLostShufflesEnabled
+  private val finalHeartbeatTimeoutMs = conf.clientMetricsFinalHeartbeatTimeoutMs
   private val appMetricLabels: util.Map[String, String] =
     conf.clientMetricsAppLabels.asJava
 
@@ -65,6 +66,9 @@ class ApplicationHeartbeater(
         "client metrics will reach the master. Set " +
         s"'${CelebornConf.METRICS_ENABLED.key}'=true to enable emission.")
   }
+
+  private val clientMetricsEnabled =
+    conf.metricsSystemEnable && conf.clientMetricsEnabled && !appMetricLabels.isEmpty
 
   // Use independent app heartbeat threads to avoid being blocked by other operations.
   private val appHeartbeatIntervalMs = conf.appHeartbeatIntervalMs
@@ -128,7 +132,7 @@ class ApplicationHeartbeater(
       TimeUnit.MILLISECONDS)
   }
 
-  private def sendHeartbeat(): HeartbeatFromApplicationResponse = {
+  private def sendHeartbeat(terminal: Boolean = false): HeartbeatFromApplicationResponse = {
     require(masterClient != null, "When sending a heartbeat, client shouldn't be null.")
     val (
       (tmpTotalWritten, tmpTotalFileCount),
@@ -157,7 +161,8 @@ class ApplicationHeartbeater(
         true,
         if (appMetricLabels.isEmpty) java.util.Collections.emptyMap[String, ClientMetric]()
         else clientMetrics(),
-        appMetricLabels)
+        appMetricLabels,
+        terminal)
     requestHeartbeat(appHeartbeat)
   }
 
@@ -194,11 +199,19 @@ class ApplicationHeartbeater(
   }
 
   private def sendFinalHeartbeat(): Unit = {
-    if (appHeartbeat == null) return
+    if (appHeartbeat == null || !clientMetricsEnabled) return
+    val finalHeartbeat =
+      appHeartbeatHandlerThread.submit(new Callable[HeartbeatFromApplicationResponse] {
+        override def call(): HeartbeatFromApplicationResponse = sendHeartbeat(terminal = true)
+      })
     try {
-      val response = sendHeartbeat()
+      val response = finalHeartbeat.get(finalHeartbeatTimeoutMs, TimeUnit.MILLISECONDS)
       logInfo(s"Sent final app heartbeat of $appId with response status: ${response.statusCode}")
     } catch {
+      case _: TimeoutException =>
+        finalHeartbeat.cancel(true)
+        logWarning(
+          s"Final app heartbeat of $appId not acknowledged within ${finalHeartbeatTimeoutMs}ms.")
       case t: Throwable =>
         logWarning("Failed to send final app heartbeat.", t)
     }
@@ -219,9 +232,8 @@ class ApplicationHeartbeater(
         if (appHeartbeat != null) {
           appHeartbeat.cancel(true)
         }
-        ThreadUtils.shutdown(appHeartbeatHandlerThread)
-        // Send final heartbeat for the client side counters
         sendFinalHeartbeat()
+        ThreadUtils.shutdown(appHeartbeatHandlerThread)
         if (applicationUnregisterEnabled) {
           unregisterApplication()
         }
