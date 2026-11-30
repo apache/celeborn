@@ -17,8 +17,11 @@
 
 package org.apache.celeborn.service.deploy.master.scale
 
+import java.util.UUID
+
 import scala.collection.JavaConverters._
 
+import UnconfirmedScaleOperationStatus._
 import io.fabric8.kubernetes.api.model.GenericKubernetesResource
 import io.fabric8.kubernetes.client.{KubernetesClient, KubernetesClientBuilder, KubernetesClientException}
 import io.fabric8.kubernetes.client.dsl.Resource
@@ -33,7 +36,6 @@ class OpenKruiseScaleManager(conf: CelebornConf) extends BaseK8sScaleManager(con
   private val statefulSetName = conf.get(CelebornConf.SCALE_KUBERNETES_WORKER_STATEFULSET).get
   private lazy val client = createClient()
   private lazy val calculator = new SpecWorkerCntCalculator(conf, configService)
-  private var observedResourceVersion = Option.empty[String]
 
   protected def createClient(): KubernetesClient = new KubernetesClientBuilder().build()
 
@@ -57,11 +59,7 @@ class OpenKruiseScaleManager(conf: CelebornConf) extends BaseK8sScaleManager(con
       .inNamespace(namespace).withName(statefulSetName)
   }
 
-  override protected def getCurrentClusterInfo(): ClusterInfo = {
-    val clusterInfo = readClusterInfo(statefulSet.get())
-    observedResourceVersion = Option(clusterInfo.platformVersion)
-    clusterInfo
-  }
+  override protected def getCurrentClusterInfo(): ClusterInfo = readClusterInfo(statefulSet.get())
 
   private def readClusterInfo(resource: GenericKubernetesResource): ClusterInfo = {
     val specWorkerCnt = resource.get[Number]("spec", "replicas").intValue()
@@ -76,20 +74,51 @@ class OpenKruiseScaleManager(conf: CelebornConf) extends BaseK8sScaleManager(con
       resource.getMetadata.getResourceVersion)
   }
 
-  override protected def doScaleOperation(operation: ScaleOperation): String = {
-    val version = observedResourceVersion.getOrElse {
-      throw new IllegalStateException("A StatefulSet resource version is required to scale workers")
-    }
-    val resourceVersion = client.getKubernetesSerialization.asJson(version)
+  override protected def doScaleOperation(
+      operation: ScaleOperation,
+      workloadUid: String,
+      platformVersion: String): String = {
+    val serialization = client.getKubernetesSerialization
+    val uid = serialization.asJson(workloadUid)
+    val resourceVersion = serialization.asJson(platformVersion)
     val reserved = operation.reservedWorkerIndices.mkString(",")
     val patch =
-      s"""{"metadata":{"resourceVersion":$resourceVersion},"spec":{"replicas":${operation.specWorkerCnt},"reserveOrdinals":[$reserved]}}"""
+      s"""{"metadata":{"uid":$uid,"resourceVersion":$resourceVersion},"spec":{"replicas":${operation.specWorkerCnt},"reserveOrdinals":[$reserved]}}"""
     val updated = statefulSet.patch(PatchContext.of(PatchType.JSON_MERGE), patch)
-    if (!readClusterInfo(updated).matchesSpec(operation)) {
+    val cluster = readClusterInfo(updated)
+    if (cluster.workloadUid != workloadUid || !cluster.matchesSpec(operation)) {
       throw new IllegalStateException(
         "The StatefulSet response did not contain the requested worker spec")
     }
     updated.getMetadata.getGeneration.toString
+  }
+
+  override protected def checkUnconfirmedScaleOperation(
+      operation: ScaleOperation,
+      platformVersion: String,
+      cluster: ClusterInfo): UnconfirmedScaleOperationStatus = {
+    if (cluster.platformVersion == platformVersion) Retryable
+    else if (cluster.matchesSpec(operation)) Applied
+    else Obsolete
+  }
+
+  override protected def cancelUnconfirmedScaleOperation(
+      operation: ScaleOperation,
+      platformVersion: String,
+      cluster: ClusterInfo): Boolean = {
+    val serialization = client.getKubernetesSerialization
+    val uid = serialization.asJson(cluster.workloadUid)
+    val resourceVersion = serialization.asJson(platformVersion)
+    val fence = serialization.asJson(UUID.randomUUID().toString)
+    val patch =
+      s"""{"metadata":{"uid":$uid,"resourceVersion":$resourceVersion,"annotations":{"celeborn.apache.org/scale-fence":$fence}}}"""
+    val updated = readClusterInfo(statefulSet.patch(PatchContext.of(PatchType.JSON_MERGE), patch))
+    if (updated.platformVersion == cluster.platformVersion ||
+      updated.copy(platformVersion = cluster.platformVersion) != cluster) {
+      throw new IllegalStateException(
+        "The StatefulSet response did not confirm a fence on the observed worker spec")
+    }
+    true
   }
 
   override protected def checkOperation(operationId: String): OperationResult = {

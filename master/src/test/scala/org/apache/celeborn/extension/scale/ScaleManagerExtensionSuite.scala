@@ -282,7 +282,10 @@ class ExternalK8sScaleManager(conf: CelebornConf) extends BaseK8sScaleManager(co
 
   override protected def getCurrentClusterInfo(): ClusterInfo =
     ClusterInfo(0, Seq.empty, true, "external-workers", "1")
-  override protected def doScaleOperation(operation: ScaleOperation): String = {
+  override protected def doScaleOperation(
+      operation: ScaleOperation,
+      workloadUid: String,
+      platformVersion: String): String = {
     operations.add(operation)
     "external-operation"
   }

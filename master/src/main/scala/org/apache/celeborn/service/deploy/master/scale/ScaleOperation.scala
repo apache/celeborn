@@ -83,3 +83,12 @@ object ScaleOperation {
 }
 
 case class OperationResult(success: Boolean, isFinalStatus: Boolean)
+
+sealed trait UnconfirmedScaleOperationStatus
+
+object UnconfirmedScaleOperationStatus {
+  case object Applied extends UnconfirmedScaleOperationStatus
+  case object Obsolete extends UnconfirmedScaleOperationStatus
+  case object Retryable extends UnconfirmedScaleOperationStatus
+  case object Unresolved extends UnconfirmedScaleOperationStatus
+}

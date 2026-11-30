@@ -23,6 +23,7 @@ import java.nio.file.Files
 
 import scala.collection.mutable.ArrayBuffer
 
+import UnconfirmedScaleOperationStatus._
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
@@ -93,21 +94,24 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
 
   test("patches replicas and reserved ordinals together and preserves other StatefulSet fields") {
     withManager() { (manager, api) =>
-      manager.clusterInfo()
+      val original = manager.clusterInfo()
       val operation = ScaleOperation(3, Seq(1, 4), Seq.empty, Seq.empty, PbScaleType.SCALE_DOWN, 0L)
-      assert(manager.scale(operation) == "8")
+      assert(manager.scale(operation, original) == "8")
       assert(api.patches.size == 1)
       val patch = api.patches.head
       assert(patch.path("spec").path("replicas").asInt() == 3)
       assert(patch.path("spec").path("reserveOrdinals").toString == "[1,4]")
+      assert(patch.path("metadata").path("uid").asText() == "workers-uid")
       assert(patch.path("metadata").path("resourceVersion").asText() == "70")
       assert(api.resource.path("spec").path("serviceName").asText() == "workers")
       assert(api.resource.path("spec").path("updateStrategy").path("type").asText() == "OnDelete")
       assert(api.lastPatchContentType.takeWhile(_ != ';').trim == "application/merge-patch+json")
-      assert(manager.clusterInfo() == ClusterInfo(3, Seq(1, 4), false, "workers-uid", "71"))
+      val scaled = manager.clusterInfo()
+      assert(scaled == ClusterInfo(3, Seq(1, 4), false, "workers-uid", "71"))
       assert(
         manager.scale(
-          ScaleOperation(6, Seq.empty, Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L)) == "9")
+          ScaleOperation(6, Seq.empty, Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L),
+          scaled) == "9")
       assert(api.patches.size == 2)
       assert(api.resource.path("spec").path("replicas").asInt() == 6)
       assert(api.resource.path("spec").path("reserveOrdinals").isEmpty)
@@ -117,7 +121,8 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
   test(
     "rejects stale scale plans and can submit a new plan after reading the changed StatefulSet") {
     withManager() { (manager, api) =>
-      assert(manager.clusterInfo() == ClusterInfo(5, Seq(1), true, "workers-uid", "70"))
+      val original = manager.clusterInfo()
+      assert(original == ClusterInfo(5, Seq(1), true, "workers-uid", "70"))
       val metadata = api.resource.get("metadata").asInstanceOf[ObjectNode]
       metadata.put("resourceVersion", "71").put("generation", 8)
       val spec = api.resource.get("spec").asInstanceOf[ObjectNode]
@@ -125,14 +130,15 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
       api.setStatus(8, 7, 7)
 
       val stale = ScaleOperation(6, Seq.empty, Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L)
-      val error = intercept[KubernetesClientException](manager.scale(stale))
+      val error = intercept[KubernetesClientException](manager.scale(stale, original))
       assert(error.getCode == 409)
       assert(manager.rejectedUpdate(error))
       assert(api.patches.head.path("metadata").path("resourceVersion").asText() == "70")
-      assert(manager.clusterInfo() == ClusterInfo(7, Seq(4), true, "workers-uid", "71"))
+      val changed = manager.clusterInfo()
+      assert(changed == ClusterInfo(7, Seq(4), true, "workers-uid", "71"))
 
       val fresh = stale.copy(specWorkerCnt = 8, reservedWorkerIndices = Seq(4))
-      assert(manager.scale(fresh) == "9")
+      assert(manager.scale(fresh, changed) == "9")
       assert(api.patches.last.path("metadata").path("resourceVersion").asText() == "71")
       assert(manager.clusterInfo() == ClusterInfo(8, Seq(4), false, "workers-uid", "72"))
     }
@@ -145,7 +151,7 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
       metadata.put("uid", "replacement-uid").put("resourceVersion", "88")
       val operation = ScaleOperation(6, Seq(1), Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L)
 
-      val error = intercept[KubernetesClientException](manager.scale(operation))
+      val error = intercept[KubernetesClientException](manager.scale(operation, original))
       assert(error.getCode == 409)
       assert(api.patches.head.path("metadata").path("resourceVersion").asText() == "70")
       assert(manager.clusterInfo() ==
@@ -153,17 +159,47 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
     }
   }
 
+  test("fences an old scale plan by changing only StatefulSet metadata") {
+    withManager() { (manager, api) =>
+      val cluster = manager.clusterInfo()
+      val operation = ScaleOperation(3, Seq(1), Seq.empty, Seq.empty, PbScaleType.SCALE_DOWN, 0L)
+      assert(manager.unconfirmedStatus(operation, cluster, cluster) == Retryable)
+      assert(manager.cancel(operation, cluster))
+      assert(api.patches.head.path("spec").isMissingNode)
+      assert(api.patches.head.path("metadata").path("uid").asText() == "workers-uid")
+      assert(api.patches.head.path("metadata").path("resourceVersion").asText() == "70")
+      val annotations = api.resource.path("metadata").path("annotations")
+      assert(annotations.path("celeborn.apache.org/scale-fence").asText().nonEmpty)
+      assert(api.resource.path("metadata").path("generation").asLong() == 7)
+      assert(intercept[KubernetesClientException](manager.scale(operation, cluster)).getCode == 409)
+      val fenced = manager.clusterInfo()
+      assert(fenced == cluster.copy(platformVersion = "71"))
+      assert(manager.unconfirmedStatus(operation, cluster, fenced) == Obsolete)
+    }
+  }
+
+  test("fails fencing when the response keeps the same version or the expected version is stale") {
+    withManager() { (manager, api) =>
+      val cluster = manager.clusterInfo()
+      val operation = ScaleOperation(3, Seq(1), Seq.empty, Seq.empty, PbScaleType.SCALE_DOWN, 0L)
+      api.ignoreNextPatch = true
+      intercept[IllegalStateException](manager.cancel(operation, cluster))
+      assert(manager.clusterInfo() == cluster)
+      manager.scale(operation, cluster)
+      assert(
+        intercept[KubernetesClientException](manager.cancel(operation, cluster)).getCode == 409)
+      api.setStatus(observedGeneration = 8, replicas = 3, readyReplicas = 3)
+      assert(manager.unconfirmedStatus(operation, cluster, manager.clusterInfo()) == Applied)
+    }
+  }
+
   test("waits for observed generation and replica convergence without requiring ready replicas") {
     withManager() { (manager, api) =>
-      manager.clusterInfo()
+      val original = manager.clusterInfo()
       val operationId =
-        manager.scale(ScaleOperation(
-          3,
-          Seq(1, 4),
-          Seq.empty,
-          Seq.empty,
-          PbScaleType.SCALE_DOWN,
-          0L))
+        manager.scale(
+          ScaleOperation(3, Seq(1, 4), Seq.empty, Seq.empty, PbScaleType.SCALE_DOWN, 0L),
+          original)
       api.setStatus(observedGeneration = 7, replicas = 3, readyReplicas = 3)
       assert(manager.operationResult(operationId) == OperationResult(false, false))
       api.setStatus(observedGeneration = 8, replicas = 5, readyReplicas = 3)
@@ -176,22 +212,24 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
 
   test("a patch response must confirm the requested worker spec") {
     withManager() { (manager, api) =>
-      manager.clusterInfo()
+      val cluster = manager.clusterInfo()
       api.ignoreNextPatch = true
       val operation = ScaleOperation(6, Seq(1), Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L)
-      val failure = intercept[IllegalStateException](manager.scale(operation))
+      val failure = intercept[IllegalStateException](manager.scale(operation, cluster))
       assert(failure.getMessage.contains("requested worker spec"))
       assert(!manager.rejectedUpdate(failure))
       assert(manager.clusterInfo() == ClusterInfo(5, Seq(1), true, "workers-uid", "70"))
-      assert(manager.scale(operation) == "8")
+      assert(manager.scale(operation, cluster) == "8")
     }
   }
 
   test("a failed pod creation condition remains pending and can converge after reconciliation") {
     withManager() { (manager, api) =>
-      manager.clusterInfo()
+      val cluster = manager.clusterInfo()
       val operationId =
-        manager.scale(ScaleOperation(8, Seq.empty, Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L))
+        manager.scale(
+          ScaleOperation(8, Seq.empty, Seq.empty, Seq.empty, PbScaleType.SCALE_UP, 0L),
+          cluster)
       api.setStatus(observedGeneration = 8, replicas = 5, readyReplicas = 5)
       val status = api.resource.path("status").asInstanceOf[ObjectNode]
       status.putArray("conditions").addObject()
@@ -273,8 +311,9 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
               patches += patch
               lastPatchContentType = exchange.getRequestHeaders.getFirst("Content-Type")
               val metadata = resource.get("metadata").asInstanceOf[ObjectNode]
+              val uid = patch.path("metadata").path("uid")
               val version = patch.path("metadata").path("resourceVersion")
-              if (!version.isMissingNode && version != metadata.get("resourceVersion")) {
+              if (uid != metadata.get("uid") || version != metadata.get("resourceVersion")) {
                 val conflict =
                   mapper.readTree("""{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"stale resource version","code":409}""")
                 respond(exchange, conflict, 409)
@@ -282,10 +321,17 @@ class OpenKruiseScaleManagerSuite extends AnyFunSuite {
                 if (ignoreNextPatch) {
                   ignoreNextPatch = false
                 } else {
-                  val spec = resource.get("spec").asInstanceOf[ObjectNode]
-                  spec.set[JsonNode]("replicas", patch.path("spec").get("replicas"))
-                  spec.set[JsonNode]("reserveOrdinals", patch.path("spec").get("reserveOrdinals"))
-                  metadata.put("generation", metadata.path("generation").asLong() + 1)
+                  val specPatch = patch.path("spec")
+                  if (!specPatch.isMissingNode) {
+                    val spec = resource.get("spec").asInstanceOf[ObjectNode]
+                    spec.set[JsonNode]("replicas", specPatch.get("replicas"))
+                    spec.set[JsonNode]("reserveOrdinals", specPatch.get("reserveOrdinals"))
+                    metadata.put("generation", metadata.path("generation").asLong() + 1)
+                  }
+                  val annotations = patch.path("metadata").path("annotations")
+                  if (!annotations.isMissingNode) {
+                    metadata.withObject("/annotations").setAll(annotations.asInstanceOf[ObjectNode])
+                  }
                   metadata.put(
                     "resourceVersion",
                     (metadata.path("resourceVersion").asLong() + 1).toString)
@@ -349,7 +395,17 @@ class ConfiguredOpenKruiseScaleManager(conf: CelebornConf) extends OpenKruiseSca
 
   def clusterInfo(): ClusterInfo = getCurrentClusterInfo()
 
-  def scale(operation: ScaleOperation): String = doScaleOperation(operation)
+  def scale(operation: ScaleOperation, observed: ClusterInfo): String =
+    doScaleOperation(operation, observed.workloadUid, observed.platformVersion)
+
+  def cancel(operation: ScaleOperation, observed: ClusterInfo): Boolean =
+    cancelUnconfirmedScaleOperation(operation, observed.platformVersion, observed)
+
+  def unconfirmedStatus(
+      operation: ScaleOperation,
+      observed: ClusterInfo,
+      current: ClusterInfo): UnconfirmedScaleOperationStatus =
+    checkUnconfirmedScaleOperation(operation, observed.platformVersion, current)
 
   def operationResult(operationId: String): OperationResult = checkOperation(operationId)
 
