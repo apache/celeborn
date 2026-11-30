@@ -3850,8 +3850,8 @@ object CelebornConf extends Logging {
     buildConf("celeborn.worker.index")
       .categories("worker")
       .doc("Optional non-negative Worker ordinal used for autoscaling. " +
-        "Set this to the Pod ordinal for Workers managed by a Kubernetes or OpenKruise " +
-        "StatefulSet. The default of -1 identifies an unmanaged Worker.")
+        "Set this to the Pod ordinal only for Workers in the single StatefulSet targeted " +
+        "by the scale manager. Set it to -1 for all other Workers.")
       .version("1.0.0")
       .intConf
       .checkValue(_ >= -1, "Worker index must be -1 or a non-negative ordinal.")

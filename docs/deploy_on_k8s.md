@@ -58,6 +58,10 @@ The configuration in `./charts/celeborn/values.yaml` you should focus on modifyi
 
 ### Autoscaling compatibility
 
+Configure one StatefulSet as the autoscaling target. Set `celeborn.worker.index` to the Pod
+ordinal for Workers in that StatefulSet. Leave it at `-1` for all other Workers, including
+Workers in other StatefulSets. Pod ordinals can repeat across StatefulSets.
+
 The `BaseK8sScaleManager` passes the observed workload UID and platform version from the
 checkpoint to the adapter's platform update. An adapter that uses a version change as proof
 that an earlier request is stale must enforce the original UID and version together in the
