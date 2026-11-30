@@ -6605,7 +6605,8 @@ object CelebornConf extends Logging {
       .categories("master")
       .dynamic
       .version("1.0.0")
-      .doc("Whether the default scale manager may activate workers or add capacity.")
+      .doc("Whether the default scale manager may activate workers or add capacity. " +
+        "In HA deployments, enable only after every Master supports scale checkpoints.")
       .booleanConf
       .createWithDefault(false)
 
@@ -6615,7 +6616,8 @@ object CelebornConf extends Logging {
       .dynamic
       .version("1.0.0")
       .doc("Whether the default scale manager may drain workers or reduce capacity as a " +
-        "scale-down operation. Recommissioning may still cancel unregistered replicas.")
+        "scale-down operation. Recommissioning may still cancel unregistered replicas. " +
+        "In HA deployments, enable only after every Master supports scale checkpoints.")
       .booleanConf
       .createWithDefault(false)
 

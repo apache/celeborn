@@ -62,6 +62,13 @@ Configure one StatefulSet as the autoscaling target. Set `celeborn.worker.index`
 ordinal for Workers in that StatefulSet. Leave it at `-1` for all other Workers, including
 Workers in other StatefulSets. Pod ordinals can repeat across StatefulSets.
 
+During an HA Master upgrade from a version without scale checkpoints, keep
+`celeborn.scale.up.enabled` and `celeborn.scale.down.enabled` set to `false` in both static and
+dynamic configuration until every Master supports scale checkpoint entries. After a Master
+commits a scale checkpoint entry, keep all Masters on versions that can replay those entries.
+Turning the switches off leaves committed entries in the Raft log and allows pending operations
+to reconcile. A rollback to an older version requires Raft state compatible with that version.
+
 The `BaseK8sScaleManager` passes the observed workload UID and platform version from the
 checkpoint to the adapter's platform update. An adapter that uses a version change as proof
 that an earlier request is stale must enforce the original UID and version together in the
