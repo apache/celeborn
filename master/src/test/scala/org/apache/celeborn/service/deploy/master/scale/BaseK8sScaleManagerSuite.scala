@@ -101,16 +101,58 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  test("does not increase platform replicas while draining overlapping Worker registrations") {
+  test("waits for overlapping registrations to resolve before planning a new drain") {
     withManager(5, 5) { f =>
       f.register(0, 1, 2, 3, 4)
       f.registerIn(f.meta, new WorkerInfo("workers-0", 1, 5, 6, 7), 0)
       f.publishMetrics()
       assert(f.meta.workersMap.size() == 6)
       f.manager.tick()
-      assert(f.event(4).contains(WorkerEventType.DecommissionThenIdle))
+      assert(f.meta.workerEventInfos.isEmpty)
+      f.manager.target = 4
+      f.manager.tick()
+      assert(f.meta.workerEventInfos.isEmpty)
       assert(f.manager.operations.isEmpty)
-      assert(f.meta.lastScaleOperation.getRight.specWorkerCnt == 5)
+
+      f.meta.updateWorkerLostMeta("workers-0", 1, 5, 6, 7)
+      f.manager.tick()
+      assert(f.event(4).contains(WorkerEventType.DecommissionThenIdle))
+    }
+  }
+
+  test("reconciles submitted removals while managed registrations overlap") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.getPending.getOperationId.nonEmpty)
+
+      f.registerIn(f.meta, new WorkerInfo("workers-0", 1, 5, 6, 7), 0)
+      f.manager.tick()
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      assert(f.meta.lastScaleOperation.getRight.isFinished)
+      assert(f.meta.workerEventInfos.isEmpty)
+      assert(f.manager.operations.size == 1)
+    }
+  }
+
+  test("defers retrying an unconfirmed removal until overlapping registrations resolve") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
+      intercept[IOException](f.manager.tick())
+      f.manager.beforePlatformUpdate = () => ()
+      val pending = f.meta.getScaleCheckpoint
+      assert(pending.hasPending && pending.getPending.getOperationId.isEmpty)
+
+      f.registerIn(f.meta, new WorkerInfo("workers-0", 1, 5, 6, 7), 0)
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint == pending)
+      assert(f.meta.workerEventInfos.isEmpty)
+      assert(f.manager.operations.isEmpty)
+
+      f.meta.updateWorkerLostMeta("workers-0", 1, 5, 6, 7)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
     }
   }
 
@@ -1095,7 +1137,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  test("recommissioning overlapping registrations cannot expand a target below the old spec") {
+  test("waits for overlapping registrations to resolve before recommissioning workers") {
     withManager(3, 2) { f =>
       f.register(0, 1, 2)
       f.registerIn(f.meta, new WorkerInfo("workers-0", 1, 5, 6, 7), 0)
@@ -1105,7 +1147,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.manager.tick()
       assert(f.manager.cluster.specWorkerCnt == 3)
       assert(f.manager.operations.isEmpty)
-      assert((0 until 3).count(i => f.event(i).contains(WorkerEventType.Recommission)) == 1)
+      assert(f.meta.workerEventInfos.isEmpty)
     }
   }
 

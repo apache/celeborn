@@ -133,8 +133,9 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       Option(statusSystem.workerStats.get(worker)).flatMap(ref => Option(ref.get()))
         .map(worker -> _)
     }.toMap
-    val metricsReady = workerStats.size == workers.size
-    if (!metricsReady && !checkpoint.current.hasPending) {
+    val registeredIndices = workers.iterator.map(_.workerIndex).toSet
+    val canPlan = registeredIndices.size == workers.size && workerStats.size == workers.size
+    if (!canPlan && !checkpoint.current.hasPending) {
       return
     }
     lazy val currentPlan = planScaleOperation(
@@ -150,8 +151,8 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
         result,
         upEnabled,
         downEnabled,
-        if (metricsReady) Some(currentPlan) else None) ||
-      !enabled || !clusterInfo.isInRunningStatus || !metricsReady) {
+        if (canPlan) Some(currentPlan) else None) ||
+      !enabled || !clusterInfo.isInRunningStatus || !canPlan) {
       return
     }
     val (operation, target) = currentPlan
