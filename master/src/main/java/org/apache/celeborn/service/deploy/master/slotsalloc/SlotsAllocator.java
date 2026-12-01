@@ -244,6 +244,36 @@ public class SlotsAllocator {
         "Remaining number of partitionIds after budget-constrained allocation: {}",
         remainingPartitionIds.size());
 
+    // Then place the partitions that the budgets, usually of local disks, can not take on remote
+    // storage, before relaxing the budgets puts them on local disks without available slots.
+    if (!remainingPartitionIds.isEmpty()) {
+      Map<WorkerInfo, List<UsableDiskInfo>> remoteBudgets =
+          computeRemoteBudgets(workersList, availableStorageTypes);
+      if (!remoteBudgets.isEmpty()) {
+        List<WorkerInfo> remoteWorkers = new ArrayList<>(remoteBudgets.keySet());
+        if (interruptionAware) {
+          remoteWorkers =
+              prioritizeWorkersBasedOnInterruptionNotice(
+                      remoteWorkers, shouldReplicate, shouldRackAware, interruptionAwareThreshold)
+                  ._1();
+        } else if (shouldReplicate && shouldRackAware) {
+          remoteWorkers = generateRackAwareWorkers(remoteWorkers);
+        }
+        remainingPartitionIds =
+            tryAllocateWithinBudgets(
+                slots,
+                remainingPartitionIds,
+                remoteWorkers,
+                remoteBudgets,
+                shouldReplicate,
+                shouldRackAware,
+                availableStorageTypes);
+        logger.debug(
+            "Remaining number of partitionIds after remote storage allocation: {}",
+            remainingPartitionIds.size());
+      }
+    }
+
     // Relax strategy budgets while retaining the interruption-aware worker preference.
     if (interruptionAware && !remainingPartitionIds.isEmpty()) {
       remainingPartitionIds =
@@ -291,6 +321,28 @@ public class SlotsAllocator {
           remainingPartitionIds.size());
     }
     return slots;
+  }
+
+  /**
+   * Budgets the available slots of the healthy remote disks that the request allows, for the
+   * workers that have any.
+   */
+  static Map<WorkerInfo, List<UsableDiskInfo>> computeRemoteBudgets(
+      List<WorkerInfo> workers, int availableStorageTypes) {
+    Map<WorkerInfo, List<UsableDiskInfo>> remoteBudgets = new HashMap<>();
+    for (WorkerInfo worker : workers) {
+      for (DiskInfo diskInfo : worker.diskInfos().values()) {
+        if (diskInfo.storageType().isDFS()
+            && DiskStatus.HEALTHY.equals(diskInfo.status())
+            && StorageInfo.isAvailable(diskInfo.storageType(), availableStorageTypes)
+            && diskInfo.getAvailableSlots() > 0) {
+          remoteBudgets
+              .computeIfAbsent(worker, v -> new ArrayList<>())
+              .add(new UsableDiskInfo(diskInfo));
+        }
+      }
+    }
+    return remoteBudgets;
   }
 
   private static List<Integer> tryAllocateWithinBudgets(
