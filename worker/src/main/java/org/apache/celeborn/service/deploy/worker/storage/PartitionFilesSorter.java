@@ -315,7 +315,8 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
           sortedFilePath,
           indexFilePath,
           startMapIndex,
-          endMapIndex);
+          endMapIndex,
+          diskFileInfo.getLocalStorageRoot());
     }
   }
 
@@ -498,6 +499,15 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
   protected void writeIndex(
       Map<Integer, List<ShuffleBlockInfo>> indexMap, String indexFilePath, boolean isDfs)
       throws IOException {
+    writeIndex(indexMap, indexFilePath, isDfs, null);
+  }
+
+  private void writeIndex(
+      Map<Integer, List<ShuffleBlockInfo>> indexMap,
+      String indexFilePath,
+      boolean isDfs,
+      java.nio.file.Path localRoot)
+      throws IOException {
     FSDataOutputStream dfsIndexOutput = null;
     FileChannel indexFileChannel = null;
     if (isDfs) {
@@ -512,7 +522,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       // So there is no need to check its existence.
       dfsIndexOutput = hadoopFs.create(new Path(indexFilePath));
     } else {
-      indexFileChannel = FileChannelUtils.createWritableFileChannel(indexFilePath);
+      indexFileChannel = FileChannelUtils.createWritableFileChannel(indexFilePath, localRoot);
     }
 
     int indexSize = 0;
@@ -611,6 +621,27 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       int startMapIndex,
       int endMapIndex)
       throws IOException {
+    return resolve(
+        shuffleKey,
+        fileId,
+        userIdentifier,
+        sortedFilePath,
+        indexFilePath,
+        startMapIndex,
+        endMapIndex,
+        null);
+  }
+
+  private DiskFileInfo resolve(
+      String shuffleKey,
+      String fileId,
+      UserIdentifier userIdentifier,
+      String sortedFilePath,
+      String indexFilePath,
+      int startMapIndex,
+      int endMapIndex,
+      java.nio.file.Path localRoot)
+      throws IOException {
     Map<Integer, List<ShuffleBlockInfo>> indexMap;
     try {
       indexMap =
@@ -636,7 +667,8 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
                     dfsIndexStream = hadoopFs.open(new Path(indexFilePath));
                     indexSize = (int) hadoopFs.getFileStatus(new Path(indexFilePath)).getLen();
                   } else {
-                    indexChannel = FileChannelUtils.openReadableFileChannel(indexFilePath);
+                    indexChannel =
+                        FileChannelUtils.openReadableFileChannel(indexFilePath, localRoot);
                     indexSize = (int) indexChannel.size();
                   }
                   ByteBuffer indexBuf = ByteBuffer.allocate(indexSize);
@@ -669,7 +701,9 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
             ShuffleBlockInfoUtils.getChunkOffsetsFromShuffleBlockInfos(
                 startMapIndex, endMapIndex, shuffleChunkSize, indexMap, false),
             shuffleChunkSize);
-    return new DiskFileInfo(userIdentifier, reduceFileMeta, sortedFilePath);
+    DiskFileInfo sorted = new DiskFileInfo(userIdentifier, reduceFileMeta, sortedFilePath);
+    sorted.setLocalStorageRoot(localRoot);
+    return sorted;
   }
 
   class FileSorter {
@@ -684,7 +718,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     private final boolean isOss;
     private final boolean isDfs;
     private final boolean isPrefetch;
-    private final FileInfo originFileInfo;
+    private final DiskFileInfo originFileInfo;
 
     private FSDataInputStream dfsOriginInput = null;
     private FSDataOutputStream dfsSortedOutput = null;
@@ -706,8 +740,10 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       this.shuffleKey = shuffleKey;
       this.indexFilePath = Utils.getIndexFilePath(originFilePath);
       if (!isDfs) {
-        SecureLocalFileOperations.deleteFile(Paths.get(sortedFilePath));
-        SecureLocalFileOperations.deleteFile(Paths.get(indexFilePath));
+        SecureLocalFileOperations.deleteFile(
+            originFileInfo.getLocalStorageRoot(), Paths.get(sortedFilePath));
+        SecureLocalFileOperations.deleteFile(
+            originFileInfo.getLocalStorageRoot(), Paths.get(indexFilePath));
       } else {
         StorageInfo.Type storageType = StorageInfo.Type.HDFS;
         if (Utils.isS3Path(indexFilePath)) {
@@ -795,7 +831,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
           sortedBlockInfoMap.put(mapId, sortedShuffleBlocks);
         }
 
-        writeIndex(sortedBlockInfoMap, indexFilePath, isDfs);
+        writeIndex(sortedBlockInfoMap, indexFilePath, isDfs, originFileInfo.getLocalStorageRoot());
         updateSortedShuffleFiles(shuffleKey, fileId, originFileLen);
         originFileInfo.getReduceFileMeta().setSorted();
         cleaner.add(this);
@@ -838,8 +874,12 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
         dfsOriginInput = hadoopFs.open(new Path(originFilePath));
         dfsSortedOutput = hadoopFs.create(new Path(sortedFilePath), true, 256 * 1024);
       } else {
-        originFileChannel = FileChannelUtils.openReadableFileChannel(originFilePath);
-        sortedFileChannel = FileChannelUtils.createWritableFileChannel(sortedFilePath);
+        originFileChannel =
+            FileChannelUtils.openReadableFileChannel(
+                originFilePath, originFileInfo.getLocalStorageRoot());
+        sortedFileChannel =
+            FileChannelUtils.createWritableFileChannel(
+                sortedFilePath, originFileInfo.getLocalStorageRoot());
       }
     }
 
@@ -872,7 +912,8 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
           logger.warn("Clean origin file failed, origin file is : {}", originFilePath);
         }
       } else {
-        SecureLocalFileOperations.deleteFile(Paths.get(originFilePath));
+        SecureLocalFileOperations.deleteFile(
+            originFileInfo.getLocalStorageRoot(), Paths.get(originFilePath));
       }
     }
 

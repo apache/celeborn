@@ -727,7 +727,7 @@ private[celeborn] class Worker(
       }
       workerSource.appActiveConnections.clear()
       partitionsSorter.close(exitKind)
-      storageManager.close(exitKind)
+      Utils.tryLogNonFatalError(storageManager.close(exitKind))
       memoryManager.close()
       Option(CongestionController.instance()).foreach(_.close())
 

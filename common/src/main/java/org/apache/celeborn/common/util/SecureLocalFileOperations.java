@@ -51,6 +51,12 @@ public final class SecureLocalFileOperations {
     }
   }
 
+  public static final class UnsupportedStorageDirectoryException extends IOException {
+    private UnsupportedStorageDirectoryException(String message) {
+      super(message);
+    }
+  }
+
   private SecureLocalFileOperations() {}
 
   public static void checkStorageDirectory(Path path) throws IOException {
@@ -63,7 +69,7 @@ public final class SecureLocalFileOperations {
     DirectoryStream<Path> stream = Files.newDirectoryStream(path);
     if (!(stream instanceof SecureDirectoryStream)) {
       stream.close();
-      throw new IOException(
+      throw new UnsupportedStorageDirectoryException(
           "Local shuffle storage directory "
               + path
               + " requires SecureDirectoryStream; provider "
@@ -237,13 +243,19 @@ public final class SecureLocalFileOperations {
   }
 
   public static FileChannel openFileChannel(Path file, OpenOption... requested) throws IOException {
-    Path absolute = file.toAbsolutePath().normalize();
-    try (Directory directory = new Directory(absolute.getRoot())) {
-      parents(directory, absolute.getRoot().relativize(absolute));
+    return openFileChannel(null, file, requested);
+  }
+
+  public static FileChannel openFileChannel(Path storageRoot, Path file, OpenOption... requested)
+      throws IOException {
+    Path root = storageRoot == null ? file.toAbsolutePath().getRoot() : storageRoot;
+    Path relative = relative(root, file);
+    try (Directory directory = new Directory(root)) {
+      parents(directory, relative);
       Set<OpenOption> options = new HashSet<>(Arrays.asList(requested));
       options.add(LinkOption.NOFOLLOW_LINKS);
       SeekableByteChannel channel =
-          directory.current.newByteChannel(absolute.getFileName(), options);
+          directory.current.newByteChannel(relative.getFileName(), options);
       if (channel instanceof FileChannel) return (FileChannel) channel;
       channel.close();
       throw new IOException("Local shuffle storage requires file-channel support");
@@ -251,10 +263,15 @@ public final class SecureLocalFileOperations {
   }
 
   public static void deleteFile(Path file) throws IOException {
-    Path absolute = file.toAbsolutePath().normalize();
-    try (Directory directory = new Directory(absolute.getRoot())) {
-      parents(directory, absolute.getRoot().relativize(absolute));
-      directory.current.deleteFile(absolute.getFileName());
+    deleteFile(null, file);
+  }
+
+  public static void deleteFile(Path storageRoot, Path file) throws IOException {
+    Path root = storageRoot == null ? file.toAbsolutePath().getRoot() : storageRoot;
+    Path relative = relative(root, file);
+    try (Directory directory = new Directory(root)) {
+      parents(directory, relative);
+      directory.current.deleteFile(relative.getFileName());
     } catch (NoSuchFileException missing) {
       // Already removed.
     }

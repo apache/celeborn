@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.WritableByteChannel;
+import java.nio.file.Path;
 
 import com.google.common.base.Preconditions;
 import io.netty.buffer.ByteBufAllocator;
@@ -41,10 +42,17 @@ import org.apache.celeborn.common.util.JavaUtils;
 public final class FileSegmentManagedBuffer extends ManagedBuffer {
   private final TransportConf conf;
   private final File file;
+  private final Path storageRoot;
   private final long offset;
   private final long length;
 
   public FileSegmentManagedBuffer(TransportConf conf, File file, long offset, long length) {
+    this(conf, file, null, offset, length);
+  }
+
+  FileSegmentManagedBuffer(
+      TransportConf conf, File file, Path storageRoot, long offset, long length) {
+    this.storageRoot = storageRoot;
     Preconditions.checkArgument(
         offset >= 0 && length >= 0, "File segment offset and length must be nonnegative");
     this.conf = conf;
@@ -62,7 +70,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
   public ByteBuffer nioByteBuffer() throws IOException {
     FileChannel channel = null;
     try {
-      channel = FileChannelUtils.openReadableFileChannel(file.getPath());
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot);
       // Just copy the buffer if it's sufficiently small, as memory mapping has a high overhead.
       if (length < conf.memoryMapBytes()) {
         ByteBuffer buf = ByteBuffer.allocate((int) length);
@@ -101,7 +109,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
     FileChannel channel = null;
     boolean shouldClose = true;
     try {
-      channel = FileChannelUtils.openReadableFileChannel(file.getPath());
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot);
       if (offset > 0) {
         if (offset > channel.size()) {
           throw new EOFException("File segment starts past the end of the file");
@@ -141,7 +149,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
   private DefaultFileRegion openFileRegion() throws IOException {
     return new DefaultFileRegion(
-        FileChannelUtils.openReadableFileChannel(file.getPath()), offset, length);
+        FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot), offset, length);
   }
 
   /**

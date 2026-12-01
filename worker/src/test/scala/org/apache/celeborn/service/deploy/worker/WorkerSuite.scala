@@ -17,10 +17,11 @@
 
 package org.apache.celeborn.service.deploy.worker
 
-import java.io.File
+import java.io.{File, IOException}
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
@@ -46,7 +47,7 @@ import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
-import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
+import org.apache.celeborn.service.deploy.worker.storage.{PartitionDataWriter, StorageManager}
 
 class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFeature {
   private var worker: Worker = _
@@ -107,6 +108,94 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         conf.workerCleanThreads))
     Thread.sleep(3000)
     worker.storageManager.workingDirWriters.values().asScala.map(t => assert(t.size() == 0))
+  }
+
+  test(
+    "graceful stop closes worker servers and checkpoints healthy files after a disk cleanup timeout") {
+    val root = Files.createTempDirectory("worker-cleanup-timeout-")
+    val config = new CelebornConf()
+      .set(
+        CelebornConf.WORKER_STORAGE_DIRS,
+        Seq(root.resolve("first").toString, root.resolve("second").toString))
+      .set(CelebornConf.WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(CelebornConf.WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("recovery").toString)
+      .set(CelebornConf.WORKER_FLUSHER_SHUTDOWN_TIMEOUT, 100L)
+    Seq(
+      CelebornConf.WORKER_RPC_PORT,
+      CelebornConf.WORKER_FETCH_PORT,
+      CelebornConf.WORKER_PUSH_PORT,
+      CelebornConf.WORKER_REPLICATE_PORT,
+      CelebornConf.WORKER_INTERNAL_PORT)
+      .foreach(port => config.set(port, selectRandomPort()))
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    try {
+      worker = new Worker(config, new WorkerArguments(Array(), config))
+      val manager = worker.storageManager
+      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+      val user = UserIdentifier("tenant", "user")
+      def commit(shuffle: Int) = {
+        val location =
+          new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)
+        val (_, info, dir) = manager.createDiskFile(
+          location,
+          "app",
+          shuffle,
+          "data",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        manager.notifyFileInfoCommitted(s"app-$shuffle", "data", info)
+        (info, dir)
+      }
+      val (expired, slowDir) = commit(0)
+      manager.saveAllCommittedFileInfosToDB()
+      val (_, healthyDir) = commit(1)
+      assert(healthyDir != slowDir)
+      val writer = mock[PartitionDataWriter]
+      Mockito.doAnswer(new Answer[Void] {
+        override def answer(invocation: InvocationOnMock): Void = {
+          started.countDown()
+          assert(release.await(60, TimeUnit.SECONDS))
+          null
+        }
+      }).when(writer).destroy(ArgumentMatchers.any(classOf[IOException]))
+      val writers = JavaUtils.newConcurrentHashMap[String, PartitionDataWriter]()
+      writers.put(expired.getFilePath, writer)
+      manager.workingDirWriters.put(slowDir, writers)
+      val memoryWriter = mock[PartitionDataWriter]
+      manager.memoryWriters.put(
+        manager.createMemoryFileInfo("app", 2, "mem", user, PartitionType.REDUCE, false),
+        memoryWriter)
+      val keys = new JHashSet[String]()
+      keys.add("app-0")
+      manager.cleanupExpiredShuffleKey(keys)
+      assert(started.await(10, TimeUnit.SECONDS))
+      worker.stop(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      verify(memoryWriter).evict(false)
+      val ports = Seq(
+        worker.workerInfo.fetchPort,
+        worker.workerInfo.pushPort,
+        worker.workerInfo.replicatePort)
+      assert(ports.forall(port => !portBounded(port)))
+      val recovered = new StorageManager(config, new WorkerSource(config))
+      try {
+        assert(recovered.getFileInfo("app-1", "data") != null)
+        assert(recovered.getFileInfo("app-0", "data") == null)
+        release.countDown()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (expired.getFile.exists() && System.nanoTime() < deadline) Thread.sleep(10)
+        assert(!expired.getFile.exists())
+      } finally recovered.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally {
+      release.countDown()
+      if (worker != null) {
+        worker.rpcEnv.shutdown()
+        worker.stop(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        worker = null
+      }
+      JavaUtils.deleteRecursively(root.toFile)
+    }
   }
 
   test("flush filewriters") {

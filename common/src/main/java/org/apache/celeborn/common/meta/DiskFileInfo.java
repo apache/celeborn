@@ -42,6 +42,16 @@ public class DiskFileInfo extends FileInfo {
   private static final Logger logger = LoggerFactory.getLogger(DiskFileInfo.class);
   private final String filePath;
   private final StorageInfo.Type storageType;
+  // Assigned from the worker configuration on creation or after validating a recovered entry.
+  private java.nio.file.Path localStorageRoot;
+
+  public java.nio.file.Path getLocalStorageRoot() {
+    return localStorageRoot;
+  }
+
+  public void setLocalStorageRoot(java.nio.file.Path root) {
+    this.localStorageRoot = root;
+  }
 
   public DiskFileInfo(
       UserIdentifier userIdentifier,
@@ -148,9 +158,9 @@ public class DiskFileInfo extends FileInfo {
   }
 
   public void deleteLocalFiles() throws IOException {
-    SecureLocalFileOperations.deleteFile(Paths.get(filePath));
-    SecureLocalFileOperations.deleteFile(Paths.get(getIndexPath()));
-    SecureLocalFileOperations.deleteFile(Paths.get(getSortedPath()));
+    SecureLocalFileOperations.deleteFile(localStorageRoot, Paths.get(filePath));
+    SecureLocalFileOperations.deleteFile(localStorageRoot, Paths.get(getIndexPath()));
+    SecureLocalFileOperations.deleteFile(localStorageRoot, Paths.get(getSortedPath()));
   }
 
   public String getMountPoint() {

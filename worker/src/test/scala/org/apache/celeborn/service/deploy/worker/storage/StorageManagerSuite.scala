@@ -22,6 +22,7 @@ import java.io.IOException
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -40,8 +41,10 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
+import org.apache.celeborn.common.network.buffer.FileChunkBuffers
+import org.apache.celeborn.common.network.util.TransportConf
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, PbSerDeUtils, Utils}
+import org.apache.celeborn.common.util.{CelebornExitKind, FileChannelUtils, JavaUtils, PbSerDeUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.shuffledb.{DB, DBBackend, DBProvider, StoreVersion}
@@ -176,6 +179,95 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       }
       JavaUtils.deleteRecursively(root.toFile)
     }
+  }
+
+  test("MAP recovery publishes only partitions with both local data and index") {
+    val root = Files.createTempDirectory("map-recovery-")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("recovery").toString)
+    try {
+      val first = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        first.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        Seq("intact", "missing-index").foreach { name =>
+          val info = createTestPartition(first, 0, name, PartitionType.MAP)
+          if (name == "intact") Files.createFile(Paths.get(info.getIndexPath))
+          first.notifyFileInfoCommitted("app-0", name, info)
+        }
+      } finally first.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      val recovered = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(recovered.getFileInfo("app-0", "intact") != null)
+        assert(recovered.getFileInfo("app-0", "missing-index") == null)
+        assert(recovered.committedFileInfos.get("app-0").keySet().asScala == Set("intact"))
+      } finally recovered.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("an unavailable local directory is excluded while sibling storage remains usable") {
+    val root = Files.createTempDirectory("worker-startup-")
+    val unavailable = Files.createFile(root.resolve("unavailable"))
+    val healthy = root.resolve("healthy")
+    val conf =
+      new CelebornConf().set(WORKER_STORAGE_DIRS, Seq(unavailable.toString, healthy.toString))
+    try {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(manager.localDisksSnapshot().flatMap(_.dirs).map(_.toPath) == List(
+          healthy.resolve(conf.workerWorkingDir)))
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        assert(createTestPartition(manager, 0, "data").getFile.exists())
+      } finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      conf.set(WORKER_STORAGE_DIRS, Seq(unavailable.toString))
+      assert(intercept[IOException](
+        new StorageManager(conf, new WorkerSource(conf))).getMessage.contains(
+        "No usable worker storage"))
+      val previous = StorageManager.hadoopFs
+      val remote = Files.createDirectory(root.resolve("remote"))
+      conf.set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDD,HDFS")
+        .set(CelebornConf.HDFS_DIR.key, remote.toUri.toString)
+      try {
+        val remoteOnly = new StorageManager(conf, new WorkerSource(conf))
+        try {
+          assert(remoteOnly.localDisksSnapshot().isEmpty)
+          assert(remoteOnly.allDisksSnapshot().map(_.storageType) == List(StorageInfo.Type.HDFS))
+          assert(createTestPartition(
+            remoteOnly,
+            0,
+            "remote",
+            storage = StorageInfo.Type.HDFS).isDFS)
+        } finally remoteOnly.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      } finally StorageManager.hadoopFs = previous
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("worker serves and releases a file below a search-only storage ancestor") {
+    val parent = Files.createTempDirectory("shared-mount-")
+    try {
+      assume(Files.getFileStore(parent).supportsFileAttributeView("posix"))
+      val base = Files.createDirectory(parent.resolve("worker"))
+      val conf = new CelebornConf().set(WORKER_STORAGE_DIRS, Seq(base.toString))
+      val permissions = Files.getPosixFilePermissions(parent)
+      Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("--x------"))
+      try {
+        val manager = new StorageManager(conf, new WorkerSource(conf))
+        try {
+          manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+          val info = createTestPartition(manager, 0, "data")
+          val writer =
+            FileChannelUtils.createWritableFileChannel(info.getFilePath, info.getLocalStorageRoot)
+          try writer.write(ByteBuffer.wrap(Array[Byte](42)))
+          finally writer.close()
+          info.getReduceFileMeta.addChunkOffset(1)
+          val chunks = new FileChunkBuffers(info, new TransportConf("fetch", conf))
+          assert(chunks.chunk(0, 0, 1).nioByteBuffer().get() == 42)
+          manager.cleanFile("app-0", "data")
+          assert(!info.getFile.exists())
+        } finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      } finally Files.setPosixFilePermissions(parent, permissions)
+    } finally JavaUtils.deleteRecursively(parent.toFile)
   }
 
   test("graceful restart restores reads after the sorter retires the original file") {
@@ -827,6 +919,76 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       }
       assert(error.getMessage == s"No available disks! suggested mountPoint ${disk.mountPoint}")
     }
+  }
+
+  test("local expiry completes while the same shuffle waits for its DFS backend") {
+    val root = Files.createTempDirectory("mixed-cleanup-")
+    val remote = Files.createDirectory(root.resolve("remote"))
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(CelebornConf.WORKER_FLUSHER_SHUTDOWN_TIMEOUT, 100L)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDD,HDFS")
+      .set(CelebornConf.HDFS_DIR.key, remote.toUri.toString)
+    val previous = StorageManager.hadoopFs
+    val manager = new StorageManager(conf, new WorkerSource(conf))
+    val fs = mock[FileSystem]
+    StorageManager.hadoopFs = Map[StorageInfo.Type, FileSystem](StorageInfo.Type.HDFS -> fs).asJava
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val caller = Executors.newSingleThreadExecutor()
+    try {
+      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+      val local = createTestPartition(manager, 0, "local")
+      val artifacts = Files.createFile(local.getFile.toPath.getParent.resolve("writer.tmp"))
+      val dfs = createTestPartition(manager, 0, "remote", storage = StorageInfo.Type.HDFS)
+      manager.cleanFile("app-0", "local")
+      val other = createTestPartition(manager, 1, "other")
+      val dir = dfs.getDfsPath.getParent
+      when(fs.delete(dir, true)).thenAnswer { (_: InvocationOnMock) =>
+        started.countDown()
+        release.await(30, TimeUnit.SECONDS)
+      }
+      val mixed = new util.HashSet(Seq("app-0").asJava)
+      val pending = caller.submit(new Runnable {
+        override def run(): Unit = manager.cleanupExpiredShuffleKey(mixed)
+      })
+      assert(started.await(10, TimeUnit.SECONDS))
+      manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+      awaitCondition(!Files.exists(
+        artifacts) && !other.getFile.exists() && !manager.shuffleKeySet().contains("app-1"))
+      assert(manager.shuffleKeySet().contains("app-0"))
+      verify(fs).delete(dir, true)
+      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      verify(fs, never).close()
+      release.countDown()
+      pending.get(10, TimeUnit.SECONDS)
+      verify(fs).close()
+      assert(manager.shuffleKeySet().isEmpty)
+      assert(!Files.exists(artifacts.getParent))
+    } finally {
+      release.countDown()
+      caller.shutdownNow()
+      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      StorageManager.hadoopFs = previous
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  private def createTestPartition(
+      manager: StorageManager,
+      shuffle: Int,
+      name: String,
+      partitionType: PartitionType = PartitionType.REDUCE,
+      storage: StorageInfo.Type = StorageInfo.Type.HDD): DiskFileInfo = {
+    manager.createDiskFile(
+      genPartitionLocation(0, Array(0L)),
+      "app",
+      shuffle,
+      name,
+      UserIdentifier("tenant", "user"),
+      partitionType,
+      partitionSplitEnabled = false,
+      overrideStorageType = storage)._2
   }
 
   test("HDFS cleanup retains files on failure and deletes the shuffle directory once per attempt") {
