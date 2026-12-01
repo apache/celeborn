@@ -30,6 +30,7 @@ import org.scalatest.concurrent.Futures.{interval, timeout}
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DIRECT_MEMORY_RATIO_FOR_MEMORY_FILE_STORAGE, WORKER_DIRECT_MEMORY_RATIO_FOR_READ_BUFFER, WORKER_DIRECT_MEMORY_RATIO_PAUSE_RECEIVE, WORKER_DIRECT_MEMORY_RATIO_PAUSE_REPLICATE, WORKER_DIRECT_MEMORY_RATIO_RESUME}
+import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.TransportModuleConstants
@@ -458,6 +459,9 @@ class MemoryManagerSuite extends CelebornFunSuite {
     MemoryManager.reset()
   }
 
+  private def reporter(): MemoryManager.EvictionFailureReporter =
+    new MemoryManager.EvictionFailureReporter(60000, () => 0L)
+
   private def memoryFile(length: Long): MemoryFileInfo = {
     val info = new MemoryFileInfo(UserIdentifier("tenant", "user"), false, new ReduceFileMeta(1))
     info.updateBytesFlushed(length)
@@ -473,7 +477,7 @@ class MemoryManagerSuite extends CelebornFunSuite {
     writers.put(memoryFile(2048), failing)
     writers.put(memoryFile(1024), healthy)
 
-    MemoryManager.evictMemoryWriters(writers, () => true)
+    MemoryManager.evictMemoryWriters(writers, () => true, reporter())
 
     val order = Mockito.inOrder(failing, healthy)
     order.verify(failing).evict(true)
@@ -489,10 +493,57 @@ class MemoryManagerSuite extends CelebornFunSuite {
     var evicted = 0
     Mockito.doAnswer(_ => { evicted += 1; null }).when(first).evict(true)
 
-    MemoryManager.evictMemoryWriters(writers, () => evicted == 0)
+    MemoryManager.evictMemoryWriters(writers, () => evicted == 0, reporter())
 
     Mockito.verify(first).evict(true)
     Mockito.verify(second, Mockito.never()).evict(true)
+  }
+
+  test("memory file eviction goes on when there is no storage to evict a file to") {
+    // The storage types available to a location are set by its application.
+    val first = mock[PartitionDataWriter]
+    val second = mock[PartitionDataWriter]
+    val noStorage = new CelebornIOException("Create file failed")
+    Mockito.doThrow(noStorage).when(first).evict(true)
+    val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
+    writers.put(memoryFile(2048), first)
+    writers.put(memoryFile(1024), second)
+    val failureReporter = MockitoSugar.spy(reporter())
+
+    MemoryManager.evictMemoryWriters(writers, () => true, failureReporter)
+
+    val order = Mockito.inOrder(first, second, failureReporter)
+    order.verify(first).evict(true)
+    order.verify(failureReporter).record(first, noStorage)
+    order.verify(second).evict(true)
+    order.verify(failureReporter).report()
+  }
+
+  test("memory file eviction failures are reported at most once per interval for each reason") {
+    var now = 0L
+    val failureReporter = new MemoryManager.EvictionFailureReporter(60000, () => now)
+    val writer = mock[PartitionDataWriter]
+    val noStorage = new CelebornIOException("No evict policy")
+    val error = new IllegalStateException("injected")
+
+    // The first failures of a reason are reported at once.
+    failureReporter.record(writer, noStorage)
+    failureReporter.record(writer, noStorage)
+    assert(failureReporter.report() === 1)
+    assert(failureReporter.report() === 0)
+    // Within the interval, only the failures of a new reason are reported.
+    now += 10
+    failureReporter.record(writer, noStorage)
+    failureReporter.record(writer, error)
+    assert(failureReporter.report() === 1)
+    now += 10
+    failureReporter.record(writer, noStorage)
+    failureReporter.record(writer, error)
+    assert(failureReporter.report() === 0)
+    // After the interval, the failures of each reason since its last report are reported.
+    now += 60000
+    assert(failureReporter.report() === 2)
+    assert(failureReporter.report() === 0)
   }
 
   test("memory file eviction stops and keeps the interrupt status when interrupted") {
@@ -501,14 +552,18 @@ class MemoryManagerSuite extends CelebornFunSuite {
     // Flusher.addTask throws a bare InterruptedException, waiting on pending writes wraps it.
     Seq(
       new InterruptedException("injected"),
-      new IOException(new InterruptedException("injected"))).foreach { failure =>
+      new IOException(new InterruptedException("injected")),
+      // StoragePolicy wraps an interruption while creating the file to evict to.
+      new CelebornIOException(
+        "Interrupted",
+        new RuntimeException(new InterruptedException()))).foreach { failure =>
       Mockito.reset(interrupted, next)
       Mockito.doAnswer(_ => throw failure).when(interrupted).evict(true)
       val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
       writers.put(memoryFile(2048), interrupted)
       writers.put(memoryFile(1024), next)
       try {
-        MemoryManager.evictMemoryWriters(writers, () => true)
+        MemoryManager.evictMemoryWriters(writers, () => true, reporter())
         assert(Thread.currentThread().isInterrupted)
       } finally {
         Thread.interrupted()
@@ -526,7 +581,8 @@ class MemoryManagerSuite extends CelebornFunSuite {
     writers.put(memoryFile(2048), failing)
     writers.put(memoryFile(1024), next)
 
-    val thrown = intercept[OutOfMemoryError](MemoryManager.evictMemoryWriters(writers, () => true))
+    val thrown = intercept[OutOfMemoryError](
+      MemoryManager.evictMemoryWriters(writers, () => true, reporter()))
 
     assert(thrown eq fatal)
     Mockito.verify(next, Mockito.never()).evict(true)

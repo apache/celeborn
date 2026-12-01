@@ -19,12 +19,15 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.mutable.ListBuffer
+
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo}
 import org.apache.celeborn.common.metrics.source.AbstractSource
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionType, StorageInfo}
+import org.apache.celeborn.common.util.ExceptionUtils
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: AbstractSource)
@@ -36,9 +39,13 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
     conf.workerMemoryFileStorageReplicaEnabled
 
   /**
-   * Returns null when there is no evict policy for the storage type of `celebornFile`.
+   * Returns null when there is no evict policy for the storage type of `celebornFile`. An eviction
+   * is retried while the memory pressure lasts, so its failures are not logged here, but left to
+   * the caller.
    *
-   * @throws CelebornIOException when no storage in the evict policy is available.
+   * @throws CelebornIOException when no storage in the evict policy is available, or when the
+   *                             creation is interrupted. Its cause is the first failure, and the
+   *                             other failures are suppressed.
    */
   @throws[CelebornIOException]
   def getEvictedFileWriter(
@@ -55,7 +62,7 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
           Some(orderList),
           true)
       case None =>
-        logError(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for ${celebornFile.storageType.name()}")
+        logDebug(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for ${celebornFile.storageType.name()}")
         null
     }
   }
@@ -99,6 +106,20 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
           }
       }
     }
+
+    // The callers of an eviction report its failures, see getEvictedFileWriter.
+    def logFailure(msg: => String, e: Throwable = null): Unit = {
+      if (evict) {
+        logDebug(msg, e)
+      } else {
+        logError(msg, e)
+      }
+    }
+
+    // The first failure is the cause of the exception thrown when no file can be created, and the
+    // other failures are suppressed by it.
+    var firstFailure: Exception = null
+    val otherFailures = ListBuffer[Exception]()
 
     def tryCreateFileByType(storageInfoType: StorageInfo.Type): TierWriterBase = {
       val locationType = location.getStorageInfo.getType
@@ -180,16 +201,27 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                   storageManager)
               }
             } else {
-              logError(
+              logFailure(
                 s"CANNOT create non-memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName} because localOrDfsStorageAvailable is false")
               null
             }
         }
       } catch {
         case e: Exception =>
-          logError(
-            s"create celeborn file for storage $storageInfoType failed for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}",
-            e)
+          val msg =
+            s"create celeborn file for storage $storageInfoType failed for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}"
+          // A DFS writer wraps an InterruptedException in a RuntimeException. Do not try the next
+          // storage type, and keep the interrupt status, so that the caller stops.
+          if (ExceptionUtils.findInterruptedException(e) != null) {
+            Thread.currentThread().interrupt()
+            throw new CelebornIOException(s"Interrupted, $msg", e)
+          }
+          logFailure(msg, e)
+          if (firstFailure == null) {
+            firstFailure = e
+          } else {
+            otherFailures += e
+          }
           null
       }
     }
@@ -229,10 +261,15 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
       }
     }
 
-    logError(
+    logFailure(
       s"Could not create file for storage type ${location.getStorageInfo.getType}, tried ${order.get} firstIndex $firstIndex for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
 
-    throw new CelebornIOException(
-      s"Create file failed for context ${partitionDataWriterContext.toString}, tried ${order.get} firstIndex $firstIndex")
+    val failure = new CelebornIOException(
+      s"Create file failed for context ${partitionDataWriterContext.toString}, tried ${order.get} firstIndex $firstIndex",
+      firstFailure)
+    for (otherFailure <- otherFailures) {
+      failure.addSuppressed(otherFailure)
+    }
+    throw failure
   }
 }

@@ -42,7 +42,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
-import org.apache.celeborn.common.util.Utils
+import org.apache.celeborn.common.util.{ExceptionUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
@@ -417,10 +417,13 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
 
   /**
    * Runs `body` on a partition data writer over a memory file holding 81 KB, more than its max
-   * size, with a real storage policy whose evict destinations can not be created.
+   * size, with a real storage policy whose evict destinations can not be created, because
+   * creating a disk file fails with `createDiskFileFailure`.
    */
-  private def withUnevictableMemoryFile(conf: CelebornConf)(
-      body: PartitionDataWriter => Unit): Unit = {
+  private def withUnevictableMemoryFile(
+      conf: CelebornConf,
+      createDiskFileFailure: () => Throwable = () => new IOException("No available disks"))(
+      body: (PartitionDataWriter, StorageManager) => Unit): Unit = {
     val memoryTierWriter = prepareMemoryWriter
     for (_ <- 1 to 81) {
       memoryTierWriter.numPendingWrites.incrementAndGet()
@@ -431,7 +434,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     assert(memoryTierWriter.needEvict())
     val storageManager = Mockito.mock(classOf[StorageManager])
     when(storageManager.localOrDfsStorageAvailable).thenReturn(true)
-    Mockito.doAnswer(_ => throw new IOException("No available disks"))
+    Mockito.doAnswer(_ => throw createDiskFileFailure())
       .when(storageManager).createDiskFile(
         any[PartitionLocation],
         any[String],
@@ -444,7 +447,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     val policy = MockitoSugar.spy(new StoragePolicy(conf, storageManager, new WorkerSource(conf)))
     val writer = partitionDataWriterOver(memoryTierWriter, policy, storageManager)
     try {
-      body(writer)
+      body(writer, storageManager)
       assert(writer.getCurrentFileInfo eq memoryTierWriter.fileInfo)
       assert(memoryTierWriter.fileInfo.getFileLength === 81 * 1024)
       assert(!memoryTierWriter.closed)
@@ -456,19 +459,18 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
   private def testEvictionWithNoStorage(
       reason: String,
       conf: CelebornConf,
-      expectedMessage: String): Unit = {
-    test(s"background eviction keeps a memory file in memory when $reason") {
-      withUnevictableMemoryFile(conf) { writer =>
-        writer.evict(true)
+      checkFailure: CelebornIOException => Unit): Unit = {
+    test(s"background eviction fails and keeps the memory file when $reason") {
+      withUnevictableMemoryFile(conf) { (writer, _) =>
+        checkFailure(intercept[CelebornIOException](writer.evict(true)))
       }
     }
 
     test(s"a write that needs eviction fails and keeps the memory file when $reason") {
-      withUnevictableMemoryFile(conf) { writer =>
+      withUnevictableMemoryFile(conf) { (writer, _) =>
         val data = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
         try {
-          val e = intercept[CelebornIOException](writer.write(data))
-          assert(e.getMessage.contains(expectedMessage))
+          checkFailure(intercept[CelebornIOException](writer.write(data)))
         } finally {
           data.release()
         }
@@ -480,12 +482,44 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
   testEvictionWithNoStorage(
     "no storage in the evict policy is available",
     new CelebornConf(),
-    "Create file failed")
+    e => {
+      assert(e.getMessage.contains("Create file failed"))
+      // The first failure is the cause, and the failures of the other 4 storage types are kept.
+      assert(e.getCause.getMessage === "No available disks")
+      assert(e.getSuppressed.length === 4)
+    })
 
   testEvictionWithNoStorage(
     "there is no evict policy for memory files",
     new CelebornConf().set(CelebornConf.WORKER_STORAGE_EVICT_POLICY.key, "SSD,HDFS"),
-    "No evict policy")
+    e => assert(e.getMessage.contains("No evict policy")))
+
+  test("eviction stops and keeps the interrupt status when creating the file is interrupted") {
+    // A DFS writer wraps an InterruptedException in a RuntimeException.
+    withUnevictableMemoryFile(
+      new CelebornConf(),
+      () => new RuntimeException(new InterruptedException("injected"))) {
+      (writer, storageManager) =>
+        try {
+          val e = intercept[CelebornIOException](writer.evict(true))
+          assert(e.getMessage.startsWith("Interrupted"))
+          assert(ExceptionUtils.findInterruptedException(e) != null)
+          assert(Thread.currentThread().isInterrupted)
+        } finally {
+          Thread.interrupted()
+        }
+        // The next storage type in the evict policy is not tried.
+        Mockito.verify(storageManager).createDiskFile(
+          any[PartitionLocation],
+          any[String],
+          any[Int],
+          any[String],
+          any[UserIdentifier],
+          any[PartitionType],
+          any[Boolean],
+          any[StorageInfo.Type])
+    }
+  }
 
   test("test local tier writer with range filter on ") {
     val localTierWriter = prepareLocalTierWriter(true)

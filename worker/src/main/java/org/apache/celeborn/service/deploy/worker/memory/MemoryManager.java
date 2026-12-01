@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 import scala.util.control.NonFatal;
 
@@ -39,6 +40,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.meta.MemoryFileInfo;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.network.util.NettyUtils;
@@ -101,6 +103,8 @@ public class MemoryManager {
   private long memoryFileStorageThreshold;
   private final LongAdder memoryFileStorageCounter = new LongAdder();
   private final StorageManager storageManager;
+  private final EvictionFailureReporter evictionFailureReporter =
+      new EvictionFailureReporter(TimeUnit.MINUTES.toMillis(1), System::currentTimeMillis);
   private boolean pinnedMemoryCheckEnabled;
   private long pinnedMemoryCheckInterval;
   private long pinnedMemoryLastCheckTime = 0;
@@ -271,7 +275,8 @@ public class MemoryManager {
               if (shouldEvict(aggressiveEvictModeEnabled, evictRatio)) {
                 evictMemoryWriters(
                     storageManager.memoryWriters(),
-                    () -> shouldEvict(aggressiveEvictModeEnabled, evictRatio));
+                    () -> shouldEvict(aggressiveEvictModeEnabled, evictRatio),
+                    evictionFailureReporter);
               }
             } catch (Throwable t) {
               if (isInterrupted(t)) {
@@ -309,12 +314,15 @@ public class MemoryManager {
 
   /**
    * Evicts memory writers, largest first, while {@code shouldContinue} holds. A non-fatal failure
-   * to evict one writer does not stop the eviction of the others. An interruption stops the
-   * eviction with the interrupt status of the thread set, and a fatal error is rethrown.
+   * to evict one writer, e.g. no storage to evict it to, does not stop the eviction of the others,
+   * and is reported by {@code failureReporter}. An interruption stops the eviction with the
+   * interrupt status of the thread set, and a fatal error is rethrown.
    */
   @VisibleForTesting
   public static void evictMemoryWriters(
-      Map<MemoryFileInfo, PartitionDataWriter> memoryWriters, BooleanSupplier shouldContinue) {
+      Map<MemoryFileInfo, PartitionDataWriter> memoryWriters,
+      BooleanSupplier shouldContinue,
+      EvictionFailureReporter failureReporter) {
     // Writers keep growing while this runs, so sort on a snapshot of their sizes.
     List<Map.Entry<Long, PartitionDataWriter>> candidates = new ArrayList<>();
     for (Map.Entry<MemoryFileInfo, PartitionDataWriter> entry : memoryWriters.entrySet()) {
@@ -337,14 +345,103 @@ public class MemoryManager {
       } catch (Throwable t) {
         if (isInterrupted(t)) {
           logger.warn("Interrupted while evicting writer {}, stop evicting", writer, t);
-          return;
+          break;
         }
         if (!NonFatal.apply(t)) {
           Throwables.throwIfUnchecked(t);
           throw new IllegalStateException(t);
         }
-        logger.error("Failed to evict writer {}", writer, t);
+        failureReporter.record(writer, t);
       }
+    }
+    failureReporter.report();
+  }
+
+  /**
+   * Reports the failures to evict memory files. While the memory pressure lasts, the checker evicts
+   * every few milliseconds and meets the same failures again, so the failures are aggregated by
+   * reason. Each reason is reported at most once per interval, with the number of its failures
+   * since its last report and the first of them.
+   */
+  @VisibleForTesting
+  public static class EvictionFailureReporter {
+    private static final String NO_EVICT_FILE = "no file to evict to could be created";
+    private static final String ERROR = "error";
+
+    private static class Failures {
+      private boolean reported = false;
+      private long lastReportTimeMs;
+      private int count = 0;
+      private String firstWriter;
+      private Throwable first;
+    }
+
+    private final long intervalMs;
+    private final LongSupplier clockMs;
+    private final Map<String, Failures> failuresByReason = new LinkedHashMap<>();
+
+    public EvictionFailureReporter(long intervalMs, LongSupplier clockMs) {
+      this.intervalMs = intervalMs;
+      this.clockMs = clockMs;
+    }
+
+    public synchronized void record(PartitionDataWriter writer, Throwable failure) {
+      String reason;
+      if (failure instanceof CelebornIOException) {
+        // PartitionDataWriter#evict throws a CelebornIOException when it can not create a file to
+        // evict to.
+        reason = NO_EVICT_FILE;
+      } else {
+        reason = ERROR;
+      }
+      Failures failures = failuresByReason.computeIfAbsent(reason, r -> new Failures());
+      if (failures.count == 0) {
+        failures.firstWriter = String.valueOf(writer);
+        failures.first = failure;
+      }
+      failures.count++;
+    }
+
+    /**
+     * Logs the failures of each reason that was not reported within the interval.
+     *
+     * @return the number of reasons reported.
+     */
+    public synchronized int report() {
+      long now = clockMs.getAsLong();
+      int reported = 0;
+      for (Map.Entry<String, Failures> entry : failuresByReason.entrySet()) {
+        Failures failures = entry.getValue();
+        if (!shouldReport(failures, now)) {
+          continue;
+        }
+        String msg =
+            "Failed to evict memory files {} times since the last report, reason: {}. "
+                + "The first failure was evicting {}";
+        if (NO_EVICT_FILE.equals(entry.getKey())) {
+          logger.warn(msg, failures.count, entry.getKey(), failures.firstWriter, failures.first);
+        } else {
+          logger.error(msg, failures.count, entry.getKey(), failures.firstWriter, failures.first);
+        }
+        failures.reported = true;
+        failures.lastReportTimeMs = now;
+        failures.count = 0;
+        failures.firstWriter = null;
+        failures.first = null;
+        reported++;
+      }
+      return reported;
+    }
+
+    private boolean shouldReport(Failures failures, long now) {
+      if (failures.count == 0) {
+        return false;
+      }
+      if (!failures.reported) {
+        return true;
+      }
+      long timeSinceLastReportMs = now - failures.lastReportTimeMs;
+      return timeSinceLastReportMs >= intervalMs;
     }
   }
 
