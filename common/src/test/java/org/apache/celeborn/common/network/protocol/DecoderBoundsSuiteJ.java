@@ -24,9 +24,11 @@ import java.util.function.Function;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.Test;
 
 import org.apache.celeborn.common.exception.CelebornIOException;
+import org.apache.celeborn.common.network.util.TransportFrameDecoder;
 import org.apache.celeborn.common.protocol.MessageType;
 
 public class DecoderBoundsSuiteJ {
@@ -105,6 +107,57 @@ public class DecoderBoundsSuiteJ {
         assertArrayEquals(value, decoded.getPayload());
         assertEquals(version, decoded.getSerdeVersion());
       }
+    }
+  }
+
+  @Test
+  public void incompleteEnvelopeHeadersReportCheckedErrors() {
+    int type = MessageType.SASL_REQUEST.getNumber();
+    for (int remaining = 0; remaining < Integer.BYTES; remaining++) {
+      ByteBuffer partialType = ByteBuffer.allocate(remaining);
+      ByteBuffer partialLength = ByteBuffer.allocate(Integer.BYTES + remaining);
+      partialLength.putInt(type).rewind();
+      for (ByteBuffer buf : new ByteBuffer[] {partialType, partialLength}) {
+        assertEquals(
+            CelebornIOException.class,
+            assertThrows(CelebornIOException.class, () -> TransportMessage.fromByteBuffer(buf))
+                .getClass());
+      }
+    }
+    ByteBuffer unknownType = ByteBuffer.allocate(Integer.BYTES);
+    unknownType.putInt(-1).flip();
+    assertThrows(
+        TransportMessage.UnknownMessageTypeException.class,
+        () -> TransportMessage.fromByteBuffer(unknownType));
+  }
+
+  @Test
+  public void releasesRejectedFramesAndTransfersSuccessfulBodies() throws Exception {
+    EmbeddedChannel channel = new EmbeddedChannel(new TransportFrameDecoder());
+    try {
+      ByteBuf rejected = Unpooled.buffer();
+      rejected.writeInt(Integer.BYTES);
+      Message.Type.OPEN_STREAM.encode(rejected);
+      rejected.writeInt(0).writeInt(1);
+      assertThrows(IllegalArgumentException.class, () -> channel.writeInbound(rejected));
+      assertEquals(0, rejected.refCnt());
+
+      ByteBuf accepted = Unpooled.buffer();
+      accepted.writeInt(Long.BYTES + Integer.BYTES);
+      Message.Type.RPC_REQUEST.encode(accepted);
+      accepted.writeInt(1).writeLong(42).writeInt(1).writeByte(7);
+      assertTrue(channel.writeInbound(accepted));
+      RpcRequest request = channel.readInbound();
+      try {
+        assertEquals(42L, request.requestId);
+        assertEquals(7, request.body().nioByteBuffer().get());
+        assertEquals(1, accepted.refCnt());
+      } finally {
+        request.body().release();
+      }
+      assertEquals(0, accepted.refCnt());
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 

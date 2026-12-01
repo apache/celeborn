@@ -150,10 +150,16 @@ public class TransportMessage implements Serializable {
 
   public static TransportMessage fromByteBuffer(ByteBuffer buffer, SerdeVersion serdeVersion)
       throws CelebornIOException {
+    if (buffer.remaining() < Integer.BYTES) {
+      throw new CelebornIOException("Incomplete transport message type");
+    }
     int messageTypeValue = buffer.getInt();
     MessageType msgType = MessageType.forNumber(messageTypeValue);
     if (msgType == null) {
       throw new UnknownMessageTypeException(messageTypeValue);
+    }
+    if (buffer.remaining() < Integer.BYTES) {
+      throw new CelebornIOException("Incomplete transport payload length");
     }
     int payloadLen = buffer.getInt();
     if (payloadLen < 0 || payloadLen > buffer.remaining()) {
