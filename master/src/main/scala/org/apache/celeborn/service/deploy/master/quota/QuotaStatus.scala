@@ -17,9 +17,26 @@
 
 package org.apache.celeborn.service.deploy.master.quota
 
-import QuotaStatus._
+import org.apache.celeborn.common.identity.UserIdentifier
+import org.apache.celeborn.service.deploy.master.quota.QuotaStatus._
 
-case class QuotaStatus(exceed: Boolean = false, exceedReason: String = NORMAL)
+/**
+ * @param scope the quota scope whose breach produced this status. It is only set on the
+ *              application statuses kept in `QuotaManager.appQuotaStatus`, so that an
+ *              interrupted application can be released once that scope is no longer exceeded.
+ */
+case class QuotaStatus(
+    exceed: Boolean = false,
+    exceedReason: String = NORMAL,
+    scope: Option[QuotaScope] = None)
+
+sealed trait QuotaScope
+
+object QuotaScope {
+  case class User(userIdentifier: UserIdentifier) extends QuotaScope
+  case class Tenant(tenantId: String) extends QuotaScope
+  case object Cluster extends QuotaScope
+}
 
 object QuotaStatus {
   val NORMAL: String = ""
