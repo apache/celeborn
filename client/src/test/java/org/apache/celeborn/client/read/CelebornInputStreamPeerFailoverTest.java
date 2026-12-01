@@ -23,11 +23,15 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -38,28 +42,45 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.roaringbitmap.RoaringBitmap;
 
 import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornIOException;
+import org.apache.celeborn.common.network.buffer.NettyManagedBuffer;
+import org.apache.celeborn.common.network.client.ChunkReceivedCallback;
 import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PartitionLocation;
+import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
+import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.common.util.ExceptionMaker;
+import org.apache.celeborn.common.util.Utils;
 
 /** Tests for CelebornInputStream peer failover and interruption handling. */
 public class CelebornInputStreamPeerFailoverTest {
@@ -68,6 +89,8 @@ public class CelebornInputStreamPeerFailoverTest {
   private static final String PRIMARY_HOST = "host1";
   private static final String REPLICA_HOST = "host2";
   private static final int PORT = 9999;
+
+  @Rule public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
   private CelebornConf conf;
   private TransportClientFactory clientFactory;
@@ -299,6 +322,106 @@ public class CelebornInputStreamPeerFailoverTest {
   }
 
   @Test
+  public void testLocalAccessDeniedReadsFromSameWorkerThenResumesLocalReads() throws Exception {
+    conf.set(CelebornConf.READ_LOCAL_SHUFFLE_FILE().key(), "true");
+    conf.set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED().key(), "false");
+    conf.set(CelebornConf.CLIENT_FETCH_MAX_RETRIES_FOR_EACH_REPLICA().key(), "1");
+    String host = Utils.localHostName(conf);
+    PartitionLocation first = createPartitionLocation(host);
+    PartitionLocation second = createPartitionLocation(host);
+    second.setEpoch(1);
+    Path shared = temporaryFolder.newFolder("shared").toPath();
+    assumeTrue(Files.getFileStore(shared).supportsFileAttributeView("posix"));
+    byte[] firstBatch = singleByteBatch(0, 41);
+    Path firstFile = Files.write(shared.resolve(first.getFileName()), firstBatch);
+    Path secondFile =
+        Files.write(temporaryFolder.newFile(second.getFileName()).toPath(), singleByteBatch(1, 42));
+    ArrayList<PbStreamHandler> handlers =
+        new ArrayList<>(Arrays.asList(localStream(11, firstFile), localStream(12, secondFile)));
+
+    TransportClient client = mock(TransportClient.class);
+    when(clientFactory.createClient(host, first.getFetchPort(), 0)).thenReturn(client);
+    when(clientFactory.createClient(host, first.getFetchPort())).thenReturn(client);
+    when(client.isActive()).thenReturn(true);
+    ArrayList<Long> closedStreams = new ArrayList<>();
+    doAnswer(
+            invocation -> {
+              PbBufferStreamEnd end =
+                  TransportMessage.fromByteBuffer(invocation.getArgument(0)).getParsedPayload();
+              closedStreams.add(end.getStreamId());
+              return null;
+            })
+        .when(client)
+        .sendRpc(any(ByteBuffer.class));
+    when(client.sendRpcSync(any(ByteBuffer.class), anyLong()))
+        .thenAnswer(
+            invocation -> {
+              assertEquals(Collections.singletonList(11L), closedStreams);
+              PbOpenStream open =
+                  TransportMessage.fromByteBuffer(invocation.getArgument(0)).getParsedPayload();
+              assertFalse(open.getReadLocalShuffle());
+              assertEquals(first.getFileName(), open.getFileName());
+              assertEquals(0, open.getStartIndex());
+              assertEquals(100, open.getEndIndex());
+              PbStreamHandler remote =
+                  PbStreamHandler.newBuilder().setStreamId(13).setNumChunks(1).build();
+              return new TransportMessage(MessageType.STREAM_HANDLER, remote.toByteArray())
+                  .toByteBuffer();
+            });
+    doAnswer(
+            invocation -> {
+              ChunkReceivedCallback callback = invocation.getArgument(3);
+              ByteBuf data = Unpooled.wrappedBuffer(firstBatch);
+              try {
+                callback.onSuccess(0, new NettyManagedBuffer(data));
+              } finally {
+                data.release();
+              }
+              return null;
+            })
+        .when(client)
+        .fetchChunk(eq(13L), eq(0), anyLong(), any(ChunkReceivedCallback.class));
+
+    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(shared);
+    try {
+      Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("--x------"));
+      assumeFalse("Test requires a user without directory read access", Files.isReadable(shared));
+      try (CelebornInputStream stream =
+          createInputStream(new ArrayList<>(Arrays.asList(first, second)), handlers, null)) {
+        assertEquals(41, stream.read());
+        assertEquals(42, stream.read());
+        assertEquals(-1, stream.read());
+      }
+      assertEquals(Arrays.asList(11L, 13L, 12L), closedStreams);
+      verify(client).sendRpcSync(any(ByteBuffer.class), anyLong());
+      verify(shuffleClient, never()).excludeFailedFetchLocation(anyString(), any());
+    } finally {
+      Files.setPosixFilePermissions(shared, permissions);
+    }
+  }
+
+  private static byte[] singleByteBatch(int batchId, int value) {
+    return ByteBuffer.allocate(17)
+        .order(ByteOrder.nativeOrder())
+        .putInt(0)
+        .putInt(0)
+        .putInt(batchId)
+        .putInt(1)
+        .put((byte) value)
+        .array();
+  }
+
+  private static PbStreamHandler localStream(long id, Path file) throws IOException {
+    return PbStreamHandler.newBuilder()
+        .setStreamId(id)
+        .setFullPath(file.toString())
+        .setNumChunks(1)
+        .addChunkOffsets(0)
+        .addChunkOffsets(Files.size(file))
+        .build();
+  }
+
+  @Test
   public void testRangeReadFilterUsesPeerBitmapWhenPrimaryBitmapIsAbsent() {
     PartitionLocation primary = createPartitionLocation(PRIMARY_HOST);
     PartitionLocation replica = createPartitionLocation(REPLICA_HOST);
@@ -356,6 +479,14 @@ public class CelebornInputStreamPeerFailoverTest {
     ArrayList<PbStreamHandler> streamHandlers = new ArrayList<>();
     streamHandlers.add(PbStreamHandler.newBuilder().setStreamId(123L).setNumChunks(10).build());
 
+    return createInputStream(locations, streamHandlers, exceptionMaker);
+  }
+
+  private CelebornInputStream createInputStream(
+      ArrayList<PartitionLocation> locations,
+      ArrayList<PbStreamHandler> streamHandlers,
+      ExceptionMaker exceptionMaker)
+      throws IOException {
     return CelebornInputStream.create(
         conf,
         clientFactory,

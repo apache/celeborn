@@ -19,6 +19,7 @@ package org.apache.celeborn.client.read;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AccessDeniedException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -259,6 +260,7 @@ public abstract class CelebornInputStream extends InputStream {
     private PartitionReader currentReader;
     private final int fetchChunkMaxRetry;
     private int fetchChunkRetryCnt = 0;
+    private boolean localFileAccessDenied;
     int retryWaitMs;
     private int fileIndex;
     private int position;
@@ -442,6 +444,7 @@ public abstract class CelebornInputStream extends InputStream {
       }
 
       fetchChunkRetryCnt = 0;
+      localFileAccessDenied = false;
 
       return new Tuple2(
           currentLocation, streamHandlers == null ? null : streamHandlers.get(fileIndex));
@@ -590,6 +593,14 @@ public abstract class CelebornInputStream extends InputStream {
             }
             throw interrupted;
           }
+          if (currentReader instanceof LocalPartitionReader && e instanceof AccessDeniedException) {
+            PartitionLocation location = currentReader.getLocation();
+            logger.debug("Local access denied for {}, fetching from the worker", location);
+            localFileAccessDenied = true;
+            currentReader.close();
+            currentReader = createReaderWithRetry(location, null);
+            continue;
+          }
           shuffleClient.excludeFailedFetchLocation(
               currentReader.getLocation().hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
@@ -664,6 +675,7 @@ public abstract class CelebornInputStream extends InputStream {
         case SSD:
         case MEMORY:
           if (enabledReadLocalShuffle
+              && !localFileAccessDenied
               && location.getHost().equals(localHostAddress)
               && storageInfo.getType() != StorageInfo.Type.MEMORY) {
             logger.debug("Read local shuffle file {}", localHostAddress);

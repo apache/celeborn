@@ -20,6 +20,7 @@ package org.apache.celeborn.client.read;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -150,7 +151,13 @@ public class LocalPartitionReader implements PartitionReader {
   private void doFetchChunks(int chunkIndex, int toFetch) {
     try {
       if (shuffleChannel == null) {
-        shuffleChannel = FileChannelUtils.openReadableFileChannel(fullPath);
+        try {
+          shuffleChannel = FileChannelUtils.openReadableFileChannel(fullPath);
+        } catch (AccessDeniedException e) {
+          // No chunks have been read. The worker can serve this file through its storage root.
+          exception.set(e);
+          return;
+        }
         if (mapRangeRead) {
           shuffleChannel.position(chunkOffsets.get(chunkIndex));
         }
@@ -186,8 +193,9 @@ public class LocalPartitionReader implements PartitionReader {
       } else {
         exception.set(new CelebornIOException("Read thread encountered error", t));
       }
+    } finally {
+      pendingFetchTask.set(false);
     }
-    pendingFetchTask.compareAndSet(true, false);
   }
 
   private void fetchChunks() {
