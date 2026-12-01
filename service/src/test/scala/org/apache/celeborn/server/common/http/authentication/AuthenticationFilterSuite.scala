@@ -22,7 +22,8 @@ import java.util.Base64
 import javax.servlet.{FilterChain, ServletRequest, ServletResponse}
 import javax.servlet.http.{HttpServletRequest, HttpServletResponse}
 
-import org.mockito.Mockito.{mock, never, verify, verifyNoInteractions, when}
+import org.eclipse.jetty.server.{HttpChannel, HttpOutput, Response}
+import org.mockito.Mockito.{mock, verify, verifyNoInteractions, when}
 import org.scalatest.BeforeAndAfterEach
 
 import org.apache.celeborn.CelebornFunSuite
@@ -128,12 +129,11 @@ class AuthenticationFilterSuite extends CelebornFunSuite with BeforeAndAfterEach
       })
       try {
         for (method <- Seq("GET", "POST")) {
-          val response = mock(classOf[HttpServletResponse])
+          val response = new Response(mock(classOf[HttpChannel]), mock(classOf[HttpOutput]))
           val chain = mock(classOf[FilterChain])
           filter.doFilter(request(method, "Negotiate client-token"), response, chain)
-          verify(response).setStatus(HttpServletResponse.SC_UNAUTHORIZED)
-          verify(response).setHeader(WWW_AUTHENTICATE_HEADER, "Negotiate server-token")
-          verify(response, never()).setStatus(HttpServletResponse.SC_FORBIDDEN)
+          assert(response.getStatus == HttpServletResponse.SC_UNAUTHORIZED)
+          assert(response.getHeader(WWW_AUTHENTICATE_HEADER) == "Negotiate server-token")
           verifyNoInteractions(chain)
         }
       } finally filter.destroy()
@@ -158,7 +158,7 @@ class AuthenticationFilterSuite extends CelebornFunSuite with BeforeAndAfterEach
     }
 
     test(s"$service requests without configured authentication still delegate") {
-      val filter = new AuthenticationFilter(new CelebornConf(), service)
+      val filter = new AuthenticationFilter(new CelebornConf(loadDefaults = false), service)
       val chain = mock(classOf[FilterChain])
       val req = request("GET", null)
       val response = mock(classOf[HttpServletResponse])
