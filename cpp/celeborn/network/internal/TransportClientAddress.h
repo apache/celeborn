@@ -17,18 +17,12 @@
 
 #pragma once
 
-#include <folly/IPAddress.h>
 #include <folly/SocketAddress.h>
 #include <cstdint>
 #include <string>
-#include <unordered_set>
 
 namespace celeborn::network::detail {
 
 folly::SocketAddress resolveAddress(const std::string& host, uint16_t port);
-
-bool isLocalAddress(
-    const folly::IPAddress& peer,
-    const std::unordered_set<folly::IPAddress>& localAddresses);
 
 } // namespace celeborn::network::detail

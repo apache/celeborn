@@ -18,11 +18,15 @@
 #pragma once
 
 #include <fmt/chrono.h>
+#include <folly/IPAddress.h>
 #include <folly/SocketAddress.h>
 #include <folly/io/IOBuf.h>
 #include <wangle/bootstrap/ClientBootstrap.h>
 #include <wangle/channel/EventBaseHandler.h>
 #include <wangle/service/ClientDispatcher.h>
+#include <mutex>
+#include <optional>
+#include <unordered_set>
 
 #include "celeborn/conf/CelebornConf.h"
 #include "celeborn/network/Message.h"
@@ -84,9 +88,13 @@ class TransportClient {
       Timeout defaultTimeout,
       bool localPeer);
 
-  bool isLocalPeer() const {
-    return localPeer_;
-  }
+  TransportClient(
+      std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
+      std::unique_ptr<MessageDispatcher> dispatcher,
+      Timeout defaultTimeout,
+      folly::IPAddress peerAddress);
+
+  bool isLocalPeer() const;
 
   virtual RpcResponse sendRpcRequestSync(const RpcRequest& request) {
     return sendRpcRequestSync(request, defaultTimeout_);
@@ -121,11 +129,16 @@ class TransportClient {
 
   ~TransportClient() = default;
 
+ protected:
+  virtual std::unordered_set<folly::IPAddress> localInterfaceAddresses() const;
+
  private:
   std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client_;
   std::unique_ptr<MessageDispatcher> dispatcher_;
   Timeout defaultTimeout_;
-  const bool localPeer_;
+  std::optional<folly::IPAddress> peerAddress_;
+  mutable std::once_flag localPeerOnce_;
+  mutable bool localPeer_;
 };
 
 class MessagePipelineFactory

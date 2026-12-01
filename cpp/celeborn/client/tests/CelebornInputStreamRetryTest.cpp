@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 #include <cerrno>
@@ -283,8 +284,11 @@ class TemporaryShuffleFile {
 // retry loop independently of reader-creation failures.
 class SequencedMockTransportClient : public TransportClient {
  public:
-  explicit SequencedMockTransportClient(bool localPeer = false)
-      : TransportClient(nullptr, nullptr, MS(100), localPeer),
+  explicit SequencedMockTransportClient(
+      bool localPeer = false,
+      std::unique_ptr<MessageDispatcher> dispatcher =
+          std::make_unique<MessageDispatcher>())
+      : TransportClient(nullptr, std::move(dispatcher), MS(100), localPeer),
         streamHandlerResponse_(makeStreamHandlerResponse()) {}
 
   RpcResponse sendRpcRequestSync(const RpcRequest& request, Timeout timeout)
@@ -1003,6 +1007,128 @@ TEST(CelebornInputStreamRetryTest, usesRemoteFetchWhenLocalReadDoesNotApply) {
   }
 }
 
+TEST(
+    CelebornInputStreamRetryTest,
+    reportsCumulativeReadStatsOnLocalStreamRelease) {
+  class ReadStatsSink : public google::LogSink {
+   public:
+    ReadStatsSink() {
+      google::AddLogSink(this);
+    }
+    ~ReadStatsSink() override {
+      google::RemoveLogSink(this);
+    }
+
+    void send(
+        google::LogSeverity severity,
+        const char*,
+        const char*,
+        int,
+        const std::tm*,
+        const char* message,
+        size_t length) override {
+      unsigned long long local, total;
+      char unit;
+      if (severity == google::GLOG_INFO &&
+          std::sscanf(
+              std::string(message, length).c_str(),
+              "Shuffle readers opened in this process: local=%llu, total=%llu, "
+              "local share=%lf%c",
+              &local,
+              &total,
+              &lastLocalShare,
+              &unit) == 4 &&
+          unit == '%') {
+        counts.emplace_back(local, total);
+      }
+    }
+
+    std::vector<std::pair<unsigned long long, unsigned long long>> counts;
+    double lastLocalShare{0};
+  } sink;
+
+  auto conf = makeTestConf(false);
+  conf->registerProperty(
+      CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+  auto excludedWorkers =
+      std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+  auto open = [&](const std::shared_ptr<SequencedMockTransportClient>& client,
+                  StubShuffleClient& shuffleClient) {
+    return CelebornInputStream(
+        "test-shuffle-key",
+        conf,
+        std::make_shared<SequencedMockClientFactory>(client),
+        {makeLocationWithoutPeer()},
+        {0},
+        0,
+        0,
+        100,
+        false,
+        excludedWorkers,
+        &shuffleClient);
+  };
+  PbStreamHandler emptyHandler;
+  emptyHandler.set_numchunks(0);
+  auto localClient =
+      std::make_shared<SequencedMockTransportClient>(/*localPeer=*/true);
+  localClient->setStreamHandler(emptyHandler);
+  {
+    StubShuffleClient firstClient(conf, excludedWorkers);
+    auto stream = open(localClient, firstClient);
+    auto moved = std::move(stream);
+    EXPECT_TRUE(sink.counts.empty());
+  }
+  ASSERT_EQ(sink.counts.size(), 1);
+  const auto baseline = sink.counts.front();
+
+  StubShuffleClient secondClient(conf, excludedWorkers);
+  auto remoteClient =
+      std::make_shared<SequencedMockTransportClient>(/*localPeer=*/false);
+  remoteClient->setStreamHandler(emptyHandler);
+  { auto stream = open(remoteClient, secondClient); }
+  EXPECT_EQ(sink.counts.size(), 1);
+
+  // Read one local batch, then force a network fallback with an incomplete
+  // header.
+  TemporaryShuffleFile file;
+  const auto first = makeChunkBuffer(0, 0, 0, "a")->readToString();
+  std::ofstream output(file.path(), std::ios::binary);
+  output << first << 'x';
+  output.close();
+  ASSERT_TRUE(output);
+  PbStreamHandler handler;
+  handler.set_streamid(200);
+  handler.set_fullpath(file.path());
+  handler.set_numchunks(2);
+  handler.add_chunkoffsets(0);
+  handler.add_chunkoffsets(first.size());
+  handler.add_chunkoffsets(first.size() + 1);
+  auto fallbackClient = std::make_shared<LocalFallbackTransportClient>(handler);
+  fallbackClient->addFetchSuccess(makeChunkBuffer(0, 0, 1, "b"));
+  {
+    auto stream = open(fallbackClient, secondClient);
+    uint8_t bytes[2];
+    ASSERT_EQ(stream.read(bytes, 0, 2), 2);
+    EXPECT_EQ(stream.read(bytes, 0, 1), -1);
+    EXPECT_EQ(sink.counts.size(), 1);
+  }
+  ASSERT_EQ(sink.counts.size(), 2);
+  EXPECT_EQ(sink.counts.back().first, baseline.first + 1);
+  EXPECT_EQ(sink.counts.back().second, baseline.second + 3);
+  EXPECT_NEAR(
+      sink.lastLocalShare,
+      100.0 * (baseline.first + 1) / (baseline.second + 3),
+      0.005);
+
+  {
+    auto source = open(localClient, secondClient);
+    auto destination = open(localClient, secondClient);
+    destination = std::move(source);
+    EXPECT_EQ(sink.counts.size(), 3);
+  }
+  EXPECT_EQ(sink.counts.size(), 4);
+}
+
 TEST(CelebornInputStreamRetryTest, selectsLocalReadByConnectedPeer) {
   auto local = makeLocationWithoutPeer();
   auto remote = makeLocationWithoutPeer();
@@ -1052,14 +1178,20 @@ TEST(CelebornInputStreamRetryTest, selectsLocalReadByConnectedPeer) {
 }
 
 TEST(CelebornInputStreamRetryTest, fallsBackToNetworkOnSameWorker) {
-  for (bool missingFile : {true, false}) {
-    SCOPED_TRACE(missingFile ? "local open failure" : "second chunk failure");
+  enum class Failure { MissingFile, InvalidOffsets, SecondChunk };
+  for (auto failure :
+       {Failure::MissingFile, Failure::InvalidOffsets, Failure::SecondChunk}) {
+    SCOPED_TRACE(testing::PrintToString(failure));
+    const bool secondChunkFailure = failure == Failure::SecondChunk;
     TemporaryShuffleFile localFile;
     PbStreamHandler handler;
     handler.set_streamid(200);
     handler.add_chunkoffsets(0);
-    if (missingFile) {
-      handler.set_fullpath(localFile.path() + "/missing");
+    if (!secondChunkFailure) {
+      // With a readable empty file, end offset 1 fails validation after open.
+      handler.set_fullpath(
+          failure == Failure::MissingFile ? localFile.path() + "/missing"
+                                          : localFile.path());
       handler.set_numchunks(1);
       handler.add_chunkoffsets(1);
     } else {
@@ -1079,7 +1211,7 @@ TEST(CelebornInputStreamRetryTest, fallsBackToNetworkOnSameWorker) {
     }
 
     auto mockClient = std::make_shared<LocalFallbackTransportClient>(handler);
-    if (missingFile) {
+    if (!secondChunkFailure) {
       mockClient->addFetchSuccess(makeChunkBuffer(0, 0, 1, "next"));
     } else {
       mockClient->addFetchSuccess(
@@ -1087,8 +1219,8 @@ TEST(CelebornInputStreamRetryTest, fallsBackToNetworkOnSameWorker) {
     }
     auto factory = std::make_shared<SequencedMockClientFactory>(mockClient);
     auto location =
-        missingFile ? makeLocationWithoutPeer() : makeLocationWithPeer();
-    auto conf = makeTestConf(/*replicateEnabled=*/!missingFile);
+        secondChunkFailure ? makeLocationWithPeer() : makeLocationWithoutPeer();
+    auto conf = makeTestConf(/*replicateEnabled=*/secondChunkFailure);
     conf->registerProperty(
         CelebornConf::kClientFetchMaxRetriesForEachReplica, "1");
     conf->registerProperty(
@@ -1096,21 +1228,27 @@ TEST(CelebornInputStreamRetryTest, fallsBackToNetworkOnSameWorker) {
     auto excludedWorkers =
         std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
     StubShuffleClient shuffleClient(conf, excludedWorkers);
-    CelebornInputStream stream(
-        "test-shuffle-key",
-        conf,
-        factory,
-        {location},
-        {0},
-        0,
-        0,
-        100,
-        false,
-        excludedWorkers,
-        &shuffleClient);
+    auto openStream =
+        [&](const std::shared_ptr<PartitionLocation>& partition,
+            const std::shared_ptr<SequencedMockClientFactory>& clients,
+            StubShuffleClient& owner) {
+          return CelebornInputStream(
+              "test-shuffle-key",
+              conf,
+              clients,
+              {partition},
+              {0},
+              0,
+              0,
+              100,
+              false,
+              excludedWorkers,
+              &owner);
+        };
+    auto stream = openStream(location, factory, shuffleClient);
 
     std::vector<uint8_t> buffer(5);
-    if (!missingFile) {
+    if (secondChunkFailure) {
       ASSERT_EQ(stream.read(buffer.data(), 0, 5), 5);
       EXPECT_EQ(std::string(buffer.begin(), buffer.end()), "first");
       ASSERT_EQ(mockClient->openStreamRequests().size(), 1);
@@ -1129,7 +1267,120 @@ TEST(CelebornInputStreamRetryTest, fallsBackToNetworkOnSameWorker) {
     EXPECT_EQ(opens[1].filename(), opens[0].filename());
     EXPECT_EQ(opens[1].startindex(), opens[0].startindex());
     EXPECT_EQ(opens[1].endindex(), opens[0].endindex());
+
+    // The next partition has a readable file even when the first did not.
+    const auto localChunk = makeChunkBuffer(0, 0, 0, "local")->readToString();
+    std::ofstream output(localFile.path(), std::ios::binary);
+    output << localChunk;
+    output.close();
+    ASSERT_TRUE(output);
+    PbStreamHandler nextHandler;
+    nextHandler.set_fullpath(localFile.path());
+    nextHandler.set_numchunks(1);
+    nextHandler.add_chunkoffsets(0);
+    nextHandler.add_chunkoffsets(localChunk.size());
+    auto nextLocation = std::make_shared<PartitionLocation>(*location);
+    nextLocation->id++;
+    auto expectNextOpen = [&](StubShuffleClient& owner, bool expectLocal) {
+      auto nextClient =
+          std::make_shared<SequencedMockTransportClient>(/*localPeer=*/true);
+      nextClient->setStreamHandler(nextHandler);
+      nextClient->addFetchSuccess(makeChunkBuffer(0, 0, 0, "fetch"));
+      auto nextFactory =
+          std::make_shared<SequencedMockClientFactory>(nextClient);
+      auto nextStream = openStream(nextLocation, nextFactory, owner);
+      ASSERT_EQ(nextStream.read(buffer.data(), 0, buffer.size()), 5);
+      EXPECT_EQ(
+          std::string(buffer.begin(), buffer.end()),
+          expectLocal ? "local" : "fetch");
+      EXPECT_EQ(nextStream.read(buffer.data(), 0, buffer.size()), -1);
+      ASSERT_EQ(nextClient->openStreamRequests().size(), 1);
+      EXPECT_EQ(
+          nextClient->openStreamRequests().front().readlocalshuffle(),
+          expectLocal);
+    };
+    expectNextOpen(shuffleClient, failure != Failure::MissingFile);
+    if (failure == Failure::MissingFile) {
+      StubShuffleClient freshClient(conf, excludedWorkers);
+      expectNextOpen(freshClient, true);
+      nextLocation->fetchPort++;
+      expectNextOpen(shuffleClient, true);
+    }
   }
+}
+
+TEST(CelebornInputStreamRetryTest, reconnectsForNetworkFallback) {
+  class TestDispatcher : public MessageDispatcher {
+   public:
+    bool isAvailable() override {
+      return connected;
+    }
+    bool connected{true};
+  };
+  auto dispatcher = std::make_unique<TestDispatcher>();
+  auto* connection = dispatcher.get();
+  auto localClient = std::make_shared<SequencedMockTransportClient>(
+      /*localPeer=*/true, std::move(dispatcher));
+  TemporaryShuffleFile localFile;
+  const auto first = makeChunkBuffer(0, 0, 0, "first")->readToString();
+  std::ofstream output(localFile.path(), std::ios::binary);
+  output << first << 'x'; // The second chunk has an incomplete batch header.
+  output.close();
+  ASSERT_TRUE(output);
+  PbStreamHandler handler;
+  handler.set_streamid(200);
+  handler.set_numchunks(2);
+  handler.set_fullpath(localFile.path());
+  handler.add_chunkoffsets(0);
+  handler.add_chunkoffsets(first.size());
+  handler.add_chunkoffsets(first.size() + 1);
+  localClient->setStreamHandler(handler);
+  localClient->addFetchFailure("connection closed");
+
+  auto factory = std::make_shared<SequencedMockClientFactory>(localClient);
+  auto replacement =
+      std::make_shared<SequencedMockTransportClient>(/*localPeer=*/true);
+  replacement->addFetchSuccess(
+      makeMultiBatchChunkBuffer({{0, 0, 0, "first"}, {0, 0, 1, "next"}}));
+  factory->addClient(replacement);
+  auto location = makeLocationWithoutPeer();
+  auto conf = makeTestConf(/*replicateEnabled=*/false);
+  conf->registerProperty(
+      CelebornConf::kClientFetchMaxRetriesForEachReplica, "1");
+  conf->registerProperty(
+      CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+  auto excludedWorkers =
+      std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+  StubShuffleClient shuffleClient(conf, excludedWorkers);
+  CelebornInputStream stream(
+      "test-shuffle-key",
+      conf,
+      factory,
+      {location},
+      {0},
+      0,
+      0,
+      100,
+      false,
+      excludedWorkers,
+      &shuffleClient);
+
+  std::vector<uint8_t> buffer(5);
+  ASSERT_EQ(stream.read(buffer.data(), 0, 5), 5);
+  EXPECT_EQ(std::string(buffer.begin(), buffer.end()), "first");
+  connection->connected = false;
+  ASSERT_EQ(stream.read(buffer.data(), 0, 4), 4);
+  EXPECT_EQ(std::string(buffer.begin(), buffer.begin() + 4), "next");
+  EXPECT_EQ(stream.read(buffer.data(), 0, buffer.size()), -1);
+  EXPECT_EQ(
+      factory->hosts(),
+      (std::vector<std::string>{location->host, location->host}));
+  ASSERT_EQ(localClient->openStreamRequests().size(), 1);
+  EXPECT_TRUE(localClient->openStreamRequests()[0].readlocalshuffle());
+  EXPECT_EQ(localClient->fetchCalls(), 0);
+  ASSERT_EQ(replacement->openStreamRequests().size(), 1);
+  EXPECT_FALSE(replacement->openStreamRequests()[0].readlocalshuffle());
+  EXPECT_EQ(replacement->fetchCalls(), 1);
 }
 
 // Verifies that without a peer, getNextChunk() retries the same location

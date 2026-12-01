@@ -18,6 +18,7 @@
 #include "celeborn/client/reader/WorkerPartitionReader.h"
 
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include "celeborn/client/ShuffleClient.h"
 
 namespace celeborn {
 namespace client {
@@ -104,6 +105,7 @@ WorkerPartitionReader::WorkerPartitionReader(
   auto transportMessage = protocol::TransportMessage(std::move(body));
   streamHandler_ =
       protocol::StreamHandler::fromTransportMessage(transportMessage);
+  ShuffleClient::recordNetworkReader();
 }
 
 WorkerPartitionReader::~WorkerPartitionReader() {

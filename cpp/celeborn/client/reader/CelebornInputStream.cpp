@@ -19,6 +19,7 @@
 #include <lz4.h>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include "celeborn/client/ShuffleClient.h"
 #include "celeborn/client/compress/Decompressor.h"
 #include "celeborn/client/reader/LocalPartitionReader.h"
@@ -27,6 +28,30 @@
 
 namespace celeborn {
 namespace client {
+CelebornInputStream::LocalReadReport::LocalReadReport(
+    LocalReadReport&& other) noexcept
+    : openedLocalReader(std::exchange(other.openedLocalReader, false)) {}
+
+CelebornInputStream::LocalReadReport&
+CelebornInputStream::LocalReadReport::operator=(
+    LocalReadReport&& other) noexcept {
+  if (this != &other) {
+    printIfLocalReaderOpened();
+    openedLocalReader = std::exchange(other.openedLocalReader, false);
+  }
+  return *this;
+}
+
+void CelebornInputStream::LocalReadReport::printIfLocalReaderOpened() const {
+  if (openedLocalReader) {
+    ShuffleClient::printReadStats();
+  }
+}
+
+CelebornInputStream::~CelebornInputStream() {
+  localReadReport_.printIfLocalReaderOpened();
+}
+
 CelebornInputStream::CelebornInputStream(
     const std::string& shuffleKey,
     const std::shared_ptr<const conf::CelebornConf>& conf,
@@ -63,6 +88,9 @@ CelebornInputStream::CelebornInputStream(
               : conf_->clientFetchMaxRetriesForEachReplica()),
       retryWait_(conf_->networkIoRetryWait()),
       fetchExcludedWorkers_(fetchExcludedWorkers),
+      workersWithLocalOpenFailures_(
+          shuffleClient ? shuffleClient->workersWithLocalOpenFailures()
+                        : nullptr),
       fetchExcludedWorkerExpireTimeoutMs_(
           std::chrono::duration_cast<std::chrono::milliseconds>(
               conf_->clientFetchExcludedWorkerExpireTimeout())
@@ -231,14 +259,14 @@ CelebornInputStream::getNextChunk() {
       return std::move(chunk);
     } catch (const std::exception& e) {
       auto failedLocation = currReader_->getLocation();
-      auto* localReader =
-          dynamic_cast<LocalPartitionReader*>(currReader_.get());
-      if (localReader && !excluded) {
+      if (auto client = currReader_->getClientForNetworkFallback();
+          client && !excluded) {
         LOG(WARNING) << "Local shuffle read failed for "
                      << failedLocation.hostAndFetchPort()
                      << ", falling back to network reads: " << e.what();
-        auto client = localReader->getClient();
         currReader_.reset(); // Close the local stream before opening a new one.
+        // TODO: Pass checkpoint metadata when reopening over the network to
+        // avoid fetching batches already delivered by the local reader.
         currReader_ = createReaderWithRetry(failedLocation, std::move(client));
         continue;
       }
@@ -385,26 +413,35 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
   switch (location.storageInfo->type) {
     case protocol::StorageInfo::HDD:
     case protocol::StorageInfo::SSD: {
-      if (!networkClient) {
+      auto connect = [&] {
         CELEBORN_CHECK_NOT_NULL(clientFactory_);
-        networkClient =
+        auto client =
             clientFactory_->createClient(location.host, location.fetchPort);
-        CELEBORN_CHECK_NOT_NULL(networkClient);
-        if (conf_->clientReadLocalShuffleFileEnabled() &&
-            networkClient->isLocalPeer()) {
+        CELEBORN_CHECK_NOT_NULL(client);
+        return client;
+      };
+      if (!networkClient && conf_->clientReadLocalShuffleFileEnabled()) {
+        networkClient = connect();
+        if (networkClient->isLocalPeer()) {
           auto localReader = LocalPartitionReader::tryCreate(
               conf_,
               shuffleKey_,
               location,
               startMapIndex_,
               endMapIndex_,
-              networkClient);
+              networkClient,
+              workersWithLocalOpenFailures_.get());
           if (localReader) {
+            localReadReport_.openedLocalReader = true;
             return localReader;
           }
         }
       }
-      // Reuse the connection: a worker alias can resolve to multiple IPs.
+      // A local read may outlive its connection. Reconnect directly in
+      // network mode if the original connection has already been retired.
+      if (!networkClient || !networkClient->active()) {
+        networkClient = connect();
+      }
       return WorkerPartitionReader::create(
           conf_,
           shuffleKey_,

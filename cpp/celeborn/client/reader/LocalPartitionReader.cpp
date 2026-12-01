@@ -19,6 +19,7 @@
 
 #include <limits>
 
+#include "celeborn/client/ShuffleClient.h"
 #include "celeborn/network/TransportClient.h"
 
 namespace celeborn {
@@ -30,8 +31,14 @@ std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
     const protocol::PartitionLocation& location,
     int32_t startMapIndex,
     int32_t endMapIndex,
-    std::shared_ptr<network::TransportClient> client) {
+    std::shared_ptr<network::TransportClient> client,
+    utils::ConcurrentHashSet<std::string>* workersWithLocalOpenFailures) {
   CELEBORN_CHECK_NOT_NULL(client.get());
+  const auto worker = location.hostAndFetchPort();
+  if (workersWithLocalOpenFailures &&
+      workersWithLocalOpenFailures->contains(worker)) {
+    return nullptr;
+  }
   auto reader = std::shared_ptr<LocalPartitionReader>(
       new LocalPartitionReader(location, std::move(client)));
   protocol::OpenStream openStream(
@@ -44,15 +51,23 @@ std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
   reader->streamHandler_ = protocol::StreamHandler::fromTransportMessage(
       protocol::TransportMessage(response.body()));
   try {
-    reader->openFile();
+    if (reader->tryOpenFile()) {
+      ShuffleClient::recordLocalReader();
+      return reader;
+    }
+    if (!workersWithLocalOpenFailures ||
+        workersWithLocalOpenFailures->insert(worker)) {
+      LOG(WARNING) << "Cannot open local shuffle file "
+                   << reader->streamHandler_->fullPath << " from " << worker
+                   << ", using network reads for this worker.";
+    }
   } catch (const utils::CelebornException& e) {
     LOG(WARNING) << "Cannot use local shuffle file "
                  << reader->streamHandler_->fullPath
                  << ", falling back to network reads: " << e.what();
-    // Destroying the reader sends BUFFER_STREAM_END before the network open.
-    return nullptr;
   }
-  return reader;
+  // Destroying the reader sends BUFFER_STREAM_END before the network open.
+  return nullptr;
 }
 
 LocalPartitionReader::LocalPartitionReader(
@@ -79,27 +94,26 @@ LocalPartitionReader::~LocalPartitionReader() {
   }
 }
 
-void LocalPartitionReader::openFile() {
+bool LocalPartitionReader::tryOpenFile() {
   const auto& handler = *streamHandler_;
+  CELEBORN_CHECK_GE(
+      handler.numChunks,
+      0,
+      "Negative chunk count for local shuffle file {}",
+      handler.fullPath);
   if (handler.numChunks == 0) {
-    return;
+    return true;
   }
 
   const auto& offsets = handler.chunkOffsets;
-  CELEBORN_CHECK(
-      handler.numChunks > 0 &&
-          offsets.size() == static_cast<size_t>(handler.numChunks) + 1,
+  CELEBORN_CHECK_EQ(
+      offsets.size(),
+      static_cast<size_t>(handler.numChunks) + 1,
       "Invalid chunk offsets for local shuffle file {}",
       handler.fullPath);
-  file_.open(handler.fullPath, std::ios::binary | std::ios::ate);
   CELEBORN_CHECK(
-      file_.is_open(),
-      "Failed to open local shuffle file {}",
-      handler.fullPath);
-  const auto fileSize = static_cast<std::streamoff>(file_.tellg());
-  CELEBORN_CHECK(
-      fileSize >= 0 && offsets.front() >= 0 && offsets.back() <= fileSize,
-      "Chunk offsets are outside local shuffle file {}",
+      offsets.front() >= 0,
+      "Negative chunk offset for local shuffle file {}",
       handler.fullPath);
   for (size_t i = 1; i < offsets.size(); ++i) {
     CELEBORN_CHECK(
@@ -109,12 +123,24 @@ void LocalPartitionReader::openFile() {
         i - 1,
         handler.fullPath);
   }
+  CELEBORN_CHECK(!handler.fullPath.empty(), "Missing local shuffle file path");
+  file_.open(handler.fullPath, std::ios::binary);
+  if (!file_.is_open()) {
+    return false;
+  }
+  file_.seekg(0, std::ios::end);
+  const auto fileSize = static_cast<std::streamoff>(file_.tellg());
+  CELEBORN_CHECK(
+      fileSize >= 0 && offsets.back() <= fileSize,
+      "Chunk offsets are outside local shuffle file {}",
+      handler.fullPath);
   file_.seekg(offsets.front(), std::ios::beg);
   CELEBORN_CHECK(
       file_.good(),
       "Failed to seek in local shuffle file {}",
       handler.fullPath);
   VLOG(1) << "Read local shuffle file " << handler.fullPath;
+  return true;
 }
 
 bool LocalPartitionReader::hasNext() {
@@ -127,6 +153,7 @@ std::unique_ptr<memory::ReadOnlyByteBuffer> LocalPartitionReader::next() {
   const auto size =
       static_cast<size_t>(offsets[nextChunk_ + 1] - offsets[nextChunk_]);
   auto data = folly::IOBuf::createCombined(size);
+  // TODO: Prefetch the next chunk while the caller processes the current one.
   file_.read(
       reinterpret_cast<char*>(data->writableData()),
       static_cast<std::streamsize>(size));

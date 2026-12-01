@@ -25,8 +25,8 @@
 
 namespace celeborn {
 namespace network {
-namespace {
-std::unordered_set<folly::IPAddress> localInterfaceAddresses() {
+std::unordered_set<folly::IPAddress> TransportClient::localInterfaceAddresses()
+    const {
   std::unordered_set<folly::IPAddress> addresses;
   ifaddrs* interfaces = nullptr;
   if (getifaddrs(&interfaces) == 0) {
@@ -41,6 +41,7 @@ std::unordered_set<folly::IPAddress> localInterfaceAddresses() {
   return addresses;
 }
 
+namespace {
 // True when the cause was already classified as retriable by the transport.
 bool isRetriableCause(const std::exception& e) {
   const auto* celebornException =
@@ -124,12 +125,6 @@ folly::SocketAddress detail::resolveAddress(
   return address;
 }
 
-bool detail::isLocalAddress(
-    const folly::IPAddress& peer,
-    const std::unordered_set<folly::IPAddress>& localAddresses) {
-  return peer.isLoopback() || localAddresses.count(peer) != 0;
-}
-
 void MessageSerializeHandler::read(
     Context* ctx,
     std::unique_ptr<folly::IOBuf> msg) {
@@ -162,6 +157,29 @@ TransportClient::TransportClient(
       dispatcher_(std::move(dispatcher)),
       defaultTimeout_(defaultTimeout),
       localPeer_(localPeer) {}
+
+TransportClient::TransportClient(
+    std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
+    std::unique_ptr<MessageDispatcher> dispatcher,
+    Timeout defaultTimeout,
+    folly::IPAddress peerAddress)
+    : TransportClient(
+          std::move(client),
+          std::move(dispatcher),
+          defaultTimeout,
+          false) {
+  peerAddress_ = std::move(peerAddress);
+}
+
+bool TransportClient::isLocalPeer() const {
+  if (peerAddress_) {
+    std::call_once(localPeerOnce_, [this] {
+      localPeer_ = peerAddress_->isLoopback() ||
+          localInterfaceAddresses().count(*peerAddress_) != 0;
+    });
+  }
+  return localPeer_;
+}
 
 RpcResponse TransportClient::sendRpcRequestSync(
     const RpcRequest& request,
@@ -372,12 +390,11 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
 
       auto dispatcher = std::make_unique<MessageDispatcher>();
       dispatcher->setPipeline(pipeline);
-      const auto localAddresses = localInterfaceAddresses();
       pool->clients[clientId] = std::make_shared<TransportClient>(
           std::move(bootstrap),
           std::move(dispatcher),
           connectTimeout_,
-          detail::isLocalAddress(address.getIPAddress(), localAddresses));
+          address.getIPAddress());
       return pool->clients[clientId];
     } catch (const std::exception& e) {
       std::string errorMsg = fmt::format(

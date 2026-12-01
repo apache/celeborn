@@ -84,7 +84,7 @@ license: |
 | celeborn.client.push.takeTaskMaxWaitAttempts | 1 | false | Max wait times if no task available to push to worker. | 0.3.0 |  | 
 | celeborn.client.push.takeTaskWaitInterval | 50ms | false | Wait interval if no task available to push to worker. | 0.3.0 |  | 
 | celeborn.client.push.timeout | 120s | false | Timeout for a task to push data rpc message. This value should better be more than twice of `celeborn.<module>.push.timeoutCheck.interval` | 0.3.0 | celeborn.push.data.timeout | 
-| celeborn.client.readLocalShuffleFile.enabled | false | false | Enable read local shuffle file for clusters that co-deployed with yarn node manager. | 0.3.1 |  | 
+| celeborn.client.readLocalShuffleFile.enabled | false | false | Enable local shuffle file reads when workers are co-located with YARN NodeManagers. The C++ client resolves the worker host and attempts a local read if the selected IP is a loopback address or belongs to a local interface, even when a local proxy or port forward leads to a remote worker. If the client cannot open the file at the path returned by the worker, it uses network reads for that worker (host and fetch port) for the rest of the client's lifetime. A failure while reading an open file falls back to the network for the current stream. | 0.3.1 |  | 
 | celeborn.client.readLocalShuffleFile.threads | 4 | false | Threads count for read local shuffle file. | 0.3.1 |  | 
 | celeborn.client.registerShuffle.maxRetries | 3 | false | Max retry times for client to register shuffle. | 0.3.0 | celeborn.shuffle.register.maxRetries | 
 | celeborn.client.registerShuffle.retryWait | 3s | false | Wait time before next retry if register shuffle failed. | 0.3.0 | celeborn.shuffle.register.retryWait | 

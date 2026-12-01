@@ -23,6 +23,10 @@
 #include "celeborn/protocol/PartitionLocation.h"
 
 namespace celeborn {
+namespace network {
+class TransportClient;
+} // namespace network
+
 namespace client {
 
 class PartitionReader {
@@ -34,6 +38,11 @@ class PartitionReader {
   virtual std::unique_ptr<memory::ReadOnlyByteBuffer> next() = 0;
 
   virtual const protocol::PartitionLocation& getLocation() const = 0;
+
+  virtual std::shared_ptr<network::TransportClient>
+  getClientForNetworkFallback() const {
+    return nullptr;
+  }
 };
 
 } // namespace client

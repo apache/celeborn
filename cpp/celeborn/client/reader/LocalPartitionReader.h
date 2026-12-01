@@ -20,15 +20,12 @@
 #include <fstream>
 
 #include "celeborn/client/reader/PartitionReader.h"
+#include "celeborn/utils/CelebornUtils.h"
 
 namespace celeborn {
 namespace conf {
 class CelebornConf;
 } // namespace conf
-
-namespace network {
-class TransportClient;
-} // namespace network
 
 namespace protocol {
 struct StreamHandler;
@@ -38,18 +35,23 @@ namespace client {
 
 class LocalPartitionReader : public PartitionReader {
  public:
-  // Returns nullptr if the worker's file cannot be read locally.
+  // Returns nullptr if the worker's file cannot be read locally. When supplied,
+  // the set remembers workers whose files failed to open across partition
+  // reads.
   static std::shared_ptr<LocalPartitionReader> tryCreate(
       const std::shared_ptr<const conf::CelebornConf>& conf,
       const std::string& shuffleKey,
       const protocol::PartitionLocation& location,
       int32_t startMapIndex,
       int32_t endMapIndex,
-      std::shared_ptr<network::TransportClient> client);
+      std::shared_ptr<network::TransportClient> client,
+      utils::ConcurrentHashSet<std::string>* workersWithLocalOpenFailures =
+          nullptr);
 
   ~LocalPartitionReader() override;
 
-  std::shared_ptr<network::TransportClient> getClient() const {
+  std::shared_ptr<network::TransportClient> getClientForNetworkFallback()
+      const override {
     return client_;
   }
 
@@ -64,7 +66,9 @@ class LocalPartitionReader : public PartitionReader {
       const protocol::PartitionLocation& location,
       std::shared_ptr<network::TransportClient> client);
 
-  void openFile();
+  // Returns false if opening the file fails. Invalid stream metadata and
+  // positioning errors throw so they only affect the current partition.
+  bool tryOpenFile();
 
   protocol::PartitionLocation location_;
   std::shared_ptr<network::TransportClient> client_;

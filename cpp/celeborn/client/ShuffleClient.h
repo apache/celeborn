@@ -29,6 +29,10 @@ namespace celeborn {
 namespace client {
 class ShuffleClient {
  public:
+  static void recordLocalReader();
+  static void recordNetworkReader();
+  static void printReadStats();
+
   virtual void setupLifecycleManagerRef(std::string& host, int port) = 0;
 
   virtual void setupLifecycleManagerRef(
@@ -87,9 +91,21 @@ class ShuffleClient {
       const std::string& hostAndFetchPort,
       const std::exception& e) = 0;
 
+  std::shared_ptr<utils::ConcurrentHashSet<std::string>>
+  workersWithLocalOpenFailures() const {
+    return workersWithLocalOpenFailures_;
+  }
+
   virtual bool cleanupShuffle(int shuffleId) = 0;
 
   virtual void shutdown() = 0;
+
+ private:
+  // Subsequent partition reads use the network for these worker fetch
+  // endpoints.
+  const std::shared_ptr<utils::ConcurrentHashSet<std::string>>
+      workersWithLocalOpenFailures_ =
+          std::make_shared<utils::ConcurrentHashSet<std::string>>();
 };
 
 class ReviveManager;

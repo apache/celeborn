@@ -184,7 +184,27 @@ TEST_F(TransportClientTest, resolvesWorkerSocketAddresses) {
       folly::SocketAddress("127.0.0.1", port));
 }
 
-TEST_F(TransportClientTest, detectsLocalPeerBySelectedAddress) {
+TEST_F(TransportClientTest, checksLocalInterfacesOnDemandOncePerConnection) {
+  class TestClient : public TransportClient {
+   public:
+    TestClient(
+        const folly::IPAddress& peer,
+        const std::unordered_set<folly::IPAddress>& addresses)
+        : TransportClient(nullptr, nullptr, MS(100), peer),
+          addresses_(addresses) {}
+
+    mutable int lookups{0};
+
+   private:
+    std::unordered_set<folly::IPAddress> localInterfaceAddresses()
+        const override {
+      ++lookups;
+      return addresses_;
+    }
+
+    const std::unordered_set<folly::IPAddress>& addresses_;
+  };
+
   auto localLink = folly::IPAddressV6("fe80::1");
   localLink.setScopeId(2);
   const std::unordered_set<folly::IPAddress> localAddresses{
@@ -200,8 +220,12 @@ TEST_F(TransportClientTest, detectsLocalPeerBySelectedAddress) {
            {folly::IPAddress("::1"), true},
            {folly::IPAddress(localLink), true},
            {folly::IPAddress(otherLink), false}}) {
-    EXPECT_EQ(network::detail::isLocalAddress(peer, localAddresses), expected)
-        << peer;
+    SCOPED_TRACE(peer.str());
+    TestClient client(peer, localAddresses);
+    EXPECT_EQ(client.lookups, 0);
+    EXPECT_EQ(client.isLocalPeer(), expected);
+    EXPECT_EQ(client.isLocalPeer(), expected);
+    EXPECT_EQ(client.lookups, peer.isLoopback() ? 0 : 1);
   }
 }
 

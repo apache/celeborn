@@ -60,6 +60,10 @@ class CelebornInputStream {
       std::shared_ptr<const protocol::PartitionPushFailedBatches>
           pushFailedBatches = nullptr);
 
+  ~CelebornInputStream();
+  CelebornInputStream(CelebornInputStream&&) = default;
+  CelebornInputStream& operator=(CelebornInputStream&&) = default;
+
   // Returns an empty, no-op stream whose read() immediately yields -1, for a
   // partition with no data.
   static std::unique_ptr<CelebornInputStream> empty();
@@ -104,6 +108,16 @@ class CelebornInputStream {
 
   void cleanupReader();
 
+  // Transfer the pending close report when the stream moves. Replacing a
+  // stream by move assignment also releases its previous read state.
+  struct LocalReadReport {
+    bool openedLocalReader{false};
+    LocalReadReport() = default;
+    LocalReadReport(LocalReadReport&& other) noexcept;
+    LocalReadReport& operator=(LocalReadReport&& other) noexcept;
+    void printIfLocalReaderOpened() const;
+  } localReadReport_;
+
   std::string shuffleKey_;
   std::shared_ptr<const conf::CelebornConf> conf_;
   std::shared_ptr<network::TransportClientFactory> clientFactory_;
@@ -128,6 +142,8 @@ class CelebornInputStream {
   int fetchChunkMaxRetry_;
   utils::Timeout retryWait_;
   std::shared_ptr<FetchExcludedWorkers> fetchExcludedWorkers_;
+  std::shared_ptr<utils::ConcurrentHashSet<std::string>>
+      workersWithLocalOpenFailures_;
   int64_t fetchExcludedWorkerExpireTimeoutMs_;
   bool readSkewPartitionWithoutMapRange_;
   // partitionUniqueId -> "<mapId>-<attemptId>" -> failed batchIds. May be
