@@ -54,6 +54,7 @@ import org.apache.celeborn.common.network.protocol.ChunkFetchFailure;
 import org.apache.celeborn.common.network.protocol.ChunkFetchSuccess;
 import org.apache.celeborn.common.network.protocol.Message;
 import org.apache.celeborn.common.network.protocol.OpenStream;
+import org.apache.celeborn.common.network.protocol.OpenStreamWithCredit;
 import org.apache.celeborn.common.network.protocol.RpcFailure;
 import org.apache.celeborn.common.network.protocol.RpcRequest;
 import org.apache.celeborn.common.network.protocol.RpcResponse;
@@ -201,28 +202,44 @@ public class FetchHandlerSuiteJ {
 
   @Test
   public void testTruncatedOpenStreamReturnsRpcFailure() {
+    ByteBuffer request =
+        new TransportMessage(
+                MessageType.OPEN_STREAM,
+                PbOpenStream.newBuilder()
+                    .setShuffleKey(shuffleKey)
+                    .setFileName(fileName)
+                    .build()
+                    .toByteArray())
+            .toByteBuffer();
+    request.limit(request.limit() - 1);
+    assertOpenStreamRpcFailure(request, "Invalid payload length");
+  }
+
+  @Test
+  public void testTruncatedLegacyOpenStreamReturnsRpcFailure() {
+    ByteBuffer open = new OpenStream(shuffleKey, fileName, 0, 1).toByteBuffer();
+    ByteBuffer credit = new OpenStreamWithCredit(shuffleKey, fileName, 0, 1, 1).toByteBuffer();
+    // Both inputs end during the file name, before the trailing index and credit fields.
+    open.limit(open.limit() - 2 * Integer.BYTES - 1);
+    credit.limit(credit.limit() - 3 * Integer.BYTES - 1);
+    assertOpenStreamRpcFailure(open, "Invalid encoded length");
+    assertOpenStreamRpcFailure(credit, "Invalid encoded length");
+  }
+
+  private void assertOpenStreamRpcFailure(ByteBuffer request, String error) {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
       FetchHandler fetchHandler = mockFetchHandler(null);
       doReturn(true).when(fetchHandler).checkRegistered();
-      ByteBuffer request =
-          new TransportMessage(
-                  MessageType.OPEN_STREAM,
-                  PbOpenStream.newBuilder()
-                      .setShuffleKey(shuffleKey)
-                      .setFileName(fileName)
-                      .build()
-                      .toByteArray())
-              .toByteBuffer();
-      request.limit(request.limit() - 1);
       new TransportRequestHandler(channel, client, fetchHandler)
           .handle(new RpcRequest(dummyRequestId, new NioManagedBuffer(request)));
 
       RpcFailure failure = channel.readOutbound();
       assertNotNull(failure);
       assertEquals(dummyRequestId, failure.requestId);
-      assertTrue(failure.errorString.contains("Invalid payload length"));
+      assertTrue(failure.errorString.contains(error));
+      assertNull(channel.readOutbound());
     } finally {
       channel.finishAndReleaseAll();
     }
