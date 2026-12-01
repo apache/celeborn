@@ -23,7 +23,10 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.FileRegion;
+import io.netty.channel.unix.UnixChannel;
 import io.netty.handler.codec.MessageToMessageEncoder;
+import io.netty.handler.stream.ChunkedInput;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -60,7 +63,15 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
     if (in.body() != null) {
       try {
         bodyLength = (int) in.body().size();
-        body = in.body().convertToNetty();
+        if (in.body() instanceof FileSegmentManagedBuffer && ctx.channel() instanceof UnixChannel) {
+          body = ((FileSegmentManagedBuffer) in.body()).convertToNettyForNativeWrite();
+          if (body instanceof ChunkedInput
+              && ctx.pipeline().get(ChunkedWriteHandler.class) == null) {
+            ctx.pipeline().addBefore(ctx.name(), "chunkedWriter", new ChunkedWriteHandler());
+          }
+        } else {
+          body = in.body().convertToNetty();
+        }
       } catch (Exception e) {
         in.body().release();
         if (in instanceof ResponseMessage) {
@@ -89,7 +100,8 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
     assert header.writableBytes() == 0;
 
     if (body != null) {
-      if (body instanceof FileRegion && in.body() instanceof FileSegmentManagedBuffer) {
+      if ((body instanceof FileRegion || body instanceof ChunkedInput)
+          && in.body() instanceof FileSegmentManagedBuffer) {
         // Emit header and FileRegion as separate objects so that native transports
         // (EPOLL, KQUEUE) can apply zero-copy sendfile/splice on the FileRegion directly.
         // When wrapped in MessageWithHeader, native transports fall into a generic

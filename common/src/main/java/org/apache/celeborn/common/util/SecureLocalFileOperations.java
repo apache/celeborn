@@ -53,11 +53,22 @@ public final class SecureLocalFileOperations {
 
   private SecureLocalFileOperations() {}
 
-  private static SecureDirectoryStream<Path> secure(DirectoryStream<Path> stream)
-      throws IOException {
+  public static void checkStorageDirectory(Path path) throws IOException {
+    try (SecureDirectoryStream<Path> ignored = openRoot(path)) {
+      // Opening the configured directory verifies the provider used for shuffle operations.
+    }
+  }
+
+  private static SecureDirectoryStream<Path> openRoot(Path path) throws IOException {
+    DirectoryStream<Path> stream = Files.newDirectoryStream(path);
     if (!(stream instanceof SecureDirectoryStream)) {
       stream.close();
-      throw new IOException("Local shuffle storage requires secure directory-stream support");
+      throw new IOException(
+          "Local shuffle storage directory "
+              + path
+              + " requires SecureDirectoryStream; provider "
+              + path.getFileSystem().provider().getClass().getName()
+              + " does not support it");
     }
     return (SecureDirectoryStream<Path>) stream;
   }
@@ -82,7 +93,7 @@ public final class SecureLocalFileOperations {
       // The configured root is trusted and may itself be a configured mount alias.
       // Application/shuffle components below it are always opened with NOFOLLOW_LINKS.
       rootPath = workingRoot.toRealPath();
-      root = secure(Files.newDirectoryStream(rootPath));
+      root = openRoot(rootPath);
       current = root;
       opened.add(root);
     }

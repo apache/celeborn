@@ -20,6 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.{lang, util}
 import java.io.IOException
 import java.nio.{ByteBuffer, ByteOrder}
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -43,6 +44,7 @@ import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMod
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, PbSerDeUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
+import org.apache.celeborn.service.deploy.worker.shuffledb.{DB, DBBackend, DBProvider, StoreVersion}
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -157,14 +159,10 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           rawFile.getFileMeta,
           nonNormalized.toString,
           rawFile.getStorageType))
-      val dbField = classOf[StorageManager].getDeclaredFields.find(f =>
-        f.getName == "db" || f.getName.endsWith("$$db")).get
-      dbField.setAccessible(true)
-      dbField.get(manager).asInstanceOf[org.apache.celeborn.service.deploy.worker.shuffledb.DB]
-        .put(
-          "SHUFFLE-KEY".getBytes(java.nio.charset.StandardCharsets.UTF_8),
-          PbSerDeUtils.toPbFileInfoMap(new ConcurrentHashMap[String, DiskFileInfo]()),
-          true)
+      recoveryDb(manager).put(
+        "SHUFFLE-KEY".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+        PbSerDeUtils.toPbFileInfoMap(new ConcurrentHashMap[String, DiskFileInfo]()),
+        true)
       manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
       manager = null
       manager = new StorageManager(conf, new WorkerSource(conf))
@@ -221,17 +219,32 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         }
         def sortAndRetire(id: Int): DiskFileInfo = {
           val info = commit(id, "0-0-0")
+          // A previous interrupted sort can leave ordinary artifacts that must be replaced.
+          Files.write(Paths.get(info.getSortedPath), Array.fill[Byte](64)(0))
+          Files.write(Paths.get(info.getIndexPath), Array.fill[Byte](64)(0))
           sorter.getSortedFileInfo(s"app-$id", "0-0-0", info, 0, 1)
           awaitCondition(!info.getFile.exists())
           info
         }
-        commit(0, "1-0-0")
+        val sibling = commit(0, "1-0-0")
+        Files.delete(commit(0, "2-0-0").getFile.toPath)
         sortAndRetire(0)
+        // The sorter and storage manager persist their catalogs independently.
+        sorter.deleteSortedShuffleFiles("app-0")
+        val partial = new ConcurrentHashMap[String, DiskFileInfo]()
+        partial.put("1-0-0", sibling)
+        recoveryDb(manager).put(
+          "SHUFFLE-KEY~app-0".getBytes(StandardCharsets.UTF_8),
+          PbSerDeUtils.toPbFileInfoMap(partial),
+          true)
         Files.delete(Paths.get(sortAndRetire(1).getIndexPath))
         Files.delete(Paths.get(sortAndRetire(2).getSortedPath))
       }
       withWorker { (manager, sorter) =>
         assert(manager.shuffleKeySet().asScala == Set("app-0"))
+        assert(manager.getFileInfo("app-0", "2-0-0") == null)
+        assert(manager.committedFileInfos.get("app-0").keySet().asScala == Set("0-0-0", "1-0-0"))
+        assert(sorter.getSortedShuffleFiles("app-0") == null)
         val restored = manager.getFileInfo("app-0", "0-0-0")
         assert(!restored.addStream(1L))
         Seq(1, Int.MaxValue).foreach { endIndex =>
@@ -239,12 +252,93 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           assert(sorted.getReduceFileMeta.getChunkOffsets.asScala == Seq(0L, batch.length.toLong))
           assert(Files.readAllBytes(Paths.get(sorted.getFilePath)).sameElements(batch))
         }
+        assert(sorter.getSortedShuffleFiles("app-0").contains("app-0-0-0-0"))
         val sibling = manager.getFileInfo("app-0", "1-0-0")
         assert(sibling.addStream(2L))
         sibling.closeStream(2L)
       }
     } finally {
       JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  test(
+    "expiry coalesces directory cleanup after the final partition release and retries failures") {
+    withDiskFile(gracefulShutdown = true) { (manager, info, _) =>
+      val shuffle = info.getFile.getParentFile.toPath
+      val workingRoot = shuffle.getParent.getParent
+      val offline = workingRoot.resolveSibling("temporarily-offline")
+      Files.write(shuffle.resolve("writer.tmp"), Array[Byte](1))
+      manager.notifyFileInfoCommitted("app-1-0", "0-0-0", info)
+      val dbKey = "SHUFFLE-KEY;app-1-0".getBytes(StandardCharsets.UTF_8)
+      manager.saveAllCommittedFileInfosToDB()
+      assert(recoveryDb(manager).get(dbKey) != null)
+      manager.cleanFile("app-1-0", "0-0-0")
+      val keys = manager.shuffleKeySet()
+      assert(keys.asScala == Set("app-1-0"))
+      withControlledDiskExecutor(manager) { (queued, drain) =>
+        manager.cleanupExpiredShuffleKey(keys, cleanDB = false)
+        manager.cleanupExpiredShuffleKey(keys)
+        assert(queued.size == 1)
+        Files.move(workingRoot, offline)
+        try drain()
+        finally Files.move(offline, workingRoot)
+        assert(manager.shuffleKeySet().asScala == Set("app-1-0"))
+        manager.cleanupExpiredShuffleKey(keys, cleanDB = false)
+        manager.cleanupExpiredShuffleKey(keys)
+        assert(queued.size == 1)
+        drain()
+        assert(!Files.exists(shuffle))
+        assert(manager.shuffleKeySet().isEmpty)
+        assert(manager.committedFileInfos.isEmpty)
+        assert(recoveryDb(manager).get(dbKey) == null)
+      }
+    }
+  }
+
+  test(
+    "graceful shutdown drains accepted disk cleanup before writing its final recovery snapshot") {
+    withDiskFile(gracefulShutdown = true) { (manager, info, conf) =>
+      val key = "SHUFFLE-KEY;app-1-0".getBytes(StandardCharsets.UTF_8)
+      manager.notifyFileInfoCommitted("app-1-0", "0-0-0", info)
+      manager.saveAllCommittedFileInfosToDB()
+      assert(recoveryDb(manager).get(key) != null)
+      val cleaner = new ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.SECONDS,
+        new LinkedBlockingQueue[Runnable]())
+      val operators = diskExecutors(manager)
+      val mount = manager.localDisksSnapshot().head.mountPoint
+      operators.put(mount, cleaner).shutdown()
+      val release = new CountDownLatch(1)
+      val closer = Executors.newSingleThreadExecutor()
+      try {
+        cleaner.execute(() => { release.await(30, TimeUnit.SECONDS); () })
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        val closing = closer.submit(new Runnable {
+          override def run(): Unit = manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        })
+        awaitCondition(cleaner.isShutdown)
+        assert(!closing.isDone)
+        assert(info.getFile.exists())
+        release.countDown()
+        closing.get(30, TimeUnit.SECONDS)
+        assert(!info.getFile.exists())
+        val backend = DBBackend.byName(conf.workerGracefulShutdownRecoverDbBackend)
+        val db = DBProvider.initDB(
+          backend,
+          new java.io.File(conf.workerGracefulShutdownRecoverPath, backend.fileName("recovery")),
+          new StoreVersion(1, 0),
+          new WorkerSource(conf),
+          conf)
+        try assert(db.get(key) == null)
+        finally db.close()
+      } finally {
+        release.countDown()
+        closer.shutdownNow()
+      }
     }
   }
 
@@ -830,11 +924,23 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     assert(condition)
   }
 
-  private def withControlledDiskExecutor(manager: StorageManager)(
-      run: (mutable.ArrayBuffer[Runnable], () => Unit) => Unit): Unit = {
+  private def recoveryDb(manager: StorageManager): DB = {
+    val field = classOf[StorageManager].getDeclaredFields.find(f =>
+      f.getName == "db" || f.getName.endsWith("$$db")).get
+    field.setAccessible(true)
+    field.get(manager).asInstanceOf[DB]
+  }
+
+  private def diskExecutors(manager: StorageManager)
+      : ConcurrentHashMap[String, ThreadPoolExecutor] = {
     val field = classOf[StorageManager].getDeclaredField("diskOperators")
     field.setAccessible(true)
-    val operators = field.get(manager).asInstanceOf[ConcurrentHashMap[String, ThreadPoolExecutor]]
+    field.get(manager).asInstanceOf[ConcurrentHashMap[String, ThreadPoolExecutor]]
+  }
+
+  private def withControlledDiskExecutor(manager: StorageManager)(
+      run: (mutable.ArrayBuffer[Runnable], () => Unit) => Unit): Unit = {
+    val operators = diskExecutors(manager)
     val original = operators.asScala.toMap
     val queued = mutable.ArrayBuffer.empty[Runnable]
     val executor =

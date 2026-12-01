@@ -21,8 +21,12 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -33,6 +37,7 @@ import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,9 +47,50 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 public class SecureLocalFileOperationsSuiteJ {
+  private static Path createLocalStorageDirectory(String prefix) throws IOException {
+    Path parent = Paths.get(System.getProperty("java.io.tmpdir")).toRealPath();
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(parent)) {
+      org.junit.Assume.assumeTrue(
+          "Local shuffle storage requires SecureDirectoryStream",
+          stream instanceof SecureDirectoryStream);
+    }
+    return Files.createTempDirectory(parent, prefix);
+  }
+
+  @Test
+  public void checksSupportedStorageDirectory() throws IOException {
+    Path root = createLocalStorageDirectory("storage-capability-");
+    try {
+      SecureLocalFileOperations.checkStorageDirectory(root);
+    } finally {
+      Files.delete(root);
+    }
+  }
+
+  @Test
+  public void reportsDirectoryAndProviderWhenSecureDirectoryStreamsAreUnavailable()
+      throws IOException {
+    Path dir = Files.createTempDirectory("storage-capability-");
+    Path archive = dir.resolve("storage.zip");
+    try (FileSystem fs =
+        FileSystems.newFileSystem(
+            URI.create("jar:" + archive.toUri()), Collections.singletonMap("create", "true"))) {
+      Path root = Files.createDirectory(fs.getPath("/worker"));
+      IOException error =
+          assertThrows(
+              IOException.class, () -> SecureLocalFileOperations.checkStorageDirectory(root));
+      assertTrue(error.getMessage().contains(root.toString()));
+      assertTrue(error.getMessage().contains(fs.provider().getClass().getName()));
+      assertTrue(error.getMessage().contains("SecureDirectoryStream"));
+    } finally {
+      Files.deleteIfExists(archive);
+      Files.delete(dir);
+    }
+  }
+
   @Test
   public void rejectsAliasesInsideTheSameRoot() throws Exception {
-    Path root = Files.createTempDirectory("secure-storage-");
+    Path root = createLocalStorageDirectory("secure-storage-");
     try {
       Path live = SecureLocalFileOperations.createFile(root, "live", 0, "data");
       Files.write(live, new byte[] {1, 2, 3});
@@ -63,7 +109,7 @@ public class SecureLocalFileOperationsSuiteJ {
 
   @Test
   public void protectsDataAndIndexChannelsAndIndividualDeletes() throws Exception {
-    Path root = Files.createTempDirectory("secure-storage-");
+    Path root = createLocalStorageDirectory("secure-storage-");
     Path outside = Files.createTempDirectory("secure-storage-outside-");
     try {
       Path data = SecureLocalFileOperations.createFile(root, "app", 0, "data");
@@ -91,7 +137,7 @@ public class SecureLocalFileOperationsSuiteJ {
 
   @Test
   public void openChannelRemainsBoundWhenItsParentIsReplaced() throws Exception {
-    Path root = Files.createTempDirectory("secure-storage-");
+    Path root = createLocalStorageDirectory("secure-storage-");
     Path outside = Files.createTempDirectory("secure-storage-outside-");
     try {
       Path data = SecureLocalFileOperations.createFile(root, "app", 0, "data");
@@ -110,7 +156,7 @@ public class SecureLocalFileOperationsSuiteJ {
 
   @Test
   public void recursiveDeleteUnlinksChildAliasesWithoutFollowingThem() throws Exception {
-    Path root = Files.createTempDirectory("secure-storage-");
+    Path root = createLocalStorageDirectory("secure-storage-");
     Path outside = Files.createTempDirectory("secure-storage-outside-");
     try {
       Path data = SecureLocalFileOperations.createFile(root, "app", 0, "data");
@@ -162,7 +208,7 @@ public class SecureLocalFileOperationsSuiteJ {
 
   @Test
   public void createdDirectoriesPreserveNormalMkdirPermissions() throws Exception {
-    Path root = Files.createTempDirectory("secure-storage-permissions-");
+    Path root = createLocalStorageDirectory("secure-storage-permissions-");
     try {
       org.junit.Assume.assumeTrue(Files.getFileStore(root).supportsFileAttributeView("posix"));
       Path reference = Files.createDirectory(root.resolve("reference"));
@@ -180,7 +226,7 @@ public class SecureLocalFileOperationsSuiteJ {
 
   @Test
   public void concurrentCreationKeepsEveryFileInTheSameApplicationDirectory() throws Exception {
-    Path root = Files.createTempDirectory("secure-concurrent-storage-");
+    Path root = createLocalStorageDirectory("secure-concurrent-storage-");
     ExecutorService pool = Executors.newFixedThreadPool(8);
     try {
       List<Future<Path>> files = new ArrayList<>();
@@ -199,7 +245,7 @@ public class SecureLocalFileOperationsSuiteJ {
 
   @Test
   public void propagatesLookupErrorsAndDoesNotTreatNonDirectoriesAsMissing() throws Exception {
-    Path root = Files.createTempDirectory("secure-storage-");
+    Path root = createLocalStorageDirectory("secure-storage-");
     try {
       Files.createFile(root.resolve("app"));
       assertThrows(
