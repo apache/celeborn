@@ -17,6 +17,9 @@
 
 package org.apache.celeborn.service.deploy.master.quota
 
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util
 
 import scala.collection.JavaConverters.{mapAsJavaMapConverter, mapAsScalaMapConverter}
@@ -770,6 +773,279 @@ class QuotaManagerSuite extends CelebornFunSuite
         "hdfsFileCount=9223372036854775807]"))
     assert(res6 == CheckQuotaResponse(true, ""))
     clearUserConsumption()
+  }
+
+  test("test release cluster-interrupted applications once cluster quota recovers") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.cluster.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |""".stripMargin)
+    try {
+      val user = UserIdentifier("tenant_c", "user_c")
+      qm.registerApps(user, "c_app1", "c_app2")
+      qm.setConsumption(user, "c_app1" -> 60, "c_app2" -> 50)
+      qm.update()
+      assertFalse(qm.isAppAvailable("c_app1"))
+      assertTrue(qm.isAppAvailable("c_app2"))
+      assertTrue(qm.appStatus("c_app1").exceedReason.startsWith(QuotaStatus.CLUSTER_EXHAUSTED))
+
+      // Still exceeded: the interrupted application must stay interrupted.
+      qm.update()
+      assertFalse(qm.isAppAvailable("c_app1"))
+      assertTrue(qm.isAppAvailable("c_app2"))
+
+      // Recovered: the interrupted application is released.
+      qm.setConsumption(user, "c_app1" -> 30, "c_app2" -> 20)
+      qm.update()
+      assertTrue(qm.isAppAvailable("c_app1"))
+      assertTrue(qm.isAppAvailable("c_app2"))
+      assertTrue(qm.quotaManager.appQuotaStatus.isEmpty)
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test release tenant-interrupted applications once tenant quota recovers") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |- tenantId: tenant_t
+        |  level: TENANT
+        |  config:
+        |    celeborn.quota.tenant.diskBytesWritten: 100G
+        |""".stripMargin)
+    try {
+      val user1 = UserIdentifier("tenant_t", "user_t1")
+      val user2 = UserIdentifier("tenant_t", "user_t2")
+      qm.registerApps(user1, "t_app1")
+      qm.registerApps(user2, "t_app2")
+      qm.setConsumption(user1, "t_app1" -> 80)
+      qm.setConsumption(user2, "t_app2" -> 40)
+      qm.update()
+      assertFalse(qm.isAppAvailable("t_app1"))
+      assertTrue(qm.isAppAvailable("t_app2"))
+      assertTrue(qm.appStatus("t_app1").exceedReason.startsWith(QuotaStatus.TENANT_EXHAUSTED))
+
+      qm.setConsumption(user1, "t_app1" -> 30)
+      qm.update()
+      assertTrue(qm.isAppAvailable("t_app1"))
+      assertTrue(qm.isAppAvailable("t_app2"))
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test release user-interrupted applications once user quota recovers") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.user.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |""".stripMargin)
+    try {
+      val user = UserIdentifier("tenant_u", "user_u")
+      qm.registerApps(user, "u_app1", "u_app2")
+      qm.setConsumption(user, "u_app1" -> 80, "u_app2" -> 40)
+      qm.update()
+      assertFalse(qm.isAppAvailable("u_app1"))
+      assertTrue(qm.isAppAvailable("u_app2"))
+      assertTrue(qm.appStatus("u_app1").exceedReason.startsWith(QuotaStatus.USER_EXHAUSTED))
+
+      qm.setConsumption(user, "u_app1" -> 30, "u_app2" -> 40)
+      qm.update()
+      assertTrue(qm.isAppAvailable("u_app1"))
+      assertTrue(qm.isAppAvailable("u_app2"))
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test release interrupted applications of a user without consumption") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.user.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |""".stripMargin)
+    try {
+      val user = UserIdentifier("tenant_z", "user_z")
+      qm.registerApps(user, "z_app1", "z_app2")
+
+      // The user reports zero consumption.
+      qm.setConsumption(user, "z_app1" -> 80, "z_app2" -> 40)
+      qm.update()
+      assertFalse(qm.isAppAvailable("z_app1"))
+      qm.setConsumption(user, "z_app1" -> 0, "z_app2" -> 0)
+      qm.update()
+      assertTrue(qm.isAppAvailable("z_app1"))
+
+      // The user is no longer reported by any worker at all.
+      qm.setConsumption(user, "z_app1" -> 80, "z_app2" -> 40)
+      qm.update()
+      assertFalse(qm.isAppAvailable("z_app1"))
+      qm.removeConsumption(user)
+      qm.update()
+      assertFalse(qm.quotaManager.userQuotaStatus.containsKey(user))
+      assertTrue(qm.isAppAvailable("z_app1"))
+      assertTrue(qm.isAppAvailable("z_app2"))
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test release interrupted applications once interruptShuffle is disabled") {
+    val yaml =
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.user.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: %s
+        |""".stripMargin
+    val qm = new IsolatedQuotaManager(yaml.format("true"))
+    try {
+      val user = UserIdentifier("tenant_d", "user_d")
+      qm.registerApps(user, "d_app1", "d_app2")
+      qm.setConsumption(user, "d_app1" -> 80, "d_app2" -> 40)
+      qm.update()
+      assertFalse(qm.isAppAvailable("d_app1"))
+
+      // The user quota is still exceeded, but applications must no longer be interrupted.
+      qm.updateConfig(yaml.format("false"))
+      qm.update()
+      assertFalse(qm.quotaManager.checkUserQuotaStatus(user).isAvailable)
+      assertTrue(qm.isAppAvailable("d_app1"))
+      assertTrue(qm.isAppAvailable("d_app2"))
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test release only applications whose own quota scope recovers") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.cluster.diskBytesWritten: 300G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |- tenantId: tenant_m
+        |  level: TENANT
+        |  config:
+        |    celeborn.quota.tenant.diskBytesWritten: 150G
+        |  users:
+        |    - name: jerry
+        |      config:
+        |        celeborn.quota.user.diskBytesWritten: 100G
+        |""".stripMargin)
+    try {
+      val jerry = UserIdentifier("tenant_m", "jerry")
+      val john = UserIdentifier("tenant_m", "john")
+      val alice = UserIdentifier("tenant_o", "alice")
+      qm.registerApps(jerry, "m_app1", "m_app2")
+      qm.registerApps(john, "m_app3")
+      qm.registerApps(alice, "m_app4")
+
+      // jerry: 230G >= 100G, so m_app1 (150G) is interrupted by the user quota.
+      // tenant_m: 300G - 150G = 150G >= 150G, so m_app2 (80G) is interrupted by the tenant quota.
+      // cluster: 550G - 150G - 80G = 320G >= 300G, so m_app4 (250G) is interrupted by the
+      // cluster quota.
+      qm.setConsumption(jerry, "m_app1" -> 150, "m_app2" -> 80)
+      qm.setConsumption(john, "m_app3" -> 70)
+      qm.setConsumption(alice, "m_app4" -> 250)
+      qm.update()
+      assertTrue(qm.appStatus("m_app1").exceedReason.startsWith(QuotaStatus.USER_EXHAUSTED))
+      assertTrue(qm.appStatus("m_app2").exceedReason.startsWith(QuotaStatus.TENANT_EXHAUSTED))
+      assertTrue(qm.appStatus("m_app4").exceedReason.startsWith(QuotaStatus.CLUSTER_EXHAUSTED))
+      assertTrue(qm.isAppAvailable("m_app3"))
+
+      // Only the cluster recovers (250G < 300G): user and tenant interrupted applications stay.
+      qm.setConsumption(john, "m_app3" -> 10)
+      qm.setConsumption(alice, "m_app4" -> 10)
+      qm.update()
+      assertTrue(qm.isAppAvailable("m_app4"))
+      assertFalse(qm.isAppAvailable("m_app1"))
+      assertFalse(qm.isAppAvailable("m_app2"))
+      assertTrue(qm.isAppAvailable("m_app3"))
+
+      // The user and the tenant recover too.
+      qm.setConsumption(jerry, "m_app1" -> 30, "m_app2" -> 20)
+      qm.update()
+      Seq("m_app1", "m_app2", "m_app3", "m_app4").foreach(app => assertTrue(qm.isAppAvailable(app)))
+    } finally {
+      qm.close()
+    }
+  }
+
+  /**
+   * A [[QuotaManager]] with its own worker, meta manager and dynamic config file, so that a test
+   * can change the reported consumption and the quota config across update cycles without
+   * interfering with the shared fixtures of this suite.
+   */
+  private class IsolatedQuotaManager(initialConfig: String) {
+    private val configDir = Utils.createTempDir(namePrefix = "quota-manager-suite")
+    private val configFile = new File(configDir, "dynamicConfig.yaml")
+    writeConfig(initialConfig)
+
+    private val isolatedConf = new CelebornConf()
+    isolatedConf.set(CelebornConf.DYNAMIC_CONFIG_STORE_BACKEND, "FS")
+    isolatedConf.set(CelebornConf.DYNAMIC_CONFIG_STORE_FS_PATH.key, configFile.getPath)
+    // Updates are driven by the test only.
+    isolatedConf.set(CelebornConf.MASTER_RESOURCE_CONSUMPTION_INTERVAL.key, "1h")
+
+    private val configService = new FsConfigServiceImpl(isolatedConf)
+    private val isolatedRpcEnv =
+      RpcEnv.create("test-rpc", "rpc", "localhost", 0, isolatedConf, "master", None)
+    private val isolatedStatusSystem = new SingleMasterMetaManager(isolatedRpcEnv, isolatedConf)
+    private val isolatedWorker = new WorkerInfo("localhost", 20001, 20002, 20003, 20004)
+    isolatedStatusSystem.availableWorkers.add(isolatedWorker)
+
+    val quotaManager = new QuotaManager(
+      isolatedStatusSystem,
+      new MasterSource(isolatedConf),
+      new ResourceConsumptionSource(isolatedConf, Role.MASTER),
+      isolatedConf,
+      configService)
+    // Wait for the initial scheduled update, so that it can not race with the test's updates.
+    quotaManager.quotaChecker.submit(new Runnable { override def run(): Unit = {} }).get()
+
+    def registerApps(user: UserIdentifier, appIds: String*): Unit =
+      appIds.foreach(isolatedStatusSystem.updateApplicationInfo(_, user, extraInfo))
+
+    /** Reports the disk bytes written, in GiB, of each application of the user. */
+    def setConsumption(user: UserIdentifier, appDiskGiB: (String, Long)*): Unit = {
+      val appConsumptions = appDiskGiB.map { case (appId, gib) =>
+        appId -> ResourceConsumption(Utils.byteStringAsBytes(s"${gib}G"), 0, 0, 0)
+      }.toMap
+      val userConsumption =
+        appConsumptions.values.foldLeft(ResourceConsumption(0, 0, 0, 0))(_ add _)
+      userConsumption.withSubResourceConsumptions(appConsumptions.asJava)
+      isolatedWorker.userResourceConsumption.put(user, userConsumption)
+    }
+
+    def removeConsumption(user: UserIdentifier): Unit =
+      isolatedWorker.userResourceConsumption.remove(user)
+
+    def update(): Unit = quotaManager.updateResourceConsumption()
+
+    def isAppAvailable(appId: String): Boolean =
+      quotaManager.checkApplicationQuotaStatus(appId).isAvailable
+
+    def appStatus(appId: String): QuotaStatus = quotaManager.appQuotaStatus.get(appId)
+
+    def updateConfig(config: String): Unit = {
+      writeConfig(config)
+      configService.refreshCache()
+    }
+
+    def close(): Unit = {
+      quotaManager.quotaChecker.shutdownNow()
+      configService.shutdown()
+      isolatedRpcEnv.shutdown()
+      JavaUtils.deleteRecursively(configDir)
+    }
+
+    private def writeConfig(config: String): Unit =
+      Files.write(configFile.toPath, config.getBytes(StandardCharsets.UTF_8))
   }
 
   def checkUserQuota(userIdentifier: UserIdentifier): CheckQuotaResponse = {
