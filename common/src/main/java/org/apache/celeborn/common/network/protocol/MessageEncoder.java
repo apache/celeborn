@@ -20,8 +20,10 @@ package org.apache.celeborn.common.network.protocol;
 import java.util.List;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.FileRegion;
 import io.netty.channel.unix.UnixChannel;
 import io.netty.handler.codec.MessageToMessageEncoder;
@@ -47,6 +49,18 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
   public AbstractSource source;
 
   private MessageEncoder() {}
+
+  @Override
+  public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+      throws Exception {
+    if (msg instanceof Message && ((Message) msg).body() instanceof FileSegmentManagedBuffer) {
+      // A deferred file read can fail after the header has reached the peer. Close the incomplete
+      // frame's connection so outstanding fetches can retry immediately.
+      promise = promise.unvoid();
+      promise.addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+    }
+    super.write(ctx, msg, promise);
+  }
 
   /**
    * * Encodes a Message by invoking its encode() method. For non-data messages, we will add one
