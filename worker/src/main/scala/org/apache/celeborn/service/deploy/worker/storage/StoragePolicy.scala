@@ -35,24 +35,29 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
   private val memoryFileStorageReplicaEnabled: Boolean =
     conf.workerMemoryFileStorageReplicaEnabled
 
+  /**
+   * Returns null when there is no evict policy for the storage type of `celebornFile`.
+   *
+   * @throws CelebornIOException when no storage in the evict policy is available.
+   */
+  @throws[CelebornIOException]
   def getEvictedFileWriter(
       celebornFile: TierWriterBase,
       partitionDataWriterContext: PartitionDataWriterContext,
       numPendingWrites: AtomicInteger,
       notifier: FlushNotifier): TierWriterBase = {
-    evictFileOrder.foreach { order =>
-      val orderList = order.get(celebornFile.storageType.name())
-      if (orderList != null) {
-        return createFileWriter(
+    evictFileOrder.flatMap(_.get(celebornFile.storageType.name())) match {
+      case Some(orderList) =>
+        createFileWriter(
           partitionDataWriterContext,
           numPendingWrites,
           notifier,
-          orderList,
+          Some(orderList),
           true)
-      }
+      case None =>
+        logError(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for ${celebornFile.storageType.name()}")
+        null
     }
-    logError(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for ${celebornFile.storageType.name()}")
-    null
   }
 
   def createFileWriter(

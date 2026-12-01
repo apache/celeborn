@@ -17,6 +17,7 @@
 
 package org.apache.celeborn.service.deploy.memory
 
+import java.io.IOException
 import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 
 import scala.concurrent.duration.DurationInt
@@ -492,6 +493,43 @@ class MemoryManagerSuite extends CelebornFunSuite {
 
     Mockito.verify(first).evict(true)
     Mockito.verify(second, Mockito.never()).evict(true)
+  }
+
+  test("memory file eviction stops and keeps the interrupt status when interrupted") {
+    val interrupted = mock[PartitionDataWriter]
+    val next = mock[PartitionDataWriter]
+    // Flusher.addTask throws a bare InterruptedException, waiting on pending writes wraps it.
+    Seq(
+      new InterruptedException("injected"),
+      new IOException(new InterruptedException("injected"))).foreach { failure =>
+      Mockito.reset(interrupted, next)
+      Mockito.doAnswer(_ => throw failure).when(interrupted).evict(true)
+      val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
+      writers.put(memoryFile(2048), interrupted)
+      writers.put(memoryFile(1024), next)
+      try {
+        MemoryManager.evictMemoryWriters(writers, () => true)
+        assert(Thread.currentThread().isInterrupted)
+      } finally {
+        Thread.interrupted()
+      }
+      Mockito.verify(next, Mockito.never()).evict(true)
+    }
+  }
+
+  test("memory file eviction rethrows a fatal error") {
+    val failing = mock[PartitionDataWriter]
+    val next = mock[PartitionDataWriter]
+    val fatal = new OutOfMemoryError("injected")
+    Mockito.doThrow(fatal).when(failing).evict(true)
+    val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
+    writers.put(memoryFile(2048), failing)
+    writers.put(memoryFile(1024), next)
+
+    val thrown = intercept[OutOfMemoryError](MemoryManager.evictMemoryWriters(writers, () => true))
+
+    assert(thrown eq fatal)
+    Mockito.verify(next, Mockito.never()).evict(true)
   }
 
   class MockMemoryPressureListener(

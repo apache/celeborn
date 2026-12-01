@@ -26,8 +26,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 
+import scala.util.control.NonFatal;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -40,6 +43,7 @@ import org.apache.celeborn.common.meta.MemoryFileInfo;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.network.util.NettyUtils;
 import org.apache.celeborn.common.protocol.TransportModuleConstants;
+import org.apache.celeborn.common.util.ExceptionUtils;
 import org.apache.celeborn.common.util.ThreadUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.reflect.DynMethods;
@@ -261,7 +265,8 @@ public class MemoryManager {
           ThreadUtils.newDaemonSingleThreadScheduledExecutor("memory-file-storage-checker");
       memoryFileStorageService.scheduleWithFixedDelay(
           () -> {
-            // An escaping throwable would cancel all future runs of this periodic task.
+            // An escaping throwable would cancel all future runs of this periodic task, so only
+            // fatal errors may escape.
             try {
               if (shouldEvict(aggressiveEvictModeEnabled, evictRatio)) {
                 evictMemoryWriters(
@@ -269,6 +274,13 @@ public class MemoryManager {
                     () -> shouldEvict(aggressiveEvictModeEnabled, evictRatio));
               }
             } catch (Throwable t) {
+              if (isInterrupted(t)) {
+                logger.warn("Evict thread is interrupted", t);
+                return;
+              }
+              if (!NonFatal.apply(t)) {
+                throw t;
+              }
               logger.error("Evict thread encounter error", t);
             }
           },
@@ -296,8 +308,9 @@ public class MemoryManager {
   }
 
   /**
-   * Evicts memory writers, largest first, while {@code shouldContinue} holds. A failure to evict
-   * one writer does not stop the eviction of the others.
+   * Evicts memory writers, largest first, while {@code shouldContinue} holds. A non-fatal failure
+   * to evict one writer does not stop the eviction of the others. An interruption stops the
+   * eviction with the interrupt status of the thread set, and a fatal error is rethrown.
    */
   @VisibleForTesting
   public static void evictMemoryWriters(
@@ -322,9 +335,30 @@ public class MemoryManager {
       try {
         writer.evict(true);
       } catch (Throwable t) {
+        if (isInterrupted(t)) {
+          logger.warn("Interrupted while evicting writer {}, stop evicting", writer, t);
+          return;
+        }
+        if (!NonFatal.apply(t)) {
+          Throwables.throwIfUnchecked(t);
+          throw new IllegalStateException(t);
+        }
         logger.error("Failed to evict writer {}", writer, t);
       }
     }
+  }
+
+  /**
+   * Returns whether {@code t} is caused by an interruption, which may be wrapped, for example in an
+   * IOException. If so, restores the interrupt status of the current thread, which was cleared when
+   * the InterruptedException was thrown.
+   */
+  private static boolean isInterrupted(Throwable t) {
+    if (ExceptionUtils.findInterruptedException(t) == null) {
+      return false;
+    }
+    Thread.currentThread().interrupt();
+    return true;
   }
 
   public boolean shouldEvict(boolean aggressiveMemoryFileEvictEnabled, double evictRatio) {

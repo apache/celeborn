@@ -32,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.protocol.PartitionSplitMode;
@@ -194,9 +195,19 @@ public class PartitionDataWriter implements DeviceObserver {
     return currentTierWriter.closed();
   }
 
-  // evict and flush method need to be in a same synchronized block
-  // because memory manager may want to evict a file under memory pressure
-  public synchronized void evict(boolean checkClose) {
+  /**
+   * Evicts this memory file to the storage chosen by the evict policy. It is synchronized with
+   * flush, because the memory manager may evict a file under memory pressure.
+   *
+   * @param checkClose true when the memory manager evicts under memory pressure. A closed file is
+   *     skipped, and when there is no storage to evict to, the file stays in memory. false when a
+   *     write exceeds the max memory file size or the worker shuts down gracefully. When there is
+   *     no storage to evict to, a {@link CelebornIOException} is thrown, so that the memory file
+   *     does not keep growing past the max memory file size.
+   * @throws CelebornIOException if checkClose is false and there is no storage to evict to. The
+   *     file stays in memory.
+   */
+  public synchronized void evict(boolean checkClose) throws CelebornIOException {
     // close and evict might be invoked concurrently
     // do not evict committed files from memory manager
     // evict memory file info if worker is shutdown gracefully
@@ -210,13 +221,27 @@ public class PartitionDataWriter implements DeviceObserver {
     if (!(currentTierWriter instanceof MemoryTierWriter)) {
       return;
     }
-    TierWriterBase newTierWriter =
-        storageManager
-            .storagePolicy()
-            .getEvictedFileWriter(currentTierWriter, writerContext, numPendingWrites, notifier);
+    TierWriterBase newTierWriter;
+    try {
+      // Returns null when there is no evict policy for memory files, and throws when no storage in
+      // the evict policy is available.
+      newTierWriter =
+          storageManager
+              .storagePolicy()
+              .getEvictedFileWriter(currentTierWriter, writerContext, numPendingWrites, notifier);
+    } catch (CelebornIOException e) {
+      if (checkClose) {
+        logger.warn("Failed to create a file to evict {} to, keep it in memory.", this, e);
+        return;
+      }
+      throw e;
+    }
     if (newTierWriter == null) {
-      logger.warn("No storage to evict {} to, keep it in memory.", this);
-      return;
+      if (checkClose) {
+        logger.warn("No evict policy for {}, keep it in memory.", this);
+        return;
+      }
+      throw new CelebornIOException("No evict policy for " + this);
     }
     currentTierWriter.evict(newTierWriter);
     currentTierWriter = newTierWriter;
