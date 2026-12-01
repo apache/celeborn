@@ -101,6 +101,33 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
+  Seq(false, true).foreach { ha =>
+    test(s"automatic scale-down preserves a queued operator decommission, HA=$ha") {
+      withManager(3, 2) { f =>
+        f.register(0, 1, 2)
+        val meta = if (ha) f.startHa()._1 else f.meta
+        val worker = meta.workersMap.get(f.workerId(2).toUniqueId)
+
+        meta.handleWorkerEvent(
+          WorkerEventType.Decommission_VALUE,
+          Seq(worker).asJava,
+          MasterClient.genRequestId())
+        assert(worker.getWorkerStatus.getState == State.Normal)
+        f.manager.tick()
+
+        assert(meta.workerEventInfos.get(worker).getEventType == WorkerEventType.Decommission)
+        assert(f.manager.operations.isEmpty)
+
+        meta.handleWorkerEvent(
+          WorkerEventType.DecommissionThenIdle_VALUE,
+          Seq(worker).asJava,
+          MasterClient.genRequestId())
+        assert(
+          meta.workerEventInfos.get(worker).getEventType == WorkerEventType.DecommissionThenIdle)
+      }
+    }
+  }
+
   test("waits for overlapping registrations to resolve before planning a new drain") {
     withManager(5, 5) { f =>
       f.register(0, 1, 2, 3, 4)

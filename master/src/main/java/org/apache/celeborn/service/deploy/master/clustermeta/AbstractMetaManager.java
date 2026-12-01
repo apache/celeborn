@@ -665,7 +665,25 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
-  public void updateWorkerEventMeta(int workerEventTypeValue, List<WorkerInfo> workerInfoList) {
+  @Override
+  public void handleWorkerEvent(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
+    handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, false);
+  }
+
+  public void handleWorkerEventIfAbsent(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
+    handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, true);
+  }
+
+  protected abstract void handleWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      boolean preservePendingEvent);
+
+  public void updateWorkerEventMeta(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, boolean preservePendingEvent) {
     long eventTime = System.currentTimeMillis();
     ResourceProtos.WorkerEventType eventType =
         ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue);
@@ -673,7 +691,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       for (WorkerInfo workerInfo : workerInfoList) {
         WorkerEventInfo workerEventInfo = workerEventInfos.get(workerInfo);
         LOG.info("Received worker event: {} for worker: {}", eventType, workerInfo.toUniqueId());
-        if (workerEventInfo == null || !workerEventInfo.isSameEvent(eventType.getNumber())) {
+        if (workerEventInfo == null
+            || (!preservePendingEvent && !workerEventInfo.isSameEvent(eventType.getNumber()))) {
           if (eventType == ResourceProtos.WorkerEventType.None) {
             workerEventInfos.remove(workerInfo);
             updateAvailableWorkers(workerInfo);

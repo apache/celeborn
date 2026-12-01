@@ -273,7 +273,9 @@ public class MetaHandler {
           List<WorkerInfo> workerInfoList =
               workerAddresses.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
           metaSystem.updateWorkerEventMeta(
-              request.getWorkerEventRequest().getWorkerEventType().getNumber(), workerInfoList);
+              request.getWorkerEventRequest().getWorkerEventType().getNumber(),
+              workerInfoList,
+              request.getWorkerEventRequest().getPreservePendingEvent());
           break;
 
         case ApplicationMeta:

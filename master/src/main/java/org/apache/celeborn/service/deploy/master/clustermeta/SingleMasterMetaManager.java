@@ -199,9 +199,12 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleWorkerEvent(
-      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
-    updateWorkerEventMeta(workerEventTypeValue, workerInfoList);
+  protected void handleWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      boolean preservePendingEvent) {
+    updateWorkerEventMeta(workerEventTypeValue, workerInfoList, preservePendingEvent);
   }
 
   @Override

@@ -463,8 +463,11 @@ public class HAMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleWorkerEvent(
-      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
+  protected void handleWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      boolean preservePendingEvent) {
     try {
       List<ResourceProtos.WorkerAddress> addrs =
           workerInfoList.stream().map(MetaUtil::infoToAddr).collect(Collectors.toList());
@@ -476,6 +479,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
                   ResourceProtos.WorkerEventRequest.newBuilder()
                       .setWorkerEventType(
                           ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
+                      .setPreservePendingEvent(preservePendingEvent)
                       .addAllWorkerAddress(addrs)
                       .build())
               .build());

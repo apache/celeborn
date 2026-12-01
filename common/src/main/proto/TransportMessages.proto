@@ -286,6 +286,7 @@ message PbWorkerEventRequest {
   repeated PbWorkerInfo workers = 1;
   WorkerEventType workerEventType = 2;
   string requestId = 3;
+  bool preservePendingEvent = 4;
 }
 
 message PbWorkerEventResponse {

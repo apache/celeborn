@@ -259,6 +259,7 @@ message RemoveWorkersUnavailableInfoRequest {
 message WorkerEventRequest {
   repeated WorkerAddress workerAddress = 1;
   WorkerEventType workerEventType = 2;
+  bool preservePendingEvent = 4;
 }
 
 message WorkerAddress {

@@ -191,7 +191,7 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       clusterMayNeedScale(operation, clusterInfo, target, checkpoint)
     } else if (operation.scaleType == PbScaleType.SCALE_DOWN && downEnabled) {
       if (operation.decommissionWorkers.nonEmpty) {
-        statusSystem.handleWorkerEvent(
+        statusSystem.handleWorkerEventIfAbsent(
           WorkerEventType.DecommissionThenIdle_VALUE,
           operation.decommissionWorkers.asJava,
           MasterClient.genRequestId())
