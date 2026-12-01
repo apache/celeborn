@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.IOException
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -41,6 +42,7 @@ import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, Memo
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, PbSerDeUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
+import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -174,6 +176,74 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       if (manager != null) {
         manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
       }
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  test("graceful restart restores reads after the sorter retires the original file") {
+    val root = Files.createTempDirectory("sorted-recovery-")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("recovery").toString)
+      .set(CelebornConf.WORKER_PARTITION_SORTER_PREFETCH_ENABLED, false)
+    val batch = ByteBuffer.allocate(17).order(ByteOrder.nativeOrder())
+      .putInt(0).putInt(0).putInt(0).putInt(1).put(42.toByte).array()
+
+    def withWorker(run: (StorageManager, PartitionFilesSorter) => Unit): Unit = {
+      val source = new WorkerSource(conf)
+      val manager = new StorageManager(conf, source)
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, source)
+      try run(manager, sorter)
+      finally {
+        sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      }
+    }
+
+    try {
+      withWorker { (manager, sorter) =>
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        def commit(shuffleId: Int, name: String): DiskFileInfo = {
+          val (_, info, _) = manager.createDiskFile(
+            genPartitionLocation(0, Array(0L)),
+            "app",
+            shuffleId,
+            name,
+            UserIdentifier("tenant", "user"),
+            PartitionType.REDUCE,
+            partitionSplitEnabled = false)
+          Files.write(info.getFile.toPath, batch)
+          info.updateBytesFlushed(batch.length)
+          info.getReduceFileMeta.addChunkOffset(batch.length.toLong)
+          manager.notifyFileInfoCommitted(s"app-$shuffleId", name, info)
+          info
+        }
+        def sortAndRetire(id: Int): DiskFileInfo = {
+          val info = commit(id, "0-0-0")
+          sorter.getSortedFileInfo(s"app-$id", "0-0-0", info, 0, 1)
+          awaitCondition(!info.getFile.exists())
+          info
+        }
+        commit(0, "1-0-0")
+        sortAndRetire(0)
+        Files.delete(Paths.get(sortAndRetire(1).getIndexPath))
+        Files.delete(Paths.get(sortAndRetire(2).getSortedPath))
+      }
+      withWorker { (manager, sorter) =>
+        assert(manager.shuffleKeySet().asScala == Set("app-0"))
+        val restored = manager.getFileInfo("app-0", "0-0-0")
+        assert(!restored.addStream(1L))
+        Seq(1, Int.MaxValue).foreach { endIndex =>
+          val sorted = sorter.getSortedFileInfo("app-0", "0-0-0", restored, 0, endIndex)
+          assert(sorted.getReduceFileMeta.getChunkOffsets.asScala == Seq(0L, batch.length.toLong))
+          assert(Files.readAllBytes(Paths.get(sorted.getFilePath)).sameElements(batch))
+        }
+        val sibling = manager.getFileInfo("app-0", "1-0-0")
+        assert(sibling.addStream(2L))
+        sibling.closeStream(2L)
+      }
+    } finally {
       JavaUtils.deleteRecursively(root.toFile)
     }
   }
@@ -678,7 +748,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  test("cleanFile keeps an HDFS file it could not delete for a retry or shuffle expiry") {
+  test("HDFS cleanup retains files on failure and deletes the shuffle directory once per attempt") {
     val hdfsDir = Files.createTempDirectory("celeborn-hdfs")
     val conf = new CelebornConf()
       .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
@@ -727,16 +797,28 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       storageManager.cleanFile(shuffleKey, "0-0-1")
       assert(storageManager.getFileInfo(shuffleKey, "0-0-1") == null)
 
-      // Shuffle expiry during a failed delete still finds the file and deletes the directory.
       val (expired, _) = createReplicaFile("1-0-1")
+      val (sibling, siblingWriter) = createReplicaFile("2-0-1")
       val expiredShuffles = new util.HashSet(Seq(shuffleKey).asJava)
+      val dir = expired.getDfsPath.getParent
+      when(fs.exists(dir)).thenReturn(true)
+      storageManager.cleanupExpiredShuffleKey(expiredShuffles)
+      verify(fs).delete(dir, true)
+      verify(siblingWriter).destroy(any[IOException])
+      assert(storageManager.getFileInfo(shuffleKey, "1-0-1") eq expired)
+      assert(storageManager.getFileInfo(shuffleKey, "2-0-1") eq sibling)
+
+      // Shuffle expiry during a failed file delete retries the directory for both files.
+      when(fs.delete(dir, true)).thenReturn(true)
       when(fs.exists(expired.getDfsPath)).thenAnswer { (_: InvocationOnMock) =>
         storageManager.cleanupExpiredShuffleKey(expiredShuffles)
         true
       }
       intercept[IOException](storageManager.cleanFile(shuffleKey, "1-0-1"))
-      verify(fs).delete(expired.getDfsPath.getParent, true)
+      verify(fs, times(2)).delete(dir, true)
+      assert(!storageManager.shuffleKeySet().contains(shuffleKey))
     } finally {
+      storageManager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
       StorageManager.hadoopFs = hadoopFsBefore
       FileUtils.deleteDirectory(hdfsDir.toFile)
     }

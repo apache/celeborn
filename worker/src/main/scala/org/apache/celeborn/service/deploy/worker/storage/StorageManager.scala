@@ -19,7 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{FileAlreadyExistsException, Files, Paths}
+import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException, Paths}
 import java.util
 import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
@@ -440,8 +440,19 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       if (actual != expected) {
         throw new IOException("Recovered local file does not belong to its application and shuffle")
       }
-      if (requireFileExists) SecureLocalFileOperations.validateFile(dir.toPath, actual)
-      else SecureLocalFileOperations.validatePathForDeletion(dir.toPath, actual)
+      if (requireFileExists) {
+        try {
+          SecureLocalFileOperations.validateFile(dir.toPath, actual)
+        } catch {
+          case _: NoSuchFileException if info.isReduceFileMeta =>
+            // The sorter can retire the original once the sorted data and its index are ready.
+            SecureLocalFileOperations.validateFile(dir.toPath, Paths.get(info.getSortedPath))
+            SecureLocalFileOperations.validateFile(dir.toPath, Paths.get(info.getIndexPath))
+            info.getReduceFileMeta.setSorted()
+        }
+      } else {
+        SecureLocalFileOperations.validatePathForDeletion(dir.toPath, actual)
+      }
       localRootAliases.put(expected.getParent.getParent.getParent.toString, dir)
     }
   }
@@ -803,15 +814,19 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         }
         val files = diskFileInfos.get(shuffleKey)
         if (files != null) {
-          files.asScala.filter(_._2.isDFS).foreach { case (fileName, info) =>
+          val dfsFiles = files.asScala.filter(_._2.isDFS).groupBy(_._2.getStorageType)
+          dfsFiles.foreach { case (storageType, backendFiles) =>
             try {
-              validateRecoveredFile(appId, shuffleId, fileName, info)
-              cleanFileInternal(shuffleKey, info)
-              val base = if (info.isHdfs) hdfsDir else if (info.isOSS) ossDir else s3Dir
-              StorageManager.hadoopFs.get(info.getStorageType).delete(
-                new Path(new Path(base, conf.workerWorkingDir), s"$appId/$shuffleId"),
-                true)
-              files.remove(fileName, info)
+              backendFiles.foreach { case (name, info) =>
+                validateRecoveredFile(appId, shuffleId, name, info)
+              }
+              backendFiles.values.foreach(info => cleanFileInternal(shuffleKey, info))
+              val dir = backendFiles.values.head.getDfsPath.getParent
+              val fs = hadoopFs.get(storageType)
+              if (!fs.delete(dir, true) && fs.exists(dir)) {
+                throw new IOException(s"Failed to delete shuffle directory $dir")
+              }
+              backendFiles.foreach { case (name, info) => files.remove(name, info) }
             } catch {
               case scala.util.control.NonFatal(e) =>
                 logWarning("Unable to clean a DFS shuffle on its configured backend.", e)
