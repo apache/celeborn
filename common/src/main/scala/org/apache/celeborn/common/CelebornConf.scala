@@ -3203,7 +3203,7 @@ object CelebornConf extends Logging {
       .doc("Policy for master to assign slots. Built-in policies are roundrobin and loadaware. " +
         "Additional policies can be registered through the SlotsAssignStrategyProvider SPI. " +
         "Loadaware policy falls back to roundrobin when only remote storage (`HDFS`, `S3` or `OSS`) " +
-        "is enabled in `celeborn.storage.availableTypes`, or when no local disk has available slots")
+        "is enabled in `celeborn.storage.availableTypes`, or when no local disk is usable or has available slots")
       .dynamic
       .stringConf
       .transform(_.toUpperCase(Locale.ROOT))

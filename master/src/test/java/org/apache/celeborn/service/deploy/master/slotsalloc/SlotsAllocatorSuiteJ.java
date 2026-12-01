@@ -509,6 +509,63 @@ public class SlotsAllocatorSuiteJ {
   }
 
   @Test
+  public void testSlotsOverflowToRemoteDisksBeyondLocalSlots() {
+    List<Integer> partitionIds = IntStream.range(0, 300).boxed().collect(Collectors.toList());
+    for (boolean shouldReplicate : new boolean[] {false, true}) {
+      for (SlotsAssignStrategy strategy : strategies()) {
+        String name = strategy.getClass().getSimpleName() + ", replicate: " + shouldReplicate;
+        // 3 workers with 3 healthy local disks of 10 available slots each, 90 slots in total.
+        List<WorkerInfo> workers = prepareWorkers(true);
+        workers.forEach(
+            worker -> worker.diskInfos().values().forEach(disk -> disk.availableSlots_$eq(10)));
+        addHdfsDisks(workers);
+
+        Map<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>> slots =
+            SlotsAllocator.offerSlots(
+                workers,
+                partitionIds,
+                shouldReplicate,
+                false,
+                StorageInfo.ALL_TYPES_AVAILABLE_MASK,
+                false,
+                0,
+                strategy);
+
+        int locations = 0;
+        int remoteLocations = 0;
+        Map<String, Integer> localLocationsPerDisk = new HashMap<>();
+        for (Map.Entry<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>> entry :
+            slots.entrySet()) {
+          List<PartitionLocation> workerLocations = new ArrayList<>(entry.getValue()._1);
+          workerLocations.addAll(entry.getValue()._2);
+          for (PartitionLocation location : workerLocations) {
+            locations++;
+            if (location.getStorageInfo().getType() == StorageInfo.Type.HDFS) {
+              remoteLocations++;
+            } else {
+              localLocationsPerDisk.merge(
+                  entry.getKey().host() + location.getStorageInfo().getMountPoint(),
+                  1,
+                  Integer::sum);
+            }
+          }
+        }
+        int localLocations = locations - remoteLocations;
+
+        assertEquals(name, partitionIds.size() * (shouldReplicate ? 2 : 1), locations);
+        // Local disks take the slots they have, and only the rest goes to remote storage.
+        assertTrue(name, localLocationsPerDisk.values().stream().allMatch(count -> count <= 10));
+        if (shouldReplicate) {
+          // A primary and its replica need slots on two different workers.
+          assertTrue(name + ": " + localLocations, localLocations >= 80);
+        } else {
+          assertEquals(name, 90, localLocations);
+        }
+      }
+    }
+  }
+
+  @Test
   public void testAllocateSlotsWithNoAvailableSlots() {
     final List<WorkerInfo> workers = prepareWorkers(true);
     // Simulates no available slots behavior with greatly changed estimatedPartitionSize for workers
