@@ -124,7 +124,7 @@ class FetchHandler(
       message = TransportMessage.fromByteBuffer(rpcRequest.body().nioByteBuffer())
         .getParsedPayload[GeneratedMessageV3]
     } catch {
-      case exception: CelebornIOException =>
+      case exception: TransportMessage.UnknownMessageTypeException =>
         logWarning("Handle request with legacy RPCs", exception)
         return handleLegacyRpcMessage(client, rpcRequest, callback)
     }

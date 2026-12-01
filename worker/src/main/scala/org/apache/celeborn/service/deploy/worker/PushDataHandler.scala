@@ -1151,7 +1151,7 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             false)
       }
     } catch {
-      case _: Exception =>
+      case _: TransportMessage.UnknownMessageTypeException =>
         val msg = Message.decode(rpcRequest.body().nioByteBuffer())
         msg match {
           case p: PushDataHandShake =>

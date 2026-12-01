@@ -151,8 +151,9 @@ public class TransportMessage implements Serializable {
   public static TransportMessage fromByteBuffer(ByteBuffer buffer, SerdeVersion serdeVersion)
       throws CelebornIOException {
     int messageTypeValue = buffer.getInt();
-    if (MessageType.forNumber(messageTypeValue) == null) {
-      throw new CelebornIOException("Decode failed, fallback to legacy messages.");
+    MessageType msgType = MessageType.forNumber(messageTypeValue);
+    if (msgType == null) {
+      throw new UnknownMessageTypeException(messageTypeValue);
     }
     int payloadLen = buffer.getInt();
     if (payloadLen < 0 || payloadLen > buffer.remaining()) {
@@ -160,7 +161,13 @@ public class TransportMessage implements Serializable {
     }
     byte[] payload = new byte[payloadLen];
     buffer.get(payload);
-    MessageType msgType = MessageType.forNumber(messageTypeValue);
     return new TransportMessage(msgType, payload, serdeVersion);
+  }
+
+  /** An unrecognized envelope type lets worker handlers try the legacy wire format. */
+  public static final class UnknownMessageTypeException extends CelebornIOException {
+    private UnknownMessageTypeException(int messageTypeValue) {
+      super("Unknown transport message type: " + messageTypeValue);
+    }
   }
 }

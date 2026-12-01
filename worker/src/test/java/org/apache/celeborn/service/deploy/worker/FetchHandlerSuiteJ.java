@@ -59,6 +59,7 @@ import org.apache.celeborn.common.network.protocol.RpcRequest;
 import org.apache.celeborn.common.network.protocol.RpcResponse;
 import org.apache.celeborn.common.network.protocol.StreamHandle;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
+import org.apache.celeborn.common.network.server.TransportRequestHandler;
 import org.apache.celeborn.common.network.util.TransportConf;
 import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
@@ -195,6 +196,35 @@ public class FetchHandlerSuiteJ {
       fetchChunkAndCheck(client, channel, fetchHandler, streamHandler);
     } finally {
       cleanup(fileInfo);
+    }
+  }
+
+  @Test
+  public void testTruncatedOpenStreamReturnsRpcFailure() {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+      FetchHandler fetchHandler = mockFetchHandler(null);
+      doReturn(true).when(fetchHandler).checkRegistered();
+      ByteBuffer request =
+          new TransportMessage(
+                  MessageType.OPEN_STREAM,
+                  PbOpenStream.newBuilder()
+                      .setShuffleKey(shuffleKey)
+                      .setFileName(fileName)
+                      .build()
+                      .toByteArray())
+              .toByteBuffer();
+      request.limit(request.limit() - 1);
+      new TransportRequestHandler(channel, client, fetchHandler)
+          .handle(new RpcRequest(dummyRequestId, new NioManagedBuffer(request)));
+
+      RpcFailure failure = channel.readOutbound();
+      assertNotNull(failure);
+      assertEquals(dummyRequestId, failure.requestId);
+      assertTrue(failure.errorString.contains("Invalid payload length"));
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 

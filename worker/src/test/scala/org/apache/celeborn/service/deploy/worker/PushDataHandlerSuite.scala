@@ -23,9 +23,13 @@ import org.mockito.MockitoSugar._
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, MemoryFileInfo, WorkerInfo}
 import org.apache.celeborn.common.meta.DiskStatus
-import org.apache.celeborn.common.protocol.PartitionSplitMode
+import org.apache.celeborn.common.network.buffer.NioManagedBuffer
+import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
+import org.apache.celeborn.common.network.protocol.{RpcRequest, TransportMessage}
+import org.apache.celeborn.common.protocol.{MessageType, PartitionSplitMode, PbRegionStart}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.service.deploy.worker.storage.{LocalFlusher, PartitionDataWriter}
 
@@ -42,6 +46,20 @@ import org.apache.celeborn.service.deploy.worker.storage.{LocalFlusher, Partitio
  *   5. Otherwise → NO_SPLIT
  */
 class PushDataHandlerSuite extends AnyFunSuite {
+
+  test("a truncated region start preserves the transport decoding error") {
+    val payload = PbRegionStart.newBuilder().setShuffleKey("app-1").build().toByteArray
+    val buffer = new TransportMessage(MessageType.REGION_START, payload).toByteBuffer
+    buffer.limit(buffer.limit() - 1)
+    val handler = new PushDataHandler(mock[WorkerSource])
+    val error = intercept[CelebornIOException] {
+      handler.receive(
+        mock[TransportClient],
+        new RpcRequest(1L, new NioManagedBuffer(buffer)),
+        mock[RpcResponseCallback])
+    }
+    assert(error.getMessage.contains("Invalid payload length"))
+  }
 
   // ── helpers ──────────────────────────────────────────────────────────────
 
