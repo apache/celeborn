@@ -22,8 +22,10 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.util
 
+import scala.annotation.tailrec
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
+import scala.util.matching.Regex
 
 import org.slf4j.LoggerFactory
 
@@ -251,32 +253,54 @@ object DeviceInfo {
     val deviceNameToDeviceInfo = new util.HashMap[String, DeviceInfo]()
     val mountPointToDeviceInfo = new util.HashMap[String, DeviceInfo]()
 
-    val dfResult = runCommand("df -ah").trim
-    logger.info(s"df result\n$dfResult")
-    // (/dev/vdb, /mnt/disk1)
-    val fsMounts = dfResult
-      .split("[\n\r]")
-      .tail
-      .map(line => {
-        val tokens = line.trim.split("[ \t]+")
-        (tokens.head, tokens.last)
-      })
+    // mount point -> file system, e.g. (/mnt/disk1 -> /dev/vdb). Only needed for
+    // working dirs that cannot be resolved through mountinfo.
+    lazy val dfMounts: Map[String, String] = {
+      val dfResult = runCommand("df -ah").trim
+      logger.info(s"df result\n$dfResult")
+      dfResult
+        .split("[\n\r]")
+        .tail
+        .map { line =>
+          val tokens = line.trim.split("[ \t]+")
+          (tokens.last, tokens.head)
+        }
+        // Keep the first entry of a mount point listed more than once.
+        .reverse
+        .toMap
+    }
 
     // (vda, vdb)
     val lsBlockResult = runCommand("ls /sys/block/").trim
     logger.info(s"ls block\n$lsBlockResult")
     val blocks = lsBlockResult.split("[ \n\r\t]+")
 
-    val mountPointToMajorMinor = getMountPointToMajorMinor(mountInfoPath)
+    val mountInfos = readMountInfos(mountInfoPath)
 
-    fsMounts.foreach { case (fileSystem, mountPoint) =>
-      // df reports whichever path the filesystem was mounted from, e.g.
-      // /dev/mapper/vg0-lv0 or /dev/vg0/lv0 for LVM, which need not match the
-      // kernel name (dm-0) listed in /sys/block. The mount's major:minor
-      // identifies the block device regardless of the alias used.
-      val deviceName = mountPointToMajorMinor.get(mountPoint)
-        .flatMap(getKernelName(sysDevBlockDir, _))
-        .getOrElse(fileSystem.substring(fileSystem.lastIndexOf('/') + 1))
+    // working dir -> (mount point, device name)
+    def resolveMount(workingDir: File): Option[(String, String)] = {
+      val path = workingDir.getCanonicalPath
+      getVisibleMount(path, mountInfos) match {
+        case Some(mount) =>
+          // The mount source is whichever alias the filesystem was mounted from,
+          // e.g. /dev/mapper/vg0-lv0 or /dev/vg0/lv0 for LVM, which need not match
+          // the kernel name (dm-0) listed in /sys/block. The mount's major:minor
+          // identifies the block device regardless of the alias used.
+          val deviceName = getKernelName(sysDevBlockDir, mount.majorMinor)
+            .getOrElse(lastPathSegment(mount.source))
+          Some(mount.mountPoint -> deviceName)
+        case None =>
+          val mountPoint = getMountPoint(path, dfMounts.keySet.asJava)
+          if (mountPoint.isEmpty) None
+          else Some(mountPoint -> lastPathSegment(dfMounts(mountPoint)))
+      }
+    }
+
+    val workingDirToMount = workingDirs.map { case workingDir @ (dir, _, _, _) =>
+      workingDir -> resolveMount(dir)
+    }
+
+    workingDirToMount.flatMap(_._2).distinct.foreach { case (mountPoint, deviceName) =>
       var index = -1
       var maxLength = -1
       blocks.zipWithIndex.foreach(block => {
@@ -310,10 +334,9 @@ object DeviceInfo {
     val retDeviceInfos = JavaUtils.newConcurrentHashMap[String, DeviceInfo]()
     val retDiskInfos = JavaUtils.newConcurrentHashMap[String, DiskInfo]()
 
-    workingDirs.groupBy { case (dir, _, _, _) =>
-      getMountPoint(dir.getCanonicalPath, mountPointToDeviceInfo.keySet())
-    }.foreach {
-      case (mountPoint, dirs) =>
+    workingDirToMount.groupBy { case (_, mount) => mount.map(_._1).getOrElse("") }.foreach {
+      case (mountPoint, dirMounts) =>
+        val dirs = dirMounts.map(_._1)
         if (mountPoint.nonEmpty) {
           val deviceInfo = mountPointToDeviceInfo.get(mountPoint)
           val diskInfo = new DiskInfo(
@@ -348,28 +371,95 @@ object DeviceInfo {
     (retDeviceInfos, retDiskInfos)
   }
 
-  /**
-   * @return mount point -> major:minor of the device backing it, e.g. (/mnt/disk1 -> 253:0).
-   *         When a mount point is mounted over, the last (visible) mount wins.
-   */
-  private def getMountPointToMajorMinor(mountInfoPath: Path): Map[String, String] = {
+  /** A line of /proc/self/mountinfo, with mountPoint and source unescaped. */
+  private[meta] case class MountInfo(
+      mountId: Int,
+      parentId: Int,
+      majorMinor: String,
+      mountPoint: String,
+      source: String)
+
+  private val MOUNT_INFO_ESCAPE = """\\([0-7]{3})""".r
+
+  private def readMountInfos(mountInfoPath: Path): Seq[MountInfo] = {
     try {
       // Decoding with new String replaces malformed bytes instead of failing the whole read.
       new String(Files.readAllBytes(mountInfoPath), StandardCharsets.UTF_8)
-        .split("[\n\r]")
-        .flatMap { line =>
-          // 36 35 253:0 / /mnt/disk1 rw,noatime shared:1 - xfs /dev/mapper/vg0-lv0 rw
-          val tokens = line.trim.split("[ \t]+")
-          if (tokens.length > 4) Some(tokens(4) -> tokens(2)) else None
-        }
-        .toMap
+        .split("\n")
+        .flatMap(parseMountInfo)
+        .toSeq
     } catch {
       case e: IOException =>
-        logger.warn(
-          s"Failed to read $mountInfoPath, falling back to device names reported by df.",
-          e)
-        Map.empty
+        logger.warn(s"Failed to read $mountInfoPath, falling back to mounts reported by df.", e)
+        Seq.empty
     }
+  }
+
+  private[meta] def parseMountInfo(line: String): Option[MountInfo] = {
+    // 36 35 253:0 / /mnt/disk1 rw,noatime shared:1 - xfs /dev/mapper/vg0-lv0 rw
+    // Fields are separated by single spaces; spaces inside a field are escaped as \040.
+    val tokens = line.split(" ")
+    // Optional fields such as shared:1 start at index 6 and end with "-".
+    val separator = tokens.indexOf("-", 6)
+    if (separator < 0 || separator + 2 >= tokens.length ||
+      !tokens(0).matches("\\d+") || !tokens(1).matches("\\d+") ||
+      !tokens(2).matches("\\d+:\\d+")) {
+      None
+    } else {
+      Some(MountInfo(
+        tokens(0).toInt,
+        tokens(1).toInt,
+        tokens(2),
+        unescapeMountInfo(tokens(4)),
+        unescapeMountInfo(tokens(separator + 2))))
+    }
+  }
+
+  /** The kernel escapes space, tab, newline and backslash as \040, \011, \012 and \134. */
+  private def unescapeMountInfo(field: String): String = {
+    MOUNT_INFO_ESCAPE.replaceAllIn(
+      field,
+      m => Regex.quoteReplacement(Integer.parseInt(m.group(1), 8).toChar.toString))
+  }
+
+  /**
+   * Walks the mount tree the way path lookup does, starting from the mounts whose
+   * parent is not listed: at each mount, the child covering `path` with the shortest
+   * mount point is the next one crossed. This picks the mount visible at `path`
+   * regardless of the order of mountinfo lines, including mounts stacked on or
+   * attached beneath the same mount point and mounts hidden by a mount on an
+   * ancestor directory.
+   *
+   * @return the mount visible at `path`, or None if no mount covers it
+   */
+  private[meta] def getVisibleMount(path: String, mountInfos: Seq[MountInfo]): Option[MountInfo] = {
+    val mountIds = mountInfos.map(_.mountId).toSet
+    val children = mountInfos.groupBy { mount =>
+      if (mount.parentId == mount.mountId || !mountIds.contains(mount.parentId)) None
+      else Some(mount.parentId)
+    }
+
+    @tailrec
+    def walk(parentId: Option[Int], visible: Option[MountInfo]): Option[MountInfo] = {
+      val covering =
+        children.getOrElse(parentId, Seq.empty).filter(m => isOnMountPoint(path, m.mountPoint))
+      if (covering.isEmpty) {
+        visible
+      } else {
+        val next = covering.minBy(_.mountPoint.length)
+        walk(Some(next.mountId), Some(next))
+      }
+    }
+
+    walk(None, None)
+  }
+
+  private def isOnMountPoint(path: String, mountPoint: String): Boolean = {
+    path == mountPoint || mountPoint == "/" || path.startsWith(mountPoint + "/")
+  }
+
+  private def lastPathSegment(fileSystem: String): String = {
+    fileSystem.substring(fileSystem.lastIndexOf('/') + 1)
   }
 
   /**
@@ -389,7 +479,7 @@ object DeviceInfo {
         Option(Files.readSymbolicLink(link).getFileName).map(_.toString)
       } catch {
         case e: IOException =>
-          logger.warn(s"Failed to resolve $link, falling back to device name reported by df.", e)
+          logger.warn(s"Failed to resolve $link, falling back to the mount source name.", e)
           None
       }
     }

@@ -531,30 +531,11 @@ class DeviceMonitorSuite extends AnyFunSuite {
       |/dev/mapper/vg0-lv0  1.8T   91G  1.7T    6% /mnt/disk1
       |/dev/mapper/vg1-lv1  1.8T   91G  1.7T    6% /mnt/disk2
       |""".stripMargin
-  val dfVgLvOut =
-    """
-      |Filesystem      Size  Used Avail  Use% Mounted on
-      |/dev/vda1       118G   43G   71G   38% /
-      |/dev/vg0/lv0    1.8T   91G  1.7T    6% /mnt/disk1
-      |/dev/vg1/lv1    1.8T   91G  1.7T    6% /mnt/disk2
-      |""".stripMargin
-  val dfPartitionOut =
-    """
-      |Filesystem      Size  Used Avail  Use% Mounted on
-      |/dev/vda1       118G   43G   71G   38% /
-      |/dev/disk/by-label/data1  1.8T   91G  1.7T    6% /mnt/disk1
-      |/dev/disk/by-label/data2  1.8T   91G  1.7T    6% /mnt/disk2
-      |""".stripMargin
   val lsMapperOut = "loop0  loop1  vda  vdb  dm-0  dm-1"
-  val mountInfoOut =
+  val mapperMountInfo =
     """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
       |30 22 253:0 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/mapper/vg0-lv0 rw
       |31 22 253:1 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/mapper/vg1-lv1 rw
-      |""".stripMargin
-  val partitionMountInfoOut =
-    """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
-      |30 22 252:17 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/vdb1 rw
-      |31 22 252:18 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/vdb2 rw
       |""".stripMargin
   val sysDevBlockLinks: Seq[(String, String)] = Seq(
     "252:0" -> "../../devices/pci0000:00/0000:00:04.0/virtio1/block/vda",
@@ -566,9 +547,10 @@ class DeviceMonitorSuite extends AnyFunSuite {
     "253:1" -> "../../devices/virtual/block/dm-1")
 
   private def getDeviceAndDiskInfosWith(
-      df: String,
       mountInfo: Option[String],
-      sysDevBlock: Seq[(String, String)])
+      sysDevBlock: Seq[(String, String)] = sysDevBlockLinks,
+      df: String = dfMapperOut,
+      workingDirs: Seq[File] = dirs.asScala.toSeq)
       : (java.util.Map[String, DeviceInfo], java.util.Map[String, DiskInfo]) = {
     val root = Files.createTempDirectory("celeborn-device-info")
     try {
@@ -583,7 +565,7 @@ class DeviceMonitorSuite extends AnyFunSuite {
         when(Utils.runCommand(dfCmd)) thenReturn df
         when(Utils.runCommand(lsCmd)) thenReturn lsMapperOut
         result = DeviceInfo.getDeviceAndDiskInfos(
-          dirs.asScala.toArray.map(f => (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
+          workingDirs.map(f => (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
           conf,
           mountInfoPath = mountInfoPath,
           sysDevBlockDir = sysDevBlockDir)
@@ -594,62 +576,158 @@ class DeviceMonitorSuite extends AnyFunSuite {
     }
   }
 
+  private def assertDiskOnDevice(
+      deviceInfos: java.util.Map[String, DeviceInfo],
+      diskInfos: java.util.Map[String, DiskInfo],
+      mountPoint: String,
+      deviceName: String,
+      deviceStatAvailable: Boolean = true): Unit = {
+    val deviceInfo = deviceInfos.get(deviceName)
+    assert(deviceInfo != null, s"$deviceName not in $deviceInfos")
+    assertEquals(deviceStatAvailable, deviceInfo.deviceStatAvailable)
+    val diskInfo = diskInfos.get(mountPoint)
+    assert(diskInfo != null, s"$mountPoint not in $diskInfos")
+    assertEquals(deviceInfo, diskInfo.deviceInfo)
+  }
+
   private def assertDmDevicesResolved(
       deviceInfos: java.util.Map[String, DeviceInfo],
       diskInfos: java.util.Map[String, DiskInfo]): Unit = {
     assertEquals(2, deviceInfos.size())
-    val dm0DeviceInfo = deviceInfos.get("dm-0")
-    val dm1DeviceInfo = deviceInfos.get("dm-1")
-    assert(dm0DeviceInfo != null && dm0DeviceInfo.deviceStatAvailable)
-    assert(dm1DeviceInfo != null && dm1DeviceInfo.deviceStatAvailable)
-    assertEquals(dm0DeviceInfo, diskInfos.get("/mnt/disk1").deviceInfo)
-    assertEquals(dm1DeviceInfo, diskInfos.get("/mnt/disk2").deviceInfo)
+    assertEquals(2, diskInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "dm-0")
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "dm-1")
   }
 
   test("device mapper mounts resolve to dm block devices by major:minor") {
-    val (dmDeviceInfos, dmDiskInfos) =
-      getDeviceAndDiskInfosWith(dfMapperOut, Some(mountInfoOut), sysDevBlockLinks)
-    assertDmDevicesResolved(dmDeviceInfos, dmDiskInfos)
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(Some(mapperMountInfo))
+    assertDmDevicesResolved(deviceInfos, diskInfos)
   }
 
   test("LVM VG/LV mounts resolve to dm block devices by major:minor") {
-    val (dmDeviceInfos, dmDiskInfos) =
-      getDeviceAndDiskInfosWith(dfVgLvOut, Some(mountInfoOut), sysDevBlockLinks)
-    assertDmDevicesResolved(dmDeviceInfos, dmDiskInfos)
+    val mountInfo =
+      """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+        |30 22 253:0 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/vg0/lv0 rw
+        |31 22 253:1 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/vg1/lv1 rw
+        |""".stripMargin
+    val df =
+      """
+        |Filesystem      Size  Used Avail  Use% Mounted on
+        |/dev/vda1       118G   43G   71G   38% /
+        |/dev/vg0/lv0    1.8T   91G  1.7T    6% /mnt/disk1
+        |/dev/vg1/lv1    1.8T   91G  1.7T    6% /mnt/disk2
+        |""".stripMargin
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(Some(mountInfo), df = df)
+    assertDmDevicesResolved(deviceInfos, diskInfos)
   }
 
   test("partition mounts via udev aliases resolve to parent block device by major:minor") {
-    val (partDeviceInfos, partDiskInfos) =
-      getDeviceAndDiskInfosWith(dfPartitionOut, Some(partitionMountInfoOut), sysDevBlockLinks)
-    assertEquals(1, partDeviceInfos.size())
-    val vdbDeviceInfo = partDeviceInfos.get("vdb")
-    assert(vdbDeviceInfo != null && vdbDeviceInfo.deviceStatAvailable)
-    assertEquals(vdbDeviceInfo, partDiskInfos.get("/mnt/disk1").deviceInfo)
-    assertEquals(vdbDeviceInfo, partDiskInfos.get("/mnt/disk2").deviceInfo)
+    val mountInfo =
+      """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+        |30 22 252:17 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/disk/by-label/data1 rw
+        |31 22 252:18 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/disk/by-label/data2 rw
+        |""".stripMargin
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(Some(mountInfo))
+    assertEquals(1, deviceInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "vdb")
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "vdb")
   }
 
-  test("mounts without a block device major:minor fall back to df device name") {
-    val (dmDeviceInfos, dmDiskInfos) = getDeviceAndDiskInfosWith(
-      dfMapperOut,
-      Some(mountInfoOut),
-      sysDevBlockLinks.filterNot(_._1 == "253:1"))
-    val dm0DeviceInfo = dmDeviceInfos.get("dm-0")
-    assert(dm0DeviceInfo != null && dm0DeviceInfo.deviceStatAvailable)
-    assertEquals(dm0DeviceInfo, dmDiskInfos.get("/mnt/disk1").deviceInfo)
-    val unresolvedDeviceInfo = dmDeviceInfos.get("vg1-lv1")
-    assert(unresolvedDeviceInfo != null && !unresolvedDeviceInfo.deviceStatAvailable)
-    assertEquals(unresolvedDeviceInfo, dmDiskInfos.get("/mnt/disk2").deviceInfo)
+  test("mount stacked on a mount point resolves to the top mount listed later") {
+    // 40 is mounted on top of 32, both on /mnt/disk1.
+    val mountInfo =
+      """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+        |32 22 253:1 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/mapper/vg1-lv1 rw
+        |31 22 252:16 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/vdb rw
+        |40 32 253:0 / /mnt/disk1 rw,relatime shared:4 - xfs /dev/mapper/vg0-lv0 rw
+        |""".stripMargin
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(Some(mountInfo))
+    assertEquals(2, deviceInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "dm-0")
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "vdb")
   }
 
-  test("unreadable mountinfo falls back to df device names") {
-    val (dmDeviceInfos, dmDiskInfos) =
-      getDeviceAndDiskInfosWith(dfMapperOut, None, sysDevBlockLinks)
-    assertEquals(2, dmDeviceInfos.size())
-    val vg0DeviceInfo = dmDeviceInfos.get("vg0-lv0")
-    val vg1DeviceInfo = dmDeviceInfos.get("vg1-lv1")
-    assert(vg0DeviceInfo != null && !vg0DeviceInfo.deviceStatAvailable)
-    assert(vg1DeviceInfo != null && !vg1DeviceInfo.deviceStatAvailable)
-    assertEquals(vg0DeviceInfo, dmDiskInfos.get("/mnt/disk1").deviceInfo)
-    assertEquals(vg1DeviceInfo, dmDiskInfos.get("/mnt/disk2").deviceInfo)
+  test("mount attached beneath a mount point resolves to the top mount listed first") {
+    // 40 is attached beneath 30 with MOVE_MOUNT_BENEATH, so 30 stays visible and is
+    // reparented to 40, but 40 is listed after it.
+    val mountInfo =
+      """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+        |30 40 253:0 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/mapper/vg0-lv0 rw
+        |31 22 252:16 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/vdb rw
+        |40 22 253:1 / /mnt/disk1 rw,relatime shared:4 - xfs /dev/mapper/vg1-lv1 rw
+        |""".stripMargin
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(Some(mountInfo))
+    assertEquals(2, deviceInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "dm-0")
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "vdb")
+  }
+
+  test("mount on an ancestor directory hides mounts below it") {
+    // 41 is mounted on /mnt after 30 and 31, hiding /mnt/disk1 and /mnt/disk2.
+    val mountInfo =
+      """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+        |30 22 253:0 / /mnt/disk1 rw,relatime shared:2 - xfs /dev/mapper/vg0-lv0 rw
+        |31 22 253:1 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/mapper/vg1-lv1 rw
+        |41 22 252:16 / /mnt rw,relatime shared:4 - xfs /dev/vdb rw
+        |""".stripMargin
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(Some(mountInfo))
+    assertEquals(1, deviceInfos.size())
+    assertEquals(1, diskInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt", "vdb")
+    assertEquals(4, diskInfos.get("/mnt").dirs.size)
+  }
+
+  test("mount point with whitespace resolves by the unescaped mountinfo path") {
+    val mountInfo =
+      """22 1 252:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+        |30 22 253:0 / /mnt/shuffle\040data rw,relatime shared:2 - xfs /dev/mapper/vg0-lv0 rw
+        |31 22 253:1 / /mnt/disk2 rw,relatime shared:3 - xfs /dev/mapper/vg1-lv1 rw
+        |""".stripMargin
+    val df =
+      """
+        |Filesystem      Size  Used Avail  Use% Mounted on
+        |/dev/vda1       118G   43G   71G   38% /
+        |/dev/mapper/vg0-lv0  1.8T   91G  1.7T    6% /mnt/shuffle data
+        |/dev/mapper/vg1-lv1  1.8T   91G  1.7T    6% /mnt/disk2
+        |""".stripMargin
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(
+      Some(mountInfo),
+      df = df,
+      workingDirs = Seq(new File("/mnt/shuffle data/data1"), new File("/mnt/disk2/data3")))
+    assertEquals(2, deviceInfos.size())
+    assertEquals(2, diskInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/shuffle data", "dm-0")
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "dm-1")
+  }
+
+  test("mounts without a block device major:minor fall back to the mount source name") {
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(
+      Some(mapperMountInfo),
+      sysDevBlock = sysDevBlockLinks.filterNot(_._1 == "253:1"))
+    assertEquals(2, deviceInfos.size())
+    assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "dm-0")
+    assertDiskOnDevice(
+      deviceInfos,
+      diskInfos,
+      "/mnt/disk2",
+      "vg1-lv1",
+      deviceStatAvailable = false)
+  }
+
+  test("unreadable mountinfo falls back to df") {
+    val (deviceInfos, diskInfos) = getDeviceAndDiskInfosWith(None)
+    assertEquals(2, deviceInfos.size())
+    assertDiskOnDevice(
+      deviceInfos,
+      diskInfos,
+      "/mnt/disk1",
+      "vg0-lv0",
+      deviceStatAvailable = false)
+    assertDiskOnDevice(
+      deviceInfos,
+      diskInfos,
+      "/mnt/disk2",
+      "vg1-lv1",
+      deviceStatAvailable = false)
   }
 }

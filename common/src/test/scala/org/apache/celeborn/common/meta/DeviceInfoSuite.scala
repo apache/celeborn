@@ -38,4 +38,34 @@ class DeviceInfoSuite extends CelebornFunSuite {
     assert(DeviceInfo.getMountPoint("/data/data", mountPoints) === "/data")
     assert(DeviceInfo.getMountPoint("/data1/data", mountPoints) === "/")
   }
+
+  test("test parseMountInfo") {
+    assert(DeviceInfo.parseMountInfo(
+      "36 35 253:0 / /mnt/disk1 rw,noatime shared:1 master:2 - xfs /dev/mapper/vg0-lv0 rw") ===
+      Some(DeviceInfo.MountInfo(36, 35, "253:0", "/mnt/disk1", "/dev/mapper/vg0-lv0")))
+    assert(DeviceInfo.parseMountInfo(
+      "36 35 8:1 / /mnt/a\\040b\\011c\\012d\\134e rw - ext4 /dev/my\\040disk rw") ===
+      Some(DeviceInfo.MountInfo(36, 35, "8:1", "/mnt/a b\tc\nd\\e", "/dev/my disk")))
+    assert(DeviceInfo.parseMountInfo("36 35 0:52 / /proc rw - proc proc rw").map(_.source) ===
+      Some("proc"))
+    assert(DeviceInfo.parseMountInfo("").isEmpty)
+    assert(DeviceInfo.parseMountInfo("36 35 253:0 / /mnt/disk1 rw shared:1 xfs").isEmpty)
+    assert(DeviceInfo.parseMountInfo("x 35 253:0 / /mnt/disk1 rw - xfs /dev/vdb rw").isEmpty)
+  }
+
+  test("test getVisibleMount") {
+    val root = DeviceInfo.MountInfo(22, 1, "252:1", "/", "/dev/vda1")
+    val disk1 = DeviceInfo.MountInfo(30, 22, "253:0", "/mnt/disk1", "/dev/mapper/vg0-lv0")
+    val disk10 = DeviceInfo.MountInfo(31, 22, "253:1", "/mnt/disk10", "/dev/mapper/vg1-lv1")
+    val mounts = Seq(root, disk1, disk10)
+
+    assert(DeviceInfo.getVisibleMount("/mnt/disk1", mounts) === Some(disk1))
+    assert(DeviceInfo.getVisibleMount("/mnt/disk1/data", mounts) === Some(disk1))
+    assert(DeviceInfo.getVisibleMount("/mnt/disk10/data", mounts) === Some(disk10))
+    assert(DeviceInfo.getVisibleMount("/mnt/disk2/data", mounts) === Some(root))
+    assert(DeviceInfo.getVisibleMount("/mnt/disk1/data", Seq.empty) === None)
+    // A mount whose parent is not listed, e.g. outside a container root, is a tree root.
+    assert(DeviceInfo.getVisibleMount("/mnt/disk1/data", Seq(disk1)) === Some(disk1))
+    assert(DeviceInfo.getVisibleMount("/mnt/disk2", Seq(disk1)) === None)
+  }
 }
