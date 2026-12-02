@@ -79,7 +79,7 @@ public class MasterSecretRegistryImplSuiteJ {
   @Before
   public void setUp() throws Exception {
     if (ha) {
-      HAMasterMetaManager manager = new HAMasterMetaManager(null, conf, null, null);
+      HAMasterMetaManager manager = new HAMasterMetaManager(null, conf, null);
       MetaHandler metaHandler = new MetaHandler(manager);
       HARaftServer server = mock(HARaftServer.class);
       when(server.isLeader()).thenReturn(true);
@@ -98,7 +98,7 @@ public class MasterSecretRegistryImplSuiteJ {
       manager.setRatisServer(server);
       metadata = manager;
     } else {
-      metadata = new SingleMasterMetaManager(null, conf, null, null);
+      metadata = new SingleMasterMetaManager(null, conf, null);
     }
     registry = new MasterSecretRegistryImpl(false);
     registry.setMetadataHandler(metadata);
