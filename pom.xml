@@ -1529,6 +1529,12 @@
         <aliyun-deps>true</aliyun-deps>
       </properties>
     </profile>
+    <profile>
+      <id>azure</id>
+      <properties>
+        <azure-deps>true</azure-deps>
+      </properties>
+    </profile>
 
     <profile>
       <id>spark-3.0</id>

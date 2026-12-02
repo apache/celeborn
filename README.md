@@ -100,6 +100,11 @@ To build Celeborn with Aliyun OSS support MPU, please use the following command
 ./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Paliyun
 ```
 
+To build Celeborn with Azure Data Lake Storage Gen2 (`abfs://` / `abfss://`) support, please use the following command
+```shell
+./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Pazure
+```
+
 ### Package Details
 Build procedure will create a compressed package.
 
@@ -274,6 +279,22 @@ celeborn.storage.oss.secret.key <oss_secret_key>
 celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 ```
 
+Shuffle ADLS Gen2 storage related configurations (requires a distribution built with `-Pazure`):
+```properties
+# ADLS Gen2 is accessed through the Hadoop ABFS connector, so it uses the HDFS storage type.
+# The storage account must have hierarchical namespace enabled.
+celeborn.storage.availableTypes HDFS
+celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
+# Authentication, any `fs.azure.*` option of hadoop-azure can be passed with the `celeborn.hadoop.` prefix.
+# Shared key:
+celeborn.hadoop.fs.azure.account.key.<account>.dfs.core.windows.net <account_key>
+# Or Microsoft Entra ID (OAuth 2.0 client credentials / managed identity), for example:
+# celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+# celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Creating a file on ADLS takes a network round trip, so creating writers in parallel is recommended:
+celeborn.worker.writer.create.parallel.enabled true
+```
+
 #### Deploy Celeborn on K8S
 Please refer to our [website](https://celeborn.apache.org/docs/latest/deploy_on_k8s/)
 
@@ -349,6 +370,15 @@ spark.celeborn.storage.oss.dir oss://<bucket_name>/
 spark.celeborn.storage.oss.access.key <oss_access_key>
 spark.celeborn.storage.oss.secret.key <oss_secret_key>
 spark.celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
+```
+
+Shuffle ADLS Gen2 storage related configurations:
+```properties
+# Shuffle readers fetch data directly from ADLS, so the `hadoop-azure` jar matching Spark's Hadoop version
+# (and its `azure-storage` dependency) must be on the Spark classpath.
+spark.celeborn.storage.availableTypes HDFS
+spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
+spark.celeborn.hadoop.fs.azure.account.key.<account>.dfs.core.windows.net <account_key>
 ```
 
 ### Deploy Flink client

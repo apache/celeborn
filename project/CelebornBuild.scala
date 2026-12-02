@@ -139,6 +139,7 @@ object Dependencies {
   val commonsCollections = "commons-collections" % "commons-collections" % commonsCollectionsVersion
   val hadoopAliyun = "org.apache.hadoop" % "hadoop-aliyun" % hadoopVersion
   val aliyunOss = "com.aliyun.oss" % "aliyun-sdk-oss" % aliyunOssVersion
+  val hadoopAzure = "org.apache.hadoop" % "hadoop-azure" % hadoopVersion
   val ioDropwizardMetricsCore = "io.dropwizard.metrics" % "metrics-core" % metricsVersion
   val ioDropwizardMetricsGraphite = "io.dropwizard.metrics" % "metrics-graphite" % metricsVersion excludeAll (
     ExclusionRule("com.rabbitmq", "amqp-client"))
@@ -648,6 +649,7 @@ object CeleborMPU {
 
   lazy val hadoopAwsDependencies = Seq(Dependencies.hadoopAws, Dependencies.awsS3, Dependencies.awsSTS)
   lazy val hadoopAliyunDependencies = Seq(Dependencies.commonsCollections, Dependencies.hadoopAliyun, Dependencies.aliyunOss)
+  lazy val hadoopAzureDependencies = Seq(Dependencies.hadoopAzure)
 
   lazy val celeborMPU = Project("celeborn-multipart-uploader-s3", file("multipart-uploader/multipart-uploader-s3"))
     .dependsOn(CelebornService.service % "test->test;compile->compile")
@@ -830,6 +832,8 @@ object CelebornMaster {
       CeleborMPU.hadoopAwsDependencies
     } else if (profiles.exists(_.startsWith("aliyun"))) {
       CeleborMPU.hadoopAliyunDependencies
+    } else if (profiles.exists(_.startsWith("azure"))) {
+      CeleborMPU.hadoopAzureDependencies
     } else {
       Seq.empty
     }
@@ -903,6 +907,11 @@ object CelebornWorker {
         Dependencies.jerseyTestFrameworkProviderJetty % "test"
       ) ++ commonUnitTestDependencies
     )
+
+  if (profiles.exists(_.startsWith("azure"))) {
+    // ADLS Gen2 (abfs/abfss) goes through the generic Hadoop FileSystem path, no MPU needed.
+    worker = worker.settings(libraryDependencies ++= CeleborMPU.hadoopAzureDependencies)
+  }
 }
 
 ////////////////////////////////////////////////////////

@@ -198,5 +198,15 @@
         </dependency>
       </dependencies>
     </profile>
+    <profile>
+      <id>azure</id>
+      <dependencies>
+        <dependency>
+          <groupId>org.apache.hadoop</groupId>
+          <artifactId>hadoop-azure</artifactId>
+          <version>${hadoop.version}</version>
+        </dependency>
+      </dependencies>
+    </profile>
   </profiles>
 </project>
