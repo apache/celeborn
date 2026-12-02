@@ -244,26 +244,46 @@ public class SlotsAllocator {
         "Remaining number of partitionIds after budget-constrained allocation: {}",
         remainingPartitionIds.size());
 
-    // Then place the partitions that the budgets, usually of local disks, can not take on remote
-    // storage, before relaxing the budgets puts them on local disks without available slots.
+    // Then place the partitions that local disks can not take on remote storage, before relaxing
+    // the budgets puts them on local disks without available slots.
     if (!remainingPartitionIds.isEmpty()) {
       Map<WorkerInfo, List<UsableDiskInfo>> remoteBudgets =
           computeRemoteBudgets(workersList, availableStorageTypes);
       if (!remoteBudgets.isEmpty()) {
-        List<WorkerInfo> remoteWorkers = new ArrayList<>(remoteBudgets.keySet());
-        if (interruptionAware) {
-          remoteWorkers =
-              prioritizeWorkersBasedOnInterruptionNotice(
-                      remoteWorkers, shouldReplicate, shouldRackAware, interruptionAwareThreshold)
-                  ._1();
-        } else if (shouldReplicate && shouldRackAware) {
-          remoteWorkers = generateRackAwareWorkers(remoteWorkers);
+        // A strategy may leave partitions unbudgeted while local disks still have room, e.g.
+        // LoadAware sizes budgets to the request and drops what its slowest group can not take.
+        // Fill local disks up to their available slots first, so those stay off remote storage.
+        Map<WorkerInfo, List<UsableDiskInfo>> localBudgets =
+            computeLocalBudgets(workersList, slots, availableStorageTypes);
+        if (!localBudgets.isEmpty()) {
+          remainingPartitionIds =
+              tryAllocateWithinBudgets(
+                  slots,
+                  remainingPartitionIds,
+                  overflowWorkers(
+                      localBudgets.keySet(),
+                      shouldReplicate,
+                      shouldRackAware,
+                      interruptionAware,
+                      interruptionAwareThreshold),
+                  localBudgets,
+                  shouldReplicate,
+                  shouldRackAware,
+                  availableStorageTypes);
+          logger.debug(
+              "Remaining number of partitionIds after local disk top-up allocation: {}",
+              remainingPartitionIds.size());
         }
         remainingPartitionIds =
             tryAllocateWithinBudgets(
                 slots,
                 remainingPartitionIds,
-                remoteWorkers,
+                overflowWorkers(
+                    remoteBudgets.keySet(),
+                    shouldReplicate,
+                    shouldRackAware,
+                    interruptionAware,
+                    interruptionAwareThreshold),
                 remoteBudgets,
                 shouldReplicate,
                 shouldRackAware,
@@ -321,6 +341,59 @@ public class SlotsAllocator {
           remainingPartitionIds.size());
     }
     return slots;
+  }
+
+  /**
+   * Orders the workers of an overflow pass like the strategy budget pass: workers without an
+   * interruption notice only when interruption aware, and spread across racks when rack aware.
+   */
+  private static List<WorkerInfo> overflowWorkers(
+      Collection<WorkerInfo> workers,
+      boolean shouldReplicate,
+      boolean shouldRackAware,
+      boolean interruptionAware,
+      int interruptionAwareThreshold) {
+    List<WorkerInfo> overflowWorkers = new ArrayList<>(workers);
+    if (interruptionAware) {
+      return prioritizeWorkersBasedOnInterruptionNotice(
+              overflowWorkers, shouldReplicate, shouldRackAware, interruptionAwareThreshold)
+          ._1();
+    } else if (shouldReplicate && shouldRackAware) {
+      return generateRackAwareWorkers(overflowWorkers);
+    }
+    return overflowWorkers;
+  }
+
+  /**
+   * Budgets the available slots of the healthy local disks that the request allows, less the slots
+   * this request already placed on them, for the workers that have any left.
+   */
+  static Map<WorkerInfo, List<UsableDiskInfo>> computeLocalBudgets(
+      List<WorkerInfo> workers,
+      Map<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>> slots,
+      int availableStorageTypes) {
+    Map<WorkerInfo, Map<String, Integer>> allocatedSlots = slotsToDiskAllocations(slots);
+    Map<WorkerInfo, List<UsableDiskInfo>> localBudgets = new HashMap<>();
+    for (WorkerInfo worker : workers) {
+      Map<String, Integer> allocatedSlotsPerDisk =
+          allocatedSlots.getOrDefault(worker, Collections.emptyMap());
+      for (DiskInfo diskInfo : worker.diskInfos().values()) {
+        if (diskInfo.storageType().isDFS()
+            || !DiskStatus.HEALTHY.equals(diskInfo.status())
+            || !StorageInfo.isAvailable(diskInfo.storageType(), availableStorageTypes)) {
+          continue;
+        }
+        long usableSlots =
+            diskInfo.getAvailableSlots()
+                - allocatedSlotsPerDisk.getOrDefault(diskInfo.mountPoint(), 0);
+        if (usableSlots > 0) {
+          localBudgets
+              .computeIfAbsent(worker, v -> new ArrayList<>())
+              .add(new UsableDiskInfo(diskInfo, usableSlots));
+        }
+      }
+    }
+    return localBudgets;
   }
 
   /**
