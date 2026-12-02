@@ -1026,36 +1026,64 @@ private[celeborn] class Master(
         availableWorkers)
     }
 
-    val numAvailableWorkers = availableWorkers.size()
-
-    if (numAvailableWorkers == 0) {
-      logError(s"Offer slots for $shuffleKey failed due to all workers are excluded!")
-      masterSource.incRequestSlotsFailed(StatusCode.WORKER_EXCLUDED)
-      context.reply(
-        RequestSlotsResponse(StatusCode.WORKER_EXCLUDED, new WorkerResource(), requestSlots.packed))
-      return
-    }
-
-    val selectedWorkers = selectWorkers(
-      availableWorkers,
-      requestSlots.maxWorkers,
-      slotsAssignMaxWorkers,
-      requestSlots.shouldReplicate)
-    // offer slots
-    val slots =
-      masterSource.sample(MasterSource.OFFER_SLOTS_TIME, s"offerSlots-${Random.nextInt()}") {
-        statusSystem.workersMap.synchronized {
-          SlotsAllocator.offerSlots(
-            selectedWorkers,
-            requestSlots.partitionIdList,
-            requestSlots.shouldReplicate,
-            requestSlots.shouldRackAware,
-            requestSlots.availableStorageTypes,
-            slotsAssignInterruptionAware,
-            slotsAssignInterruptionAwareThreshold,
-            slotsAssignStrategyManager.getStrategy)
+    val allocation =
+      if (availableWorkers.isEmpty) {
+        None
+      } else {
+        masterSource.sample(MasterSource.OFFER_SLOTS_TIME, s"offerSlots-${Random.nextInt()}") {
+          statusSystem.workersMap.synchronized {
+            val currentAvailable = new util.ArrayList[WorkerInfo](availableWorkers)
+            currentAvailable.retainAll(statusSystem.availableWorkers)
+            if (currentAvailable.isEmpty) {
+              None
+            } else {
+              val selectedWorkers = selectWorkers(
+                currentAvailable,
+                requestSlots.maxWorkers,
+                slotsAssignMaxWorkers,
+                requestSlots.shouldReplicate)
+              val slots = SlotsAllocator.offerSlots(
+                selectedWorkers,
+                requestSlots.partitionIdList,
+                requestSlots.shouldReplicate,
+                requestSlots.shouldRackAware,
+                requestSlots.availableStorageTypes,
+                slotsAssignInterruptionAware,
+                slotsAssignInterruptionAwareThreshold,
+                slotsAssignStrategyManager.getStrategy)
+              val extraWorkers =
+                if (slots == null || slots.isEmpty) {
+                  Seq.empty[WorkerInfo]
+                } else {
+                  val workersNotSelected = currentAvailable.asScala.filterNot(slots.containsKey)
+                  val extraSize = Math.min(
+                    Math.max(slotsAssignExtraSlots, slotsAssignMinWorkers - slots.size()),
+                    workersNotSelected.size)
+                  if (extraSize > 0) {
+                    val startIndex = Random.nextInt(workersNotSelected.size)
+                    Vector.tabulate(extraSize)(offset =>
+                      workersNotSelected((startIndex + offset) % workersNotSelected.size))
+                  } else {
+                    Seq.empty[WorkerInfo]
+                  }
+                }
+              Some((slots, extraWorkers))
+            }
+          }
         }
       }
+
+    val (slots, extraWorkers) = allocation match {
+      case Some(result) => result
+      case None =>
+        logError(s"Offer slots for $shuffleKey failed due to all workers are excluded!")
+        masterSource.incRequestSlotsFailed(StatusCode.WORKER_EXCLUDED)
+        context.reply(RequestSlotsResponse(
+          StatusCode.WORKER_EXCLUDED,
+          new WorkerResource(),
+          requestSlots.packed))
+        return
+    }
 
     if (log.isDebugEnabled()) {
       val distributions = SlotsAllocator.slotsToDiskAllocations(slots)
@@ -1088,20 +1116,13 @@ private[celeborn] class Master(
       .mapValues(locations => locations.size)
     var offerSlotsMsg = s"Successfully offered slots for $numReducers reducers of $shuffleKey" +
       s" on ${slots.size()} workers, primary types: $primaryLocationsByType"
-    val workersNotSelected = availableWorkers.asScala.filter(!slots.containsKey(_))
-    val offerSlotsExtraSize = Math.min(
-      Math.max(
-        slotsAssignExtraSlots,
-        slotsAssignMinWorkers - slots.size()),
-      workersNotSelected.size)
-    if (offerSlotsExtraSize > 0) {
-      var index = Random.nextInt(workersNotSelected.size)
-      (1 to offerSlotsExtraSize).foreach(_ => {
+    val offerSlotsExtraSize = extraWorkers.size
+    if (extraWorkers.nonEmpty) {
+      extraWorkers.foreach { worker =>
         slots.put(
-          workersNotSelected(index),
+          worker,
           (new util.ArrayList[PartitionLocation](), new util.ArrayList[PartitionLocation]()))
-        index = (index + 1) % workersNotSelected.size
-      })
+      }
       offerSlotsMsg += s", offered $offerSlotsExtraSize extra slots"
     }
     logInfo(offerSlotsMsg + ".")
@@ -1455,7 +1476,7 @@ private[celeborn] class Master(
     context.reply(PbWorkerEventResponse.newBuilder().setSuccess(true).build())
   }
 
-  private def workersAvailable(
+  protected[master] def workersAvailable(
       tmpExcludedWorkerList: Set[WorkerInfo] = Set.empty): util.List[WorkerInfo] =
     statusSystem.workersMap.synchronized {
       if (tmpExcludedWorkerList.isEmpty) {

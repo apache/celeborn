@@ -31,7 +31,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
-import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRequestWorkers, PbRequestWorkersResponse}
+import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbPendingScaleOperation, PbRequestWorkers, PbRequestWorkersResponse, PbScaleCheckpoint, PbScaleOperation}
 import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.protocol.message.ControlMessages.{RegisterWorker, RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
 import org.apache.celeborn.common.protocol.message.StatusCode
@@ -231,6 +231,84 @@ class MasterSuite extends AnyFunSuite
     assert(response.status === StatusCode.WORKER_EXCLUDED)
 
     master.rpcEnv.shutdown()
+  }
+
+  Seq(false, true).foreach { removeAll =>
+    test(
+      s"handleRequestSlots rechecks Worker admission after its snapshot (removeAll=$removeAll)") {
+      val conf = new CelebornConf()
+      conf.set(CelebornConf.HA_ENABLED.key, "false")
+      conf.set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
+      conf.set(CelebornConf.MASTER_SLOT_ASSIGN_EXTRA_SLOTS.key, "2")
+      val args = new MasterArguments(
+        Array("-h", "localhost", "-p", selectRandomPort().toString),
+        conf)
+      val master = new Master(conf, args) {
+        override protected[master] def workersAvailable(
+            excluded: Set[WorkerInfo]): util.List[WorkerInfo] = {
+          val snapshot = super.workersAvailable(excluded)
+          assert(snapshot.size() === 4)
+          val target = PbScaleOperation.newBuilder()
+            .setExpectedWorkerReplicaNumber(if (removeAll) 0 else 3)
+          if (!removeAll) {
+            target.addReserveWorkerNumbers(1)
+          }
+          val pending = PbPendingScaleOperation.newBuilder()
+            .setOperation(target)
+            .setRemovesWorkerIndices(true)
+          assert(statusSystem.compareAndSetScaleCheckpoint(
+            0,
+            PbScaleCheckpoint.newBuilder().setPending(pending).build()))
+          snapshot
+        }
+      }
+      try {
+        (0 until 4).foreach { index =>
+          master.statusSystem.updateRegisterWorkerMeta(
+            s"worker-$index",
+            1,
+            2,
+            3,
+            4,
+            5,
+            "/rack",
+            util.Collections.singletonMap(
+              "/disk",
+              new DiskInfo("/disk", 1024L, 0L, 0L, 0L, StorageInfo.Type.HDD)),
+            index)
+        }
+        val request = RequestSlots(
+          "app1",
+          0,
+          new util.ArrayList[Integer](util.Collections.singletonList(Int.box(0))),
+          "localhost",
+          shouldReplicate = true,
+          shouldRackAware = false,
+          new UserIdentifier("tenant", "user"),
+          maxWorkers = 2,
+          availableStorageTypes = StorageInfo.LOCAL_DISK_MASK)
+        val context = mock(classOf[RpcCallContext])
+        val captor = ArgumentCaptor.forClass(classOf[Any])
+        master.handleRequestSlots(context, request)
+        verify(context).reply(captor.capture())
+        val response = captor.getValue.asInstanceOf[RequestSlotsResponse]
+        if (removeAll) {
+          assert(response.status === StatusCode.WORKER_EXCLUDED)
+          assert(response.workerResource.isEmpty)
+        } else {
+          assert(response.status === StatusCode.SUCCESS)
+          val slots = response.workerResource.asScala
+          assert(slots.keySet.map(_.workerIndex).toSet === Set(0, 2, 3))
+          assert(slots.values.count(_._1.size() == 1) === 1)
+          assert(slots.values.count(_._2.size() == 1) === 1)
+          assert(slots.values.count { case (primary, replica) =>
+            primary.isEmpty && replica.isEmpty
+          } === 1)
+        }
+      } finally {
+        master.rpcEnv.shutdown()
+      }
+    }
   }
 
   test("handleRequestWorkers returns one failure when no workers are available") {
