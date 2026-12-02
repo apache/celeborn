@@ -343,7 +343,10 @@ abstract class TierWriterBase(
     discardFiles()
   }
 
-  protected def discardFiles(): Unit
+  // Only a disk or DFS file can be a file to evict to.
+  protected def discardFiles(): Unit = {
+    throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
+  }
 
   def returnBuffer(destroy: Boolean): Unit = {
     flushLock.synchronized {
@@ -439,9 +442,6 @@ class MemoryTierWriter(
         failure.addSuppressed(e)
     }
   }
-
-  override protected def discardFiles(): Unit =
-    throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
 
   // Memory file won't produce flush task
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = null
