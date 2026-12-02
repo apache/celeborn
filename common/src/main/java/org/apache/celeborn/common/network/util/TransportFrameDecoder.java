@@ -69,11 +69,16 @@ public class TransportFrameDecoder extends ChannelInboundHandlerAdapter implemen
       if (frame == null) {
         break;
       }
-      Message msg = null;
+      Message msg;
       try {
-        msg = Message.decode(curType, frame);
+        // Advance the frame to the start of the body and limit all field reads to metadata.
+        msg = Message.decode(curType, frame.readSlice(msgSize), false);
+        if (msg.body() != null) {
+          msg.setBody(frame);
+          frame = null; // The message now owns the frame reference.
+        }
       } finally {
-        if (msg == null || msg.body() == null) {
+        if (frame != null) {
           frame.release();
         }
         clear();
@@ -98,33 +103,32 @@ public class TransportFrameDecoder extends ChannelInboundHandlerAdapter implemen
     // hold the bytes for the frame length in a composite buffer until we have enough data to read
     // the frame size. Normally, it should be rare to need more than one buffer to read the frame
     // size.
-    ByteBuf first = buffers.getFirst();
-    if (first.readableBytes() >= HEADER_SIZE) {
-      msgSize = first.readInt();
-      curType = Message.Type.decode(first);
-      bodySize = first.readInt();
-      nextFrameSize = (long) msgSize + bodySize;
-      totalSize -= HEADER_SIZE;
-      if (!first.isReadable()) {
-        buffers.removeFirst().release();
+    ByteBuf header = buffers.getFirst();
+    if (header.readableBytes() < HEADER_SIZE) {
+      while (headerBuf.readableBytes() < HEADER_SIZE) {
+        ByteBuf next = buffers.getFirst();
+        int toRead = Math.min(next.readableBytes(), HEADER_SIZE - headerBuf.readableBytes());
+        headerBuf.writeBytes(next, toRead);
+        if (!next.isReadable()) {
+          buffers.removeFirst().release();
+        }
       }
-      return nextFrameSize;
+      header = headerBuf;
     }
 
-    while (headerBuf.readableBytes() < HEADER_SIZE) {
-      ByteBuf next = buffers.getFirst();
-      int toRead = Math.min(next.readableBytes(), HEADER_SIZE - headerBuf.readableBytes());
-      headerBuf.writeBytes(next, toRead);
-      if (!next.isReadable()) {
-        buffers.removeFirst().release();
-      }
+    msgSize = header.readInt();
+    curType = Message.Type.decode(header);
+    bodySize = header.readInt();
+    if (header != headerBuf && !header.isReadable()) {
+      buffers.removeFirst().release();
     }
-
-    msgSize = headerBuf.readInt();
-    curType = Message.Type.decode(headerBuf);
-    bodySize = headerBuf.readInt();
-    nextFrameSize = (long) msgSize + bodySize;
     totalSize -= HEADER_SIZE;
+    Preconditions.checkArgument(msgSize >= 0, "Negative message size: %s", msgSize);
+    Preconditions.checkArgument(bodySize >= 0, "Negative body size: %s", bodySize);
+    long frameSize = (long) msgSize + bodySize;
+    Preconditions.checkArgument(frameSize < MAX_FRAME_SIZE, "Too large frame: %s", frameSize);
+    Preconditions.checkArgument(frameSize > 0, "Frame length should be positive: %s", frameSize);
+    nextFrameSize = frameSize;
     return nextFrameSize;
   }
 
@@ -136,8 +140,6 @@ public class TransportFrameDecoder extends ChannelInboundHandlerAdapter implemen
 
     // Reset size for next frame.
     nextFrameSize = UNKNOWN_FRAME_SIZE;
-    Preconditions.checkArgument(frameSize < MAX_FRAME_SIZE, "Too large frame: %s", frameSize);
-    Preconditions.checkArgument(frameSize > 0, "Frame length should be positive: %s", frameSize);
 
     // If the first buffer holds the entire frame, return it.
     int remaining = (int) frameSize;

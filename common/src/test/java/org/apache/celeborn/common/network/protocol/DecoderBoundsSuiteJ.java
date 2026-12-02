@@ -28,6 +28,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.Test;
 
 import org.apache.celeborn.common.exception.CelebornIOException;
+import org.apache.celeborn.common.network.buffer.NettyManagedBuffer;
 import org.apache.celeborn.common.network.util.TransportFrameDecoder;
 import org.apache.celeborn.common.protocol.MessageType;
 
@@ -156,6 +157,45 @@ public class DecoderBoundsSuiteJ {
         request.body().release();
       }
       assertEquals(0, accepted.refCnt());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
+  public void mergedPushBodyStartsAtTheDeclaredMetadataBoundary() throws Exception {
+    PushMergedData push =
+        new PushMergedData(
+            (byte) 0,
+            "shuffle",
+            new String[] {"partition"},
+            new int[] {0},
+            NettyManagedBuffer.EmptyBuffer);
+    EmbeddedChannel channel = new EmbeddedChannel(new TransportFrameDecoder());
+    try {
+      ByteBuf header = Unpooled.buffer();
+      // A trailing metadata byte must stay outside the body even if this decoder doesn't use it.
+      header.writeInt(push.encodedLength() + 1);
+      push.type().encode(header);
+      header.writeInt(Integer.BYTES);
+      push.encode(header);
+      header.writeByte(0);
+
+      assertFalse(channel.writeInbound(header.readRetainedSlice(Integer.BYTES)));
+      assertFalse(channel.writeInbound(header));
+      ByteBuf body = Unpooled.buffer().writeInt(42);
+      assertTrue(channel.writeInbound(body));
+      PushMergedData decoded = channel.readInbound();
+      try {
+        assertArrayEquals(push.partitionUniqueIds, decoded.partitionUniqueIds);
+        assertArrayEquals(push.batchOffsets, decoded.batchOffsets);
+        assertEquals(Integer.BYTES, decoded.body().size());
+        assertEquals(42, decoded.body().nioByteBuffer().getInt());
+      } finally {
+        decoded.body().release();
+      }
+      assertEquals(0, header.refCnt());
+      assertEquals(0, body.refCnt());
     } finally {
       channel.finishAndReleaseAll();
     }
