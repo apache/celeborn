@@ -17,7 +17,7 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.{ByteArrayOutputStream, DataOutputStream, IOException}
+import java.io.{ByteArrayOutputStream, DataOutputStream, File, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.TimeUnit
@@ -223,22 +223,14 @@ abstract class TierWriterBase(
       var flushTask: FlushTask = null
       if (numBytes != 0) {
         if (rebuildChunkOffsets) {
-          val dupBuf = flushBuffer.retainedDuplicate()
           // this flusher buffer is from memory tier writer, so that we can not keep the buffer
           flushTask = genFlushTask(finalFlush, false)
-          if (numBytes > chunkSize) {
-            val headerBuf = ByteBuffer.allocate(16)
-            while (dupBuf.isReadable) {
-              headerBuf.rewind
-              dupBuf.readBytes(headerBuf)
-              val batchHeader = headerBuf.array
-              val compressedSize = Platform.getInt(batchHeader, Platform.BYTE_ARRAY_OFFSET + 12)
-              dupBuf.skipBytes(compressedSize)
-              metaHandler.afterFlush(compressedSize + 16)
-            }
-            dupBuf.release
-          } else {
-            metaHandler.afterFlush(numBytes)
+          try {
+            rebuildChunkOffsetsAfterFlush(numBytes)
+          } catch {
+            case t: Throwable =>
+              cancelFlushTask(flushTask)
+              throw t
           }
         } else {
           notifier.checkException()
@@ -249,7 +241,13 @@ abstract class TierWriterBase(
       // task won't be null in real workloads unless it is a memory file
       // task will be null in UT to check chunk size and offset
       if (flushTask != null) {
-        addFlushTask(flushTask)
+        try {
+          addFlushTask(flushTask)
+        } catch {
+          case t: Throwable =>
+            cancelFlushTask(flushTask)
+            throw t
+        }
         flushBuffer = null
         if (!rebuildChunkOffsets) {
           metaHandler.afterFlush(numBytes)
@@ -260,6 +258,38 @@ abstract class TierWriterBase(
       }
     }
 
+  }
+
+  private def rebuildChunkOffsetsAfterFlush(numBytes: Int): Unit = {
+    if (numBytes > chunkSize) {
+      val dupBuf = flushBuffer.retainedDuplicate()
+      try {
+        val headerBuf = ByteBuffer.allocate(16)
+        while (dupBuf.isReadable) {
+          headerBuf.rewind
+          dupBuf.readBytes(headerBuf)
+          val batchHeader = headerBuf.array
+          val compressedSize = Platform.getInt(batchHeader, Platform.BYTE_ARRAY_OFFSET + 12)
+          dupBuf.skipBytes(compressedSize)
+          metaHandler.afterFlush(compressedSize + 16)
+        }
+      } finally {
+        dupBuf.release
+      }
+    } else {
+      metaHandler.afterFlush(numBytes)
+    }
+  }
+
+  /**
+   * genFlushTask counts a pending flush, which the flusher finishes after it runs the task. A task
+   * that is not queued never runs, so its pending flush is finished here, or closing would time out
+   * waiting for it.
+   */
+  private def cancelFlushTask(flushTask: FlushTask): Unit = {
+    if (flushTask != null) {
+      notifier.numPendingFlushes.decrementAndGet()
+    }
   }
 
   private def takeBuffer(): Unit = {
@@ -298,6 +328,22 @@ abstract class TierWriterBase(
       cleanLocalOrDfsFiles()
     }
   }
+
+  /**
+   * Discards this writer after a memory file failed to be evicted to it, before any flush to it was
+   * queued. Its files are deleted and it is unregistered, so that the eviction can be retried.
+   * Unlike destroy, it does not set the exception of the notifier, which this writer shares with
+   * the memory file.
+   */
+  def discard(): Unit = {
+    closed = true
+    destroyed = true
+    metaHandler.beforeDestroy()
+    returnBuffer(false)
+    discardFiles()
+  }
+
+  protected def discardFiles(): Unit
 
   def returnBuffer(destroy: Boolean): Unit = {
     flushLock.synchronized {
@@ -357,7 +403,16 @@ class MemoryTierWriter(
       // and handle its release
       file.swapFlushBuffer(flushBuffer)
       // close memory file writer after evict happened
-      file.flush(false, true)
+      try {
+        file.flush(false, true)
+      } catch {
+        case t: Throwable =>
+          // The file still holds the flush buffer of this memory file when the flush is not queued.
+          if (file.flushBuffer eq flushBuffer) {
+            discardEvictionTarget(file, t)
+          }
+          throw t
+      }
       MemoryManager.instance.releaseMemoryFileStorage(numBytes)
       MemoryManager.instance.incrementDiskBuffer(numBytes)
       storageManager.unregisterMemoryPartitionWriterAndFileInfo(fileInfo, shuffleKey, filename)
@@ -370,6 +425,23 @@ class MemoryTierWriter(
       }
     }
   }
+
+  /**
+   * Keeps the data of this memory file, whose flush to `file` was not queued, and discards `file`,
+   * so that the eviction can be retried.
+   */
+  private def discardEvictionTarget(file: TierWriterBase, failure: Throwable): Unit = {
+    file.flushBuffer = null
+    try {
+      file.discard()
+    } catch {
+      case NonFatal(e) =>
+        failure.addSuppressed(e)
+    }
+  }
+
+  override protected def discardFiles(): Unit =
+    throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
 
   // Memory file won't produce flush task
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = null
@@ -446,9 +518,10 @@ class LocalTierWriter(
   assert(storageType == StorageInfo.Type.HDD || storageType == StorageInfo.Type.SSD)
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
+  private val workingDir: File = partitionDataWriterContext.getWorkingDir
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
-    partitionDataWriterContext.getWorkingDir,
+    workingDir,
     fileInfo.asInstanceOf[DiskFileInfo])
 
   private lazy val channel: FileChannel =
@@ -462,8 +535,12 @@ class LocalTierWriter(
   }
 
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
+    val flushTask =
+      new LocalFlushTask(flushBuffer, channel, notifier, true, source, gatherApiEnabled)
+    // Count the pending flush once the task is created, so that a failure to create it, e.g. to
+    // open the channel, leaves no pending flush behind.
     notifier.numPendingFlushes.incrementAndGet()
-    new LocalFlushTask(flushBuffer, channel, notifier, true, source, gatherApiEnabled)
+    flushTask
   }
 
   override def writeInternal(buf: ByteBuf): Unit = {
@@ -518,6 +595,17 @@ class LocalTierWriter(
     diskFileInfo.deleteAllFiles(null)
     partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
       partitionDataWriterContext.getPartitionDataWriter)
+  }
+
+  override protected def discardFiles(): Unit = {
+    closeResource()
+    diskFileInfo.deleteAllFiles(null)
+    storageManager.unregisterDiskFilePartitionWriter(
+      partitionDataWriterContext.getPartitionDataWriter,
+      workingDir,
+      shuffleKey,
+      filename,
+      diskFileInfo)
   }
 
   override def takeBufferInternal(): CompositeByteBuf = {
@@ -657,11 +745,12 @@ class DfsTierWriter(
   }
 
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
-    notifier.numPendingFlushes.incrementAndGet()
+    var flushTask: FlushTask = null
     if (dfsFileInfo.isHdfs) {
-      new HdfsFlushTask(flushBuffer, hdfsStream, dfsFileInfo.getDfsPath(), notifier, true, source)
+      flushTask =
+        new HdfsFlushTask(flushBuffer, hdfsStream, dfsFileInfo.getDfsPath(), notifier, true, source)
     } else if (dfsFileInfo.isOSS) {
-      val flushTask = new OssFlushTask(
+      flushTask = new OssFlushTask(
         flushBuffer,
         notifier,
         true,
@@ -670,9 +759,8 @@ class DfsTierWriter(
         partNumber,
         finalFlush)
       partNumber = partNumber + 1
-      flushTask
     } else {
-      val flushTask = new S3FlushTask(
+      flushTask = new S3FlushTask(
         flushBuffer,
         notifier,
         true,
@@ -681,8 +769,11 @@ class DfsTierWriter(
         partNumber,
         finalFlush)
       partNumber = partNumber + 1
-      flushTask
     }
+    // Count the pending flush once the task is created, so that a failure to create it leaves no
+    // pending flush behind.
+    notifier.numPendingFlushes.incrementAndGet()
+    flushTask
   }
 
   override def writeInternal(buf: ByteBuf): Unit = {
@@ -776,6 +867,25 @@ class DfsTierWriter(
 
   override def cleanLocalOrDfsFiles(): Unit = {
     dfsFileInfo.deleteAllFiles(hadoopFs)
+  }
+
+  override protected def discardFiles(): Unit = {
+    try {
+      closeHdfsStream()
+    } catch {
+      case e: IOException =>
+        logWarning(s"Failed to close the stream of discarded file ${dfsFileInfo.getFilePath}", e)
+    }
+    // No part was uploaded, because no flush was queued, so the multipart upload is aborted.
+    handleException()
+    dfsFileInfo.deleteAllFiles(hadoopFs)
+    // A DFS file has no working dir.
+    storageManager.unregisterDiskFilePartitionWriter(
+      partitionDataWriterContext.getPartitionDataWriter,
+      null,
+      shuffleKey,
+      filename,
+      dfsFileInfo)
   }
 
   override def takeBufferInternal(): CompositeByteBuf = {

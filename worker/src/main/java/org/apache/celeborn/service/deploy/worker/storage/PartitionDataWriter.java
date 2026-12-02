@@ -197,7 +197,9 @@ public class PartitionDataWriter implements DeviceObserver {
 
   /**
    * Evicts this memory file to the storage chosen by the evict policy. It is synchronized with
-   * flush, because the memory manager may evict a file under memory pressure.
+   * flush, because the memory manager may evict a file under memory pressure. When the data of the
+   * memory file can not be handed to the new file, the new file is discarded and this memory file
+   * is kept, so that it can be evicted again.
    *
    * @param checkClose true when the memory manager evicts under memory pressure, then a closed file
    *     is skipped. false when a write exceeds the max memory file size or the worker shuts down

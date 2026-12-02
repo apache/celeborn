@@ -468,20 +468,32 @@ class MemoryManagerSuite extends CelebornFunSuite {
     info
   }
 
-  test("memory file eviction evicts the largest file first and survives a failing writer") {
-    val failing = mock[PartitionDataWriter]
-    val healthy = mock[PartitionDataWriter]
+  test("memory file eviction evicts the largest file first and goes on after a writer fails") {
+    // A file to evict to may not be creatable for one location, e.g. when its application does not
+    // allow the storage types of the evict policy.
+    val noEvictFile = mock[PartitionDataWriter]
+    val noEvictFileFailure = new CelebornIOException("Create file failed")
+    Mockito.doThrow(noEvictFileFailure).when(noEvictFile).evict(true)
     // NotImplementedError is an Error, like the one evicting a disk tier writer used to throw.
-    Mockito.doThrow(new NotImplementedError("injected")).when(failing).evict(true)
+    val failing = mock[PartitionDataWriter]
+    val error = new NotImplementedError("injected")
+    Mockito.doThrow(error).when(failing).evict(true)
+    val healthy = mock[PartitionDataWriter]
     val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
-    writers.put(memoryFile(2048), failing)
     writers.put(memoryFile(1024), healthy)
+    writers.put(memoryFile(3072), noEvictFile)
+    writers.put(memoryFile(2048), failing)
+    val failureReporter = MockitoSugar.spy(reporter())
 
-    MemoryManager.evictMemoryWriters(writers, () => true, reporter())
+    MemoryManager.evictMemoryWriters(writers, () => true, failureReporter)
 
-    val order = Mockito.inOrder(failing, healthy)
+    val order = Mockito.inOrder(noEvictFile, failing, healthy, failureReporter)
+    order.verify(noEvictFile).evict(true)
+    order.verify(failureReporter).record(noEvictFile, noEvictFileFailure)
     order.verify(failing).evict(true)
+    order.verify(failureReporter).record(failing, error)
     order.verify(healthy).evict(true)
+    order.verify(failureReporter).report()
   }
 
   test("memory file eviction stops once the memory pressure is gone") {
@@ -491,32 +503,15 @@ class MemoryManagerSuite extends CelebornFunSuite {
     writers.put(memoryFile(2048), first)
     writers.put(memoryFile(1024), second)
     var evicted = 0
-    Mockito.doAnswer(_ => { evicted += 1; null }).when(first).evict(true)
+    Mockito.doAnswer(_ => {
+      evicted += 1
+      null
+    }).when(first).evict(true)
 
     MemoryManager.evictMemoryWriters(writers, () => evicted == 0, reporter())
 
     Mockito.verify(first).evict(true)
     Mockito.verify(second, Mockito.never()).evict(true)
-  }
-
-  test("memory file eviction goes on when there is no storage to evict a file to") {
-    // The storage types available to a location are set by its application.
-    val first = mock[PartitionDataWriter]
-    val second = mock[PartitionDataWriter]
-    val noStorage = new CelebornIOException("Create file failed")
-    Mockito.doThrow(noStorage).when(first).evict(true)
-    val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
-    writers.put(memoryFile(2048), first)
-    writers.put(memoryFile(1024), second)
-    val failureReporter = MockitoSugar.spy(reporter())
-
-    MemoryManager.evictMemoryWriters(writers, () => true, failureReporter)
-
-    val order = Mockito.inOrder(first, second, failureReporter)
-    order.verify(first).evict(true)
-    order.verify(failureReporter).record(first, noStorage)
-    order.verify(second).evict(true)
-    order.verify(failureReporter).report()
   }
 
   test("memory file eviction failures are reported at most once per interval for each reason") {

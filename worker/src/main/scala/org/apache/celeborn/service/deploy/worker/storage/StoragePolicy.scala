@@ -53,7 +53,9 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
       partitionDataWriterContext: PartitionDataWriterContext,
       numPendingWrites: AtomicInteger,
       notifier: FlushNotifier): TierWriterBase = {
-    evictFileOrder.flatMap(_.get(celebornFile.storageType.name())) match {
+    val storageType = celebornFile.storageType.name()
+    val evictOrder: Option[List[String]] = evictFileOrder.flatMap(policy => policy.get(storageType))
+    evictOrder match {
       case Some(orderList) =>
         createFileWriter(
           partitionDataWriterContext,
@@ -62,7 +64,7 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
           Some(orderList),
           true)
       case None =>
-        logDebug(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for ${celebornFile.storageType.name()}")
+        logDebug(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for $storageType")
         null
     }
   }

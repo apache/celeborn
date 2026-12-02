@@ -562,6 +562,36 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       writer)
   }
 
+  /**
+   * Undoes createDiskFile and registerDiskFilePartitionWriter for a file that a memory file failed
+   * to be evicted to. The writer is still registered as a memory writer.
+   */
+  def unregisterDiskFilePartitionWriter(
+      writer: PartitionDataWriter,
+      workingDir: File,
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo): Unit = {
+    val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
+    if (shuffleDiskFileInfos != null) {
+      shuffleDiskFileInfos.remove(fileName, fileInfo)
+    }
+    if (fileInfo.isHdfs) {
+      hdfsWriters.remove(fileInfo.getFilePath, writer)
+    } else if (fileInfo.isS3) {
+      s3Writers.remove(fileInfo.getFilePath, writer)
+    } else if (fileInfo.isOSS) {
+      ossWriters.remove(fileInfo.getFilePath, writer)
+    } else {
+      // The writer still has its memory file, so it is unregistered by the path of this file.
+      deviceMonitor.unregisterFileWriter(writer, fileInfo.getFilePath)
+      val writers = workingDirWriters.get(workingDir)
+      if (writers != null) {
+        writers.remove(fileInfo.getFilePath, writer)
+      }
+    }
+  }
+
   def getFileInfo(
       shuffleKey: String,
       fileName: String): FileInfo = {

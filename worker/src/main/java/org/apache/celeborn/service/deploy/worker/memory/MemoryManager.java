@@ -348,6 +348,7 @@ public class MemoryManager {
           break;
         }
         if (!NonFatal.apply(t)) {
+          // Fatal errors other than an interruption are unchecked, so they are rethrown as is.
           Throwables.throwIfUnchecked(t);
           throw new IllegalStateException(t);
         }
@@ -373,7 +374,7 @@ public class MemoryManager {
       private long lastReportTimeMs;
       private int count = 0;
       private String firstWriter;
-      private Throwable first;
+      private Throwable firstFailure;
     }
 
     private final long intervalMs;
@@ -397,7 +398,7 @@ public class MemoryManager {
       Failures failures = failuresByReason.computeIfAbsent(reason, r -> new Failures());
       if (failures.count == 0) {
         failures.firstWriter = String.valueOf(writer);
-        failures.first = failure;
+        failures.firstFailure = failure;
       }
       failures.count++;
     }
@@ -419,15 +420,17 @@ public class MemoryManager {
             "Failed to evict memory files {} times since the last report, reason: {}. "
                 + "The first failure was evicting {}";
         if (NO_EVICT_FILE.equals(entry.getKey())) {
-          logger.warn(msg, failures.count, entry.getKey(), failures.firstWriter, failures.first);
+          logger.warn(
+              msg, failures.count, entry.getKey(), failures.firstWriter, failures.firstFailure);
         } else {
-          logger.error(msg, failures.count, entry.getKey(), failures.firstWriter, failures.first);
+          logger.error(
+              msg, failures.count, entry.getKey(), failures.firstWriter, failures.firstFailure);
         }
         failures.reported = true;
         failures.lastReportTimeMs = now;
         failures.count = 0;
         failures.firstWriter = null;
-        failures.first = null;
+        failures.firstFailure = null;
         reported++;
       }
       return reported;
