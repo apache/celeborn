@@ -19,7 +19,6 @@ package org.apache.celeborn.client.read;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.AccessDeniedException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -593,9 +592,10 @@ public abstract class CelebornInputStream extends InputStream {
             }
             throw interrupted;
           }
-          if (currentReader instanceof LocalPartitionReader && e instanceof AccessDeniedException) {
+          if (currentReader instanceof LocalPartitionReader
+              && LocalPartitionReader.shouldFetchFromWorker(e)) {
             PartitionLocation location = currentReader.getLocation();
-            logger.debug("Local access denied for {}, fetching from the worker", location);
+            logger.debug("Cannot open {} locally, fetching from the worker", location, e);
             localFileAccessDenied = true;
             currentReader.close();
             currentReader = createReaderWithRetry(location, null);

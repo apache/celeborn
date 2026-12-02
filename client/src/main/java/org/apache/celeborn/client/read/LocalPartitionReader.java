@@ -49,6 +49,7 @@ import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.util.FileChannelUtils;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.UnsupportedStorageDirectoryException;
 import org.apache.celeborn.common.util.ThreadUtils;
 
 public class LocalPartitionReader implements PartitionReader {
@@ -148,15 +149,22 @@ public class LocalPartitionReader implements PartitionReader {
     ShuffleClient.incrementLocalReadCounter();
   }
 
+  static boolean shouldFetchFromWorker(Exception e) {
+    return e instanceof AccessDeniedException || e instanceof UnsupportedStorageDirectoryException;
+  }
+
   private void doFetchChunks(int chunkIndex, int toFetch) {
     try {
       if (shuffleChannel == null) {
         try {
           shuffleChannel = FileChannelUtils.openReadableFileChannel(fullPath);
-        } catch (AccessDeniedException e) {
-          // No chunks have been read. The worker can serve this file through its storage root.
-          exception.set(e);
-          return;
+        } catch (IOException e) {
+          if (shouldFetchFromWorker(e)) {
+            // No chunks have been read. Let the worker serve the file through its storage root.
+            exception.set(e);
+            return;
+          }
+          throw e;
         }
         if (mapRangeRead) {
           shuffleChannel.position(chunkOffsets.get(chunkIndex));

@@ -21,7 +21,11 @@ import static org.apache.celeborn.common.util.JavaUtils.timeOutOrMeetCondition;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.NoSuchFileException;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -30,6 +34,7 @@ import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,6 +43,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.DiskFileInfo;
 import org.apache.celeborn.common.meta.MapFileMeta;
+import org.apache.celeborn.common.util.FileChannelUtils;
 import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager;
@@ -69,6 +75,32 @@ public class CreditStreamManagerSuiteJ {
     temporaryFile.createNewFile();
     indexFile.createNewFile();
     return temporaryFile;
+  }
+
+  @Test
+  public void testClosesMapDataChannelWhenIndexOpenFails() throws Exception {
+    DiskFileInfo info =
+        new DiskFileInfo(
+            new File(tempDir, "map-data"), new UserIdentifier("default", "default"), conf);
+    MapFileMeta meta = new MapFileMeta(1024, 10);
+    meta.setMountPoint("/tmp");
+    info.replaceFileMeta(meta);
+    FileChannel data = Mockito.mock(FileChannel.class);
+    ConcurrentHashMap<String, ExecutorService> readers = new ConcurrentHashMap<>();
+    try (MockedStatic<FileChannelUtils> channels = Mockito.mockStatic(FileChannelUtils.class)) {
+      channels
+          .when(() -> FileChannelUtils.openReadableFileChannel(info.getFilePath(), null))
+          .thenReturn(data);
+      channels
+          .when(() -> FileChannelUtils.openReadableFileChannel(info.getIndexPath(), null))
+          .thenThrow(new NoSuchFileException(info.getIndexPath()));
+      Assert.assertThrows(
+          NoSuchFileException.class,
+          () -> new MapPartitionData(1, 4, readers, 1, info, ignored -> {}, 1));
+      Mockito.verify(data).close();
+    } finally {
+      readers.values().forEach(ExecutorService::shutdownNow);
+    }
   }
 
   @Test

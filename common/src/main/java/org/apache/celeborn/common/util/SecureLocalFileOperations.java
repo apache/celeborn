@@ -205,7 +205,8 @@ public final class SecureLocalFileOperations {
     Path absoluteRoot = root.toAbsolutePath().normalize();
     Path absolute = file.toAbsolutePath().normalize();
     if (!absolute.startsWith(absoluteRoot) || absolute.equals(absoluteRoot)) {
-      throw new IOException("Shuffle file must remain within its configured storage root");
+      throw new InvalidStoragePathException(
+          "Shuffle file must remain within its configured storage root");
     }
     return absoluteRoot.relativize(absolute);
   }
@@ -235,7 +236,7 @@ public final class SecureLocalFileOperations {
                   relative.getFileName(), BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
               .readAttributes();
       if (!attributes.isRegularFile()) {
-        throw new IOException("Shuffle path must identify a regular file");
+        throw new InvalidStoragePathException("Shuffle path must identify a regular file");
       }
     } catch (NoSuchFileException missing) {
       if (!allowMissing) throw missing;

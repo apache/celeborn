@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -248,8 +249,26 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       boolean fileSorting = true;
       synchronized (sorting) {
         // Storage recovery can verify the sorted pair even if the sorter catalog was not saved.
-        if (!diskFileInfo.isDFS() && diskFileInfo.getReduceFileMeta().getSorted().get()) {
-          sorted.add(fileId);
+        if (!diskFileInfo.isDFS()) {
+          if (diskFileInfo.getReduceFileMeta().getSorted().get()) {
+            sorted.add(fileId);
+          } else if (sorted.contains(fileId) && !sorting.contains(fileId)) {
+            // The persisted sorter catalog can outlive its files. Validate it once before reuse.
+            java.nio.file.Path root = diskFileInfo.getLocalStorageRoot();
+            if (root == null) {
+              root = Paths.get(diskFileInfo.getFilePath()).toAbsolutePath().getRoot();
+            }
+            try {
+              SecureLocalFileOperations.validateFile(root, Paths.get(sortedFilePath));
+              SecureLocalFileOperations.validateFile(root, Paths.get(indexFilePath));
+              diskFileInfo.getReduceFileMeta().setSorted();
+            } catch (NoSuchFileException
+                | SecureLocalFileOperations.InvalidStoragePathException e) {
+              SecureLocalFileOperations.validateFile(root, Paths.get(diskFileInfo.getFilePath()));
+              sorted.remove(fileId);
+              indexCache.invalidate(fileId);
+            }
+          }
         }
         if (sorted.contains(fileId)) {
           fileSorting = false;

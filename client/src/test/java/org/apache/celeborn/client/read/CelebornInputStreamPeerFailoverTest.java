@@ -30,19 +30,26 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
@@ -54,6 +61,7 @@ import java.util.HashMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.netty.buffer.ByteBuf;
@@ -62,6 +70,8 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.MockMakers;
+import org.mockito.MockedStatic;
 import org.roaringbitmap.RoaringBitmap;
 
 import org.apache.celeborn.client.ShuffleClient;
@@ -80,6 +90,9 @@ import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.common.util.ExceptionMaker;
+import org.apache.celeborn.common.util.FileChannelUtils;
+import org.apache.celeborn.common.util.SecureLocalFileOperations;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.UnsupportedStorageDirectoryException;
 import org.apache.celeborn.common.util.Utils;
 
 /** Tests for CelebornInputStream peer failover and interruption handling. */
@@ -323,6 +336,25 @@ public class CelebornInputStreamPeerFailoverTest {
 
   @Test
   public void testLocalAccessDeniedReadsFromSameWorkerThenResumesLocalReads() throws Exception {
+    verifyLocalOpenFailureFallsBack(null);
+  }
+
+  @Test
+  public void testUnsupportedLocalStorageProviderReadsFromSameWorker() throws Exception {
+    Path archive = temporaryFolder.getRoot().toPath().resolve("unsupported.zip");
+    try (FileSystem fs =
+        FileSystems.newFileSystem(
+            URI.create("jar:" + archive.toUri()), Collections.singletonMap("create", "true"))) {
+      UnsupportedStorageDirectoryException unsupported =
+          assertThrows(
+              UnsupportedStorageDirectoryException.class,
+              () -> SecureLocalFileOperations.checkStorageDirectory(fs.getPath("/")));
+      verifyLocalOpenFailureFallsBack(unsupported);
+    }
+  }
+
+  private void verifyLocalOpenFailureFallsBack(UnsupportedStorageDirectoryException unsupported)
+      throws Exception {
     conf.set(CelebornConf.READ_LOCAL_SHUFFLE_FILE().key(), "true");
     conf.set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED().key(), "false");
     conf.set(CelebornConf.CLIENT_FETCH_MAX_RETRIES_FOR_EACH_REPLICA().key(), "1");
@@ -331,7 +363,14 @@ public class CelebornInputStreamPeerFailoverTest {
     PartitionLocation second = createPartitionLocation(host);
     second.setEpoch(1);
     Path shared = temporaryFolder.newFolder("shared").toPath();
-    assumeTrue(Files.getFileStore(shared).supportsFileAttributeView("posix"));
+    if (unsupported == null) {
+      assumeTrue(Files.getFileStore(shared).supportsFileAttributeView("posix"));
+      try {
+        SecureLocalFileOperations.checkStorageDirectory(shared);
+      } catch (UnsupportedStorageDirectoryException unsupportedProvider) {
+        assumeTrue(unsupportedProvider.getMessage(), false);
+      }
+    }
     byte[] firstBatch = singleByteBatch(0, 41);
     Path firstFile = Files.write(shared.resolve(first.getFileName()), firstBatch);
     Path secondFile =
@@ -382,22 +421,56 @@ public class CelebornInputStreamPeerFailoverTest {
         .when(client)
         .fetchChunk(eq(13L), eq(0), anyLong(), any(ChunkReceivedCallback.class));
 
-    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(shared);
-    try {
-      Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("--x------"));
-      assumeFalse("Test requires a user without directory read access", Files.isReadable(shared));
-      try (CelebornInputStream stream =
-          createInputStream(new ArrayList<>(Arrays.asList(first, second)), handlers, null)) {
-        assertEquals(41, stream.read());
-        assertEquals(42, stream.read());
-        assertEquals(-1, stream.read());
+    if (unsupported == null) {
+      Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(shared);
+      try {
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("--x------"));
+        assumeFalse("Test requires a user without directory read access", Files.isReadable(shared));
+        try (CelebornInputStream stream =
+            createInputStream(new ArrayList<>(Arrays.asList(first, second)), handlers, null)) {
+          assertEquals(41, stream.read());
+          assertEquals(42, stream.read());
+          assertEquals(-1, stream.read());
+        }
+        assertEquals(Arrays.asList(11L, 13L, 12L), closedStreams);
+      } finally {
+        Files.setPosixFilePermissions(shared, permissions);
       }
-      assertEquals(Arrays.asList(11L, 13L, 12L), closedStreams);
-      verify(client).sendRpcSync(any(ByteBuffer.class), anyLong());
-      verify(shuffleClient, never()).excludeFailedFetchLocation(anyString(), any());
-    } finally {
-      Files.setPosixFilePermissions(shared, permissions);
+    } else {
+      Field pool = LocalPartitionReader.class.getDeclaredField("readLocalShufflePool");
+      pool.setAccessible(true);
+      Object original = pool.get(null);
+      ThreadPoolExecutor immediate = mock(ThreadPoolExecutor.class);
+      when(immediate.submit(any(Runnable.class)))
+          .thenAnswer(
+              invocation -> {
+                invocation.<Runnable>getArgument(0).run();
+                return null;
+              });
+      // Static mocks are thread-local, so execute the local open on this test thread.
+      pool.set(null, immediate);
+      try (MockedStatic<FileChannelUtils> channels =
+          mockStatic(
+              FileChannelUtils.class,
+              withSettings().mockMaker(MockMakers.INLINE).defaultAnswer(CALLS_REAL_METHODS))) {
+        channels
+            .when(() -> FileChannelUtils.openReadableFileChannel(firstFile.toString()))
+            .thenThrow(unsupported);
+        try (CelebornInputStream stream =
+            createInputStream(
+                new ArrayList<>(Collections.singletonList(first)),
+                new ArrayList<>(Collections.singletonList(handlers.get(0))),
+                null)) {
+          assertEquals(41, stream.read());
+          assertEquals(-1, stream.read());
+        }
+        assertEquals(Arrays.asList(11L, 13L), closedStreams);
+      } finally {
+        pool.set(null, original);
+      }
     }
+    verify(client).sendRpcSync(any(ByteBuffer.class), anyLong());
+    verify(shuffleClient, never()).excludeFailedFetchLocation(anyString(), any());
   }
 
   private static byte[] singleByteBatch(int batchId, int value) {

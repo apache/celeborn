@@ -59,7 +59,7 @@ class StoragePolicyCase1 extends CelebornFunSuite {
   val mockedFlusher = mock[Flusher]
   val mockedFile = mock[File]
   when(
-    mockedStorageManager.createDiskFile(
+    mockedStorageManager.createDiskFileDuringRegistration(
       any(),
       any(),
       any(),

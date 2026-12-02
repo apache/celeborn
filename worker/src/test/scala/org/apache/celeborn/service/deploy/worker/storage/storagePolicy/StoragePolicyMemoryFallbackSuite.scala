@@ -93,7 +93,7 @@ class StoragePolicyMemoryFallbackSuite extends CelebornFunSuite {
       if (backends(Type.OSS)) "oss://test-bucket/celeborn" else "")
     Mockito.when(manager.hdfsPermission).thenReturn(new FsPermission("755"))
     Mockito.when(manager.localOrDfsStorageAvailable).thenReturn(backends.nonEmpty)
-    Mockito.doCallRealMethod().when(manager).createDiskFile(
+    Mockito.doCallRealMethod().when(manager).createDiskFileDuringRegistration(
       any[PartitionLocation](),
       anyString(),
       anyInt(),

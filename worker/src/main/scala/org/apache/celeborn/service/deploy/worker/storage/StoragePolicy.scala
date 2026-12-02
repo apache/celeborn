@@ -137,43 +137,48 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
             if (storageManager.localOrDfsStorageAvailable) {
               logDebug(
                 s"create non-memory file type $storageInfoType (evict=$evict, override=$overrideType) for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
-              val (flusher, diskFileInfo, workingDir) = storageManager.createDiskFile(
-                location,
-                partitionDataWriterContext.getAppId,
-                partitionDataWriterContext.getShuffleId,
-                location.getFileName,
-                partitionDataWriterContext.getUserIdentifier,
-                partitionDataWriterContext.getPartitionType,
-                partitionDataWriterContext.isPartitionSplitEnabled,
-                overrideType)
-              partitionDataWriterContext.setWorkingDir(workingDir)
-              val metaHandler = getPartitionMetaHandler(diskFileInfo)
-              if (flusher.isInstanceOf[LocalFlusher]
-                && location.getStorageInfo.localDiskAvailable()) {
-                new LocalTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
-              } else {
-                new DfsTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
-              }
+              val shuffleKey = partitionDataWriterContext.getShuffleKey
+              storageManager.startFileCreation(shuffleKey, evict)
+              try {
+                val (flusher, diskFileInfo, workingDir) =
+                  storageManager.createDiskFileDuringRegistration(
+                    location,
+                    partitionDataWriterContext.getAppId,
+                    partitionDataWriterContext.getShuffleId,
+                    location.getFileName,
+                    partitionDataWriterContext.getUserIdentifier,
+                    partitionDataWriterContext.getPartitionType,
+                    partitionDataWriterContext.isPartitionSplitEnabled,
+                    overrideType)
+                partitionDataWriterContext.setWorkingDir(workingDir)
+                val metaHandler = getPartitionMetaHandler(diskFileInfo)
+                if (flusher.isInstanceOf[LocalFlusher]
+                  && location.getStorageInfo.localDiskAvailable()) {
+                  new LocalTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                } else {
+                  new DfsTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                }
+              } finally storageManager.finishFileCreation(shuffleKey)
             } else {
               logError(
                 s"CANNOT create non-memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName} because localOrDfsStorageAvailable is false")
