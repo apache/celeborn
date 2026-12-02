@@ -218,7 +218,7 @@ public class PartitionDataWriter implements DeviceObserver {
     }
     // Only memory files can be evicted. The memory manager works on a snapshot of memory writers,
     // so it may reach a writer that a push has already evicted to disk.
-    if (!(currentTierWriter instanceof MemoryTierWriter)) {
+    if (!(currentTierWriter.fileInfo() instanceof MemoryFileInfo)) {
       return;
     }
     // Returns null when there is no evict policy for memory files, and throws a
