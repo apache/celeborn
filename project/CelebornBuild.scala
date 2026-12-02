@@ -832,11 +832,13 @@ object CelebornMaster {
       CeleborMPU.hadoopAwsDependencies
     } else if (profiles.exists(_.startsWith("aliyun"))) {
       CeleborMPU.hadoopAliyunDependencies
-    } else if (profiles.exists(_.startsWith("azure"))) {
-      CeleborMPU.hadoopAzureDependencies
     } else {
       Seq.empty
     }
+
+  // ADLS Gen2 (abfs/abfss) needs no MPU module, so it can be combined with aws or aliyun.
+  val azureDependencies =
+    if (profiles.exists(_.startsWith("azure"))) CeleborMPU.hadoopAzureDependencies else Seq.empty
 
   lazy val jmhDependencies = Seq(Dependencies.jmhCore, Dependencies.jmhGeneratorAnnprocess)
 
@@ -867,7 +869,7 @@ object CelebornMaster {
         Dependencies.ratisServer,
         Dependencies.ratisShell,
         Dependencies.scalatestMockito % "test",
-      ) ++ commonUnitTestDependencies ++ mpuDependencies ++ jmhDependencies
+      ) ++ commonUnitTestDependencies ++ mpuDependencies ++ azureDependencies ++ jmhDependencies
     )
 }
 
@@ -910,7 +912,7 @@ object CelebornWorker {
 
   if (profiles.exists(_.startsWith("azure"))) {
     // ADLS Gen2 (abfs/abfss) goes through the generic Hadoop FileSystem path, no MPU needed.
-    worker = worker.settings(libraryDependencies ++= CeleborMPU.hadoopAzureDependencies)
+    worker = worker.settings(libraryDependencies ++= CelebornMaster.azureDependencies)
   }
 }
 

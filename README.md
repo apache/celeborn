@@ -295,6 +295,14 @@ celeborn.hadoop.fs.azure.account.key.<account>.dfs.core.windows.net <account_key
 celeborn.worker.writer.create.parallel.enabled true
 ```
 
+Notes for ADLS Gen2:
+- Only `abfs://` / `abfss://` are supported. `wasb://` / `wasbs://` paths are accepted by the configuration, but the
+  legacy WASB connector does not support `append` unless `fs.azure.enable.append.support` is set, so flushes fail.
+- hadoop-azure buffers writes on local disk by default (`fs.azure.data.blocks.buffer=disk`, directory set by
+  `fs.azure.buffer.dir`), so workers still need some local scratch space even when ADLS is the only storage.
+- ABFS retries failed requests up to 30 times with backoff of up to 30 seconds (`fs.azure.io.retry.max.retries`,
+  `fs.azure.io.retry.max.backoff.interval`). Keep Celeborn RPC timeouts in line with these, or lower the retry settings.
+
 #### Deploy Celeborn on K8S
 Please refer to our [website](https://celeborn.apache.org/docs/latest/deploy_on_k8s/)
 
