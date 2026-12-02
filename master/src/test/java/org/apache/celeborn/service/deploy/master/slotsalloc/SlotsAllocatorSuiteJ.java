@@ -442,6 +442,9 @@ public class SlotsAllocatorSuiteJ {
       for (PartitionLocation location : locations._1) {
         counts.merge(location.getStorageInfo().getType(), 1, Integer::sum);
       }
+      for (PartitionLocation location : locations._2) {
+        counts.merge(location.getStorageInfo().getType(), 1, Integer::sum);
+      }
     }
     return counts;
   }
@@ -454,26 +457,79 @@ public class SlotsAllocatorSuiteJ {
   @Test
   public void testLocalDisksKeepAllSlotsWhileTheyHaveRoom() {
     List<Integer> partitionIds = IntStream.range(0, 300).boxed().collect(Collectors.toList());
-    for (SlotsAssignStrategy strategy : strategies()) {
+    for (boolean shouldReplicate : new boolean[] {false, true}) {
+      for (SlotsAssignStrategy strategy : strategies()) {
+        String name = strategy.getClass().getSimpleName() + ", replicate: " + shouldReplicate;
+        // The workers and the disk indexes are picked randomly, so repeat to cover the tail of the
+        // budgets landing on a single worker.
+        for (int run = 0; run < 10; run++) {
+          List<WorkerInfo> workers = prepareWorkers(true);
+          addHdfsDisks(workers);
+
+          Map<StorageInfo.Type, Integer> counts =
+              countLocationsByType(
+                  SlotsAllocator.offerSlots(
+                      workers,
+                      partitionIds,
+                      shouldReplicate,
+                      false,
+                      StorageInfo.ALL_TYPES_AVAILABLE_MASK,
+                      false,
+                      0,
+                      strategy));
+
+          assertEquals(
+              name,
+              Collections.singletonMap(StorageInfo.Type.SSD, shouldReplicate ? 600 : 300),
+              counts);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testLocalDisksTakePartitionsThatTheStrategyDoesNotBudget() {
+    List<Integer> partitionIds = IntStream.range(0, 300).boxed().collect(Collectors.toList());
+    for (boolean shouldReplicate : new boolean[] {false, true}) {
+      // The disks of host2 are the slowest group and have 5 available slots each, so LoadAware
+      // drops what that group can not take. Local disks of host0 and host1 still have room.
       List<WorkerInfo> workers = prepareWorkers(true);
+      for (WorkerInfo worker : workers) {
+        for (DiskInfo disk : worker.diskInfos().values()) {
+          if (worker.host().equals("host2")) {
+            disk.avgFetchTime_$eq(1000);
+            disk.availableSlots_$eq(5);
+          } else {
+            disk.avgFetchTime_$eq(1);
+          }
+        }
+      }
       addHdfsDisks(workers);
 
-      Map<StorageInfo.Type, Integer> counts =
-          countLocationsByType(
-              SlotsAllocator.offerSlots(
-                  workers,
-                  partitionIds,
-                  false,
-                  false,
-                  StorageInfo.ALL_TYPES_AVAILABLE_MASK,
-                  false,
-                  0,
-                  strategy));
+      Map<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>> slots =
+          SlotsAllocator.offerSlots(
+              workers,
+              partitionIds,
+              shouldReplicate,
+              false,
+              StorageInfo.ALL_TYPES_AVAILABLE_MASK,
+              false,
+              0,
+              new LoadAwareSlotsAssignStrategy(3, 0.1, 0, 1, 0));
 
+      String name = "replicate: " + shouldReplicate;
       assertEquals(
-          strategy.getClass().getSimpleName(),
-          Collections.singletonMap(StorageInfo.Type.SSD, 300),
-          counts);
+          name,
+          Collections.singletonMap(StorageInfo.Type.SSD, shouldReplicate ? 600 : 300),
+          countLocationsByType(slots));
+      WorkerInfo slowWorker =
+          workers.stream().filter(worker -> worker.host().equals("host2")).findFirst().get();
+      Map<String, Integer> slowWorkerLocationsPerDisk =
+          SlotsAllocator.slotsToDiskAllocations(slots).get(slowWorker);
+      assertTrue(
+          name + ": " + slowWorkerLocationsPerDisk,
+          slowWorkerLocationsPerDisk == null
+              || slowWorkerLocationsPerDisk.values().stream().allMatch(count -> count <= 5));
     }
   }
 
@@ -534,6 +590,7 @@ public class SlotsAllocatorSuiteJ {
         int locations = 0;
         int remoteLocations = 0;
         Map<String, Integer> localLocationsPerDisk = new HashMap<>();
+        Map<WorkerInfo, Integer> localLocationsPerWorker = new HashMap<>();
         for (Map.Entry<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>> entry :
             slots.entrySet()) {
           List<PartitionLocation> workerLocations = new ArrayList<>(entry.getValue()._1);
@@ -547,6 +604,7 @@ public class SlotsAllocatorSuiteJ {
                   entry.getKey().host() + location.getStorageInfo().getMountPoint(),
                   1,
                   Integer::sum);
+              localLocationsPerWorker.merge(entry.getKey(), 1, Integer::sum);
             }
           }
         }
@@ -556,8 +614,15 @@ public class SlotsAllocatorSuiteJ {
         // Local disks take the slots they have, and only the rest goes to remote storage.
         assertTrue(name, localLocationsPerDisk.values().stream().allMatch(count -> count <= 10));
         if (shouldReplicate) {
-          // A primary and its replica need slots on two different workers.
-          assertTrue(name + ": " + localLocations, localLocations >= 80);
+          // A primary and its replica need local slots on two different workers, so local slots
+          // can be left only on a single worker, and a partition is either local or remote.
+          long workersWithLocalSlotsLeft =
+              workers.stream()
+                  .filter(worker -> localLocationsPerWorker.getOrDefault(worker, 0) < 30)
+                  .count();
+          assertTrue(
+              name + ": " + localLocationsPerWorker.values(), workersWithLocalSlotsLeft <= 1);
+          assertEquals(name, 0, localLocations % 2);
         } else {
           assertEquals(name, 90, localLocations);
         }
