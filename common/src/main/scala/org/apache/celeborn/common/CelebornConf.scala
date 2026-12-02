@@ -3850,8 +3850,8 @@ object CelebornConf extends Logging {
     buildConf("celeborn.worker.index")
       .categories("worker")
       .doc("Optional non-negative Worker ordinal used for autoscaling. " +
-        "Set this to the Pod ordinal for Workers managed by a Kubernetes or OpenKruise " +
-        "StatefulSet. The default of -1 identifies an unmanaged Worker.")
+        "Set this to the Pod ordinal only for Workers in the single StatefulSet targeted " +
+        "by the scale manager. Set it to -1 for all other Workers.")
       .version("1.0.0")
       .intConf
       .checkValue(_ >= -1, "Worker index must be -1 or a non-negative ordinal.")
@@ -6621,7 +6621,8 @@ object CelebornConf extends Logging {
       .categories("master")
       .dynamic
       .version("1.0.0")
-      .doc("Whether the default scale manager may activate workers or add capacity.")
+      .doc("Whether the default scale manager may activate workers or add capacity. " +
+        "In HA deployments, enable only after every Master supports scale checkpoints.")
       .booleanConf
       .createWithDefault(false)
 
@@ -6631,7 +6632,8 @@ object CelebornConf extends Logging {
       .dynamic
       .version("1.0.0")
       .doc("Whether the default scale manager may drain workers or reduce capacity as a " +
-        "scale-down operation. Recommissioning may still cancel unregistered replicas.")
+        "scale-down operation. " +
+        "In HA deployments, enable only after every Master supports scale checkpoints.")
       .booleanConf
       .createWithDefault(false)
 

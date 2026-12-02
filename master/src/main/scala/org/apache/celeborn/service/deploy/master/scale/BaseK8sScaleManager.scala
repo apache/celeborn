@@ -19,9 +19,9 @@ package org.apache.celeborn.service.deploy.master.scale
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
-import scala.util.Try
 
-import UnconfirmedScaleOperationStatus._
+import PendingScaleOutcome._
+import ScaleSubmitResult._
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf._
@@ -29,7 +29,7 @@ import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.internal.config.ConfigEntry
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.metrics.WorkerStats
-import org.apache.celeborn.common.protocol.{PbPendingScaleOperation, PbScaleCheckpoint, PbScaleOperationRequest, PbScaleType, PbWorkerStatus, WorkerEventType}
+import org.apache.celeborn.common.protocol.{PbPendingScaleOperation, PbScaleCheckpoint, PbScaleOperationRequest, PbScaleType, PbScaleWorkerMembership, PbWorkerStatus, WorkerEventType}
 import org.apache.celeborn.server.common.service.config.DynamicConfigServiceFactory
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.HAHelper
 
@@ -52,24 +52,22 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
 
   protected def getCurrentClusterInfo(): ClusterInfo
 
-  protected def doScaleOperation(
+  protected def submitScaleOperation(
+      operation: ScaleOperation,
+      cluster: ClusterInfo): ScaleSubmitResult
+
+  protected def reconcileScaleOperation(
       operation: ScaleOperation,
       workloadUid: String,
-      platformVersion: String): String
-
-  protected def checkOperation(operationId: String): OperationResult
-
-  protected def checkUnconfirmedScaleOperation(
-      operation: ScaleOperation,
       platformVersion: String,
-      cluster: ClusterInfo): UnconfirmedScaleOperationStatus = Unresolved
+      operationId: Option[String],
+      current: ClusterInfo): PendingScaleOutcome
 
   protected def cancelUnconfirmedScaleOperation(
       operation: ScaleOperation,
+      workloadUid: String,
       platformVersion: String,
-      cluster: ClusterInfo): Boolean = false
-
-  protected def isRejectedPlatformUpdate(error: Exception): Boolean = false
+      current: ClusterInfo): Boolean = false
 
   protected def currentTimeMillis: Long = System.currentTimeMillis()
 
@@ -90,7 +88,8 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     val upEnabled = setting(AUTO_SCALE_UP_ENABLED)
     val downEnabled = setting(AUTO_SCALE_DOWN_ENABLED)
     val enabled = upEnabled || downEnabled
-    if (!enabled && !statusSystem.getScaleCheckpoint.hasPending) {
+    val state = statusSystem.getScaleCheckpoint
+    if (!enabled && !state.hasPending && !state.hasConfirmedWorkerMembership) {
       return
     }
 
@@ -122,36 +121,54 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       statusSystem.workersMap.values().asScala.toVector
     }
     val checkpoint = new Checkpoint(leaderTerm.getOrElse(-1L), () => stillLeader())
-    val pendingOperationId = checkpoint.current.getPending.getOperationId
-    val result =
-      if (pendingOperationId.isEmpty) None else Some(Try(checkOperation(pendingOperationId)))
     val clusterInfo = getCurrentClusterInfo()
     val expectedIndices = clusterInfo.expectedWorkerIndices
     val expectedIndexSet = expectedIndices.toSet
     val workers = registeredWorkers.filter(worker => expectedIndexSet.contains(worker.workerIndex))
-    val workerStats = workers.flatMap { worker =>
-      Option(statusSystem.workerStats.get(worker)).flatMap(ref => Option(ref.get()))
-        .map(worker -> _)
-    }.toMap
-    val metricsReady = workerStats.size == workers.size
-    if (!metricsReady && !checkpoint.current.hasPending) {
-      return
+      .sortBy(_.workerIndex)
+    val (parked, unparked) = workers.partition(statusSystem.operatorParkedWorkers.contains)
+    val (idle, nonIdle) =
+      unparked.partition(_.getWorkerStatus.getState == PbWorkerStatus.State.Idle)
+    val (draining, normal) = nonIdle.partition { worker =>
+      Option(statusSystem.workerEventInfos.get(worker))
+        .exists(_.getEventType == WorkerEventType.DecommissionThenIdle)
     }
-    lazy val currentPlan = planScaleOperation(
-      clusterInfo,
-      expectedIndices,
-      workers,
-      workerStats,
-      checkpoint.current.getAccountedExclWorkerCnt)
+    def statsFor(worker: WorkerInfo): Option[WorkerStats] =
+      Option(statusSystem.workerStats.get(worker)).flatMap(ref => Option(ref.get()))
+    val normalStats = normal.flatMap(statsFor)
+    val hasDuplicateOrdinals = workers.iterator.map(_.workerIndex).toSet.size != workers.size
+    val canPlan = !hasDuplicateOrdinals && normalStats.size == normal.size
+    lazy val currentPlan = {
+      val parkedStats = parked.map { worker =>
+        statsFor(worker).getOrElse {
+          val ratio =
+            if (worker.getWorkerStatus.getState == PbWorkerStatus.State.Idle) 0.0 else Double.NaN
+          WorkerStats(Map(
+            WorkerStats.MemoryPressureRatio -> ratio,
+            WorkerStats.LastMinuteSystemLoadRatio -> ratio,
+            WorkerStats.DiskUsedRatio -> ratio))
+        }
+      }
+      planScaleOperation(
+        clusterInfo,
+        expectedIndices,
+        normal,
+        draining,
+        idle,
+        parked,
+        normalStats ++ parkedStats,
+        checkpoint.current.getAccountedExclWorkerCnt,
+        upEnabled)
+    }
     if (!stillLeader() ||
       !recoverOperation(
         checkpoint,
         clusterInfo,
-        result,
         upEnabled,
         downEnabled,
-        if (metricsReady) Some(currentPlan) else None) ||
-      !enabled || !clusterInfo.isInRunningStatus || !metricsReady) {
+        hasDuplicateOrdinals,
+        if (canPlan) Some(currentPlan) else None) ||
+      !enabled || !clusterInfo.isInRunningStatus || !canPlan) {
       return
     }
     val (operation, target) = currentPlan
@@ -177,22 +194,24 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       return
     }
 
+    val indices = targetIndices(operation)
+    if (!platformActionsEnabled(expectedIndexSet, indices, upEnabled, downEnabled)) {
+      return
+    }
+
     if (operation.scaleType == PbScaleType.SCALE_UP && upEnabled) {
-      if (operation.activateWorkers.nonEmpty) {
-        statusSystem.handleWorkerEvent(
-          WorkerEventType.Recommission_VALUE,
-          operation.activateWorkers.asJava,
-          MasterClient.genRequestId())
-      }
-      clusterMayNeedScale(operation, clusterInfo, target, checkpoint)
+      val changed = operation.activateWorkers.nonEmpty && statusSystem.handleAutoscalerWorkerEvent(
+        WorkerEventType.Recommission_VALUE,
+        operation.activateWorkers.asJava,
+        MasterClient.genRequestId())
+      clusterMayNeedScale(operation, clusterInfo, target, checkpoint, changed)
     } else if (operation.scaleType == PbScaleType.SCALE_DOWN && downEnabled) {
-      if (operation.decommissionWorkers.nonEmpty) {
-        statusSystem.handleWorkerEvent(
+      val changed =
+        operation.decommissionWorkers.nonEmpty && statusSystem.handleAutoscalerWorkerEvent(
           WorkerEventType.DecommissionThenIdle_VALUE,
           operation.decommissionWorkers.asJava,
           MasterClient.genRequestId())
-      }
-      clusterMayNeedScale(operation, clusterInfo, target, checkpoint)
+      clusterMayNeedScale(operation, clusterInfo, target, checkpoint, changed)
     }
   }
 
@@ -217,82 +236,121 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
   private def recoverOperation(
       checkpoint: Checkpoint,
       cluster: ClusterInfo,
-      poll: Option[Try[OperationResult]],
       upEnabled: Boolean,
       downEnabled: Boolean,
+      hasDuplicateOrdinals: Boolean,
       currentPlan: => Option[(ScaleOperation, ScaleTarget)]): Boolean = {
     val state = checkpoint.current
     if (state.getWorkloadUid.nonEmpty && state.getWorkloadUid != cluster.workloadUid) {
-      return checkpoint.save(PbScaleCheckpoint.newBuilder().setWorkloadUid(cluster.workloadUid))
+      val next = state.toBuilder
+        .setWorkloadUid(cluster.workloadUid)
+        .clearAccountedExclWorkerCnt()
+        .clearLastOperation()
+        .clearPending()
+      reconcileWorkerMembership(next, state, cluster)
+      return checkpoint.save(next)
     }
     if (!state.hasPending) {
+      if (state.hasConfirmedWorkerMembership && cluster.isInRunningStatus) {
+        val membership = workerMembership(cluster.expectedWorkerIndices)
+        return state.getConfirmedWorkerMembership == membership ||
+          checkpoint.save(state.toBuilder.setConfirmedWorkerMembership(membership))
+      }
       return true
     }
-    val pending = state.getPending
-    val result = poll.map(_.get)
-    if (result.exists(!_.isFinalStatus)) {
-      return false
-    }
 
+    val pending = state.getPending
     val operation = ScaleOperation.fromPb(pending.getOperation)
-    val operationId = pending.getOperationId
-    val next = state.toBuilder.clearPending()
-    if (operationId.nonEmpty) {
-      next.setLastOperation(operationRecord(operationId, operation.copy(isFinished = true)))
-      if (result.exists(!_.success)) {
-        return checkpoint.save(next)
-      }
-    }
-    if (!cluster.isInRunningStatus) {
-      return false
-    }
     val platformVersion = pending.getPlatformVersion
-    val unconfirmedStatus =
-      if (operationId.isEmpty) {
-        Some(checkUnconfirmedScaleOperation(operation, platformVersion, cluster))
-      } else {
-        None
-      }
-    if (unconfirmedStatus.contains(Applied) ||
-      (operationId.nonEmpty && cluster.matchesSpec(operation))) {
-      next.setLastOperation(operationRecord(operationId, operation.copy(isFinished = true)))
-      if (pending.hasAccountedExclWorkerCnt) {
-        next.setAccountedExclWorkerCnt(pending.getAccountedExclWorkerCnt)
-      }
-      checkpoint.save(next)
-    } else if (operationId.nonEmpty || unconfirmedStatus.contains(Obsolete)) {
-      checkpoint.save(next)
-    } else {
-      def cancelPending(): Boolean = {
-        if (checkpoint.stillLeader() &&
-          cancelUnconfirmedScaleOperation(operation, platformVersion, cluster)) {
-          checkpoint.save(next)
+    val operationId = Option(pending.getOperationId).filter(_.nonEmpty)
+    reconcileScaleOperation(
+      operation,
+      state.getWorkloadUid,
+      platformVersion,
+      operationId,
+      cluster) match {
+      case InProgress => false
+      case Succeeded =>
+        val next = state.toBuilder.setLastOperation(
+          operationRecord(operationId.getOrElse(""), operation.copy(isFinished = true)))
+        if (pending.hasAccountedExclWorkerCnt) {
+          next.setAccountedExclWorkerCnt(pending.getAccountedExclWorkerCnt)
         }
-        false
-      }
-      val enabled = if (operation.scaleType == PbScaleType.SCALE_UP) upEnabled else downEnabled
-      val indices = targetIndices(operation)
-      if (!enabled) return cancelPending()
-      currentPlan match {
-        case None => !safePlatformTarget(indices) && cancelPending()
-        case Some((plan, target)) =>
-          val sameTarget = plan.scaleType == operation.scaleType &&
+        finishPending(checkpoint, next, cluster)
+      case Terminated =>
+        val next = state.toBuilder
+        operationId.foreach(id =>
+          next.setLastOperation(operationRecord(id, operation.copy(isFinished = true))))
+        finishPending(checkpoint, next, cluster)
+      case Retryable =>
+        val currentIndices = cluster.expectedWorkerIndices.toSet
+        val indices = targetIndices(operation)
+        val removesWorkerIndices =
+          pending.getRemovesWorkerIndices || !currentIndices.subsetOf(indices)
+        val enabled = (!removesWorkerIndices || downEnabled) &&
+          platformActionsEnabled(currentIndices, indices, upEnabled, downEnabled)
+        val candidate = if (enabled && !hasDuplicateOrdinals) currentPlan else None
+        val matchesPlan = candidate.forall { case (plan, target) =>
+          plan.scaleType == operation.scaleType &&
             plan.specWorkerCnt == operation.specWorkerCnt &&
             plan.reservedWorkerIndices.toSet == operation.reservedWorkerIndices.toSet &&
             pending.hasAccountedExclWorkerCnt == (plan.specWorkerCnt == target.targetSpecWorkerCnt) &&
             (!pending.hasAccountedExclWorkerCnt ||
               pending.getAccountedExclWorkerCnt == target.accountedExclWorkerCnt)
-          if (sameTarget && safePlatformTarget(indices)) {
-            if (unconfirmedStatus.contains(Retryable) && checkpoint.stillLeader()) {
-              submitPlatformUpdate(checkpoint, pending, operation, firstAttempt = false)
-            }
-            false
-          } else {
-            cancelPending()
+        }
+        def cancelPending(): Unit = {
+          if (checkpoint.stillLeader() &&
+            cancelUnconfirmedScaleOperation(
+              operation,
+              state.getWorkloadUid,
+              platformVersion,
+              cluster)) {
+            finishPending(checkpoint, state.toBuilder, cluster)
           }
-      }
+        }
+        if (!enabled || hasDuplicateOrdinals || !matchesPlan ||
+          (removesWorkerIndices && !safePlatformTarget(currentIndices, indices))) {
+          cancelPending()
+        } else if (candidate.nonEmpty && checkpoint.stillLeader()) {
+          submitPlatformUpdate(checkpoint, pending, operation, cluster)(cancelPending())
+        }
+        false
     }
   }
+
+  private def finishPending(
+      checkpoint: Checkpoint,
+      next: PbScaleCheckpoint.Builder,
+      cluster: ClusterInfo): Boolean = {
+    val state = checkpoint.current
+    next.clearPending()
+    if (state.getPending.getRemovesWorkerIndices || state.hasConfirmedWorkerMembership) {
+      reconcileWorkerMembership(next, state, cluster)
+    }
+    checkpoint.save(next)
+  }
+
+  private def reconcileWorkerMembership(
+      next: PbScaleCheckpoint.Builder,
+      state: PbScaleCheckpoint,
+      cluster: ClusterInfo): Unit = {
+    if (cluster.isInRunningStatus) {
+      next.setConfirmedWorkerMembership(workerMembership(cluster.expectedWorkerIndices))
+    } else if (state.getPending.getRemovesWorkerIndices) {
+      val pendingIndices = targetIndices(ScaleOperation.fromPb(state.getPending.getOperation))
+      val allowedIndices =
+        if (state.hasConfirmedWorkerMembership) {
+          state.getConfirmedWorkerMembership.getWorkerIndicesList.asScala.iterator
+            .map(_.intValue()).filter(pendingIndices).toVector
+        } else {
+          pendingIndices.toVector.sorted
+        }
+      next.setConfirmedWorkerMembership(workerMembership(allowedIndices))
+    }
+  }
+
+  private def workerMembership(indices: Seq[Int]): PbScaleWorkerMembership =
+    PbScaleWorkerMembership.newBuilder().addAllWorkerIndices(indices.map(Int.box).asJava).build()
 
   private def operationRecord(id: String, operation: ScaleOperation): PbScaleOperationRequest =
     PbScaleOperationRequest.newBuilder().setOperationId(id).setScaleOperation(
@@ -303,13 +361,21 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       operation.specWorkerCnt,
       operation.reservedWorkerIndices.toSet).toSet
 
-  // Every registered managed worker outside the target ordinals must already be Idle before platform removal.
-  private def safePlatformTarget(expectedIndices: Set[Int]): Boolean = {
+  private def platformActionsEnabled(
+      currentIndices: Set[Int],
+      targetIndices: Set[Int],
+      upEnabled: Boolean,
+      downEnabled: Boolean): Boolean =
+    (upEnabled || targetIndices.subsetOf(currentIndices)) &&
+      (downEnabled || currentIndices.subsetOf(targetIndices))
+
+  private def safePlatformTarget(currentIndices: Set[Int], targetIndices: Set[Int]): Boolean = {
+    val removed = currentIndices -- targetIndices
     statusSystem.workersMap.synchronized {
       statusSystem.workersMap.values().asScala.forall { worker =>
-        val index = worker.workerIndex
-        index < 0 || expectedIndices.contains(index) ||
-        worker.getWorkerStatus.getState == PbWorkerStatus.State.Idle
+        !removed.contains(worker.workerIndex) ||
+        (worker.getWorkerStatus.getState == PbWorkerStatus.State.Idle &&
+          !statusSystem.operatorParkedWorkers.contains(worker))
       }
     }
   }
@@ -318,18 +384,18 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       checkpoint: Checkpoint,
       pending: PbPendingScaleOperation,
       operation: ScaleOperation,
-      firstAttempt: Boolean): Unit = {
-    val id =
-      try {
-        doScaleOperation(operation, checkpoint.current.getWorkloadUid, pending.getPlatformVersion)
-      } catch {
-        case error: Exception if firstAttempt && isRejectedPlatformUpdate(error) =>
-          checkpoint.save(checkpoint.current.toBuilder.clearPending())
-          throw error
-      }
-    checkpoint.save(checkpoint.current.toBuilder
-      .setPending(pending.toBuilder.setOperationId(id))
-      .setLastOperation(operationRecord(id, operation)))
+      cluster: ClusterInfo)(onRejected: => Unit): Unit = {
+    submitScaleOperation(operation, cluster) match {
+      case Accepted(id) =>
+        checkpoint.save(checkpoint.current.toBuilder
+          .setPending(pending.toBuilder.setOperationId(id))
+          .setLastOperation(operationRecord(id, operation)))
+      case Rejected(reason) =>
+        logWarning(s"Platform rejected scale operation: $reason")
+        onRejected
+      case Uncertain(cause) =>
+        logWarning("Platform scale operation outcome is uncertain", cause)
+    }
   }
 
   // Persist pending intent before calling the platform so a failover leader can confirm or abandon the update.
@@ -337,50 +403,70 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       operation: ScaleOperation,
       clusterInfo: ClusterInfo,
       target: ScaleTarget,
-      checkpoint: Checkpoint): Unit = {
+      checkpoint: Checkpoint,
+      workerEventChanged: Boolean): Unit = {
     val expectedIndices = targetIndices(operation)
     val acceptsTarget = operation.specWorkerCnt == target.targetSpecWorkerCnt
     val next = checkpoint.current.toBuilder.setWorkloadUid(clusterInfo.workloadUid)
+    if (workerEventChanged) {
+      next.setLastOperation(operationRecord("", operation.copy(isFinished = true)))
+    }
+
     val currentIndices = clusterInfo.expectedWorkerIndices.toSet
-    if (expectedIndices != currentIndices) {
-      if (!safePlatformTarget(expectedIndices)) {
-        return
-      }
-      val pending = PbPendingScaleOperation.newBuilder()
-        .setOperation(operation.toPb)
-        .setPlatformVersion(clusterInfo.platformVersion)
-        .setRemovesWorkerIndices(!currentIndices.subsetOf(expectedIndices))
-      if (acceptsTarget) {
-        pending.setAccountedExclWorkerCnt(target.accountedExclWorkerCnt)
-      }
-      if (checkpoint.save(next.setPending(pending))) {
-        if (safePlatformTarget(expectedIndices) && checkpoint.stillLeader()) {
-          submitPlatformUpdate(checkpoint, pending.build(), operation, firstAttempt = true)
-        } else {
-          checkpoint.save(checkpoint.current.toBuilder.clearPending())
+    if (expectedIndices == currentIndices) {
+      if (workerEventChanged) {
+        if (acceptsTarget) {
+          next.setAccountedExclWorkerCnt(target.accountedExclWorkerCnt)
         }
+        checkpoint.save(next)
       }
-    } else {
-      if (acceptsTarget) {
-        next.setAccountedExclWorkerCnt(target.accountedExclWorkerCnt)
+      return
+    }
+
+    val removesWorkerIndices = !currentIndices.subsetOf(expectedIndices)
+    if (removesWorkerIndices && !safePlatformTarget(currentIndices, expectedIndices)) {
+      if (workerEventChanged) {
+        checkpoint.save(next)
       }
-      checkpoint.save(next.setLastOperation(operationRecord("", operation.copy(isFinished = true))))
+      return
+    }
+    val pending = PbPendingScaleOperation.newBuilder()
+      .setOperation(operation.toPb)
+      .setPlatformVersion(clusterInfo.platformVersion)
+      .setRemovesWorkerIndices(removesWorkerIndices)
+    if (acceptsTarget) {
+      pending.setAccountedExclWorkerCnt(target.accountedExclWorkerCnt)
+    }
+    val pendingCheckpoint = next.clone().setPending(pending)
+    if (removesWorkerIndices && !checkpoint.current.hasConfirmedWorkerMembership) {
+      pendingCheckpoint.setConfirmedWorkerMembership(
+        workerMembership(clusterInfo.expectedWorkerIndices))
+    }
+    if (checkpoint.save(pendingCheckpoint)) {
+      if ((!removesWorkerIndices || safePlatformTarget(currentIndices, expectedIndices)) &&
+        checkpoint.stillLeader()) {
+        submitPlatformUpdate(checkpoint, pending.build(), operation, clusterInfo) {
+          finishPending(checkpoint, checkpoint.current.toBuilder, clusterInfo)
+        }
+      } else {
+        checkpoint.save(checkpoint.current.toBuilder.clearPending())
+      }
+    } else if (workerEventChanged) {
+      checkpoint.save(next)
     }
   }
 
   private def planScaleOperation(
       clusterInfo: ClusterInfo,
       expectedIndices: Seq[Int],
-      workers: Seq[WorkerInfo],
-      workerStats: Map[WorkerInfo, WorkerStats],
-      accountedExclWorkerCnt: Int): (ScaleOperation, ScaleTarget) = {
-    val idle = workers.filter(_.getWorkerStatus.getState == PbWorkerStatus.State.Idle)
-    val draining = workers.filter { worker =>
-      !idle.contains(worker) && Option(statusSystem.workerEventInfos.get(worker))
-        .exists(_.getEventType == WorkerEventType.DecommissionThenIdle)
-    }
-    val normal = workers.filterNot(worker => idle.contains(worker) || draining.contains(worker))
-    val exclWorkerCnt = normal.count { worker =>
+      normal: Seq[WorkerInfo],
+      draining: Seq[WorkerInfo],
+      idle: Seq[WorkerInfo],
+      parked: Seq[WorkerInfo],
+      workerStats: Seq[WorkerStats],
+      accountedExclWorkerCnt: Int,
+      upEnabled: Boolean): (ScaleOperation, ScaleTarget) = {
+    val exclWorkerCnt = parked.size + normal.count { worker =>
       val state = worker.getWorkerStatus.getState
       val recommissioning = state == PbWorkerStatus.State.InDecommissionThenIdle &&
         Option(statusSystem.workerEventInfos.get(worker)).exists(
@@ -392,19 +478,22 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     val unaccountedExclWorkerCnt = math.max(0, exclWorkerCnt - accountedExclWorkerCnt)
     val oldSpecWorkerCnt = clusterInfo.specWorkerCnt
     val target = calculateScaleTarget(
-      workers.size,
+      normal.size + draining.size + idle.size + parked.size,
       oldSpecWorkerCnt,
-      normal.map(workerStats),
+      workerStats,
       exclWorkerCnt,
       unaccountedExclWorkerCnt)
+    val effectiveTarget = math.max(target.targetSpecWorkerCnt, parked.size)
     val operation = planWorkerScale(
       clusterInfo,
       expectedIndices,
       normal,
       draining,
       idle,
-      target.targetSpecWorkerCnt)
-    (operation, target)
+      parked,
+      effectiveTarget,
+      upEnabled)
+    (operation, target.copy(targetSpecWorkerCnt = effectiveTarget))
   }
 
   protected def planWorkerScale(
@@ -413,30 +502,35 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       normal: Seq[WorkerInfo],
       draining: Seq[WorkerInfo],
       idle: Seq[WorkerInfo],
-      targetSpecWorkerCnt: Int): ScaleOperation = {
-    val workers = normal ++ draining ++ idle
+      parked: Seq[WorkerInfo],
+      targetSpecWorkerCnt: Int,
+      upEnabled: Boolean): ScaleOperation = {
+    val workers = normal ++ draining ++ idle ++ parked
     val oldSpecWorkerCnt = clusterInfo.specWorkerCnt
     val decommissionCnt = workers.size - targetSpecWorkerCnt
     val allDraining = draining ++ idle
-    // Recommission workers when fewer retirements are needed.
-    val activate = allDraining.take(math.max(0, allDraining.size - decommissionCnt))
+    val retained = allDraining.filter { worker =>
+      Option(statusSystem.workerEventInfos.get(worker))
+        .exists(_.getEventType == WorkerEventType.Recommission)
+    }.toSet
+    val candidates = allDraining.filterNot(retained)
+    val retainCount = math.max(0, allDraining.size - decommissionCnt - retained.size)
+    val activationCandidates = candidates.take(retainCount)
+    val activate = if (upEnabled) activationCandidates else Seq.empty
     val decommission =
-      if (activate.nonEmpty || decommissionCnt <= 0) {
-        Seq.empty[WorkerInfo]
+      if (decommissionCnt > allDraining.size) {
+        normal.sortBy(_.workerIndex).reverse.take(decommissionCnt - allDraining.size)
       } else {
-        normal.sortBy(_.workerIndex).reverse
-          .take(math.max(0, decommissionCnt - allDraining.size))
+        Seq.empty
       }
-    val removable =
-      if (activate.nonEmpty || decommissionCnt <= 0) Seq.empty[WorkerInfo] else idle
-    // Keep draining workers in the platform spec until they report Idle.
-    val pendingDrainCnt = allDraining.size - activate.size + decommission.size - removable.size
+    val retainedDraining = retained ++ activationCandidates
+    val removable = idle.filterNot(retainedDraining)
+      .sortBy(_.workerIndex).reverse
+      .take(math.max(0, decommissionCnt))
     val scaleDownSpecWorkerCnt =
-      math.min(oldSpecWorkerCnt, targetSpecWorkerCnt + pendingDrainCnt)
+      math.min(oldSpecWorkerCnt, math.max(targetSpecWorkerCnt, workers.size - removable.size))
     val currentReserved = clusterInfo.reservedWorkerIndices
       .filter(index => expectedIndices.lastOption.exists(index < _))
-    val reserved = (currentReserved ++ removable.map(_.workerIndex)).distinct.sorted
-
     val kind =
       if (targetSpecWorkerCnt > oldSpecWorkerCnt) {
         ScaleOpKind.ExpandSpec
@@ -452,24 +546,17 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     val (specWorkerCnt, reservedWorkerIndices) = kind match {
       case ScaleOpKind.ExpandSpec =>
         val addedReplicaCnt = targetSpecWorkerCnt - oldSpecWorkerCnt
-        val newReserved = reserved.dropRight(math.min(addedReplicaCnt, reserved.size))
+        val newReserved = currentReserved.dropRight(math.min(addedReplicaCnt, currentReserved.size))
         (targetSpecWorkerCnt, newReserved)
-      case ScaleOpKind.RecommissionWorkers if targetSpecWorkerCnt < oldSpecWorkerCnt =>
-        val newSpecWorkerCnt =
-          math.min(
-            oldSpecWorkerCnt,
-            math.max(targetSpecWorkerCnt, workers.map(_.workerIndex).distinct.size))
-        val newReserved =
-          scaleDownReservedIndices(newSpecWorkerCnt, expectedIndices, reserved, workers)
-        (newSpecWorkerCnt, newReserved)
       case ScaleOpKind.RecommissionWorkers =>
-        (oldSpecWorkerCnt, reserved)
+        (oldSpecWorkerCnt, currentReserved)
       case ScaleOpKind.ScaleDown =>
+        val removed = (currentReserved ++ removable.map(_.workerIndex)).distinct.sorted
         val newReserved =
-          scaleDownReservedIndices(scaleDownSpecWorkerCnt, expectedIndices, reserved, workers)
+          scaleDownReservedIndices(scaleDownSpecWorkerCnt, expectedIndices, removed, workers)
         (scaleDownSpecWorkerCnt, newReserved)
       case ScaleOpKind.KeepSpec =>
-        (expectedIndices.size, reserved)
+        (expectedIndices.size, currentReserved)
     }
     val scaleType = kind match {
       case ScaleOpKind.ExpandSpec | ScaleOpKind.RecommissionWorkers => PbScaleType.SCALE_UP

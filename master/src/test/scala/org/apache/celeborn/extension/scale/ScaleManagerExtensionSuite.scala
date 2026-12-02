@@ -35,7 +35,7 @@ import org.apache.celeborn.common.protocol.message.ControlMessages.CheckWorkersA
 import org.apache.celeborn.common.util.CelebornExitKind
 import org.apache.celeborn.service.deploy.master.{Master, MasterArguments}
 import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager
-import org.apache.celeborn.service.deploy.master.scale.{AbstractScaleManager, BaseK8sScaleManager, ClusterInfo, OperationResult, ScaleManager, ScaleOperation, ScaleTarget}
+import org.apache.celeborn.service.deploy.master.scale.{AbstractScaleManager, BaseK8sScaleManager, ClusterInfo, PendingScaleOutcome, ScaleManager, ScaleOperation, ScaleSubmitResult, ScaleTarget}
 
 class ScaleManagerExtensionSuite extends AnyFunSuite with RandomPortSupport {
   test("Master loads an external manager and invokes its lifecycle in order") {
@@ -282,15 +282,19 @@ class ExternalK8sScaleManager(conf: CelebornConf) extends BaseK8sScaleManager(co
 
   override protected def getCurrentClusterInfo(): ClusterInfo =
     ClusterInfo(0, Seq.empty, true, "external-workers", "1")
-  override protected def doScaleOperation(
+  override protected def submitScaleOperation(
+      operation: ScaleOperation,
+      cluster: ClusterInfo): ScaleSubmitResult = {
+    operations.add(operation)
+    ScaleSubmitResult.Accepted("external-operation")
+  }
+
+  override protected def reconcileScaleOperation(
       operation: ScaleOperation,
       workloadUid: String,
-      platformVersion: String): String = {
-    operations.add(operation)
-    "external-operation"
-  }
-  override protected def checkOperation(operationId: String): OperationResult =
-    OperationResult(true, true)
+      platformVersion: String,
+      operationId: Option[String],
+      current: ClusterInfo): PendingScaleOutcome = PendingScaleOutcome.Succeeded
   override protected def calculateScaleTarget(
       registeredWorkerCnt: Int,
       specWorkerCnt: Int,

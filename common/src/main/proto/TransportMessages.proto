@@ -286,6 +286,7 @@ message PbWorkerEventRequest {
   repeated PbWorkerInfo workers = 1;
   WorkerEventType workerEventType = 2;
   string requestId = 3;
+  bool autoscaler = 4;
 }
 
 message PbWorkerEventResponse {
@@ -793,6 +794,7 @@ message PbSnapshotMetaInfo {
   map<string, int64> applicationFallbackCounts = 21;
   map<string, PbApplicationInfo> applicationInfos = 22;
   PbScaleCheckpoint scaleCheckpoint = 23;
+  repeated PbWorkerInfo operatorParkedWorkers = 24;
 }
 
 message PbOpenStream {
@@ -1106,12 +1108,17 @@ message PbPendingScaleOperation {
   bool removesWorkerIndices = 5;
 }
 
+message PbScaleWorkerMembership {
+  repeated int32 workerIndices = 1;
+}
+
 message PbScaleCheckpoint {
   int64 revision = 1;
   int32 accountedExclWorkerCnt = 2;
   PbScaleOperationRequest lastOperation = 3;
   PbPendingScaleOperation pending = 4;
   string workloadUid = 5;
+  PbScaleWorkerMembership confirmedWorkerMembership = 6;
 }
 
 message PbCompareAndSetScaleCheckpointRequest {
@@ -1160,6 +1167,7 @@ enum PbMetaRequestStatus {
   INTERNAL_ERROR= 2;
   ALREADY_EXISTS = 3;
   STALE_SCALE_CHECKPOINT = 4;
+  NO_OP = 5;
 }
 
 message PbMetaRequestResponse {

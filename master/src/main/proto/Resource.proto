@@ -110,12 +110,17 @@ message PendingScaleOperation {
   bool removesWorkerIndices = 5;
 }
 
+message ScaleWorkerMembership {
+  repeated int32 workerIndices = 1;
+}
+
 message ScaleCheckpoint {
   int64 revision = 1;
   int32 accountedExclWorkerCnt = 2;
   ScaleOperationRequest lastOperation = 3;
   PendingScaleOperation pending = 4;
   string workloadUid = 5;
+  ScaleWorkerMembership confirmedWorkerMembership = 6;
 }
 
 message CompareAndSetScaleCheckpointRequest {
@@ -254,6 +259,7 @@ message RemoveWorkersUnavailableInfoRequest {
 message WorkerEventRequest {
   repeated WorkerAddress workerAddress = 1;
   WorkerEventType workerEventType = 2;
+  bool autoscaler = 4;
 }
 
 message WorkerAddress {
@@ -288,6 +294,7 @@ enum Status {
   INTERNAL_ERROR= 2;
   ALREADY_EXISTS = 3;
   STALE_SCALE_CHECKPOINT = 4;
+  NO_OP = 5;
 }
 
 message ResourceResponse {

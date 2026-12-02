@@ -34,6 +34,7 @@ import org.apache.celeborn.common.protocol.PbScaleCheckpoint;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceResponse;
 
 public class SingleMasterMetaManager extends AbstractMetaManager {
   private static final Logger LOG = LoggerFactory.getLogger(SingleMasterMetaManager.class);
@@ -199,9 +200,12 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleWorkerEvent(
-      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
-    updateWorkerEventMeta(workerEventTypeValue, workerInfoList);
+  protected ResourceResponse handleWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      boolean autoscaler) {
+    return updateWorkerEventMeta(workerEventTypeValue, workerInfoList, autoscaler);
   }
 
   @Override

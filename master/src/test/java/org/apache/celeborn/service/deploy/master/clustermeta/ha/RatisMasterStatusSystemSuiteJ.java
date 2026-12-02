@@ -24,6 +24,8 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -63,7 +65,12 @@ import org.apache.celeborn.common.network.sasl.registration.RegistrationClientBo
 import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo;
 import org.apache.celeborn.common.network.sasl.registration.RegistrationServerBootstrap;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.protocol.PbPendingScaleOperation;
 import org.apache.celeborn.common.protocol.PbScaleCheckpoint;
+import org.apache.celeborn.common.protocol.PbScaleOperation;
+import org.apache.celeborn.common.protocol.PbScaleWorkerMembership;
+import org.apache.celeborn.common.protocol.PbWorkerEventResponse;
+import org.apache.celeborn.common.protocol.PbWorkerStatus;
 import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcAddress;
@@ -76,6 +83,7 @@ import org.apache.celeborn.common.util.Utils$;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 import org.apache.celeborn.service.deploy.master.MasterSecretRegistryImpl;
 import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager;
+import org.apache.celeborn.service.deploy.master.clustermeta.MetaUtil;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 
 public class RatisMasterStatusSystemSuiteJ {
@@ -350,7 +358,13 @@ public class RatisMasterStatusSystemSuiteJ {
     assertTrue(oldTerm >= 0);
     PbScaleCheckpoint before = leader.getScaleCheckpoint();
     PbScaleCheckpoint compensated =
-        before.toBuilder().setWorkloadUid("workload").setAccountedExclWorkerCnt(1).build();
+        before
+            .toBuilder()
+            .setWorkloadUid("workload")
+            .setAccountedExclWorkerCnt(1)
+            .setConfirmedWorkerMembership(
+                PbScaleWorkerMembership.newBuilder().addAllWorkerIndices(Arrays.asList(0, 1)))
+            .build();
     assertTrue(
         leader.handleCompareAndSetScaleCheckpoint(oldTerm, before.getRevision(), compensated));
 
@@ -2337,6 +2351,253 @@ public class RatisMasterStatusSystemSuiteJ {
     Assert.assertEquals(2, STATUSSYSTEM1.availableWorkers.size());
     Assert.assertEquals(2, STATUSSYSTEM2.availableWorkers.size());
     Assert.assertEquals(2, STATUSSYSTEM3.availableWorkers.size());
+  }
+
+  @Test
+  public void testPendingRemovalRejectsLateOperatorParkWithoutPartialUpdates() throws Exception {
+    HAMasterMetaManager leader = pickLeaderStatusSystem();
+    List<HAMasterMetaManager> replicas = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    WorkerInfo retained = new WorkerInfo("park-conflict-retained", 1, 2, 3, 4);
+    WorkerInfo removed = new WorkerInfo("park-conflict-removed", 1, 2, 3, 4);
+    List<WorkerInfo> workers = Arrays.asList(retained, removed);
+    for (int index = 0; index < workers.size(); index++) {
+      leader.handleRegisterWorker(
+          workers.get(index).host(),
+          1,
+          2,
+          3,
+          4,
+          5,
+          NETWORK_LOCATION1,
+          disks1,
+          Collections.emptyMap(),
+          index,
+          getNewReqeustId());
+    }
+    long term = leader.getRatisServer().getReadyLeaderTerm();
+    PbScaleCheckpoint before = leader.getScaleCheckpoint();
+    PbScaleCheckpoint pending =
+        before
+            .toBuilder()
+            .setPending(
+                PbPendingScaleOperation.newBuilder()
+                    .setOperation(PbScaleOperation.newBuilder().setExpectedWorkerReplicaNumber(1))
+                    .setRemovesWorkerIndices(true))
+            .build();
+    assertTrue(leader.handleCompareAndSetScaleCheckpoint(term, before.getRevision(), pending));
+    try {
+      ResourceProtos.ResourceResponse response =
+          leader
+              .getRatisServer()
+              .submitRequest(
+                  ResourceProtos.ResourceRequest.newBuilder()
+                      .setCmdType(ResourceProtos.Type.WorkerEvent)
+                      .setRequestId(getNewReqeustId())
+                      .setWorkerEventRequest(
+                          ResourceProtos.WorkerEventRequest.newBuilder()
+                              .setWorkerEventType(
+                                  ResourceProtos.WorkerEventType.DecommissionThenIdle)
+                              .addWorkerAddress(MetaUtil.infoToAddr(retained))
+                              .addWorkerAddress(MetaUtil.infoToAddr(removed)))
+                      .build());
+      assertFalse(response.getSuccess());
+      assertEquals(ResourceProtos.Status.STALE_SCALE_CHECKPOINT, response.getStatus());
+      assertFalse(response.getMessage().isEmpty());
+      PbWorkerEventResponse workerEventResponse =
+          leader.handleWorkerEvent(
+              WorkerEventType.DecommissionThenIdle_VALUE, workers, getNewReqeustId());
+      assertFalse(workerEventResponse.getSuccess());
+      assertEquals(response.getMessage(), workerEventResponse.getMessage());
+      assertThrows(
+          CelebornRuntimeException.class,
+          () ->
+              leader.handleWorkerEvent(
+                  WorkerEventType.DecommissionThenIdle_VALUE, workers, "invalid"));
+      for (WorkerInfo worker : workers) {
+        assertFalse(leader.operatorParkedWorkers.contains(worker));
+        assertFalse(leader.workerEventInfos.containsKey(worker));
+      }
+      assertTrue(leader.availableWorkers.contains(retained));
+      leader.handleWorkerEvent(
+          WorkerEventType.DecommissionThenIdle_VALUE,
+          Collections.singletonList(retained),
+          getNewReqeustId());
+      waitFor(
+          () ->
+              replicas.stream()
+                  .allMatch(replica -> replica.operatorParkedWorkers.contains(retained)),
+          "a retained ordinal to be parked on every Master");
+      for (HAMasterMetaManager replica : replicas) {
+        assertFalse(replica.operatorParkedWorkers.contains(removed));
+        assertFalse(replica.workerEventInfos.containsKey(removed));
+      }
+    } finally {
+      leader.handleWorkerEvent(WorkerEventType.None_VALUE, workers, getNewReqeustId());
+      long revision = leader.getScaleCheckpoint().getRevision();
+      assertTrue(leader.handleCompareAndSetScaleCheckpoint(term, revision, before));
+      waitFor(
+          () ->
+              replicas.stream()
+                  .allMatch(replica -> replica.getScaleCheckpoint().getRevision() > revision),
+          "the original membership to be restored on every Master");
+    }
+  }
+
+  @Test
+  public void testOperatorParkReplicatesAndSurvivesSnapshot() throws Exception {
+    HAMasterMetaManager leader = pickLeaderStatusSystem();
+    WorkerInfo worker = new WorkerInfo("operator-park-worker", 1, 2, 3, 4);
+    List<WorkerInfo> workers = Collections.singletonList(worker);
+    List<HAMasterMetaManager> replicas = Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3);
+    leader.handleRegisterWorker(
+        worker.host(),
+        1,
+        2,
+        3,
+        4,
+        5,
+        NETWORK_LOCATION1,
+        disks1,
+        Collections.emptyMap(),
+        0,
+        getNewReqeustId());
+    leader.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE, workers, getNewReqeustId());
+    waitFor(
+        () -> replicas.stream().allMatch(replica -> replica.operatorParkedWorkers.contains(worker)),
+        "operator park on every Master");
+    long now = System.currentTimeMillis();
+    leader.handleWorkerHeartbeat(
+        worker.host(),
+        1,
+        2,
+        3,
+        4,
+        disks1,
+        Collections.emptyMap(),
+        now,
+        false,
+        new WorkerStatus(PbWorkerStatus.State.Idle_VALUE, now),
+        getNewReqeustId());
+    waitFor(
+        () -> replicas.stream().allMatch(replica -> !replica.workerEventInfos.containsKey(worker)),
+        "Idle heartbeat to clear the event queue on every Master");
+    for (HAMasterMetaManager replica : replicas) {
+      assertTrue(replica.operatorParkedWorkers.contains(worker));
+      assertFalse(replica.availableWorkers.contains(worker));
+    }
+    assertFalse(
+        leader.handleAutoscalerWorkerEvent(
+            WorkerEventType.Recommission_VALUE, workers, getNewReqeustId()));
+
+    PbScaleCheckpoint before = leader.getScaleCheckpoint();
+    PbScaleCheckpoint removal =
+        before
+            .toBuilder()
+            .setConfirmedWorkerMembership(PbScaleWorkerMembership.newBuilder().addWorkerIndices(0))
+            .setPending(
+                PbPendingScaleOperation.newBuilder()
+                    .setOperation(PbScaleOperation.getDefaultInstance())
+                    .setRemovesWorkerIndices(true))
+            .build();
+    assertFalse(
+        leader.handleCompareAndSetScaleCheckpoint(
+            leader.getRatisServer().getReadyLeaderTerm(), before.getRevision(), removal));
+    assertEquals(before, leader.getScaleCheckpoint());
+
+    Path snapshot = Files.createTempFile("operator-parked-workers", ".pb");
+    try {
+      leader.writeMetaInfoToFile(snapshot.toFile());
+      CelebornConf restoredConf = new CelebornConf();
+      CelebornRackResolver resolver = new CelebornRackResolver(restoredConf);
+      try {
+        HAMasterMetaManager restored =
+            new HAMasterMetaManager(mockRpcEnv, restoredConf, resolver, null);
+        restored.restoreMetaFromFile(snapshot.toFile());
+        assertTrue(restored.operatorParkedWorkers.contains(worker));
+        assertFalse(restored.workerEventInfos.containsKey(worker));
+        assertFalse(restored.availableWorkers.contains(worker));
+        assertFalse(restored.compareAndSetScaleCheckpoint(before.getRevision(), removal));
+        restored.updateWorkerEventMeta(WorkerEventType.None_VALUE, workers, false);
+        assertFalse(restored.operatorParkedWorkers.contains(worker));
+        assertTrue(restored.availableWorkers.contains(worker));
+        assertTrue(restored.compareAndSetScaleCheckpoint(before.getRevision(), removal));
+      } finally {
+        resolver.stop();
+      }
+    } finally {
+      Files.deleteIfExists(snapshot);
+    }
+
+    leader.handleWorkerEvent(WorkerEventType.Recommission_VALUE, workers, getNewReqeustId());
+    waitFor(
+        () ->
+            replicas.stream().allMatch(replica -> !replica.operatorParkedWorkers.contains(worker)),
+        "operator recommission on every Master");
+    leader.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE, workers, getNewReqeustId());
+    leader.handleWorkerEvent(WorkerEventType.None_VALUE, workers, getNewReqeustId());
+    waitFor(
+        () ->
+            replicas.stream()
+                .allMatch(
+                    replica ->
+                        !replica.operatorParkedWorkers.contains(worker)
+                            && !replica.workerEventInfos.containsKey(worker)),
+        "operator cancellation on every Master");
+  }
+
+  @Test
+  public void testAutoscalerWorkerEventsReturnNoOpForQueuedOperatorExit() throws Exception {
+    HAMasterMetaManager leader = pickLeaderStatusSystem();
+    WorkerInfo worker = new WorkerInfo("operator-exit-worker", 1, 2, 3, 4);
+    List<WorkerInfo> workers = Collections.singletonList(worker);
+    leader.handleRegisterWorker(
+        worker.host(),
+        1,
+        2,
+        3,
+        4,
+        5,
+        NETWORK_LOCATION1,
+        disks1,
+        Collections.emptyMap(),
+        getNewReqeustId());
+    long now = System.currentTimeMillis();
+    leader.handleWorkerHeartbeat(
+        worker.host(),
+        1,
+        2,
+        3,
+        4,
+        disks1,
+        Collections.emptyMap(),
+        now,
+        false,
+        new WorkerStatus(PbWorkerStatus.State.Idle_VALUE, now),
+        getNewReqeustId());
+    leader.handleWorkerEvent(WorkerEventType.Decommission_VALUE, workers, getNewReqeustId());
+    assertFalse(
+        leader.handleAutoscalerWorkerEvent(
+            WorkerEventType.Recommission_VALUE, workers, getNewReqeustId()));
+    assertFalse(
+        leader.handleAutoscalerWorkerEvent(
+            WorkerEventType.DecommissionThenIdle_VALUE, workers, getNewReqeustId()));
+    waitFor(
+        () ->
+            Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3).stream()
+                .allMatch(
+                    replica ->
+                        replica.workerEventInfos.containsKey(worker)
+                            && replica.workerEventInfos.get(worker).getEventType()
+                                == WorkerEventType.Decommission),
+        "operator exit to remain queued on every Master");
+    leader.handleWorkerEvent(WorkerEventType.None_VALUE, workers, getNewReqeustId());
+    waitFor(
+        () ->
+            Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3).stream()
+                .noneMatch(replica -> replica.workerEventInfos.containsKey(worker)),
+        "operator exit cancellation on every Master");
   }
 
   @Test

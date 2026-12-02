@@ -173,6 +173,7 @@ celeborn.scale.workerNumber.min 2
 celeborn.scale.workerNumber.max 10
 ```
 
+The Worker StatefulSet requires `spec.ordinals.start` to be `0`. Omit the field to use the default.
 Set `celeborn.worker.index` to the Pod ordinal for each managed Worker. With the default
 StatefulSet Pod hostname, `celeborn-env.sh` can pass the ordinal to `start-worker.sh`:
 

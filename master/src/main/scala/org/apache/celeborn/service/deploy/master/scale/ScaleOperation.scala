@@ -27,10 +27,11 @@ case class ClusterInfo(
     reservedWorkerIndices: Seq[Int],
     isInRunningStatus: Boolean,
     workloadUid: String,
-    platformVersion: String) {
+    platformVersion: String,
+    observedGeneration: Option[Long] = None) {
 
   require(Option(workloadUid).exists(_.nonEmpty), "A workload UID is required")
-  require(Option(platformVersion).exists(_.nonEmpty), "A platform version is required")
+  require(platformVersion != null, "A platform version must not be null")
 
   def expectedWorkerIndices: Seq[Int] =
     ClusterInfo.expectedWorkerIndices(specWorkerCnt, reservedWorkerIndices.toSet).toVector
@@ -82,13 +83,19 @@ object ScaleOperation {
   }
 }
 
-case class OperationResult(success: Boolean, isFinalStatus: Boolean)
+sealed trait ScaleSubmitResult
 
-sealed trait UnconfirmedScaleOperationStatus
+object ScaleSubmitResult {
+  final case class Accepted(operationId: String) extends ScaleSubmitResult
+  final case class Rejected(reason: String) extends ScaleSubmitResult
+  final case class Uncertain(cause: Throwable) extends ScaleSubmitResult
+}
 
-object UnconfirmedScaleOperationStatus {
-  case object Applied extends UnconfirmedScaleOperationStatus
-  case object Obsolete extends UnconfirmedScaleOperationStatus
-  case object Retryable extends UnconfirmedScaleOperationStatus
-  case object Unresolved extends UnconfirmedScaleOperationStatus
+sealed trait PendingScaleOutcome
+
+object PendingScaleOutcome {
+  case object InProgress extends PendingScaleOutcome
+  case object Succeeded extends PendingScaleOutcome
+  case object Terminated extends PendingScaleOutcome
+  case object Retryable extends PendingScaleOutcome
 }

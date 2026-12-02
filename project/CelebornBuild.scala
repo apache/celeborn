@@ -874,7 +874,8 @@ object CelebornMasterKubernetes {
     .settings(
       commonSettings,
       libraryDependencies ++= Seq(
-        "io.fabric8" % "kubernetes-client" % "6.7.0"
+        "io.fabric8" % "kubernetes-client" % "6.7.0",
+        "io.fabric8" % "kubernetes-httpclient-okhttp" % "6.7.0"
       ) ++ commonUnitTestDependencies
     )
 }
