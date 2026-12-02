@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 
 #include "celeborn/client/reader/LocalPartitionReader.h"
 #include "celeborn/network/TransportClient.h"
@@ -34,7 +35,10 @@ namespace {
 class StreamHandlerClient : public TransportClient {
  public:
   StreamHandlerClient()
-      : TransportClient(nullptr, nullptr, std::chrono::milliseconds(100)) {}
+      : TransportClient(
+            nullptr,
+            std::make_unique<MessageDispatcher>(),
+            std::chrono::milliseconds(100)) {}
 
   RpcResponse sendRpcRequestSync(const RpcRequest& request, celeborn::Timeout)
       override {
@@ -42,7 +46,9 @@ class StreamHandlerClient : public TransportClient {
     return RpcResponse(request.requestId(), message.toReadOnlyByteBuffer());
   }
 
-  void sendRpcRequestWithoutResponse(const RpcRequest& request) override {
+  void sendRpcRequestWithoutResponse(
+      const RpcRequest& request,
+      std::function<void()>) override {
     TransportMessage message(request.body());
     ASSERT_EQ(message.type(), BUFFER_STREAM_END);
     PbBufferStreamEnd end;
@@ -72,14 +78,12 @@ class LocalPartitionReaderTest : public testing::Test {
     location.storageInfo = std::make_unique<StorageInfo>();
     location.storageInfo->type = StorageInfo::HDD;
     return LocalPartitionReader::tryCreate(
-        std::make_shared<CelebornConf>(),
-        "test-shuffle",
-        location,
-        0,
-        1,
-        client);
+        conf, "test-shuffle", location, 0, 1, client, clientFactory);
   }
 
+  std::shared_ptr<CelebornConf> conf = std::make_shared<CelebornConf>();
+  std::shared_ptr<TransportClientFactory> clientFactory =
+      std::make_shared<TransportClientFactory>(conf);
   std::shared_ptr<StreamHandlerClient> client =
       std::make_shared<StreamHandlerClient>();
 };

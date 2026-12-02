@@ -19,9 +19,9 @@
 #include "celeborn/utils/ProcessBase.h"
 
 #include <limits.h>
-#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <cstdlib>
 
 #include <folly/CpuId.h>
 #include <folly/FileUtil.h>
@@ -41,7 +41,7 @@ DECLARE_bool(celeborn_bmi2); // Enables use of BMI2 when available NOLINT
  * Current executable's name.
  */
 std::string getAppName() {
-  const char* result = getenv("_");
+  const char* result = std::getenv("_");
   if (result) {
     return result;
   }
@@ -74,6 +74,11 @@ std::string getHostName() {
     hostbuf[_POSIX_HOST_NAME_MAX] = '\0';
     return hostbuf;
   }
+}
+
+std::string getCelebornLocalHostName() {
+  const auto* configured = std::getenv("CELEBORN_LOCAL_HOSTNAME");
+  return configured && *configured ? configured : getHostName();
 }
 
 /**

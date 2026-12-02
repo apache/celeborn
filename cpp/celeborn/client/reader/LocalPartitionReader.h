@@ -31,6 +31,10 @@ namespace protocol {
 struct StreamHandler;
 } // namespace protocol
 
+namespace network {
+class TransportClientFactory;
+} // namespace network
+
 namespace client {
 
 class LocalPartitionReader : public PartitionReader {
@@ -45,10 +49,24 @@ class LocalPartitionReader : public PartitionReader {
       int32_t startMapIndex,
       int32_t endMapIndex,
       std::shared_ptr<network::TransportClient> client,
+      std::shared_ptr<network::TransportClientFactory> clientFactory,
       utils::ConcurrentHashSet<std::string>* workersWithLocalOpenFailures =
           nullptr);
 
   ~LocalPartitionReader() override;
+
+  std::optional<int64_t> takeStreamIdForClose() override;
+
+  static void sendStreamEnd(
+      network::TransportClient& client,
+      const std::shared_ptr<network::TransportClientFactory>& clientFactory,
+      const protocol::PartitionLocation& location,
+      int64_t streamId) noexcept;
+
+  static void scheduleStreamEnd(
+      const std::shared_ptr<network::TransportClientFactory>& clientFactory,
+      const protocol::PartitionLocation& location,
+      int64_t streamId) noexcept;
 
   std::shared_ptr<network::TransportClient> getClientForNetworkFallback()
       const override {
@@ -64,7 +82,8 @@ class LocalPartitionReader : public PartitionReader {
  private:
   LocalPartitionReader(
       const protocol::PartitionLocation& location,
-      std::shared_ptr<network::TransportClient> client);
+      std::shared_ptr<network::TransportClient> client,
+      std::shared_ptr<network::TransportClientFactory> clientFactory);
 
   // Returns false if opening the file fails. Invalid stream metadata and
   // positioning errors throw so they only affect the current partition.
@@ -72,6 +91,7 @@ class LocalPartitionReader : public PartitionReader {
 
   protocol::PartitionLocation location_;
   std::shared_ptr<network::TransportClient> client_;
+  std::shared_ptr<network::TransportClientFactory> clientFactory_;
   std::unique_ptr<protocol::StreamHandler> streamHandler_;
   std::ifstream file_;
   size_t nextChunk_{0};

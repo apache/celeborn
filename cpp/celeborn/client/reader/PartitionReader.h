@@ -18,6 +18,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "celeborn/memory/ByteBuffer.h"
 #include "celeborn/protocol/PartitionLocation.h"
@@ -42,6 +43,11 @@ class PartitionReader {
   virtual std::shared_ptr<network::TransportClient>
   getClientForNetworkFallback() const {
     return nullptr;
+  }
+
+  // Transfers responsibility for closing the stream to the caller.
+  virtual std::optional<int64_t> takeStreamIdForClose() {
+    return std::nullopt;
   }
 };
 

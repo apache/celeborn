@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -80,17 +82,21 @@ class CelebornInputStream {
 
   std::unique_ptr<memory::ReadOnlyByteBuffer> getNextChunk();
 
+  bool tryFallbackToNetwork(const std::exception& error);
+
   void verifyChunk(const std::unique_ptr<memory::ReadOnlyByteBuffer>& chunk);
 
   void moveToNextReader();
 
   std::shared_ptr<PartitionReader> createReaderWithRetry(
       const protocol::PartitionLocation& location,
-      std::shared_ptr<network::TransportClient> fallbackClient = nullptr);
+      std::shared_ptr<network::TransportClient> fallbackClient = nullptr,
+      std::optional<int64_t>* pendingStreamId = nullptr);
 
   std::shared_ptr<PartitionReader> createReader(
       const protocol::PartitionLocation& location,
-      std::shared_ptr<network::TransportClient> networkClient);
+      std::shared_ptr<network::TransportClient> networkClient,
+      std::optional<int64_t>* pendingStreamId);
 
   bool isExcluded(const protocol::PartitionLocation& location);
 
@@ -121,12 +127,13 @@ class CelebornInputStream {
   std::string shuffleKey_;
   std::shared_ptr<const conf::CelebornConf> conf_;
   std::shared_ptr<network::TransportClientFactory> clientFactory_;
+  std::string localReadHost_;
   std::vector<std::shared_ptr<const protocol::PartitionLocation>> locations_;
   std::vector<int> attempts_;
   int attemptNumber_;
   int startMapIndex_;
   int endMapIndex_;
-  bool shouldDecompress_;
+  protocol::CompressionCodec compressionCodec_;
   std::unique_ptr<compress::Decompressor> decompressor_;
   std::vector<uint8_t> compressedBuf_;
 
@@ -136,6 +143,7 @@ class CelebornInputStream {
   size_t currBatchPos_;
   size_t currBatchSize_;
   std::shared_ptr<PartitionReader> currReader_;
+  std::unordered_set<std::string> networkOnlyLocations_;
   std::vector<std::unique_ptr<std::unordered_set<int>>> batchRecords_;
 
   int fetchChunkRetryCnt_;

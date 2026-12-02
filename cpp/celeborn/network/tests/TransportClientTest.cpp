@@ -184,51 +184,6 @@ TEST_F(TransportClientTest, resolvesWorkerSocketAddresses) {
       folly::SocketAddress("127.0.0.1", port));
 }
 
-TEST_F(TransportClientTest, checksLocalInterfacesOnDemandOncePerConnection) {
-  class TestClient : public TransportClient {
-   public:
-    TestClient(
-        const folly::IPAddress& peer,
-        const std::unordered_set<folly::IPAddress>& addresses)
-        : TransportClient(nullptr, nullptr, MS(100), peer),
-          addresses_(addresses) {}
-
-    mutable int lookups{0};
-
-   private:
-    std::unordered_set<folly::IPAddress> localInterfaceAddresses()
-        const override {
-      ++lookups;
-      return addresses_;
-    }
-
-    const std::unordered_set<folly::IPAddress>& addresses_;
-  };
-
-  auto localLink = folly::IPAddressV6("fe80::1");
-  localLink.setScopeId(2);
-  const std::unordered_set<folly::IPAddress> localAddresses{
-      folly::IPAddress("192.0.2.10"), folly::IPAddress(localLink)};
-  auto otherLink = localLink;
-  otherLink.setScopeId(3);
-
-  for (const auto& [peer, expected] :
-       std::vector<std::pair<folly::IPAddress, bool>>{
-           {folly::IPAddress("192.0.2.10"), true},
-           {folly::IPAddress("192.0.2.11"), false},
-           {folly::IPAddress("127.0.0.2"), true},
-           {folly::IPAddress("::1"), true},
-           {folly::IPAddress(localLink), true},
-           {folly::IPAddress(otherLink), false}}) {
-    SCOPED_TRACE(peer.str());
-    TestClient client(peer, localAddresses);
-    EXPECT_EQ(client.lookups, 0);
-    EXPECT_EQ(client.isLocalPeer(), expected);
-    EXPECT_EQ(client.isLocalPeer(), expected);
-    EXPECT_EQ(client.lookups, peer.isLoopback() ? 0 : 1);
-  }
-}
-
 TEST_F(TransportClientTest, sendRpcRequestSync) {
   auto mockDispatcher = std::make_unique<MockDispatcher>();
   auto rawMockDispatcher = mockDispatcher.get();

@@ -17,7 +17,7 @@
 
 #include "celeborn/network/TransportClient.h"
 
-#include <ifaddrs.h>
+#include <folly/Try.h>
 
 #include "celeborn/network/FrameDecoder.h"
 #include "celeborn/network/internal/TransportClientAddress.h"
@@ -25,22 +25,6 @@
 
 namespace celeborn {
 namespace network {
-std::unordered_set<folly::IPAddress> TransportClient::localInterfaceAddresses()
-    const {
-  std::unordered_set<folly::IPAddress> addresses;
-  ifaddrs* interfaces = nullptr;
-  if (getifaddrs(&interfaces) == 0) {
-    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> entries(
-        interfaces, freeifaddrs);
-    for (auto* entry = entries.get(); entry; entry = entry->ifa_next) {
-      if (auto ip = folly::IPAddress::tryFromSockAddr(entry->ifa_addr)) {
-        addresses.insert(*ip);
-      }
-    }
-  }
-  return addresses;
-}
-
 namespace {
 // True when the cause was already classified as retriable by the transport.
 bool isRetriableCause(const std::exception& e) {
@@ -141,45 +125,12 @@ folly::Future<folly::Unit> MessageSerializeHandler::write(
 TransportClient::TransportClient(
     std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
     std::unique_ptr<MessageDispatcher> dispatcher,
-    Timeout defaultTimeout)
-    : TransportClient(
-          std::move(client),
-          std::move(dispatcher),
-          defaultTimeout,
-          false) {}
-
-TransportClient::TransportClient(
-    std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
-    std::unique_ptr<MessageDispatcher> dispatcher,
     Timeout defaultTimeout,
-    bool localPeer)
-    : client_(std::move(client)),
+    std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor)
+    : clientExecutor_(std::move(clientExecutor)),
+      client_(std::move(client)),
       dispatcher_(std::move(dispatcher)),
-      defaultTimeout_(defaultTimeout),
-      localPeer_(localPeer) {}
-
-TransportClient::TransportClient(
-    std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
-    std::unique_ptr<MessageDispatcher> dispatcher,
-    Timeout defaultTimeout,
-    folly::IPAddress peerAddress)
-    : TransportClient(
-          std::move(client),
-          std::move(dispatcher),
-          defaultTimeout,
-          false) {
-  peerAddress_ = std::move(peerAddress);
-}
-
-bool TransportClient::isLocalPeer() const {
-  if (peerAddress_) {
-    std::call_once(localPeerOnce_, [this] {
-      localPeer_ = peerAddress_->isLoopback() ||
-          localInterfaceAddresses().count(*peerAddress_) != 0;
-    });
-  }
-  return localPeer_;
-}
+      defaultTimeout_(defaultTimeout) {}
 
 RpcResponse TransportClient::sendRpcRequestSync(
     const RpcRequest& request,
@@ -214,6 +165,24 @@ void TransportClient::sendRpcRequestWithoutResponse(const RpcRequest& request) {
         folly::exceptionStr(e).toStdString());
     LOG(ERROR) << errorMsg;
     CELEBORN_FAIL(errorMsg);
+  }
+}
+
+void TransportClient::sendRpcRequestWithoutResponse(
+    const RpcRequest& request,
+    std::function<void()> onWriteFailure) {
+  // Keep the callback here until the dispatcher has accepted the request.
+  // Cloning the request or submitting it can throw before any write starts.
+  auto submission = folly::makeTryWith([&] {
+    dispatcher_->sendRpcRequestWithoutResponse(
+        std::make_unique<RpcRequest>(request), onWriteFailure);
+  });
+  if (submission.hasException()) {
+    LOG(ERROR) << "Failed to submit one-way request " << request.requestId()
+               << ": " << submission.exception().what();
+    if (onWriteFailure) {
+      folly::makeTryWith(onWriteFailure);
+    }
   }
 }
 
@@ -361,6 +330,21 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
     const std::string& host,
     uint16_t port,
     int32_t partitionId) {
+  return createClient(host, port, partitionId, /*waitForPool=*/true);
+}
+
+std::shared_ptr<TransportClient>
+TransportClientFactory::tryCreateClientForStreamCleanup(
+    const std::string& host,
+    uint16_t port) {
+  return createClient(host, port, /*partitionId=*/0, /*waitForPool=*/false);
+}
+
+std::shared_ptr<TransportClient> TransportClientFactory::createClient(
+    const std::string& host,
+    uint16_t port,
+    int32_t partitionId,
+    bool waitForPool) {
   const auto address = detail::resolveAddress(host, port);
   auto pool = clientPools_.withLock([&](auto& registry) {
     auto iter = registry.find(address);
@@ -374,9 +358,21 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
   });
   auto clientId = partitionId % numConnectionsPerPeer_;
   {
-    std::lock_guard<std::mutex> lock(pool->mutex);
+    std::unique_lock<std::mutex> lock(pool->mutex, std::defer_lock);
+    if (waitForPool) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
+      return nullptr;
+    }
     // TODO: auto-disconnect if the connection is idle for a long time?
-    if (pool->clients[clientId] && pool->clients[clientId]->active()) {
+    if (!waitForPool) {
+      // Cleanup can use any live connection to this worker.
+      for (const auto& client : pool->clients) {
+        if (client && client->active()) {
+          return client;
+        }
+      }
+    } else if (pool->clients[clientId] && pool->clients[clientId]->active()) {
       VLOG(1) << "reusing client for address host " << host << " port " << port;
       return pool->clients[clientId];
     }
@@ -394,14 +390,14 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
           std::move(bootstrap),
           std::move(dispatcher),
           connectTimeout_,
-          address.getIPAddress());
+          clientExecutor_);
       return pool->clients[clientId];
     } catch (const std::exception& e) {
       std::string errorMsg = fmt::format(
           "connect to server failure, serverAddr: {}:{}, timeout: {}, errorMsg: {}",
           host,
           port,
-          connectTimeout_,
+          rpcLookupTimeout_,
           folly::exceptionStr(e).toStdString());
       LOG(ERROR) << errorMsg;
       // Failing to establish a connection is transient: the peer may be

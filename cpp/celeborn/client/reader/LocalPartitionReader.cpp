@@ -17,6 +17,8 @@
 
 #include "celeborn/client/reader/LocalPartitionReader.h"
 
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <chrono>
 #include <limits>
 
 #include "celeborn/client/ShuffleClient.h"
@@ -32,15 +34,17 @@ std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
     int32_t startMapIndex,
     int32_t endMapIndex,
     std::shared_ptr<network::TransportClient> client,
+    std::shared_ptr<network::TransportClientFactory> clientFactory,
     utils::ConcurrentHashSet<std::string>* workersWithLocalOpenFailures) {
   CELEBORN_CHECK_NOT_NULL(client.get());
+  CELEBORN_CHECK_NOT_NULL(clientFactory.get());
   const auto worker = location.hostAndFetchPort();
   if (workersWithLocalOpenFailures &&
       workersWithLocalOpenFailures->contains(worker)) {
     return nullptr;
   }
-  auto reader = std::shared_ptr<LocalPartitionReader>(
-      new LocalPartitionReader(location, std::move(client)));
+  auto reader = std::shared_ptr<LocalPartitionReader>(new LocalPartitionReader(
+      location, std::move(client), std::move(clientFactory)));
   protocol::OpenStream openStream(
       shuffleKey, location.filename(), startMapIndex, endMapIndex, true);
   network::RpcRequest request(
@@ -72,26 +76,120 @@ std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
 
 LocalPartitionReader::LocalPartitionReader(
     const protocol::PartitionLocation& location,
-    std::shared_ptr<network::TransportClient> client)
-    : location_(location), client_(std::move(client)) {}
+    std::shared_ptr<network::TransportClient> client,
+    std::shared_ptr<network::TransportClientFactory> clientFactory)
+    : location_(location),
+      client_(std::move(client)),
+      clientFactory_(std::move(clientFactory)) {}
 
 LocalPartitionReader::~LocalPartitionReader() {
   if (file_.is_open()) {
     file_.close();
   }
-  if (streamHandler_) {
-    try {
-      protocol::BufferStreamEnd streamEnd;
-      streamEnd.streamId = streamHandler_->streamId;
-      network::RpcRequest request(
-          network::Message::nextRequestId(),
-          streamEnd.toTransportMessage().toReadOnlyByteBuffer());
-      client_->sendRpcRequestWithoutResponse(request);
-    } catch (const std::exception& e) {
-      LOG(WARNING) << "Failed to close local shuffle stream "
-                   << streamHandler_->streamId << ": " << e.what();
+  if (auto streamId = takeStreamIdForClose()) {
+    if (client_->active()) {
+      sendStreamEnd(*client_, clientFactory_, location_, *streamId);
+    } else {
+      scheduleStreamEnd(clientFactory_, location_, *streamId);
     }
   }
+}
+
+std::optional<int64_t> LocalPartitionReader::takeStreamIdForClose() {
+  if (!streamHandler_) {
+    return std::nullopt;
+  }
+  const auto streamId = streamHandler_->streamId;
+  streamHandler_.reset();
+  return streamId;
+}
+
+namespace {
+network::RpcRequest streamEndRequest(int64_t streamId) {
+  protocol::BufferStreamEnd streamEnd;
+  streamEnd.streamId = streamId;
+  return network::RpcRequest(
+      network::Message::nextRequestId(),
+      streamEnd.toTransportMessage().toReadOnlyByteBuffer());
+}
+
+folly::CPUThreadPoolExecutor& streamCleanupExecutor() {
+  // The second priority reserves room for shutdown when the queue is full.
+  static folly::CPUThreadPoolExecutor executor(
+      /*numThreads=*/1, /*numPriorities=*/2, /*maxQueueSize=*/64);
+  return executor;
+}
+
+template <typename GetFactory>
+void enqueueStreamEnd(
+    const std::string& host,
+    uint16_t port,
+    int64_t streamId,
+    GetFactory getFactory) noexcept {
+  try {
+    streamCleanupExecutor().add(
+        [getFactory = std::move(getFactory), host, port, streamId] {
+          try {
+            auto clientFactory = getFactory();
+            if (!clientFactory) {
+              return;
+            }
+            auto client =
+                clientFactory->tryCreateClientForStreamCleanup(host, port);
+            if (client) {
+              // One best-effort retry, with no further failure callback.
+              client->sendRpcRequestWithoutResponse(streamEndRequest(streamId));
+            }
+          } catch (const std::exception& e) {
+            LOG(WARNING) << "Failed to close local shuffle stream " << streamId
+                         << " on " << host << ":" << port << ": " << e.what();
+          }
+        },
+        std::chrono::seconds(1));
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "Failed to schedule close for local shuffle stream "
+                 << streamId << ": " << e.what();
+  } catch (...) {
+    LOG(WARNING) << "Failed to schedule close for local shuffle stream "
+                 << streamId;
+  }
+}
+} // namespace
+
+void LocalPartitionReader::sendStreamEnd(
+    network::TransportClient& client,
+    const std::shared_ptr<network::TransportClientFactory>& clientFactory,
+    const protocol::PartitionLocation& location,
+    int64_t streamId) noexcept {
+  try {
+    client.sendRpcRequestWithoutResponse(
+        streamEndRequest(streamId),
+        [factory = std::weak_ptr{clientFactory},
+         host = location.host,
+         port = location.fetchPort,
+         streamId] {
+          // Only acquire the factory on the cleanup thread. Releasing its last
+          // reference on the transport thread could make the executor join
+          // itself.
+          if (!factory.expired()) {
+            enqueueStreamEnd(
+                host, port, streamId, [factory] { return factory.lock(); });
+          }
+        });
+  } catch (...) {
+    // The request or callback could not be constructed for the first send.
+    scheduleStreamEnd(clientFactory, location, streamId);
+  }
+}
+
+void LocalPartitionReader::scheduleStreamEnd(
+    const std::shared_ptr<network::TransportClientFactory>& clientFactory,
+    const protocol::PartitionLocation& location,
+    int64_t streamId) noexcept {
+  enqueueStreamEnd(
+      location.host, location.fetchPort, streamId, [clientFactory] {
+        return clientFactory;
+      });
 }
 
 bool LocalPartitionReader::tryOpenFile() {

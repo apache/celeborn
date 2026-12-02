@@ -28,7 +28,9 @@
 
 #include <fmt/format.h>
 #include <folly/ExceptionWrapper.h>
+#include <folly/ScopeGuard.h>
 #include <folly/Synchronized.h>
+#include <folly/Try.h>
 
 #include "celeborn/protocol/TransportMessage.h"
 
@@ -483,9 +485,20 @@ MessageDispatcher::sendFetchChunkRequest(
 
 void MessageDispatcher::sendRpcRequestWithoutResponse(
     std::unique_ptr<Message> toSendMsg) {
+  sendRpcRequestWithoutResponse(std::move(toSendMsg), {});
+}
+
+void MessageDispatcher::sendRpcRequestWithoutResponse(
+    std::unique_ptr<Message> toSendMsg,
+    std::function<void()> onWriteFailure) {
   CELEBORN_CHECK(toSendMsg->type() == Message::RPC_REQUEST);
   const long requestId =
       reinterpret_cast<RpcRequest*>(toSendMsg.get())->requestId();
+  auto notifyFailure = [callback = std::move(onWriteFailure)] {
+    if (callback) {
+      folly::makeTryWith(callback);
+    }
+  };
 
   // Hold the state for the whole call: see read().
   const auto state = state_;
@@ -494,6 +507,7 @@ void MessageDispatcher::sendRpcRequestWithoutResponse(
     // a response -- and no live socket to write to either.
     LOG(WARNING) << "connection closed before sending requestId " << requestId
                  << " without response";
+    notifyFailure();
     return;
   }
 
@@ -510,22 +524,26 @@ void MessageDispatcher::sendRpcRequestWithoutResponse(
   try {
     written = this->pipeline_->write(std::move(toSendMsg));
   } catch (const std::exception& e) {
-    // A handler rejected the message by throwing -- see writeToPipeline(). With
-    // no promise and no caller waiting, logging is the only way to report it,
-    // and it must not propagate: ~WorkerPartitionReader sends BufferStreamEnd
-    // this way, and an exception escaping a destructor aborts the process.
+    // A handler rejected this message synchronously. This leaves the
+    // connection available for other requests.
     LOG(ERROR) << "failed to send requestId " << requestId
                << " without response, errorMsg: " << e.what();
+    notifyFailure();
     return;
   } catch (...) {
     // A handler is free to throw something that does not derive from
     // std::exception, and that must not escape a destructor either.
     LOG(ERROR) << "failed to send requestId " << requestId
                << " without response, errorMsg: unknown exception";
+    notifyFailure();
     return;
   }
   std::move(written).thenError(
-      [weakState, requestId](const folly::exception_wrapper& e) {
+      [weakState, requestId, notifyFailure = std::move(notifyFailure)](
+          const folly::exception_wrapper& e) {
+        SCOPE_EXIT {
+          notifyFailure();
+        };
         if (auto state = weakState.lock()) {
           state->retire(fmt::format(
               "Failed to send request {} without response, errorMsg: {}",
