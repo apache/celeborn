@@ -78,6 +78,27 @@ public class PushState {
     inFlightRequestTracker.removeBatch(batchId, hostAndPushPort);
   }
 
+  public void reserveBatch(int batchId, int batchBytesSize, String address) throws IOException {
+    inFlightRequestTracker.reserveBatch(batchId, batchBytesSize, address);
+  }
+
+  public boolean tryReserveRetry(int batchId, int batchBytesSize, String address)
+      throws IOException {
+    return inFlightRequestTracker.tryReserveBatch(batchId, batchBytesSize, address, true);
+  }
+
+  public boolean beginRetry(int batchId, String address, int retryBytes) {
+    return inFlightRequestTracker.beginRetry(batchId, address, retryBytes);
+  }
+
+  public void finishRetry(int retryBytes) {
+    inFlightRequestTracker.finishRetry(retryBytes);
+  }
+
+  public void releaseRetryBytes(int bytes) {
+    inFlightRequestTracker.releaseRetryBytes(bytes);
+  }
+
   public void onSuccess(String hostAndPushPort) {
     inFlightRequestTracker.onSuccess(hostAndPushPort);
   }
