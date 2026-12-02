@@ -32,10 +32,13 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import scala.Tuple2;
 
 import com.google.common.collect.Lists;
+import org.apache.ratis.protocol.TransferLeadershipRequest;
+import org.apache.ratis.rpc.CallId;
 import org.apache.ratis.util.LifeCycle;
 import org.junit.*;
 import org.mockito.Mockito;
@@ -91,6 +94,47 @@ public class RatisMasterStatusSystemSuiteJ {
         configureServerConf(new CelebornConf(), 2),
         configureServerConf(new CelebornConf(), 3),
         false);
+  }
+
+  private static void waitFor(BooleanSupplier condition, String description)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (!condition.getAsBoolean()) {
+      if (System.nanoTime() - deadline >= 0) {
+        fail("Timed out waiting for " + description);
+      }
+      Thread.sleep(100L);
+    }
+  }
+
+  private static void transferLeadership(HARaftServer from, HARaftServer to)
+      throws IOException, InterruptedException {
+    from.getServer()
+        .transferLeadership(
+            new TransferLeadershipRequest(
+                from.getClientId(),
+                from.getServer().getId(),
+                from.getGroupId(),
+                CallId.getAndIncrement(),
+                to.getServer().getId(),
+                30_000L));
+    waitFor(
+        () -> {
+          try {
+            return to.isLeader()
+                && to.getServer().getDivision(to.getGroupId()).getInfo().isLeaderReady();
+          } catch (IOException e) {
+            return false;
+          }
+        },
+        "new leader to accept writes");
+    // Refresh the old server's cached role before checking that it has stepped down.
+    waitFor(
+        () -> {
+          from.updateServerRole();
+          return !from.isLeader();
+        },
+        "old leader to observe step-down");
   }
 
   private static void stopAllRaftServers() {
