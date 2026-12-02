@@ -24,9 +24,9 @@ import java.util.concurrent.TimeUnit
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
-import scala.util.Try
 
-import UnconfirmedScaleOperationStatus._
+import PendingScaleOutcome._
+import ScaleSubmitResult._
 import org.mockito.ArgumentMatchers
 import org.mockito.MockitoSugar._
 import org.mockito.invocation.InvocationOnMock
@@ -38,7 +38,7 @@ import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerStatus}
 import org.apache.celeborn.common.metrics.WorkerStats
 import org.apache.celeborn.common.network.CelebornRackResolver
-import org.apache.celeborn.common.protocol.{PbMetaRequest, PbScaleOperationRequest, PbScaleType, PbWorkerStatus, WorkerEventType}
+import org.apache.celeborn.common.protocol.{PbMetaRequest, PbPendingScaleOperation, PbScaleOperationRequest, PbScaleType, PbWorkerStatus, WorkerEventType}
 import org.apache.celeborn.common.rpc.RpcEnv
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource
 import org.apache.celeborn.service.deploy.master.clustermeta.{AbstractMetaManager, SingleMasterMetaManager}
@@ -55,11 +55,11 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       val created = f.meta.lastScaleOperation.getRight.lastScaleTime
       assert(!f.meta.lastScaleOperation.getRight.isFinished)
       assert(f.meta.lastScaleOperation.getRight.scaleType == PbScaleType.SCALE_UP)
-      f.manager.result = OperationResult(false, false)
+      f.manager.outcome = InProgress
       f.manager.now += 10000
       f.manager.tick()
       assert(f.manager.operations.size == 1)
-      f.manager.result = OperationResult(true, true)
+      f.manager.outcome = Succeeded
       f.manager.tick()
       assert(f.meta.lastScaleOperation.getRight.isFinished)
       assert(f.meta.lastScaleOperation.getRight.lastScaleTime == created)
@@ -70,7 +70,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     withManager(3, 5) { f =>
       f.register(0, 1, 2)
       f.manager.tick()
-      f.manager.result = OperationResult(false, true)
+      f.manager.outcome = Terminated
       f.manager.target = 6
       f.manager.tick()
       assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(5, 6))
@@ -162,24 +162,73 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  test("defers retrying an unconfirmed removal until overlapping registrations resolve") {
+  test("fences an unconfirmed removal when overlapping registrations prevent a matching plan") {
     withManager(3, 2) { f =>
       f.register(0, 1)
       f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
-      intercept[IOException](f.manager.tick())
+      f.manager.tick()
       f.manager.beforePlatformUpdate = () => ()
       val pending = f.meta.getScaleCheckpoint
       assert(pending.hasPending && pending.getPending.getOperationId.isEmpty)
 
       f.registerIn(f.meta, new WorkerInfo("workers-0", 1, 5, 6, 7), 0)
+      f.meta.workerStats.get(f.worker(1)).set(null)
       f.manager.tick()
-      assert(f.meta.getScaleCheckpoint == pending)
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      assert(f.manager.cluster.platformVersion != pending.getPending.getPlatformVersion)
       assert(f.meta.workerEventInfos.isEmpty)
       assert(f.manager.operations.isEmpty)
 
       f.meta.updateWorkerLostMeta("workers-0", 1, 5, 6, 7)
+      f.publishMetrics()
       f.manager.tick()
       assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+    }
+  }
+
+  test("waits for normal metrics before retrying a safe unconfirmed removal") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
+      f.manager.tick()
+      f.manager.beforePlatformUpdate = () => ()
+      val pending = f.meta.getScaleCheckpoint
+      val version = f.manager.cluster.platformVersion
+      assert(pending.hasPending && pending.getPending.getOperationId.isEmpty)
+
+      f.register(3)
+      f.meta.workerStats.get(f.worker(0)).set(null)
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint == pending)
+      assert(f.manager.cluster.platformVersion == version)
+      assert(f.manager.operations.isEmpty)
+
+      f.publishMetrics()
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+    }
+  }
+
+  Seq(false, true).foreach { unsafe =>
+    test(s"fences an unconfirmed removal without metrics when it cannot proceed, unsafe=$unsafe") {
+      withManager(3, 2) { f =>
+        f.register(0, 1)
+        f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
+        f.manager.tick()
+        val pending = f.meta.getScaleCheckpoint
+        assert(pending.hasPending && pending.getPending.getOperationId.isEmpty)
+
+        f.meta.workerStats.get(f.worker(0)).set(null)
+        if (unsafe) {
+          f.register(2)
+        } else {
+          f.conf.set(AUTO_SCALE_DOWN_ENABLED, false)
+        }
+        f.manager.tick()
+        assert(!f.meta.getScaleCheckpoint.hasPending)
+        assert(f.manager.cluster.platformVersion != pending.getPending.getPlatformVersion)
+        assert(f.manager.operations.isEmpty)
+      }
     }
   }
 
@@ -303,18 +352,214 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  test("recommission can accompany a reduction in unregistered platform capacity") {
+  test("up-only recommission leaves unregistered platform capacity in place") {
     withManager(10, 3) { f =>
       f.register(0, 1, 8, 9)
       f.heartbeat(8, State.Idle)
       f.heartbeat(9, State.Idle)
       f.conf.set(AUTO_SCALE_DOWN_ENABLED, false)
       f.manager.tick()
-      assert(f.manager.operations.last.specWorkerCnt == 4)
-      assert(f.manager.operations.last.scaleType == PbScaleType.SCALE_UP)
+      assert(f.manager.operations.isEmpty)
       assert(f.event(8).contains(WorkerEventType.Recommission) ||
         f.event(9).contains(WorkerEventType.Recommission))
-      assert(f.manager.cluster.expectedWorkerIndices == Seq(0, 1, 8, 9))
+      assert(f.manager.cluster.specWorkerCnt == 10)
+    }
+  }
+
+  Seq(0 until 7, (0 until 7).reverse).foreach { registrationOrder =>
+    test(
+      s"down-only scaling removes the highest excess Idle ordinal with order $registrationOrder") {
+      withManager(7, 6) { f =>
+        f.register(registrationOrder: _*)
+        f.heartbeat(5, State.Idle)
+        f.heartbeat(6, State.Idle)
+        f.conf.set(AUTO_SCALE_UP_ENABLED, false)
+        f.manager.tick()
+        assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(6))
+        assert(f.manager.operations.last.scaleType == PbScaleType.SCALE_DOWN)
+        assert(f.manager.cluster.expectedWorkerIndices == (0 until 6))
+        assert(f.manager.cluster.reservedWorkerIndices.isEmpty)
+        assert(f.meta.workerEventInfos.isEmpty)
+      }
+    }
+  }
+
+  Seq(false, true).foreach { ha =>
+    test(s"automatic recommission preserves a queued operator exit, HA=$ha") {
+      withManager(3, 3) { f =>
+        f.register(0, 1, 2)
+        val meta = if (ha) f.startHa()._1 else f.meta
+        val worker = f.worker(2)
+        f.heartbeat(2, State.Idle, meta)
+        meta.handleWorkerEvent(
+          WorkerEventType.Decommission_VALUE,
+          Seq(worker).asJava,
+          MasterClient.genRequestId())
+        f.manager.tick()
+        assert(meta.workerEventInfos.get(worker).getEventType == WorkerEventType.Decommission)
+        assert(!meta.getScaleCheckpoint.hasLastOperation)
+        assert(f.manager.operations.isEmpty)
+      }
+    }
+  }
+
+  test("skipped automatic drains leave the down stabilization window open") {
+    withManager(3, 2) { f =>
+      f.register(0, 1, 2)
+      f.conf.set(SCALE_DOWN_STABILIZATION_WINDOW_INTERVAL.key, "60s")
+      val worker = Seq(f.worker(2)).asJava
+      f.meta.handleWorkerEvent(
+        WorkerEventType.Decommission_VALUE,
+        worker,
+        MasterClient.genRequestId())
+      f.manager.tick()
+      assert(!f.meta.getScaleCheckpoint.hasLastOperation)
+      f.meta.handleWorkerEvent(WorkerEventType.None_VALUE, worker, MasterClient.genRequestId())
+      f.manager.tick()
+      assert(f.event(2).contains(WorkerEventType.DecommissionThenIdle))
+      assert(f.meta.lastScaleOperation.getRight.lastScaleTime == f.manager.now)
+    }
+  }
+
+  test("scaling retains an operator-parked Idle worker while removing an excess Idle worker") {
+    withManager(5, 4) { f =>
+      f.register(0, 1, 2, 3, 4)
+      f.meta.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE,
+        Seq(f.worker(4)).asJava,
+        MasterClient.genRequestId())
+      f.heartbeat(3, State.Idle)
+      f.heartbeat(4, State.Idle)
+      assert(f.event(4).isEmpty)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(4))
+      assert(f.manager.cluster.expectedWorkerIndices == Seq(0, 1, 2, 4))
+      assert(f.meta.operatorParkedWorkers.contains(f.worker(4)))
+      assert(f.meta.workerEventInfos.isEmpty)
+    }
+  }
+
+  test("a parked ordinal outside the platform does not block the first removal") {
+    withManager(3, 2) { f =>
+      f.register(0, 1, 2, 3)
+      f.meta.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE,
+        Seq(f.worker(3)).asJava,
+        MasterClient.genRequestId())
+      f.heartbeat(2, State.Idle)
+      assert(!f.meta.getScaleCheckpoint.hasConfirmedWorkerMembership)
+      f.manager.tick()
+
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+      assert(f.manager.cluster.expectedWorkerIndices == Seq(0, 1))
+      assert(f.meta.getScaleCheckpoint.getConfirmedWorkerMembership.getWorkerIndicesList
+        .asScala.map(_.intValue()).toSeq == Seq(0, 1, 2))
+      assert(f.meta.operatorParkedWorkers.contains(f.worker(3)))
+    }
+  }
+
+  test("re-registering an active worker preserves its operator park and pending drain") {
+    withManager(2, 2) { f =>
+      f.register(0)
+      val worker = f.worker(0)
+      f.meta.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE,
+        Seq(worker).asJava,
+        MasterClient.genRequestId())
+      val pending = f.meta.workerEventInfos.get(worker)
+
+      f.register(0)
+      assert(f.meta.operatorParkedWorkers.contains(worker))
+      assert(f.meta.workerEventInfos.get(worker) == pending)
+      assert(!f.meta.availableWorkers.contains(worker))
+
+      f.meta.updateWorkerLostMeta(
+        worker.host,
+        worker.rpcPort,
+        worker.pushPort,
+        worker.fetchPort,
+        worker.replicatePort)
+      assert(!f.meta.operatorParkedWorkers.contains(worker))
+      f.register(0)
+      assert(f.event(0).isEmpty)
+      assert(f.meta.availableWorkers.contains(f.worker(0)))
+    }
+  }
+
+  test("an autoscaler drain skips non-Normal workers without a pending event") {
+    withManager(2, 1) { f =>
+      f.register(0)
+      f.heartbeat(0, State.InDecommissionThenIdle)
+      assert(!f.meta.handleAutoscalerWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE,
+        Seq(f.worker(0)).asJava,
+        MasterClient.genRequestId()))
+      assert(f.event(0).isEmpty)
+    }
+  }
+
+  Seq(false, true).foreach { idle =>
+    test(s"adds replacement replicas for operator-parked workers, idle=$idle") {
+      withManager(4, 4) { f =>
+        f.useCalculator(f.manager)
+        f.conf.set(SCALE_WORKER_NUMBER_MIN, 1)
+        f.register(0, 1, 2, 3)
+        f.meta.handleWorkerEvent(
+          WorkerEventType.DecommissionThenIdle_VALUE,
+          Seq(f.worker(2), f.worker(3)).asJava,
+          MasterClient.genRequestId())
+        if (idle) {
+          f.heartbeat(2, State.Idle)
+          f.heartbeat(3, State.Idle)
+          f.meta.workerStats.get(f.worker(2)).set(null)
+          f.meta.workerStats.get(f.worker(3)).set(null)
+        }
+
+        f.manager.tick()
+        assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(6))
+        assert(f.meta.getScaleCheckpoint.getPending.getAccountedExclWorkerCnt == 2)
+        f.manager.tick()
+        assert(f.meta.getScaleCheckpoint.getAccountedExclWorkerCnt == 2)
+        assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(6))
+      }
+    }
+  }
+
+  test("drains the unparked workers when the target is below the operator-parked count") {
+    withManager(4, 1) { f =>
+      f.register(0, 1, 2, 3)
+      f.meta.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE,
+        Seq(f.worker(1), f.worker(3)).asJava,
+        MasterClient.genRequestId())
+      f.heartbeat(1, State.Idle)
+      f.heartbeat(3, State.Idle)
+      f.manager.tick()
+      assert(f.event(0).contains(WorkerEventType.DecommissionThenIdle))
+      assert(f.event(2).contains(WorkerEventType.DecommissionThenIdle))
+      assert(f.manager.operations.isEmpty)
+
+      f.heartbeat(0, State.Idle)
+      f.heartbeat(2, State.Idle)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+      assert(f.manager.cluster.expectedWorkerIndices == Seq(1, 3))
+      assert(f.meta.getScaleCheckpoint.getPending.getAccountedExclWorkerCnt == 2)
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.getAccountedExclWorkerCnt == 2)
+    }
+  }
+
+  test("accounts for exclusions when already at the operator-parked replica floor") {
+    withManager(2, 1) { f =>
+      f.register(0, 1)
+      f.meta.handleWorkerEvent(
+        WorkerEventType.DecommissionThenIdle_VALUE,
+        Seq(f.worker(0), f.worker(1)).asJava,
+        MasterClient.genRequestId())
+      f.manager.tick()
+      assert(f.manager.operations.isEmpty)
+      assert(f.meta.getScaleCheckpoint.getAccountedExclWorkerCnt == 2)
     }
   }
 
@@ -360,7 +605,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       assert(f.manager.operations.isEmpty)
       f.conf.set(AUTO_SCALE_UP_ENABLED, true)
       f.manager.beforePlatformUpdate = () => throw new AccessDeniedException("update rejected")
-      intercept[IOException](f.manager.tick())
+      f.manager.tick()
       assert(f.manager.cluster.specWorkerCnt == 10)
 
       f.manager.beforePlatformUpdate = () => ()
@@ -386,7 +631,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.manager.accountedExclusions = Some(1)
 
       f.manager.afterPlatformUpdate = () => throw new IOException("update response lost")
-      intercept[IOException](f.manager.tick())
+      f.manager.tick()
       assert(f.manager.cluster.specWorkerCnt == 11)
 
       f.manager.onRead = () => throw new IOException("read unavailable")
@@ -520,7 +765,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         }
         if (applied) f.manager.afterPlatformUpdate = loseResponse
         else f.manager.beforePlatformUpdate = loseResponse
-        intercept[IOException](f.manager.tick())
+        f.manager.tick()
         assert(meta.getScaleCheckpoint.hasPending)
         assert(meta.getScaleCheckpoint.getAccountedExclWorkerCnt == 0)
 
@@ -535,28 +780,36 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  test("observes the platform after the operation poll applies a pending replacement") {
-    withManager(3, 4) { f =>
-      f.useCalculator(f.manager)
-      f.conf.set(SCALE_WORKER_NUMBER_MIN, 1)
-      f.register(0, 1, 2)
-      val (meta, raft) = f.startHa(1)
-      var applyAccepted = Option.empty[() => Unit]
-      f.manager.applyPlatformUpdate = (expected, operation) =>
-        applyAccepted = Some(() => f.manager.platform.update(expected, operation))
-      f.manager.tick()
-      assert(f.manager.cluster.specWorkerCnt == 3)
-      assert(meta.getScaleCheckpoint.getPending.getOperationId.nonEmpty)
+  Seq(Succeeded, Terminated).foreach { outcome =>
+    test(s"reconciles a versionless asynchronous platform by operation ID, outcome=$outcome") {
+      withManager(3, 2) { f =>
+        f.register(0, 1)
+        f.manager.cluster = f.manager.cluster.copy(platformVersion = "")
+        f.manager.applyPlatformUpdate = (_, _) => ()
+        f.manager.operationId = Some("workflow-42")
+        f.manager.outcome = InProgress
+        f.manager.tick()
+        val pending = f.meta.getScaleCheckpoint.getPending
+        assert(pending.getOperationId == "workflow-42")
+        assert(pending.getPlatformVersion.isEmpty)
 
-      f.withNewLeader(meta, raft) { next =>
-        next.onPoll = applyAccepted.get
-        next.beforePlatformUpdate =
-          () => fail("attempted a second update after the first completed")
-        next.tick()
-        assert(next.polls == 1)
-        assert(next.cluster.specWorkerCnt == 4)
-        assert(!meta.getScaleCheckpoint.hasPending)
-        assert(meta.getScaleCheckpoint.getAccountedExclWorkerCnt == 1)
+        f.register(2)
+        f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
+        val reads = f.manager.reads
+        f.manager.tick()
+        assert(f.manager.reads == reads + 1)
+        assert(f.meta.getScaleCheckpoint.getPending == pending)
+        assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+
+        if (outcome == Succeeded) f.manager.cluster = f.manager.cluster.copy(specWorkerCnt = 2)
+        f.manager.outcome = outcome
+        f.manager.tick()
+        assert(f.manager.reads == reads + 2)
+        assert(f.manager.polledOperationIds.toSeq == Seq("workflow-42", "workflow-42"))
+        assert(!f.meta.getScaleCheckpoint.hasPending)
+        assert(f.meta.lastScaleOperation.getLeft == "workflow-42")
+        assert(f.meta.lastScaleOperation.getRight.isFinished)
+        assert(f.meta.availableWorkers.contains(f.workerId(2)) == (outcome == Terminated))
       }
     }
   }
@@ -591,7 +844,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.register(0, 1, 2)
       val (meta, raft) = f.startHa(1)
       f.manager.afterPlatformUpdate = () => throw new IOException("response lost")
-      intercept[IOException](f.manager.tick())
+      f.manager.tick()
       assert(meta.getScaleCheckpoint.hasPending)
       assert(f.manager.cluster.specWorkerCnt == 4)
 
@@ -625,7 +878,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
           next.tick()
           assert(next.operations.map(_.specWorkerCnt).toSeq == Seq(4, 5))
         }
-      intercept[AccessDeniedException](f.manager.tick())
+      f.manager.tick()
       assert(f.manager.platform.conflicts == 1)
       assert(f.manager.operations.isEmpty)
       assert(f.manager.cluster.specWorkerCnt == 5)
@@ -651,10 +904,9 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
             next.cluster.platformVersion == oldVersion
           assert(next.operations.isEmpty)
         }
-      val submission = Try(f.manager.tick())
+      f.manager.tick()
       assert(f.manager.cluster.specWorkerCnt == 3)
       assert(!readmittedAtOldVersion)
-      assert(submission.failed.get.isInstanceOf[AccessDeniedException])
       assert(f.manager.platform.conflicts == 1)
       assert(!meta.getScaleCheckpoint.hasPending)
       assert(meta.availableWorkers.contains(f.workerId(2)))
@@ -667,12 +919,12 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       val (meta, raft) = f.startHa()
       f.manager.applyPlatformUpdate = (_, _) => ()
       f.manager.afterPlatformUpdate = () => throw new IOException("workflow response lost")
-      intercept[IOException](f.manager.tick())
+      f.manager.tick()
       assert(meta.getScaleCheckpoint.getPending.getOperationId.isEmpty)
 
       f.withNewLeader(meta, raft) { next =>
         next.calculator = None
-        next.unconfirmedStatus = Some(Unresolved)
+        next.unconfirmedOutcome = Some(InProgress)
         next.cancelPlatformUpdate = _ => false
         next.tick()
         assert(next.operations.isEmpty)
@@ -691,10 +943,15 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         assert(meta.getScaleCheckpoint.hasPending)
         assert(!meta.availableWorkers.contains(f.workerId(2)))
 
+        next.unconfirmedOutcome = Some(Retryable)
+        next.tick()
+        assert(meta.getScaleCheckpoint.hasPending)
+        assert(!meta.availableWorkers.contains(f.workerId(2)))
+
         next.cancelPlatformUpdate = _ => true
         next.tick()
         assert(!meta.getScaleCheckpoint.hasPending)
-        assert(meta.availableWorkers.contains(f.workerId(2)))
+        assert(!meta.availableWorkers.contains(f.workerId(2)))
         assert(next.cluster.platformVersion == version)
         assert(next.operations.isEmpty)
       }
@@ -714,9 +971,8 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
             next.platform.update(expected, operation)
             next.cluster = next.cluster.copy(isInRunningStatus = false)
             next.platform.fence(cluster)
-            true
           }
-          intercept[AccessDeniedException](next.tick())
+          next.tick()
           assert(meta.getScaleCheckpoint.hasPending)
           assert(!meta.availableWorkers.contains(f.workerId(2)))
           assert(next.cluster.specWorkerCnt == 2)
@@ -743,6 +999,29 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         f.manager.tick()
         assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(5))
       }
+    }
+  }
+
+  test("expansion ignores a stale Normal registration outside both replica sets") {
+    withManager(3, 4) { f =>
+      f.register(0, 1, 2, 4)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(4))
+      assert(!f.meta.getScaleCheckpoint.getPending.getRemovesWorkerIndices)
+    }
+  }
+
+  test("Idle and draining workers do not need metrics before an eligible removal") {
+    withManager(4, 2) { f =>
+      f.register(0, 1, 2, 3)
+      f.manager.tick()
+      f.heartbeat(2, State.InDecommissionThenIdle)
+      f.heartbeat(3, State.Idle)
+      f.meta.workerStats.get(f.worker(2)).set(null)
+      f.meta.workerStats.get(f.worker(3)).set(null)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(3))
+      assert(f.manager.cluster.expectedWorkerIndices == Seq(0, 1, 2))
     }
   }
 
@@ -811,7 +1090,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         f.manager.target = f.manager.cluster.specWorkerCnt + f.manager.newExclusions
       }
       f.manager.tick()
-      f.manager.result = OperationResult(false, true)
+      f.manager.outcome = Terminated
       f.manager.cluster = f.manager.cluster.copy(specWorkerCnt = 3)
       f.manager.tick()
       assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(4, 4))
@@ -825,7 +1104,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.register(0, 1, 2)
       val created = f.manager.now
       f.manager.afterPlatformUpdate = () => throw new IOException("response lost")
-      intercept[IOException](f.manager.tick())
+      f.manager.tick()
       f.manager.afterPlatformUpdate = () => ()
       f.register(3)
       f.manager.target = 5
@@ -839,13 +1118,17 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  test("blocks deletion of a non-Idle registration outside the current platform view") {
+  test("shrinks while a stale Normal registration remains outside the current platform view") {
     withManager(3, 2) { f =>
       f.register(0, 1, 2, 3)
       f.manager.tick()
+      assert(f.event(2).contains(WorkerEventType.DecommissionThenIdle))
+      assert(f.manager.operations.isEmpty)
       f.heartbeat(2, State.Idle)
       f.manager.tick()
-      assert(f.manager.operations.isEmpty)
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+      assert(f.manager.cluster.expectedWorkerIndices == Seq(0, 1))
+      assert(f.worker(3).getWorkerStatus.getState == State.Normal)
     }
   }
 
@@ -868,11 +1151,11 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       try {
         replacement.tick()
         f.publishMetrics()
-        replacement.result = OperationResult(false, false)
+        replacement.outcome = InProgress
         replacement.tick()
         assert(replacement.polls == 1)
         assert(replacement.operations.isEmpty)
-        replacement.result = OperationResult(true, true)
+        replacement.outcome = Succeeded
         replacement.tick()
         assert(f.meta.lastScaleOperation.getRight.isFinished)
       } finally {
@@ -1005,7 +1288,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       }
       f.manager.tick()
       assert(f.manager.cluster.specWorkerCnt == 3)
-      f.manager.result = OperationResult(false, false)
+      f.manager.outcome = InProgress
       f.manager.tick()
       assert(Seq(2, 3, -1).forall(i => f.meta.availableWorkers.contains(f.workerId(i))))
     }
@@ -1067,7 +1350,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.manager.beforePlatformUpdate = () => f.registerIn(meta, 2)
       f.manager.tick()
       assert(!meta.availableWorkers.contains(f.workerId(2)))
-      f.manager.result = OperationResult(false, false)
+      f.manager.outcome = InProgress
       f.manager.onRead = () => when(raft.isLeader).thenReturn(false)
       f.manager.tick()
       assert(!meta.availableWorkers.contains(f.workerId(2)))
@@ -1080,9 +1363,30 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       withManager(3, 2) { f =>
         f.register(0, 1)
         val (meta, raft) = f.startHa()
-        if (direction == PbScaleType.SCALE_UP) f.heartbeat(1, State.Idle, meta)
-        f.manager.tick()
-        assert(f.manager.operations.last.scaleType == direction)
+        if (direction == PbScaleType.SCALE_UP) {
+          val before = f.manager.cluster
+          val operation = ScaleOperation(
+            2,
+            Seq.empty,
+            Seq.empty,
+            Seq.empty,
+            direction,
+            f.manager.now)
+          val pending = PbPendingScaleOperation.newBuilder()
+            .setOperation(operation.toPb)
+            .setOperationId("legacy-removal")
+            .setPlatformVersion(before.platformVersion)
+            .setRemovesWorkerIndices(true)
+          val state = meta.getScaleCheckpoint
+          assert(meta.handleCompareAndSetScaleCheckpoint(
+            raft.getReadyLeaderTerm,
+            state.getRevision,
+            state.toBuilder.setWorkloadUid(before.workloadUid).setPending(pending).build()))
+          f.manager.platform.update(before, operation)
+        } else {
+          f.manager.tick()
+          assert(f.manager.operations.last.scaleType == direction)
+        }
         assert(f.manager.cluster.specWorkerCnt == 2)
         assert(meta.getScaleCheckpoint.getPending.getOperationId.nonEmpty)
         f.registerIn(meta, 2)
@@ -1098,10 +1402,10 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
           assert(meta.getScaleCheckpoint.hasPending)
           when(raft.getWorkerTimeoutDeadline).thenReturn(0L)
           next.calculator = None
-          next.result = OperationResult(false, false)
+          next.outcome = InProgress
           next.tick()
           assert(!meta.availableWorkers.contains(f.workerId(2)))
-          next.result = OperationResult(true, true)
+          next.outcome = Succeeded
           next.tick()
           assert(!meta.getScaleCheckpoint.hasPending)
           assert(!meta.availableWorkers.contains(f.workerId(2)))
@@ -1110,7 +1414,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  Seq("completed", "rejected", "disabled", "cancelled").foreach { outcome =>
+  Seq("completed", "terminated", "rejected", "disabled", "cancelled").foreach { outcome =>
     test(s"slot admission for a late registration after a platform removal is $outcome") {
       withManager(3, 2) { f =>
         f.register(0, 1)
@@ -1120,20 +1424,28 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
           f.registerIn(meta, 2)
           lateWorkerWasAvailable = meta.availableWorkers.contains(f.workerId(2))
           if (outcome == "rejected") throw new AccessDeniedException("rejected")
-          if (outcome != "completed") throw new IOException("unknown patch outcome")
+          if (outcome == "disabled" || outcome == "cancelled") {
+            throw new IOException("unknown patch outcome")
+          }
         }
-        if (outcome == "completed") f.manager.tick() else intercept[IOException](f.manager.tick())
+        f.manager.tick()
         assert(!lateWorkerWasAvailable)
         f.manager.beforePlatformUpdate = () => ()
         outcome match {
           case "completed" =>
             assert(!meta.availableWorkers.contains(f.workerId(2)))
-            f.manager.result = OperationResult(false, false)
+            f.manager.outcome = InProgress
             f.manager.tick()
             assert(!meta.availableWorkers.contains(f.workerId(2)))
-            f.manager.result = OperationResult(true, true)
+            f.manager.outcome = Succeeded
             f.manager.tick()
+          case "terminated" =>
+            assert(f.manager.cluster.specWorkerCnt == 2)
+            f.manager.outcome = Terminated
+            f.manager.tick()
+            assert(meta.lastScaleOperation.getRight.isFinished)
           case "rejected" =>
+            assert(f.manager.cluster.specWorkerCnt == 3)
           case "disabled" =>
             f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
             f.manager.tick()
@@ -1142,8 +1454,28 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
             f.manager.tick()
         }
         assert(!meta.getScaleCheckpoint.hasPending)
-        assert(meta.availableWorkers.contains(f.workerId(2)) == (outcome != "completed"))
+        val removed = outcome == "completed" || outcome == "terminated"
+        assert(meta.availableWorkers.contains(f.workerId(2)) == !removed)
       }
+    }
+  }
+
+  test("a terminated removal retains its admission restriction until the workload settles") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      f.manager.tick()
+      f.manager.cluster = f.manager.cluster.copy(specWorkerCnt = 3, isInRunningStatus = false)
+      f.manager.outcome = Terminated
+      f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
+      f.manager.tick()
+
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      f.register(2)
+      assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+
+      f.manager.cluster = f.manager.cluster.copy(isInRunningStatus = true)
+      f.manager.tick()
+      assert(f.meta.availableWorkers.contains(f.workerId(2)))
     }
   }
 
@@ -1154,11 +1486,11 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       assert(f.meta.getScaleCheckpoint.getPending.getOperationId.nonEmpty)
       f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
       f.register(2)
-      f.manager.result = OperationResult(false, false)
+      f.manager.outcome = InProgress
       f.manager.tick()
       assert(f.meta.getScaleCheckpoint.hasPending)
       assert(!f.meta.availableWorkers.contains(f.workerId(2)))
-      f.manager.result = OperationResult(true, true)
+      f.manager.outcome = Succeeded
       f.manager.tick()
       assert(!f.meta.getScaleCheckpoint.hasPending)
       assert(!f.meta.availableWorkers.contains(f.workerId(2)))
@@ -1212,8 +1544,118 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
       f.manager.cluster = f.manager.cluster.copy(workloadUid = "replacement")
       f.manager.tick()
-      assert(f.meta.getScaleCheckpoint.getWorkloadUid == "replacement")
-      assert(!f.meta.getScaleCheckpoint.hasConfirmedWorkerMembership)
+      val replaced = f.meta.getScaleCheckpoint
+      assert(replaced.getWorkloadUid == "replacement")
+      assert(replaced.getConfirmedWorkerMembership.getWorkerIndicesList.asScala.toSeq ==
+        Seq(0, 1, 2))
+    }
+  }
+
+  Seq(true, false).foreach { running =>
+    test(s"workload replacement preserves confirmed slot admission, running=$running") {
+      withManager(3, 2) { f =>
+        f.register(0, 1)
+        f.manager.tick()
+        f.manager.tick()
+        val before = f.meta.getScaleCheckpoint
+        assert(before.hasConfirmedWorkerMembership && !before.hasPending)
+
+        f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
+        f.manager.cluster = f.manager.cluster.copy(
+          workloadUid = "replacement",
+          platformVersion = "new",
+          isInRunningStatus = running)
+        f.manager.tick()
+        val replaced = f.meta.getScaleCheckpoint
+        assert(replaced.getWorkloadUid == "replacement")
+        assert(replaced.getRevision == before.getRevision + 1)
+        assert(replaced.getConfirmedWorkerMembership.getWorkerIndicesList.asScala.toSeq ==
+          Seq(0, 1))
+        f.register(2)
+        assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+
+        if (!running) {
+          f.manager.cluster = f.manager.cluster.copy(specWorkerCnt = 3)
+          f.manager.tick()
+          assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+          f.manager.cluster = f.manager.cluster.copy(isInRunningStatus = true)
+          f.manager.tick()
+          assert(f.meta.availableWorkers.contains(f.workerId(2)))
+        }
+      }
+    }
+  }
+
+  test("an unsettled replacement preserves the intersection of confirmed and pending membership") {
+    withManager(4, 3) { f =>
+      f.register(0, 1, 2)
+      f.manager.tick()
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.hasConfirmedWorkerMembership)
+
+      f.manager.target = 2
+      f.heartbeat(1, State.Idle)
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.getPending.getRemovesWorkerIndices)
+      f.register(3)
+      assert(!f.meta.availableWorkers.contains(f.workerId(3)))
+
+      f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
+      f.manager.cluster = f.manager.cluster.copy(
+        workloadUid = "replacement",
+        platformVersion = "new",
+        specWorkerCnt = 4,
+        reservedWorkerIndices = Seq.empty,
+        isInRunningStatus = false)
+      f.manager.tick()
+      val replaced = f.meta.getScaleCheckpoint
+      assert(!replaced.hasPending)
+      assert(replaced.getConfirmedWorkerMembership.getWorkerIndicesList.asScala.toSeq == Seq(0, 2))
+      assert(!f.meta.availableWorkers.contains(f.workerId(3)))
+    }
+  }
+
+  test("a rejected retry clears pending after fencing the previous submission") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
+      f.manager.tick()
+      assert(f.meta.getScaleCheckpoint.hasPending)
+
+      f.manager.beforePlatformUpdate = () => throw new AccessDeniedException("retry rejected")
+      f.manager.tick()
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      assert(f.manager.cluster.platformVersion != "0")
+      f.register(2)
+      assert(f.meta.availableWorkers.contains(f.workerId(2)))
+    }
+  }
+
+  test("a rejected retry retains admission when the earlier submission wins the race") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      val (meta, raft) = f.startHa()
+      val observed = f.manager.cluster
+      f.interruptSubmission(meta)
+      val pending = meta.getScaleCheckpoint.getPending
+
+      f.withNewLeader(meta, raft) { next =>
+        next.calculator = None
+        next.beforePlatformUpdate = () => {
+          next.platform.update(observed, ScaleOperation.fromPb(pending.getOperation))
+          next.cluster = next.cluster.copy(isInRunningStatus = false)
+          f.registerIn(meta, 2)
+        }
+        next.tick()
+        assert(next.platform.conflicts >= 1)
+        assert(meta.getScaleCheckpoint.getPending == pending)
+        assert(!meta.availableWorkers.contains(f.workerId(2)))
+
+        next.cluster = next.cluster.copy(isInRunningStatus = true)
+        next.tick()
+        assert(!meta.getScaleCheckpoint.hasPending)
+        assert(!meta.availableWorkers.contains(f.workerId(2)))
+      }
     }
   }
 
@@ -1237,10 +1679,10 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         f.useCalculator(f.manager)
         f.conf.set(SCALE_WORKER_NUMBER_MIN, 1)
         f.register(0, 1, 2, 3)
-        f.meta.handleWorkerEvent(
+        assert(f.meta.handleAutoscalerWorkerEvent(
           WorkerEventType.DecommissionThenIdle_VALUE,
           Seq(f.worker(3)).asJava,
-          MasterClient.genRequestId())
+          MasterClient.genRequestId()))
         f.heartbeat(3, State.InDecommissionThenIdle)
         f.meta.excludedWorkers.remove(f.worker(3))
         f.manager.tick()
@@ -1337,7 +1779,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     def interruptSubmission(meta: HAMasterMetaManager): Unit = {
       val before = manager.cluster
       manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
-      intercept[IOException](manager.tick())
+      manager.tick()
       assert(manager.operations.isEmpty)
       assert(manager.cluster == before)
       assert(meta.getScaleCheckpoint.hasPending)
@@ -1426,8 +1868,13 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         platformVersion = nextVersion(expected))
     }
 
-    def fence(expected: ClusterInfo): Unit = {
-      info = info.copy(platformVersion = nextVersion(expected))
+    def fence(expected: ClusterInfo): Boolean = {
+      try {
+        info = info.copy(platformVersion = nextVersion(expected))
+        true
+      } catch {
+        case _: AccessDeniedException => false
+      }
     }
 
     private def nextVersion(expected: ClusterInfo): String = {
@@ -1448,82 +1895,89 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     val operations = new ArrayBuffer[ScaleOperation]
     var now = 1000000L
     var reads = 0
-    var polls = 0
+    val polledOperationIds = new ArrayBuffer[String]
     var newExclusions = 0
     val exclusionDeltas = new ArrayBuffer[Int]
     var onCalculate: () => Unit = () => ()
     var onRead: () => Unit = () => ()
-    var onPoll: () => Unit = () => ()
     var applyPlatformUpdate: (ClusterInfo, ScaleOperation) => Unit = platform.update
     var beforePlatformUpdate: () => Unit = () => ()
     var afterPlatformUpdate: () => Unit = () => ()
-    var unconfirmedStatus = Option.empty[UnconfirmedScaleOperationStatus]
-    var cancelPlatformUpdate: ClusterInfo => Boolean = cluster => {
-      platform.fence(cluster)
-      true
-    }
+    var unconfirmedOutcome = Option.empty[PendingScaleOutcome]
+    var cancelPlatformUpdate: ClusterInfo => Boolean = platform.fence
     var accountedExclusions = Option.empty[Int]
     var calculator = Option.empty[SpecWorkerCntCalculator]
     var workerScalePlan = Option.empty[ScaleOperation]
-    var result = OperationResult(true, true)
-
-    private var observed = platform.info
+    var operationId = Option.empty[String]
+    var outcome: PendingScaleOutcome = Succeeded
 
     def cluster: ClusterInfo = platform.info
     def cluster_=(value: ClusterInfo): Unit = platform.info = value
     def tick(): Unit = checkScale()
-    override protected def isRejectedPlatformUpdate(error: Exception): Boolean =
-      error.isInstanceOf[AccessDeniedException]
+    def polls: Int = polledOperationIds.size
+
     override protected def currentTimeMillis: Long = now
     override protected def getCurrentClusterInfo(): ClusterInfo = {
       reads += 1
       onRead()
-      observed = cluster
-      observed
+      cluster
     }
-    override protected def doScaleOperation(
+    override protected def submitScaleOperation(
+        operation: ScaleOperation,
+        current: ClusterInfo): ScaleSubmitResult = {
+      try {
+        beforePlatformUpdate()
+        applyPlatformUpdate(current, operation)
+        operations += operation
+        afterPlatformUpdate()
+        Accepted(operationId.getOrElse(cluster.platformVersion))
+      } catch {
+        case error: AccessDeniedException => Rejected(error.getMessage)
+        case error: IOException => Uncertain(error)
+      }
+    }
+    override protected def reconcileScaleOperation(
         operation: ScaleOperation,
         workloadUid: String,
-        platformVersion: String): String = {
-      val expected = observed.copy(workloadUid = workloadUid, platformVersion = platformVersion)
-      beforePlatformUpdate()
-      applyPlatformUpdate(expected, operation)
-      operations += operation
-      afterPlatformUpdate()
-      cluster.platformVersion
-    }
-    override protected def checkUnconfirmedScaleOperation(
-        operation: ScaleOperation,
         platformVersion: String,
-        cluster: ClusterInfo): UnconfirmedScaleOperationStatus =
-      unconfirmedStatus.getOrElse {
-        if (cluster.platformVersion == platformVersion) Retryable
-        else if (cluster.matchesSpec(operation)) Applied
-        else Obsolete
+        operationId: Option[String],
+        current: ClusterInfo): PendingScaleOutcome = {
+      operationId match {
+        case Some(id) =>
+          polledOperationIds += id
+          if (outcome == Succeeded && !current.matchesSpec(operation)) Terminated else outcome
+        case None =>
+          unconfirmedOutcome.getOrElse {
+            if (current.platformVersion == platformVersion) Retryable
+            else if (!current.isInRunningStatus) InProgress
+            else if (current.matchesSpec(operation)) Succeeded
+            else Terminated
+          }
       }
+    }
     override protected def cancelUnconfirmedScaleOperation(
         operation: ScaleOperation,
+        workloadUid: String,
         platformVersion: String,
-        cluster: ClusterInfo): Boolean = cancelPlatformUpdate(cluster)
+        current: ClusterInfo): Boolean = cancelPlatformUpdate(current)
     override protected def planWorkerScale(
         clusterInfo: ClusterInfo,
         expectedIndices: Seq[Int],
         normal: Seq[WorkerInfo],
         draining: Seq[WorkerInfo],
         idle: Seq[WorkerInfo],
-        targetSpecWorkerCnt: Int): ScaleOperation =
+        parked: Seq[WorkerInfo],
+        targetSpecWorkerCnt: Int,
+        upEnabled: Boolean): ScaleOperation =
       workerScalePlan.getOrElse(super.planWorkerScale(
         clusterInfo,
         expectedIndices,
         normal,
         draining,
         idle,
-        targetSpecWorkerCnt))
-    override protected def checkOperation(operationId: String): OperationResult = {
-      polls += 1
-      onPoll()
-      result
-    }
+        parked,
+        targetSpecWorkerCnt,
+        upEnabled))
     override protected def calculateScaleTarget(
         registeredWorkerCnt: Int,
         specWorkerCnt: Int,
