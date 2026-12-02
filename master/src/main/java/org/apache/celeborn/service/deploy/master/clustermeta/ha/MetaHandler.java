@@ -272,10 +272,21 @@ public class MetaHandler {
           List<PbWorkerInfo> workerAddresses = request.getWorkerEventRequest().getWorkersList();
           List<WorkerInfo> workerInfoList =
               workerAddresses.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
-          metaSystem.updateWorkerEventMeta(
-              request.getWorkerEventRequest().getWorkerEventType().getNumber(),
-              workerInfoList,
-              request.getWorkerEventRequest().getPreservePendingEvent());
+          ResourceResponse eventResponse =
+              metaSystem.updateWorkerEventMeta(
+                  request.getWorkerEventRequest().getWorkerEventType().getNumber(),
+                  workerInfoList,
+                  request.getWorkerEventRequest().getAutoscaler());
+          if (!eventResponse.getSuccess()) {
+            return responseBuilder
+                .setSuccess(false)
+                .setStatus(PbMetaRequestStatus.STALE_SCALE_CHECKPOINT)
+                .setMessage(eventResponse.getMessage())
+                .build();
+          }
+          if (eventResponse.getStatus() == ResourceProtos.Status.NO_OP) {
+            return responseBuilder.setStatus(PbMetaRequestStatus.NO_OP).build();
+          }
           break;
 
         case ApplicationMeta:

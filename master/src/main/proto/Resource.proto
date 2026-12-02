@@ -259,7 +259,7 @@ message RemoveWorkersUnavailableInfoRequest {
 message WorkerEventRequest {
   repeated WorkerAddress workerAddress = 1;
   WorkerEventType workerEventType = 2;
-  bool preservePendingEvent = 4;
+  bool autoscaler = 4;
 }
 
 message WorkerAddress {
@@ -294,6 +294,7 @@ enum Status {
   INTERNAL_ERROR= 2;
   ALREADY_EXISTS = 3;
   STALE_SCALE_CHECKPOINT = 4;
+  NO_OP = 5;
 }
 
 message ResourceResponse {

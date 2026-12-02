@@ -479,7 +479,8 @@ object PbSerDeUtils {
       applicationMetas: ConcurrentHashMap[String, ApplicationMeta],
       applicationInfos: ConcurrentHashMap[String, ApplicationInfo],
       decommissionWorkers: java.util.Set[WorkerInfo],
-      scaleCheckpoint: PbScaleCheckpoint): PbSnapshotMetaInfo = {
+      scaleCheckpoint: PbScaleCheckpoint,
+      operatorParkedWorkers: java.util.Set[WorkerInfo]): PbSnapshotMetaInfo = {
     val builder = PbSnapshotMetaInfo.newBuilder()
       .setEstimatedPartitionSize(estimatedPartitionSize)
       .addAllRegisteredShuffle(registeredShuffle.asScala.flatMap { appIdAndShuffleId =>
@@ -508,6 +509,8 @@ object PbSerDeUtils {
       }.asJava)
       .addAllDecommissionWorkers(decommissionWorkers.asScala.map(
         toPbWorkerInfo(_, true, false)).asJava)
+      .addAllOperatorParkedWorkers(operatorParkedWorkers.asScala.map(
+        toPbWorkerInfo(_, true, true)).asJava)
 
     if (scaleCheckpoint != PbScaleCheckpoint.getDefaultInstance) {
       builder.setScaleCheckpoint(scaleCheckpoint)

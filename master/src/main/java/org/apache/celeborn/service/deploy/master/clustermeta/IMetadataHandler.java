@@ -26,6 +26,7 @@ import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.protocol.PbScaleCheckpoint;
+import org.apache.celeborn.common.protocol.PbWorkerEventResponse;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 
 public interface IMetadataHandler {
@@ -120,7 +121,7 @@ public interface IMetadataHandler {
 
   void handleReportWorkerUnavailable(List<WorkerInfo> failedNodes, String requestId);
 
-  void handleWorkerEvent(
+  PbWorkerEventResponse handleWorkerEvent(
       int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId);
 
   void handleUpdatePartitionSize();

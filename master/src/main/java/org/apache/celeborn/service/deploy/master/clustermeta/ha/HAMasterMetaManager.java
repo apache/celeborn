@@ -44,6 +44,7 @@ import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager
 import org.apache.celeborn.service.deploy.master.clustermeta.MetaUtil;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceRequest;
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceResponse;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.Type;
 
 public class HAMasterMetaManager extends AbstractMetaManager {
@@ -463,26 +464,32 @@ public class HAMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  protected void handleWorkerEvent(
+  protected ResourceResponse handleWorkerEvent(
       int workerEventTypeValue,
       List<WorkerInfo> workerInfoList,
       String requestId,
-      boolean preservePendingEvent) {
+      boolean autoscaler) {
     try {
       List<ResourceProtos.WorkerAddress> addrs =
           workerInfoList.stream().map(MetaUtil::infoToAddr).collect(Collectors.toList());
-      ratisServer.submitRequest(
-          ResourceRequest.newBuilder()
-              .setCmdType(Type.WorkerEvent)
-              .setRequestId(requestId)
-              .setWorkerEventRequest(
-                  ResourceProtos.WorkerEventRequest.newBuilder()
-                      .setWorkerEventType(
-                          ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
-                      .setPreservePendingEvent(preservePendingEvent)
-                      .addAllWorkerAddress(addrs)
-                      .build())
-              .build());
+      ResourceResponse response =
+          ratisServer.submitRequest(
+              ResourceRequest.newBuilder()
+                  .setCmdType(Type.WorkerEvent)
+                  .setRequestId(requestId)
+                  .setWorkerEventRequest(
+                      ResourceProtos.WorkerEventRequest.newBuilder()
+                          .setWorkerEventType(
+                              ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
+                          .setAutoscaler(autoscaler)
+                          .addAllWorkerAddress(addrs)
+                          .build())
+                  .build());
+      if (!response.getSuccess()
+          && response.getStatus() != ResourceProtos.Status.STALE_SCALE_CHECKPOINT) {
+        throw new CelebornRuntimeException(response.getMessage());
+      }
+      return response;
     } catch (CelebornRuntimeException e) {
       LOG.error(
           "Handle worker event {} failure for {} failed!", workerEventTypeValue, workerInfoList, e);

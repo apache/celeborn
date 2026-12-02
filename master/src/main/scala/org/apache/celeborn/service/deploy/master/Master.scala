@@ -1472,8 +1472,7 @@ private[celeborn] class Master(
       workerEventTypeValue: Int,
       workers: util.List[WorkerInfo],
       context: RpcCallContext): Unit = {
-    statusSystem.handleWorkerEvent(workerEventTypeValue, workers, requestId)
-    context.reply(PbWorkerEventResponse.newBuilder().setSuccess(true).build())
+    context.reply(statusSystem.handleWorkerEvent(workerEventTypeValue, workers, requestId))
   }
 
   protected[master] def workersAvailable(
@@ -1534,6 +1533,9 @@ private[celeborn] class Master(
       } else {
         sb.append(
           s"handle $workerEventType for ${workers.map(_.readableAddress).mkString(",")} failed")
+        if (workerEventResponse.getMessage.nonEmpty) {
+          sb.append(s", message: ${workerEventResponse.getMessage}")
+        }
       }
       workerEventResponse.getSuccess -> sb.toString()
     } catch {
