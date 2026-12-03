@@ -21,6 +21,7 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
@@ -47,7 +48,7 @@ import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForAppl
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ShutdownHookManager, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.worker.decommission.{AlwaysDecommissionSignalChecker, NoOpDecommissionSignalChecker, NotADecommissionSignalChecker}
 import org.apache.celeborn.service.deploy.worker.storage.{LocalFileReservation, PartitionDataWriter, StorageManager}
@@ -549,9 +550,13 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
     conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
     conf.set(key, classOf[AlwaysDecommissionSignalChecker].getName)
-    // exit("DECOMMISSION") sets this as the timeout of every JVM-wide shutdown hook.
     conf.set(timeoutKey, "30s")
+    // exit("DECOMMISSION") sets the timeout of every JVM-wide shutdown hook, so use a mock.
+    val shutdownHooks = mock[ShutdownHookManager]
+    val mockedHooks = Mockito.mockStatic(classOf[ShutdownHookManager])
     try {
+      mockedHooks.when[ShutdownHookManager](() => ShutdownHookManager.get())
+        .thenReturn(shutdownHooks)
       worker = new Worker(conf, workerArgs)
       worker.workerStatusManager.systemExitAction = () => ()
       worker.createDecommissionSignalMonitor()
@@ -560,7 +565,9 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(worker.decommissionSignalMonitor.isTriggered)
       assert(worker.workerStatusManager.getWorkerState() == PbWorkerStatus.State.InDecommission)
       assert(worker.workerStatusManager.exitEventType == WorkerEventType.Decommission)
+      Mockito.verify(shutdownHooks).updateTimeout(30000L, TimeUnit.MILLISECONDS)
     } finally {
+      mockedHooks.close()
       conf.unset(key)
       conf.unset(timeoutKey)
     }
