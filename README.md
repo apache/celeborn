@@ -302,6 +302,10 @@ Notes for ADLS Gen2:
   `fs.azure.buffer.dir`), so workers still need some local scratch space even when ADLS is the only storage.
 - ABFS retries failed requests up to 30 times with backoff of up to 30 seconds (`fs.azure.io.retry.max.retries`,
   `fs.azure.io.retry.max.backoff.interval`). Keep Celeborn RPC timeouts in line with these, or lower the retry settings.
+- Each append to ADLS has a much higher latency than a local disk write, so the default HDFS flushers may not drain pushed
+  data fast enough: off-heap memory fills up and workers get excluded for high workload. Raise
+  `celeborn.worker.flusher.hdfs.threads` (default `8`) and `celeborn.worker.flusher.hdfs.buffer.size` (default `4m`)
+  well above their defaults, for example `64` and `8m`.
 
 #### Deploy Celeborn on K8S
 Please refer to our [website](https://celeborn.apache.org/docs/latest/deploy_on_k8s/)
@@ -387,6 +391,8 @@ Shuffle ADLS Gen2 storage related configurations:
 spark.celeborn.storage.availableTypes HDFS
 spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
 spark.celeborn.hadoop.fs.azure.account.key.<account>.dfs.core.windows.net <account_key>
+# Recommended during evaluation: fail fast instead of silently falling back to Spark's built-in shuffle.
+spark.celeborn.client.spark.shuffle.fallback.policy NEVER
 ```
 
 ### Deploy Flink client
