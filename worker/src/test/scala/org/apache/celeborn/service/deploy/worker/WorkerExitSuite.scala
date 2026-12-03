@@ -147,10 +147,10 @@ class WorkerExitSuite extends AnyFunSuite {
     }
   }
 
-  for ((exitType, eventType) <- Seq(
-      "DECOMMISSION" -> WorkerEventType.Decommission,
-      "GRACEFUL" -> WorkerEventType.Graceful,
-      "IMMEDIATELY" -> WorkerEventType.Immediately)) {
+  for ((exitType, eventType, state) <- Seq(
+      ("DECOMMISSION", WorkerEventType.Decommission, State.InDecommission),
+      ("GRACEFUL", WorkerEventType.Graceful, State.InGraceFul),
+      ("IMMEDIATELY", WorkerEventType.Immediately, State.InExit))) {
     test(s"$exitType sets the exit mode and timeout before publishing the exit state") {
       val fixture = new ExitFixture(gracefulShutdown = eventType == WorkerEventType.Immediately)
       val initialTimeoutMs = fixture.worker.decommissionTimeoutMs
@@ -171,8 +171,7 @@ class WorkerExitSuite extends AnyFunSuite {
       val expectedTimeoutMs =
         if (eventType == WorkerEventType.Decommission) requestedTimeoutMs else initialTimeoutMs
       assert(published.size() == 1)
-      assert(published.peek() ==
-        ((fixture.statusManager.getWorkerState(), eventType, expectedTimeoutMs)))
+      assert(published.peek() == ((state, eventType, expectedTimeoutMs)))
     }
   }
 
