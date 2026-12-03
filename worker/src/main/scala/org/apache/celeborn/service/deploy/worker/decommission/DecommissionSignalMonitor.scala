@@ -51,7 +51,8 @@ class DecommissionSignalMonitor(
   private[worker] def isTriggered: Boolean = triggered.get
 
   def start(): Unit = synchronized {
-    if (checker.isInstanceOf[NoOpDecommissionSignalChecker]) {
+    // Exact class only: a subclass may override shouldDecommission and must still be polled.
+    if (checker.getClass == classOf[NoOpDecommissionSignalChecker]) {
       logDebug("No decommission signal checker configured.")
       return
     }

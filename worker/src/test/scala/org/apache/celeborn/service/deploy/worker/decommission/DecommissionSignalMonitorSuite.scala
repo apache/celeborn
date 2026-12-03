@@ -102,6 +102,14 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     assert(triggerCount.get == 1)
   }
 
+  test("a NoOpDecommissionSignalChecker subclass is still polled") {
+    newMonitor(new SignalingNoOpDecommissionSignalChecker(conf)).start()
+    eventually(timeout(5.seconds), interval(50.milliseconds)) {
+      assert(statusManager.getWorkerState() == State.InDecommission)
+    }
+    assert(triggerCount.get == 1)
+  }
+
   test("decommission is triggered at most once") {
     val m = newMonitor(new AlwaysDecommissionSignalChecker(conf))
     (1 to 5).foreach(_ => m.checkOnce())
