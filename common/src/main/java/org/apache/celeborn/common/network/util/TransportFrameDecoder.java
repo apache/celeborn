@@ -19,7 +19,6 @@ package org.apache.celeborn.common.network.util;
 
 import java.util.ArrayDeque;
 
-import com.google.common.base.Preconditions;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
@@ -48,7 +47,6 @@ public class TransportFrameDecoder extends ChannelInboundHandlerAdapter implemen
   private int bodySize = -1;
   private Message.Type curType = Message.Type.UNKNOWN_TYPE;
   private ByteBuf headerBuf = Unpooled.buffer(HEADER_SIZE, HEADER_SIZE);
-  private static final int MAX_FRAME_SIZE = Integer.MAX_VALUE;
   private static final int UNKNOWN_FRAME_SIZE = -1;
 
   // Pending input buffers not yet consumed into a frame. ArrayDeque avoids a
@@ -123,12 +121,7 @@ public class TransportFrameDecoder extends ChannelInboundHandlerAdapter implemen
       buffers.removeFirst().release();
     }
     totalSize -= HEADER_SIZE;
-    Preconditions.checkArgument(msgSize >= 0, "Negative message size: %s", msgSize);
-    Preconditions.checkArgument(bodySize >= 0, "Negative body size: %s", bodySize);
-    long frameSize = (long) msgSize + bodySize;
-    Preconditions.checkArgument(frameSize < MAX_FRAME_SIZE, "Too large frame: %s", frameSize);
-    Preconditions.checkArgument(frameSize > 0, "Frame length should be positive: %s", frameSize);
-    nextFrameSize = frameSize;
+    nextFrameSize = FrameDecoder.validateFrameSize(msgSize, bodySize);
     return nextFrameSize;
   }
 
