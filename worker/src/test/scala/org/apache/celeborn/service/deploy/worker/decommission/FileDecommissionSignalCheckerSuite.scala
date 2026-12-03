@@ -17,7 +17,8 @@
 
 package org.apache.celeborn.service.deploy.worker.decommission
 
-import java.nio.file.Files
+import java.nio.file.{AccessDeniedException, Files}
+import java.nio.file.attribute.PosixFilePermissions
 
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -39,6 +40,28 @@ class FileDecommissionSignalCheckerSuite extends AnyFunSuite {
       Files.createFile(signalFile)
       assert(checker.shouldDecommission())
       assert(checker.getReason.contains(signalFile.toString))
+    } finally {
+      JavaUtils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("an existing file that can't be checked fails instead of reading as no signal") {
+    val dir = Files.createTempDirectory("celeborn-decommission-signal")
+    try {
+      val signalFile = dir.resolve("decommission")
+      Files.createFile(signalFile)
+      val conf =
+        new CelebornConf().set(WORKER_DECOMMISSION_SIGNAL_FILE_PATH.key, signalFile.toString)
+      val checker = new FileDecommissionSignalChecker(conf)
+
+      Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rw-------"))
+      try {
+        // Root bypasses directory permissions, so there's nothing to test.
+        assume(!Files.isExecutable(dir))
+        intercept[AccessDeniedException](checker.shouldDecommission())
+      } finally {
+        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"))
+      }
     } finally {
       JavaUtils.deleteRecursively(dir.toFile)
     }

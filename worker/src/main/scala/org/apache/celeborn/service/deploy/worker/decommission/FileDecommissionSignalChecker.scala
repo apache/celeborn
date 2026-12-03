@@ -17,7 +17,8 @@
 
 package org.apache.celeborn.service.deploy.worker.decommission
 
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, NoSuchFileException, Path, Paths}
+import java.nio.file.attribute.BasicFileAttributes
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DECOMMISSION_SIGNAL_FILE_PATH
@@ -32,7 +33,16 @@ class FileDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSign
       .getOrElse(throw new IllegalArgumentException(
         s"${WORKER_DECOMMISSION_SIGNAL_FILE_PATH.key} must be set when using ${getClass.getName}")))
 
-  override def shouldDecommission(): Boolean = Files.exists(path)
+  // Not Files.exists: it also returns false when the file can't be checked, such as when a parent
+  // directory isn't traversable, which would hide a missed signal. Throwing lets the monitor warn.
+  override def shouldDecommission(): Boolean = {
+    try {
+      Files.readAttributes(path, classOf[BasicFileAttributes])
+      true
+    } catch {
+      case _: NoSuchFileException => false
+    }
+  }
 
   override def getReason: String = s"signal file $path exists"
 }

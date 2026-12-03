@@ -47,6 +47,11 @@ class ThrowingThenTrueDecommissionSignalChecker(
   }
 }
 
+class SignalingNoOpDecommissionSignalChecker(conf: CelebornConf)
+  extends NoOpDecommissionSignalChecker(conf) {
+  override def shouldDecommission(): Boolean = true
+}
+
 class NotADecommissionSignalChecker(conf: CelebornConf)
 
 class NoConfConstructorDecommissionSignalChecker extends DecommissionSignalChecker {

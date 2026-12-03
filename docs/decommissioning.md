@@ -130,9 +130,12 @@ On Kubernetes, a `preStop` hook that only touches the file is not enough. Kubern
 SIGTERM as soon as the hook returns, usually before the next poll, and the worker then shuts down
 without decommissioning. The hook must touch the file and then wait until the worker reports
 `InDecommission`. The worker's `GET /api/v1/workers` REST API returns its state in the
-`workerState` field. Sleeping for longer than the check interval also works if `curl` isn't
-available. If the hook can't create the file, it exits right away instead of waiting out the
-grace period.
+`workerState` field. By default the worker's HTTP server binds to the pod address, not loopback,
+so the hook calls it on the pod IP and `celeborn.worker.http.port`, like the Helm chart's
+`worker-drain.sh` does. Sleeping for longer than the check interval also works if `curl` isn't
+available. If the hook can't create the file, it exits right away. It also gives up after 60s so
+an unreachable endpoint can't hold the pod for the whole grace period. Keep that limit a few check
+intervals long.
 
 ```yaml
 spec:
@@ -143,6 +146,14 @@ spec:
       emptyDir: {}
   containers:
     - name: celeborn-worker
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        # Must match celeborn.worker.http.port.
+        - name: WORKER_HTTP_PORT
+          value: "9096"
       volumeMounts:
         # Parent directory of celeborn.worker.decommission.signal.file.path.
         - name: decommission-signal
@@ -157,10 +168,18 @@ spec:
                 # Must match celeborn.worker.decommission.signal.file.path.
                 SIGNAL_FILE=/var/run/celeborn/decommission
                 touch "$SIGNAL_FILE" || exit 1
-                until curl -s http://localhost:9096/api/v1/workers | grep -Eq '"workerState" *: *"InDecommission"'
-                do
+                case "$POD_IP" in
+                  *:*) HOST="[$POD_IP]" ;;
+                  *) HOST="$POD_IP" ;;
+                esac
+                URL="http://$HOST:$WORKER_HTTP_PORT/api/v1/workers"
+                DEADLINE=$(($(date +%s) + 60))
+                while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+                  curl -s --connect-timeout 2 --max-time 5 "$URL" |
+                    grep -Eq '"workerState" *: *"InDecommission"' && exit 0
                   sleep 1
                 done
+                exit 1
 ```
 
 The decommission itself runs after SIGTERM and waits up to
