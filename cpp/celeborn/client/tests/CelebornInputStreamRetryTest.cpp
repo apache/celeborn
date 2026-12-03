@@ -40,9 +40,32 @@
 #include "celeborn/client/compress/Lz4Trait.h"
 #include "celeborn/client/compress/ZstdTrait.h"
 #include "celeborn/client/reader/CelebornInputStream.h"
+#include "celeborn/client/reader/LocalPartitionReader.h"
 #include "celeborn/conf/CelebornConf.h"
 #include "celeborn/network/internal/TransportClientAddress.h"
 #include "celeborn/utils/ProcessBase.h"
+
+namespace celeborn::network {
+
+class TransportClientFactoryTestPeer {
+ public:
+  // Let a test publish the replacement client while holding the same endpoint
+  // lock as a foreground reconnect, without racing a real socket handshake.
+  static auto installPool(
+      TransportClientFactory& factory,
+      const std::string& host,
+      uint16_t port,
+      std::shared_ptr<TransportClient> initial = nullptr) {
+    auto pool = std::make_shared<TransportClientFactory::ClientPool>();
+    pool->clients.resize(factory.numConnectionsPerPeer_);
+    pool->clients.at(0) = std::move(initial);
+    const auto address = detail::resolveAddress(host, port);
+    EXPECT_TRUE(factory.clientPools_.lock()->emplace(address, pool).second);
+    return pool;
+  }
+};
+
+} // namespace celeborn::network
 
 using namespace celeborn;
 using namespace celeborn::client;
@@ -1412,6 +1435,40 @@ class StreamCleanupClientFactory : public SequencedMockClientFactory {
       reconnectForCleanup;
 };
 
+class DisconnectableDispatcher : public MessageDispatcher {
+ public:
+  bool isAvailable() override {
+    return connected;
+  }
+  bool connected{true};
+};
+
+class ObservedCleanupFactory : public TransportClientFactory {
+ public:
+  using TransportClientFactory::TransportClientFactory;
+
+  ~ObservedCleanupFactory() {
+    finished.set_value(busyAttempts_);
+  }
+
+  std::shared_ptr<TransportClient> tryCreateClientForStreamCleanup(
+      const std::string& host,
+      uint16_t port) override {
+    auto client =
+        TransportClientFactory::tryCreateClientForStreamCleanup(host, port);
+    if (!client && ++busyAttempts_ == 1) {
+      firstBusy.set_value();
+    }
+    return client;
+  }
+
+  std::promise<void> firstBusy;
+  std::promise<int> finished;
+
+ private:
+  int busyAttempts_{0};
+};
+
 void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
   const bool usePeer = outcome == DisconnectOutcome::PeerFallback;
   const bool closeWriteFails = outcome == DisconnectOutcome::CloseWriteFailure;
@@ -1420,14 +1477,7 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
   const bool cleanupFails =
       outcome == DisconnectOutcome::LocalEofWithUnreachableWorker;
 
-  class TestDispatcher : public MessageDispatcher {
-   public:
-    bool isAvailable() override {
-      return connected;
-    }
-    bool connected{true};
-  };
-  auto dispatcher = std::make_unique<TestDispatcher>();
+  auto dispatcher = std::make_unique<DisconnectableDispatcher>();
   auto* connection = dispatcher.get();
   auto localClient =
       std::make_shared<SequencedMockTransportClient>(std::move(dispatcher));
@@ -1463,8 +1513,8 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
     class RetiresOnClose : public SequencedMockTransportClient {
      public:
       RetiresOnClose(
-          std::unique_ptr<TestDispatcher> dispatcher,
-          TestDispatcher* connection)
+          std::unique_ptr<DisconnectableDispatcher> dispatcher,
+          DisconnectableDispatcher* connection)
           : SequencedMockTransportClient(std::move(dispatcher)),
             connection_(connection) {}
 
@@ -1481,9 +1531,9 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
       }
 
      private:
-      TestDispatcher* connection_;
+      DisconnectableDispatcher* connection_;
     };
-    auto closeDispatcher = std::make_unique<TestDispatcher>();
+    auto closeDispatcher = std::make_unique<DisconnectableDispatcher>();
     auto* closeConnection = closeDispatcher.get();
     failedCloseClient = std::make_shared<RetiresOnClose>(
         std::move(closeDispatcher), closeConnection);
@@ -1602,6 +1652,75 @@ TEST(
 
 TEST(CelebornInputStreamRetryTest, closesLocalStreamAtEofAfterDisconnect) {
   expectLocalStreamClosedAfterDisconnect(DisconnectOutcome::LocalEof);
+}
+
+TEST(CelebornInputStreamRetryTest, closesLocalStreamAfterConcurrentReconnect) {
+  auto conf = makeTestConf(false);
+  auto factory = std::make_shared<ObservedCleanupFactory>(conf);
+  auto location = makeLocationWithoutPeer();
+  location->host = "127.0.0.1";
+  auto dispatcher = std::make_unique<DisconnectableDispatcher>();
+  auto* connection = dispatcher.get();
+  auto original =
+      std::make_shared<SequencedMockTransportClient>(std::move(dispatcher));
+  PbStreamHandler handler;
+  handler.set_streamid(42);
+  original->setStreamHandler(handler);
+  auto reader = LocalPartitionReader::tryCreate(
+      conf, "test-shuffle", *location, 0, 1, original, factory);
+  ASSERT_TRUE(reader);
+
+  auto pool = TransportClientFactoryTestPeer::installPool(
+      *factory, location->host, location->fetchPort, original);
+  auto otherLocation = *location;
+  ++otherLocation.fetchPort;
+  auto other = std::make_shared<SequencedMockTransportClient>();
+  TransportClientFactoryTestPeer::installPool(
+      *factory, otherLocation.host, otherLocation.fetchPort, other);
+
+  // Model the interval in createClient() between taking the pool lock and
+  // publishing the connection that replaces the disconnected one.
+  connection->connected = false;
+  std::unique_lock<std::mutex> reconnecting(pool->mutex);
+  auto firstBusy = factory->firstBusy.get_future();
+  auto finished = factory->finished.get_future();
+  reader.reset();
+  const auto reconnectAt = std::chrono::steady_clock::now() + MS(1200);
+  ASSERT_EQ(
+      firstBusy.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  LocalPartitionReader::scheduleStreamEnd(factory, otherLocation, 43);
+  ASSERT_TRUE(other->waitForStreamClose(43));
+
+  // Keep the pool busy past one second and check that cleanup is still pending.
+  factory.reset();
+  ASSERT_EQ(finished.wait_until(reconnectAt), std::future_status::timeout);
+  auto replacement = std::make_shared<SequencedMockTransportClient>();
+  pool->clients[0] = replacement;
+  reconnecting.unlock();
+  ASSERT_EQ(
+      finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_TRUE(original->closedStreamIds().empty());
+  EXPECT_EQ(other->closedStreamIds(), std::vector<int64_t>{43});
+  EXPECT_EQ(replacement->closedStreamIds(), std::vector<int64_t>{42});
+}
+
+TEST(CelebornInputStreamRetryTest, expiresStreamCleanupWhilePoolStaysBusy) {
+  auto factory = std::make_shared<ObservedCleanupFactory>(makeTestConf(false));
+  auto location = makeLocationWithoutPeer();
+  location->host = "127.0.0.1";
+  auto client = std::make_shared<SequencedMockTransportClient>();
+  auto pool = TransportClientFactoryTestPeer::installPool(
+      *factory, location->host, location->fetchPort, client);
+  std::lock_guard<std::mutex> reconnecting(pool->mutex);
+  auto finished = factory->finished.get_future();
+  LocalPartitionReader::scheduleStreamEnd(factory, *location, 42);
+  factory.reset();
+
+  // The cleanup task owns the last factory reference until it stops retrying.
+  ASSERT_EQ(
+      finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_GE(finished.get(), 2);
+  EXPECT_TRUE(client->closedStreamIds().empty());
 }
 
 TEST(CelebornInputStreamRetryTest, closesOriginalLocalStreamAfterPeerFallback) {

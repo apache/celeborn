@@ -17,7 +17,10 @@
 
 #include "celeborn/client/reader/LocalPartitionReader.h"
 
-#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/Function.h>
+#include <folly/ScopeGuard.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/synchronization/LifoSem.h>
 #include <chrono>
 #include <limits>
 
@@ -113,12 +116,56 @@ network::RpcRequest streamEndRequest(int64_t streamId) {
       streamEnd.toTransportMessage().toReadOnlyByteBuffer());
 }
 
-folly::CPUThreadPoolExecutor& streamCleanupExecutor() {
-  // The second priority reserves room for shutdown when the queue is full.
-  static folly::CPUThreadPoolExecutor executor(
-      /*numThreads=*/1, /*numPriorities=*/2, /*maxQueueSize=*/64);
+struct StreamCleanupExecutor {
+  // A delayed retry keeps its slot until the close completes or expires.
+  folly::LifoSem slots{64};
+  folly::ScopedEventBaseThread thread{"StreamCleanup"};
+};
+
+StreamCleanupExecutor& streamCleanupExecutor() {
+  static StreamCleanupExecutor executor;
   return executor;
 }
+
+struct PendingStreamEnd {
+  std::string host;
+  uint16_t port;
+  int64_t streamId;
+  folly::Function<std::shared_ptr<network::TransportClientFactory>()>
+      getFactory;
+  // Keep the cleanup loop running through the last attempt at shutdown.
+  folly::Executor::KeepAlive<folly::EventBase> executor;
+  std::chrono::steady_clock::time_point deadline;
+
+  void run() {
+    try {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return;
+      }
+      auto factory = getFactory();
+      if (!factory) {
+        return;
+      }
+      auto client = factory->tryCreateClientForStreamCleanup(host, port);
+      if (client) {
+        client->sendRpcRequestWithoutResponse(streamEndRequest(streamId));
+        return;
+      }
+      // A null client means the pool is busy. Yield the cleanup thread to
+      // other workers while the foreground connection becomes available.
+      const auto retryAt =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+      if (retryAt < deadline) {
+        auto* eventBase = executor.get();
+        eventBase->scheduleAt(
+            [task = std::move(*this)]() mutable { task.run(); }, retryAt);
+      }
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "Failed to close local shuffle stream " << streamId
+                   << " on " << host << ":" << port << ": " << e.what();
+    }
+  }
+};
 
 template <typename GetFactory>
 void enqueueStreamEnd(
@@ -127,25 +174,23 @@ void enqueueStreamEnd(
     int64_t streamId,
     GetFactory getFactory) noexcept {
   try {
-    streamCleanupExecutor().add(
-        [getFactory = std::move(getFactory), host, port, streamId] {
-          try {
-            auto clientFactory = getFactory();
-            if (!clientFactory) {
-              return;
-            }
-            auto client =
-                clientFactory->tryCreateClientForStreamCleanup(host, port);
-            if (client) {
-              // One best-effort retry, with no further failure callback.
-              client->sendRpcRequestWithoutResponse(streamEndRequest(streamId));
-            }
-          } catch (const std::exception& e) {
-            LOG(WARNING) << "Failed to close local shuffle stream " << streamId
-                         << " on " << host << ":" << port << ": " << e.what();
-          }
+    auto& cleanup = streamCleanupExecutor();
+    if (!cleanup.slots.tryWait()) {
+      LOG(WARNING) << "Stream cleanup queue is full, dropping close for stream "
+                   << streamId;
+      return;
+    }
+    auto slot = folly::makeGuard([&cleanup] { cleanup.slots.post(); });
+    PendingStreamEnd task{
+        host,
+        port,
+        streamId,
+        [slot = std::move(slot), getFactory = std::move(getFactory)] {
+          return getFactory();
         },
-        std::chrono::seconds(1));
+        folly::getKeepAliveToken(cleanup.thread.getEventBase()),
+        std::chrono::steady_clock::now() + std::chrono::seconds(3)};
+    cleanup.thread.add([task = std::move(task)]() mutable { task.run(); });
   } catch (const std::exception& e) {
     LOG(WARNING) << "Failed to schedule close for local shuffle stream "
                  << streamId << ": " << e.what();

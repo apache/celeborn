@@ -136,6 +136,8 @@ class MessagePipelineFactory
 };
 
 class TransportClientFactory {
+  friend class TransportClientFactoryTestPeer;
+
  public:
   TransportClientFactory(const std::shared_ptr<const conf::CelebornConf>& conf);
 
@@ -146,7 +148,7 @@ class TransportClientFactory {
   virtual std::shared_ptr<TransportClient>
   createClient(const std::string& host, uint16_t port, int32_t partitionId);
 
-  // Skip a busy connection pool when closing a stream in the background.
+  // Returns nullptr if the endpoint's connection pool is busy.
   virtual std::shared_ptr<TransportClient> tryCreateClientForStreamCleanup(
       const std::string& host,
       uint16_t port);
