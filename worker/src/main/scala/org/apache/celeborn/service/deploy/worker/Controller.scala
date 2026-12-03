@@ -18,9 +18,9 @@
 package org.apache.celeborn.service.deploy.worker
 
 import java.io.IOException
-import java.util.{ArrayList => jArrayList, HashMap => jHashMap, List => jList, Set => jSet}
+import java.util.{ArrayList => jArrayList, List => jList, Set => jSet}
 import java.util.concurrent._
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicIntegerArray, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicIntegerArray}
 import java.util.function.BiFunction
 
 import scala.collection.JavaConverters._
@@ -512,17 +512,10 @@ private[deploy] class Controller(
       JavaUtils.newConcurrentHashMap[Long, CommitInfo]())
     val epochCommitMap = shuffleCommitInfos.get(shuffleKey)
 
-    // to store the primaryIds and replicaIds
-    val response = CommitFilesResponse(
-      null,
-      List.empty.asJava,
-      List.empty.asJava,
-      primaryIds,
-      replicaIds)
-    epochCommitMap.putIfAbsent(epoch, new CommitInfo(response, CommitInfo.COMMIT_NOTSTARTED))
+    epochCommitMap.putIfAbsent(epoch, new CommitInfo(primaryIds, replicaIds))
     val commitInfo = epochCommitMap.get(epoch)
 
-    commitInfo.synchronized {
+    val progress = commitInfo.synchronized {
       if (commitInfo.status == CommitInfo.COMMIT_FINISHED) {
         logInfo(s"$shuffleKey CommitFinished, just return the response")
         context.reply(commitInfo.response)
@@ -542,8 +535,10 @@ private[deploy] class Controller(
         logInfo(
           s"Start commitFiles for ${shuffleKey}, primaryIds : ${primaryIds.asScala.mkString(",")}, "
             + s"replicaIds : ${replicaIds.asScala.mkString(",")}")
+        commitInfo.progress = new CommitFilesProgress
         commitInfo.status = CommitInfo.COMMIT_INPROCESS
         workerSource.startTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
+        commitInfo.progress
       }
     }
 
@@ -551,37 +546,25 @@ private[deploy] class Controller(
     shuffleMapperAttempts.putIfAbsent(shuffleKey, new AtomicIntegerArray(mapAttempts))
     updateShuffleMapperAttempts(mapAttempts, shuffleMapperAttempts.get(shuffleKey))
 
-    // Use ConcurrentSet to avoid excessive lock contention.
-    val committedPrimaryIds = ConcurrentHashMap.newKeySet[String]()
-    val committedReplicaIds = ConcurrentHashMap.newKeySet[String]()
-    val emptyFilePrimaryIds = ConcurrentHashMap.newKeySet[String]()
-    val emptyFileReplicaIds = ConcurrentHashMap.newKeySet[String]()
-    val failedPrimaryIds = ConcurrentHashMap.newKeySet[String]()
-    val failedReplicaIds = ConcurrentHashMap.newKeySet[String]()
-    val committedPrimaryStorageInfos = JavaUtils.newConcurrentHashMap[String, StorageInfo]()
-    val committedReplicaStorageInfos = JavaUtils.newConcurrentHashMap[String, StorageInfo]()
-    val committedMapIdBitMap = JavaUtils.newConcurrentHashMap[String, RoaringBitmap]()
-    val partitionSizeList = new LinkedBlockingQueue[Long]()
-
     val (primaryFuture, primaryTasks) =
       commitFiles(
         shuffleKey,
         primaryIds,
-        committedPrimaryIds,
-        emptyFilePrimaryIds,
-        failedPrimaryIds,
-        committedPrimaryStorageInfos,
-        committedMapIdBitMap,
-        partitionSizeList)
+        progress.committedPrimaryIds,
+        progress.emptyFilePrimaryIds,
+        progress.failedPrimaryIds,
+        progress.committedPrimaryStorageInfos,
+        progress.committedMapIdBitMap,
+        progress.partitionSizeList)
     val (replicaFuture, replicaTasks) = commitFiles(
       shuffleKey,
       replicaIds,
-      committedReplicaIds,
-      emptyFileReplicaIds,
-      failedReplicaIds,
-      committedReplicaStorageInfos,
-      committedMapIdBitMap,
-      partitionSizeList,
+      progress.committedReplicaIds,
+      progress.emptyFileReplicaIds,
+      progress.failedReplicaIds,
+      progress.committedReplicaStorageInfos,
+      progress.committedMapIdBitMap,
+      progress.partitionSizeList,
       false)
 
     val future =
@@ -597,7 +580,7 @@ private[deploy] class Controller(
 
     val tasks = primaryTasks ++ replicaTasks
 
-    def reply(): Unit = {
+    def reply(failureStatus: StatusCode = StatusCode.PARTIAL_SUCCESS): Unit = {
       // release slots before reply.
       val releasePrimaryLocations =
         partitionLocationInfo.removePrimaryPartitions(shuffleKey, primaryIds)
@@ -606,94 +589,63 @@ private[deploy] class Controller(
       logDebug(s"$shuffleKey remove" +
         s" slots count ${releasePrimaryLocations._2 + releaseReplicaLocations._2}")
       logDebug(s"CommitFiles result" +
-        s" $committedPrimaryStorageInfos $committedReplicaStorageInfos")
+        s" ${progress.committedPrimaryStorageInfos} ${progress.committedReplicaStorageInfos}")
       workerInfo.releaseSlots(shuffleKey, releasePrimaryLocations._1)
       workerInfo.releaseSlots(shuffleKey, releaseReplicaLocations._1)
 
-      val committedPrimaryIdList = new jArrayList[String](committedPrimaryIds)
-      val committedReplicaIdList = new jArrayList[String](committedReplicaIds)
-      val failedPrimaryIdList = new jArrayList[String](failedPrimaryIds)
-      val failedReplicaIdList = new jArrayList[String](failedReplicaIds)
-      val committedPrimaryStorageAndDiskHintList =
-        new jHashMap[String, StorageInfo](committedPrimaryStorageInfos)
-      val committedReplicaStorageAndDiskHintList =
-        new jHashMap[String, StorageInfo](committedReplicaStorageInfos)
-      val committedMapIdBitMapList = new jHashMap[String, RoaringBitmap](committedMapIdBitMap)
-      val totalSize = partitionSizeList.asScala.sum
-      val fileCount = partitionSizeList.size()
-      // reply
-      val response =
-        if (failedPrimaryIds.isEmpty && failedReplicaIds.isEmpty) {
-          logInfo(
-            s"CommitFiles for $shuffleKey success with " +
-              s"${committedPrimaryIds.size()} committed primary partitions ${committedPrimaryIds.asScala.mkString(",")}, " +
-              s"${emptyFilePrimaryIds.size()} empty primary partitions ${emptyFilePrimaryIds.asScala.mkString(",")}, " +
-              s"${failedPrimaryIds.size()} failed primary partitions ${failedPrimaryIds.asScala.mkString(",")}, " +
-              s"${committedReplicaIds.size()} committed replica partitions ${committedReplicaIds.asScala.mkString(",")}, " +
-              s"${emptyFileReplicaIds.size()} empty replica partitions ${emptyFileReplicaIds.asScala.mkString(",")}, " +
-              s"${failedReplicaIds.size()} failed replica partitions ${failedReplicaIds.asScala.mkString(",")}.")
-          CommitFilesResponse(
-            StatusCode.SUCCESS,
-            committedPrimaryIdList,
-            committedReplicaIdList,
-            List.empty.asJava,
-            List.empty.asJava,
-            committedPrimaryStorageAndDiskHintList,
-            committedReplicaStorageAndDiskHintList,
-            committedMapIdBitMapList,
-            totalSize,
-            fileCount)
-        } else {
-          logWarning(
-            s"CommitFiles for $shuffleKey failed with " +
-              s"${committedPrimaryIds.size()} committed primary partitions ${committedPrimaryIds.asScala.mkString(",")}, " +
-              s"${emptyFilePrimaryIds.size()} empty primary partitions ${emptyFilePrimaryIds.asScala.mkString(",")}, " +
-              s"${failedPrimaryIds.size()} failed primary partitions, ${failedPrimaryIds.asScala.mkString(",")}, " +
-              s"${committedReplicaIds.size()} committed replica partitions ${committedReplicaIds.asScala.mkString(",")}, " +
-              s"${emptyFileReplicaIds.size()} empty replica partitions ${emptyFileReplicaIds.asScala.mkString(",")}, " +
-              s"${failedReplicaIds.size()} failed replica partitions ${failedReplicaIds.asScala.mkString(",")}.")
-          CommitFilesResponse(
-            StatusCode.PARTIAL_SUCCESS,
-            committedPrimaryIdList,
-            committedReplicaIdList,
-            failedPrimaryIdList,
-            failedReplicaIdList,
-            committedPrimaryStorageAndDiskHintList,
-            committedReplicaStorageAndDiskHintList,
-            committedMapIdBitMapList,
-            totalSize,
-            fileCount)
+      val response = progress.buildResponse(primaryIds, replicaIds, failureStatus)
+      if (response.status == StatusCode.SUCCESS) {
+        logInfo(
+          s"CommitFiles for $shuffleKey success with " +
+            s"${response.committedPrimaryIds.size()} committed primary partitions ${response.committedPrimaryIds.asScala.mkString(",")}, " +
+            s"${progress.emptyFilePrimaryIds.size()} empty primary partitions ${progress.emptyFilePrimaryIds.asScala.mkString(",")}, " +
+            s"${response.failedPrimaryIds.size()} failed primary partitions ${response.failedPrimaryIds.asScala.mkString(",")}, " +
+            s"${response.committedReplicaIds.size()} committed replica partitions ${response.committedReplicaIds.asScala.mkString(",")}, " +
+            s"${progress.emptyFileReplicaIds.size()} empty replica partitions ${progress.emptyFileReplicaIds.asScala.mkString(",")}, " +
+            s"${response.failedReplicaIds.size()} failed replica partitions ${response.failedReplicaIds.asScala.mkString(",")}.")
+      } else {
+        logWarning(
+          s"CommitFiles for $shuffleKey failed with " +
+            s"${response.committedPrimaryIds.size()} committed primary partitions ${response.committedPrimaryIds.asScala.mkString(",")}, " +
+            s"${progress.emptyFilePrimaryIds.size()} empty primary partitions ${progress.emptyFilePrimaryIds.asScala.mkString(",")}, " +
+            s"${response.failedPrimaryIds.size()} failed primary partitions ${response.failedPrimaryIds.asScala.mkString(",")}, " +
+            s"${response.committedReplicaIds.size()} committed replica partitions ${response.committedReplicaIds.asScala.mkString(",")}, " +
+            s"${progress.emptyFileReplicaIds.size()} empty replica partitions ${progress.emptyFileReplicaIds.asScala.mkString(",")}, " +
+            s"${response.failedReplicaIds.size()} failed replica partitions ${response.failedReplicaIds.asScala.mkString(",")}.")
+        if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
+          workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
         }
+      }
       commitInfo.synchronized {
         commitInfo.response = response
         commitInfo.status = CommitInfo.COMMIT_FINISHED
+        commitInfo.progress = null
       }
-      context.reply(response)
-
-      workerSource.stopTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
+      try {
+        context.reply(response)
+      } finally {
+        workerSource.stopTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
+      }
     }
 
     if (future != null) {
-      val result = new AtomicReference[CompletableFuture[Unit]]()
-
       val timeout = timer.newTimeout(
         new TimerTask {
           override def run(timeout: Timeout): Unit = {
-            if (result.get() != null) {
-              future.cancel(true)
-              tasks.foreach { task =>
-                task.cancel(true)
-              }
-              logWarning(s"After waiting $shuffleCommitTimeout ms, cancel all commit file jobs.")
+            future.cancel(true)
+            tasks.foreach { task =>
+              task.cancel(true)
             }
+            logWarning(s"After waiting $shuffleCommitTimeout ms, cancel all commit file jobs.")
           }
         },
         shuffleCommitTimeout,
         TimeUnit.MILLISECONDS)
 
-      result.set(future.handleAsync(
+      future.handleAsync[Unit](
         new BiFunction[Void, Throwable, Unit] {
           override def apply(v: Void, t: Throwable): Unit = {
+            timeout.cancel()
             if (null != t) {
               val errMsg = s"Exception while handling commitFiles for shuffleId: $shuffleKey"
               t match {
@@ -701,36 +653,27 @@ private[deploy] class Controller(
                   logWarning(s"$errMsg, operation was cancelled.")
                 case ee: ExecutionException =>
                   logError(s"$errMsg, ExecutionException was raised.", ee)
-                case ie: InterruptedException =>
+                case _: InterruptedException =>
                   logWarning(s"$errMsg, operation was interrupted.")
-                  Thread.currentThread().interrupt()
-                  throw ie
                 case _: TimeoutException =>
                   logWarning(s"$errMsg, operation timed out after $shuffleCommitTimeout ms.")
                 case throwable: Throwable =>
                   logError(s"$errMsg, an unexpected exception occurred.", throwable)
               }
-              commitInfo.synchronized {
-                commitInfo.response = CommitFilesResponse(
-                  StatusCode.COMMIT_FILE_EXCEPTION,
-                  List.empty.asJava,
-                  List.empty.asJava,
-                  primaryIds,
-                  replicaIds)
-
-                commitInfo.status = CommitInfo.COMMIT_FINISHED
+              try {
+                reply(StatusCode.COMMIT_FILE_EXCEPTION)
+              } finally {
+                if (t.isInstanceOf[InterruptedException]) {
+                  Thread.currentThread().interrupt()
+                }
               }
-
-              workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
             } else {
-              // finish, cancel timeout job first.
-              timeout.cancel()
               reply()
             }
           }
         },
         asyncReplyPool
-      )) // should not use commitThreadPool in case of block by commit files.
+      ) // should not use commitThreadPool in case of block by commit files.
     } else {
       // If both of two futures are null, then reply directly.
       reply()
@@ -851,18 +794,18 @@ private[deploy] class Controller(
               epochIterator.remove()
             } else {
               if (currentTime - commitStartWaitTime >= shuffleCommitTimeout) {
-                val replyResponse = CommitFilesResponse(
-                  StatusCode.COMMIT_FILE_EXCEPTION,
-                  List.empty.asJava,
-                  List.empty.asJava,
-                  commitInfo.response.failedPrimaryIds,
-                  commitInfo.response.failedReplicaIds)
-                commitInfo.status = CommitInfo.COMMIT_FINISHED
-                commitInfo.response = replyResponse
+                val replyResponse = commitInfo.progress.buildResponse(
+                  commitInfo.requestedPrimaryIds,
+                  commitInfo.requestedReplicaIds,
+                  StatusCode.COMMIT_FILE_EXCEPTION)
+                // Only the original request finalizes the commit and releases its slots.
+                // A waiting retry must not replace the cached response with a partial snapshot.
                 context.reply(replyResponse)
                 epochIterator.remove()
 
-                workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
+                if (replyResponse.status != StatusCode.SUCCESS) {
+                  workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
+                }
               }
             }
           }
