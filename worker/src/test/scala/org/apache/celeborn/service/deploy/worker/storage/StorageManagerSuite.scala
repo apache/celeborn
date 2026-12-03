@@ -1093,6 +1093,76 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     } finally StorageManager.hadoopFs = previous
   }
 
+  test("immediate shutdown drains owned files while a registration is active") {
+    val previous = StorageManager.hadoopFs
+    try withRemoteStorageManager(new CelebornConf()) { manager =>
+      val owned = createTestPartition(manager, 0, "0-0-0", storage = StorageInfo.Type.HDFS)
+      val fs = mock[FileSystem]
+      StorageManager.hadoopFs =
+        Map[StorageInfo.Type, FileSystem](StorageInfo.Type.HDFS -> fs).asJava
+      val newFile = new org.apache.hadoop.fs.Path(owned.getDfsPath.getParent, "1-0-0")
+      when(fs.exists(owned.getDfsPath)).thenReturn(true, false)
+      when(fs.exists(newFile)).thenReturn(true, false)
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val pool = Executors.newFixedThreadPool(2)
+      Mockito.doAnswer(new Answer[java.lang.Boolean] {
+        override def answer(invocation: InvocationOnMock): java.lang.Boolean = {
+          entered.countDown()
+          assert(release.await(30, TimeUnit.SECONDS))
+          true
+        }
+      }).when(fs).mkdirs(owned.getDfsPath.getParent)
+      try {
+        val create = pool.submit(new Runnable {
+          override def run(): Unit = {
+            createTestPartition(manager, 0, "1-0-0", storage = StorageInfo.Type.HDFS)
+          }
+        })
+        assert(entered.await(10, TimeUnit.SECONDS))
+        val closing = pool.submit(new Runnable {
+          override def run(): Unit = manager.close(CelebornExitKind.EXIT_IMMEDIATELY)
+        })
+        awaitCondition {
+          try {
+            manager.withFileCreation("unrelated-3") { () }
+            false
+          } catch { case _: IOException => true }
+        }
+        release.countDown()
+        create.get(10, TimeUnit.SECONDS)
+        closing.get(10, TimeUnit.SECONDS)
+      } finally {
+        release.countDown()
+        pool.shutdownNow()
+      }
+      verify(fs).delete(owned.getDfsPath, false)
+      verify(fs).delete(newFile, false)
+      verify(fs, never).delete(any[org.apache.hadoop.fs.Path], eqTo(true))
+    } finally StorageManager.hadoopFs = previous
+  }
+
+  test("a stalled registration does not prevent shutdown cleanup of an idle shuffle") {
+    val previous = StorageManager.hadoopFs
+    val conf = new CelebornConf().set(CelebornConf.WORKER_FLUSHER_SHUTDOWN_TIMEOUT, 200L)
+    try withRemoteStorageManager(conf) { manager =>
+      val idle = createTestPartition(manager, 1, "0-0-0", storage = StorageInfo.Type.HDFS)
+      val fs = mock[FileSystem]
+      StorageManager.hadoopFs =
+        Map[StorageInfo.Type, FileSystem](StorageInfo.Type.HDFS -> fs).asJava
+      when(fs.exists(idle.getDfsPath)).thenReturn(true, false)
+      val closer = Executors.newSingleThreadExecutor()
+      try manager.withFileCreation("app-0") {
+        val closing = closer.submit(new Runnable {
+          override def run(): Unit = manager.close(CelebornExitKind.EXIT_IMMEDIATELY)
+        })
+        closing.get(10, TimeUnit.SECONDS)
+        verify(fs, Mockito.timeout(5000)).delete(idle.getDfsPath, false)
+        verify(fs, never).delete(any[org.apache.hadoop.fs.Path], eqTo(true))
+      } finally closer.shutdownNow()
+    } finally StorageManager.hadoopFs = previous
+  }
+
   localStorageTest("invalid protobuf file metadata leaves healthy siblings and later shuffles") {
     withDiskFile(gracefulShutdown = true) { (manager, info, conf) =>
       val healthy = PbSerDeUtils.toPbFileInfo(info)
@@ -1141,6 +1211,36 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       val recovered = new StorageManager(conf, new WorkerSource(conf))
       try assert(recovered.getFileInfo("app-1-0", "0-0-0") != null)
       finally recovered.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+  }
+
+  localStorageTest("recovery retries committed partitions on an empty mount point") {
+    withDiskFile(gracefulShutdown = true) { (manager, info, conf) =>
+      val root = info.getFile.toPath.getParent.getParent.getParent
+      val offline = root.resolveSibling("offline")
+      val key = "SHUFFLE-KEY;app-1-0".getBytes(StandardCharsets.UTF_8)
+      manager.notifyFileInfoCommitted("app-1-0", "0-0-0", info)
+      val map = createTestPartition(manager, 1, "map", PartitionType.MAP)
+      Files.createFile(Paths.get(map.getIndexPath))
+      manager.notifyFileInfoCommitted("app-1", "map", map)
+      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      Files.move(root, offline)
+      Files.createDirectory(root)
+      conf.set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, 100L)
+      val first = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(first.getFileInfo("app-1-0", "0-0-0") == null)
+        assert(first.getFileInfo("app-1", "map") == null)
+        first.saveAllCommittedFileInfosToDB()
+        assert(PbFileInfoMap.parseFrom(recoveryDb(first).get(key)).containsValues("0-0-0"))
+      } finally first.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      val second = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        Files.move(root, root.resolveSibling("empty"))
+        Files.move(offline, root)
+        awaitCondition(second.getFileInfo("app-1-0", "0-0-0") != null)
+        awaitCondition(second.getFileInfo("app-1", "map") != null)
+      } finally second.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
     }
   }
 

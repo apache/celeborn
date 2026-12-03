@@ -604,17 +604,32 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           "Recovered local file does not belong to its application and shuffle")
       }
       if (requireFileExists) {
+        def present(path: String): Boolean = {
+          try {
+            SecureLocalFileOperations.validateFile(root, Paths.get(path))
+            true
+          } catch {
+            case _: NoSuchFileException => false
+          }
+        }
         try {
           SecureLocalFileOperations.validateFile(root, actual)
-          if (info.getFileMeta.isInstanceOf[MapFileMeta]) {
-            SecureLocalFileOperations.validateFile(root, Paths.get(info.getIndexPath))
-          }
         } catch {
-          case _: NoSuchFileException if info.isReduceFileMeta =>
-            // The sorter can retire the original once the sorted data and its index are ready.
-            SecureLocalFileOperations.validateFile(root, Paths.get(info.getSortedPath))
-            SecureLocalFileOperations.validateFile(root, Paths.get(info.getIndexPath))
-            info.getReduceFileMeta.setSorted()
+          case missing: NoSuchFileException =>
+            if (info.isReduceFileMeta && present(info.getSortedPath)) {
+              // The sorter can retire the original once the sorted data and its index are ready.
+              SecureLocalFileOperations.validateFile(root, Paths.get(info.getIndexPath))
+              info.getReduceFileMeta.setSorted()
+            } else if (present(info.getIndexPath)) {
+              throw missing
+            } else {
+              // An unmounted volume can leave a usable but empty directory at the same path.
+              // Keep the checkpoint until an artifact reappears or the shuffle expires.
+              throw new IOException(s"No partition files are visible for $actual", missing)
+            }
+        }
+        if (info.getFileMeta.isInstanceOf[MapFileMeta]) {
+          SecureLocalFileOperations.validateFile(root, Paths.get(info.getIndexPath))
         }
       } else {
         SecureLocalFileOperations.validatePathForDeletion(root, actual)
@@ -1289,29 +1304,56 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     false
   }
 
+  // New registrations have been fenced. Start cleanup on idle shuffles while writers finish
+  // registering their files, including the first file of a previously untracked shuffle.
+  private def cleanupOnWorkerExit(deadline: Long): Unit = {
+    val executor = ThreadUtils.newDaemonSingleThreadExecutor("worker-shutdown-remote-cleanup")
+    def schedule(keys: util.HashSet[String]): Unit = {
+      val work = cleanupLock.synchronized {
+        prepareShuffleCleanup(keys, cleanDB = false, wholeShuffleExpired = false)
+      }
+      if (work.nonEmpty) executor.execute(() => work.foreach(task => task()))
+    }
+    try {
+      val inFlight = creationLock.synchronized { activeFileCreations.keySet.toSet }
+      val idle = shuffleKeySet()
+      idle.removeAll(inFlight.asJava)
+      schedule(idle)
+      if (inFlight.nonEmpty) {
+        creationLock.synchronized {
+          var remaining = deadline - System.nanoTime()
+          while (activeFileCreations.nonEmpty && remaining > 0) {
+            TimeUnit.NANOSECONDS.timedWait(creationLock, remaining)
+            remaining = deadline - System.nanoTime()
+          }
+          if (activeFileCreations.nonEmpty) {
+            logWarning(s"File creation still in progress at worker shutdown for " +
+              s"${activeFileCreations.size} shuffles.")
+          }
+        }
+        schedule(new util.HashSet[String](inFlight.asJava))
+      }
+    } finally executor.shutdown()
+  }
+
   def close(exitKind: Int): Unit = closeLock.synchronized {
     if (closed) return
     val graceful = exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN
     storageScheduler.shutdownNow()
-    val (operators, remoteWork) = cleanupLock.synchronized {
-      val remote =
-        if (graceful || stoppingCleanups) Nil
-        else prepareShuffleCleanup(shuffleKeySet(), cleanDB = false, wholeShuffleExpired = false)
+    val timeout = conf.workerGracefulShutdownFlusherShutdownTimeoutMs
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout)
+    cleanupLock.synchronized {
       creationLock.synchronized {
         stoppingCleanups = true
         allowShutdownEviction = graceful && db != null
       }
+    }
+    if (!graceful) cleanupOnWorkerExit(deadline)
+    val operators = cleanupLock.synchronized {
       val pools = diskOperators.values().asScala.toSet ++ retiringOperators
       pools.foreach(_.shutdown())
-      (pools, remote)
+      pools
     }
-    if (remoteWork.nonEmpty) {
-      val executor = ThreadUtils.newDaemonSingleThreadExecutor("worker-shutdown-remote-cleanup")
-      try executor.execute(() => remoteWork.foreach(task => task()))
-      finally executor.shutdown()
-    }
-    val timeout = conf.workerGracefulShutdownFlusherShutdownTimeoutMs
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout)
     val disksDrained =
       operators.forall(_.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS))
     cleanupLock.synchronized {
@@ -1673,6 +1715,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       val remaining = activeFileCreations(shuffleKey) - 1
       if (remaining == 0) {
         activeFileCreations.remove(shuffleKey)
+        if (stoppingCleanups && activeFileCreations.isEmpty) creationLock.notifyAll()
         if (!diskFileInfos.containsKey(shuffleKey) && !memoryFileInfos.containsKey(shuffleKey) &&
           !pendingRecovery.containsKey(shuffleKey)) {
           expiringShuffles.remove(shuffleKey)
