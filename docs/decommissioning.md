@@ -126,6 +126,10 @@ see the file there. The default image runs as the non-root `celeborn` user and d
 `/var/run/celeborn`, so on Kubernetes mount a writable volume there, such as an `emptyDir`. If a
 sidecar creates the file, mount the same volume in the sidecar too.
 
+Whatever creates the file also has to delete it once the event is over, for example when the
+maintenance is cancelled or the node stays. A volume keeps the file when the worker container
+restarts in the same pod, so a restarted worker that still sees it decommissions itself again.
+
 On Kubernetes, a `preStop` hook that only touches the file is not enough. Kubernetes sends
 SIGTERM as soon as the hook returns, usually before the next poll, and the worker then shuts down
 without decommissioning. The hook must touch the file and then wait until the worker reports
@@ -137,13 +141,17 @@ available. If the hook can't create the file, it exits right away. It also gives
 an unreachable endpoint can't hold the pod for the whole grace period. Keep that limit a few check
 intervals long.
 
+When only the hook creates the file, keep it on the container's own filesystem, not on a volume.
+Kubernetes also runs `preStop` before it restarts a container that failed its liveness probe. The
+restarted container starts with a fresh filesystem, so the file is gone and the new worker doesn't
+decommission itself. A volume, even an `emptyDir`, would still have the file. The example uses
+`/tmp`, which needs a writable root filesystem. Set
+`celeborn.worker.decommission.signal.file.path` to the same path.
+
 ```yaml
 spec:
   # Longer than celeborn.worker.decommission.forceExitTimeout (6h by default) plus preStop time.
   terminationGracePeriodSeconds: 22200
-  volumes:
-    - name: decommission-signal
-      emptyDir: {}
   containers:
     - name: celeborn-worker
       env:
@@ -154,10 +162,6 @@ spec:
         # Must match celeborn.worker.http.port.
         - name: WORKER_HTTP_PORT
           value: "9096"
-      volumeMounts:
-        # Parent directory of celeborn.worker.decommission.signal.file.path.
-        - name: decommission-signal
-          mountPath: /var/run/celeborn
       lifecycle:
         preStop:
           exec:
@@ -166,7 +170,7 @@ spec:
               - -c
               - |
                 # Must match celeborn.worker.decommission.signal.file.path.
-                SIGNAL_FILE=/var/run/celeborn/decommission
+                SIGNAL_FILE=/tmp/celeborn-decommission
                 touch "$SIGNAL_FILE" || exit 1
                 case "$POD_IP" in
                   *:*) HOST="[$POD_IP]" ;;
