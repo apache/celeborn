@@ -36,9 +36,10 @@ class WorkerExitSuite extends AnyFunSuite {
   private val configuredTimeoutMs = TimeUnit.HOURS.toMillis(6)
   private val requestedTimeoutMs = TimeUnit.MINUTES.toMillis(30)
 
-  private class ExitFixture {
+  private class ExitFixture(gracefulShutdown: Boolean = false) {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key, "6h")
+      .set(CelebornConf.WORKER_GRACEFUL_SHUTDOWN_ENABLED.key, gracefulShutdown.toString)
     val worker = mock[Worker]
     val shutdownHooks = mock[ShutdownHookManager]
     val exitTimeouts = new ConcurrentLinkedQueue[Long]()
@@ -151,7 +152,7 @@ class WorkerExitSuite extends AnyFunSuite {
       "GRACEFUL" -> WorkerEventType.Graceful,
       "IMMEDIATELY" -> WorkerEventType.Immediately)) {
     test(s"$exitType sets the exit mode and timeout before publishing the exit state") {
-      val fixture = new ExitFixture
+      val fixture = new ExitFixture(gracefulShutdown = eventType == WorkerEventType.Immediately)
       val initialTimeoutMs = fixture.worker.decommissionTimeoutMs
       val workerInfo = fixture.worker.workerInfo
       val published = new ConcurrentLinkedQueue[(State, WorkerEventType, Long)]()
