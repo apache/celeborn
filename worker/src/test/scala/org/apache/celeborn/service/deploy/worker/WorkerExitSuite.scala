@@ -140,12 +140,38 @@ class WorkerExitSuite extends AnyFunSuite {
       fixture.exit("DECOMMISSION", "5s")
 
       assert(fixture.statusManager.getWorkerState() == state)
-      val acceptedEvent =
-        if (exitType == "GRACEFUL") WorkerEventType.Graceful else WorkerEventType.Immediately
-      assert(fixture.statusManager.exitEventType == acceptedEvent)
       assert(fixture.exitTimeouts.size() == 1)
       verify(fixture.worker, never).configureDecommissionTimeout(any[Option[Long]]())
       Mockito.verifyNoInteractions(fixture.shutdownHooks)
+    }
+  }
+
+  for ((exitType, eventType) <- Seq(
+      "DECOMMISSION" -> WorkerEventType.Decommission,
+      "GRACEFUL" -> WorkerEventType.Graceful,
+      "IMMEDIATELY" -> WorkerEventType.Immediately)) {
+    test(s"$exitType sets the exit mode and timeout before publishing the exit state") {
+      val fixture = new ExitFixture
+      val initialTimeoutMs = fixture.worker.decommissionTimeoutMs
+      val workerInfo = fixture.worker.workerInfo
+      val published = new ConcurrentLinkedQueue[(State, WorkerEventType, Long)]()
+      // The shutdown hook reads the exit mode without the status manager's lock, so another
+      // thread can act on it as soon as the new state is published.
+      Mockito.doAnswer(_ => {
+        published.add((
+          fixture.statusManager.getWorkerState(),
+          fixture.statusManager.exitEventType,
+          fixture.worker.decommissionTimeoutMs))
+        null
+      }).when(workerInfo).setWorkerStatus(any())
+
+      fixture.exit(exitType, "30m")
+
+      val expectedTimeoutMs =
+        if (eventType == WorkerEventType.Decommission) requestedTimeoutMs else initialTimeoutMs
+      assert(published.size() == 1)
+      assert(published.peek() ==
+        ((fixture.statusManager.getWorkerState(), eventType, expectedTimeoutMs)))
     }
   }
 
