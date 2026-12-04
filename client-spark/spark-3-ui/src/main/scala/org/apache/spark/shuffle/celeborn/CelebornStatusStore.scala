@@ -108,6 +108,16 @@ private[celeborn] case class ShuffleAssignmentUIData(
   def id: Int = shuffleId
 }
 
+private[celeborn] case class ShuffleCommitUIData(
+    shuffleId: Int,
+    commitFilesTimeMs: Long,
+    dataLost: Boolean) {
+
+  @JsonIgnore
+  @KVIndex
+  def id: Int = shuffleId
+}
+
 /** Shuffles and slots of each worker, over all shuffles of the application. */
 private[celeborn] case class WorkerSlotsUIData(
     shuffles: Long,
@@ -209,6 +219,13 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
   def shuffleAssignments(): Seq[ShuffleAssignmentUIData] = {
     Utils.tryWithResource(store.view(classOf[ShuffleAssignmentUIData]).closeableIterator()) {
       iter => iter.asScala.toList
+    }
+  }
+
+  def shuffleCommits(): Seq[ShuffleCommitUIData] = {
+    Utils.tryWithResource(store.view(classOf[ShuffleCommitUIData]).reverse()
+      .closeableIterator()) { iter =>
+      iter.asScala.toList
     }
   }
 

@@ -20,6 +20,7 @@ package org.apache.spark.shuffle.celeborn.ui
 import scala.xml.Node
 
 import org.apache.spark.internal.Logging
+import org.apache.spark.shuffle.celeborn.ShuffleCommitUIData
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
 import org.apache.spark.ui.{UIUtils, WebUIPage}
 import org.apache.spark.util.Utils
@@ -65,6 +66,9 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
   }
 
   private def renderBody(request: HttpServletRequest): Seq[Node] = {
+    val registeredParameters = CelebornPagedTable.requestParameters(request, "registered") ++
+      Option(request.getParameter("sparkShuffleId")).map("sparkShuffleId" -> _)
+    val commitParameters = CelebornPagedTable.requestParameters(request, "commits")
     val taskInfo = store.aggregatedTaskInfo()
     val properties = store.celebornProperties()
     val buildInfo = store.buildInfo()
@@ -237,7 +241,8 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
         <div class="aggregated-celebornProperties collapsible-table collapsed">
           {propertiesTable}
         </div>
-        {new RegisteredShufflesTable(parent, request).render()}
+        {new RegisteredShufflesTable(parent, request, commitParameters).render()}
+        {new CommitInfosTable(parent, request, registeredParameters).render()}
         <span class="collapse-aggregated-celebornWorkerSlots collapse-table"
             onClick="collapseTable('collapse-aggregated-celebornWorkerSlots',
             'aggregated-celebornWorkerSlots')">
@@ -283,4 +288,36 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
       <td>{kv._1}</td>
       <td>{kv._2}</td>
     </tr>
+}
+
+private class CommitInfosTable(
+    parent: CelebornUITab,
+    request: HttpServletRequest,
+    registeredParameters: Seq[(String, String)])
+  extends CelebornPagedTable[ShuffleCommitUIData](
+    parent,
+    request,
+    "commits",
+    "aggregated-celebornCommitInfos",
+    registeredParameters) {
+
+  override protected val columns = Seq(
+    column("Celeborn Shuffle ID")(_.shuffleId),
+    column("Commit Files Time (ms)")(_.commitFilesTimeMs),
+    column("Commit Result")(resultText))
+  override protected val visibleRows: Seq[ShuffleCommitUIData] = parent.store.shuffleCommits()
+
+  def render(): Seq[Node] =
+    if (visibleRows.isEmpty) Nil
+    else renderSection("Celeborn Commit Infos")(renderPage())
+
+  override def row(commit: ShuffleCommitUIData): Seq[Node] =
+    <tr>
+      <td>{commit.shuffleId}</td>
+      <td>{commit.commitFilesTimeMs}</td>
+      <td>{resultText(commit)}</td>
+    </tr>
+
+  private def resultText(commit: ShuffleCommitUIData): String =
+    if (commit.dataLost) "Data lost" else "Succeeded"
 }

@@ -17,23 +17,26 @@
 
 package org.apache.spark.shuffle.celeborn.ui
 
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets.UTF_8
-
 import scala.util.Try
 import scala.xml.{Node, Text}
 
 import org.apache.spark.shuffle.celeborn.RegisteredShuffleRow
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
-import org.apache.spark.ui.{PagedDataSource, PagedTable, UIUtils}
+import org.apache.spark.ui.UIUtils
 
-private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpServletRequest)
-  extends PagedTable[RegisteredShuffleRow] {
+private[ui] class RegisteredShufflesTable(
+    parent: CelebornUITab,
+    request: HttpServletRequest,
+    commitParameters: Seq[(String, String)])
+  extends CelebornPagedTable[RegisteredShuffleRow](
+    parent,
+    request,
+    "registered",
+    "aggregated-celebornRegisteredShuffles",
+    commitParameters) {
 
-  private val section = "aggregated-celebornRegisteredShuffles"
-  private val base = UIUtils.prependBaseUri(request, parent.basePath, s"/${parent.prefix}/")
   private val stagePath = UIUtils.prependBaseUri(request, parent.basePath, "/stages/stage/")
-  private val columns = Seq(
+  override protected val columns = Seq(
     column("Stage Id - Attempt Number")(_.stage.map(s => (s.stageId, s.attempt))),
     column("Spark Shuffle ID")(_.appShuffleId),
     column("Celeborn Shuffle ID")(_.shuffleId),
@@ -44,95 +47,42 @@ private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpSe
     column("Slots per Worker (Min / Avg / Max)")(_.assignment.map(_.maxWorkerSlots)),
     column("Fetch Status")(row =>
       (row.registration.exists(_.fallback), row.stage.flatMap(_.available))))
-  private val requestedPage = intParameter(pageNumberFormField).filter(_ > 0)
-  private val requestedSize = intParameter(pageSizeFormField).filter(_ > 0)
-  private val pageSize = requestedSize.fold(25)(_.min(200))
-  private val sortColumn = Option(request.getParameter("registered.sort")).filter(name =>
-    columns.exists(_._1 == name))
-  private val descending = Option(request.getParameter("registered.desc")).contains("true")
   private val filter = Option(request.getParameter("sparkShuffleId")).map(_.trim).filter(_.nonEmpty)
   private val shuffleId = filter.flatMap(value => Try(value.toInt).toOption.filter(_ >= 0))
   private val validFilter = filter.isEmpty || shuffleId.isDefined
   private val retainedRows = parent.store.registeredShuffles()
-  private val filteredRows =
+  override protected val visibleRows =
     if (validFilter) retainedRows.filter(row => shuffleId.forall(_ == row.appShuffleId))
     else Seq.empty
-  private val rows = columns.find(c => sortColumn.contains(c._1)).fold(filteredRows) {
-    case (_, ordering) => filteredRows.sorted(if (descending) ordering.reverse else ordering)
-  }
-
-  override val dataSource: PagedDataSource[RegisteredShuffleRow] =
-    new PagedDataSource[RegisteredShuffleRow](pageSize) {
-      override protected def dataSize: Int = rows.size
-      override protected def sliceData(from: Int, to: Int): Seq[RegisteredShuffleRow] =
-        rows.slice(from, to)
-    }
 
   def render(): Seq[Node] = {
-    val open = requestedPage.isDefined || requestedSize.isDefined || sortColumn.isDefined ||
-      filter.isDefined
-    val arrow = if (open) "arrow-open" else "arrow-closed"
-    val body = s"$section collapsible-table" + (if (open) "" else " collapsed")
-    val formParams = Seq(pageSizeFormField -> pageSize.toString, pageNumberFormField -> "1") ++
-      sortParameters
-    <span class="collapse-aggregated-celebornRegisteredShuffles collapse-table"
-        onClick="collapseTable('collapse-aggregated-celebornRegisteredShuffles',
-          'aggregated-celebornRegisteredShuffles')">
-      <h4><span class={s"collapse-table-arrow $arrow"}></span><a>Registered Shuffles</a></h4>
-    </span> ++
-      <div id={section} class={body}>
-        <p>{s"Retained ${retainedRows.size} records."}</p>
+    val formParams = otherTableParameters ++ sortParameters ++
+      Seq(pageSizeFormField -> pageSize.toString, pageNumberFormField -> "1")
+    val content =
+      if (!validFilter) {
+        <p>Enter a non-negative Spark shuffle ID.</p>
+      } else if (visibleRows.isEmpty) {
+        <p>{
+          if (filter.isDefined) "No matching shuffles."
+          else "No registered shuffle details recorded."
+        }</p>
+      } else {
+        renderPage()
+      }
+    renderSection("Registered Shuffles", filter.isDefined) {
+      <p>{s"Retained ${retainedRows.size} records."}</p> ++
         <form action={s"$base#$section"} method="get" class="form-inline">
           <label for="registered-spark-shuffle-id">Spark Shuffle ID</label>
           <input id="registered-spark-shuffle-id" type="number" min="0" name="sparkShuffleId"
                  value={filter.getOrElse("")}/>
           {
-        formParams.map { case (name, value) =>
-          <input type="hidden" name={name} value={value}/>
+          formParams.map { case (name, value) =>
+            <input type="hidden" name={name} value={value}/>
+          }
         }
-      }
           <button type="submit">Filter</button>
-        </form>
-        {
-        if (!validFilter) {
-          <p>Enter a non-negative Spark shuffle ID.</p>
-        } else if (rows.isEmpty) {
-          <p>{
-            if (filter.isDefined) "No matching shuffles."
-            else "No registered shuffle details recorded."
-          }</p>
-        } else {
-          val lastPage = (rows.size - 1) / pageSize + 1
-          table(requestedPage.fold(1)(_.min(lastPage)))
-        }
-      }
-      </div>
-  }
-
-  override def tableId: String = "registered-table"
-
-  override def tableCssClass: String =
-    "table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited"
-
-  override def pageSizeFormField: String = "registered.pageSize"
-
-  override def pageNumberFormField: String = "registered.page"
-
-  override def headers: Seq[Node] = {
-    <thead>
-      <tr>{
-      columns.map { case (name, _) =>
-        val selected = sortColumn.contains(name)
-        val reverse = selected && !descending
-        val href = path(filterParameters ++ Seq(
-          "registered.sort" -> name,
-          "registered.desc" -> reverse.toString,
-          pageSizeFormField -> pageSize.toString))
-        val arrow = if (!selected) "" else if (descending) " ▾" else " ▴"
-        <th><a href={href}>{name + arrow}</a></th>
-      }
-    }</tr>
-    </thead>
+        </form> ++ content
+    }
   }
 
   override def row(value: RegisteredShuffleRow): Seq[Node] = {
@@ -163,30 +113,6 @@ private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpSe
     </tr>
   }
 
-  override def pageLink(number: Int): String =
-    path(filterParameters ++ sortParameters ++ Seq(
-      pageNumberFormField -> number.toString,
-      pageSizeFormField -> pageSize.toString))
-
-  override def goButtonFormPath: String = path(filterParameters ++ sortParameters)
-
-  private def column[A: Ordering](
-      name: String)(key: RegisteredShuffleRow => A): (String, Ordering[RegisteredShuffleRow]) =
-    name -> Ordering.by(key)
-
-  private def intParameter(name: String): Option[Int] =
-    Option(request.getParameter(name)).flatMap(value => Try(value.toInt).toOption)
-
-  private def filterParameters: Seq[(String, String)] =
+  override protected def filterParameters: Seq[(String, String)] =
     shuffleId.map(id => "sparkShuffleId" -> id.toString).toSeq
-
-  private def sortParameters: Seq[(String, String)] = sortColumn.toSeq.flatMap(name =>
-    Seq("registered.sort" -> name, "registered.desc" -> descending.toString))
-
-  private def path(parameters: Seq[(String, String)]): String = {
-    val query = parameters.map { case (name, value) =>
-      s"$name=${URLEncoder.encode(value, UTF_8.name())}"
-    }.mkString("&")
-    s"$base?$query#$section"
-  }
 }

@@ -42,6 +42,8 @@ The **Registered Shuffles** table shows mapper and partition counts for each Spa
 
 With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. An invalidated ID stays **Unavailable** in **Fetch Status** for as long as its row is retained.
 
+**Celeborn Commit Infos** shows the recorded result of the final commit for each retained Celeborn reduce shuffle ID. **Commit Files Time (ms)** measures the final parallel file commit, including its retries. **Commit Result** reports whether the final data-loss check found missing shuffle data. The table appears when the UI has recorded at least one result and retains up to `spark.ui.retainedStages` rows.
+
 ## Spark History Server
 
 The plugin also works with the Spark History Server. `CelebornHistoryServerPlugin` is registered through Spark's `AppHistoryServerPlugin` SPI, so finished applications are replayed with the same Celeborn tab. Make sure the shaded Celeborn client jar is on the History Server classpath.

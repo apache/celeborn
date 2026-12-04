@@ -76,6 +76,8 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
     SparkEnv.get.shuffleManager match {
       case manager: SparkShuffleManager =>
         registerShuffleDetails(manager)
+        manager.registerShuffleCommitListener((shuffleId, commitFilesTimeMs, dataLost) =>
+          sc.listenerBus.post(CelebornShuffleCommitEvent(shuffleId, commitFilesTimeMs, dataLost)))
         manager.registerShuffleAssignmentListener((shuffleId, appShuffleId, workerSlots) =>
           sc.listenerBus.post(CelebornShuffleAssignmentEvent(
             shuffleId,

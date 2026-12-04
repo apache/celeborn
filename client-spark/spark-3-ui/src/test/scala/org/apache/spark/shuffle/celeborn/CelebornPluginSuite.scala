@@ -181,6 +181,73 @@ class CelebornPluginSuite {
   }
 
   @Test
+  def historyPaginatesCommitInfosAlongsideRegisteredShuffles(): Unit = {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("CelebornPluginSuite")
+      .set("spark.ui.enabled", "false")
+      .set("spark.ui.retainedStages", "2")
+    val sc = new SparkContext(conf)
+    try {
+      val plugin = new CelebornHistoryServerPlugin()
+      val listener = plugin.createListeners(
+        conf,
+        sc.statusStore.store.asInstanceOf[ElementTrackingStore]).head
+      listener.onEnvironmentUpdate(SparkListenerEnvironmentUpdate(Map(
+        "Spark Properties" -> Seq("spark.plugins" -> classOf[CelebornPlugin].getName))))
+      val ui = createUI(sc)
+      plugin.setupUI(ui)
+      assertFalse(page(ui).contains("Celeborn Commit Infos"))
+
+      val replayBus = new ReplayListenerBus()
+      val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+      replayBus.addListener(listener)
+      val events = Seq(
+        CelebornRegisteredShuffleEvent(1, 5, 4, false, true),
+        CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true)),
+        CelebornShuffleStageEvent(1, 6, 1, Some(8), Some(true)),
+        CelebornShuffleCommitEvent(6, 10L, dataLost = false),
+        CelebornShuffleCommitEvent(7, 0L, dataLost = false),
+        CelebornShuffleCommitEvent(8, 120L, dataLost = true))
+      assertTrue(replayBus.replay(
+        events.iterator.map(event => mapper.writeValueAsString(event)),
+        "commit-events",
+        false,
+        _ => true))
+
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      assertEquals(
+        Seq(
+          ShuffleCommitUIData(8, 120L, dataLost = true),
+          ShuffleCommitUIData(7, 0L, dataLost = false)),
+        store.shuffleCommits())
+      val params = Map(
+        "sparkShuffleId" -> "1",
+        "registered.page" -> "2",
+        "registered.pageSize" -> "1",
+        "commits.page" -> "2",
+        "commits.pageSize" -> "1")
+      val second = page(ui, params)
+      val lostRow = """<td>8</td>\s*<td>120</td>\s*<td>Data lost</td>""".r
+      val succeededRow = """<td>7</td>\s*<td>0</td>\s*<td>Succeeded</td>""".r
+      assertTrue(second.contains("/stages/stage/?id=6&amp;attempt=0"))
+      assertFalse(second.contains("/stages/stage/?id=6&amp;attempt=1"))
+      assertTrue(second.contains("Commit Files Time (ms)"))
+      assertTrue(succeededRow.findFirstIn(second).isDefined)
+      assertFalse(lostRow.findFirstIn(second).isDefined)
+      assertTrue(second.contains("commits.page=2&amp;commits.pageSize=1&amp;sparkShuffleId=1"))
+      assertTrue(
+        second.contains("registered.page=2&amp;registered.pageSize=1&amp;sparkShuffleId=1"))
+
+      val firstCommitPage = page(ui, params + ("commits.page" -> "1"))
+      assertTrue(firstCommitPage.contains("/stages/stage/?id=6&amp;attempt=0"))
+      assertTrue(lostRow.findFirstIn(firstCommitPage).isDefined)
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
   def historyServerDistinguishesUnavailableRevivesFromZero(): Unit = {
     val conf = new SparkConf()
       .setMaster("local")
