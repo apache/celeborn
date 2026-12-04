@@ -104,6 +104,20 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     }
   }
 
+  // The shutdown hook picks its exit mode under the same lock as doTransition, so a decommission
+  // signal either wins before the hook picks a mode or is ignored as an exit already in progress.
+  private[worker] def claimShutdownExit(): WorkerEventType = this.synchronized {
+    if (!inExitStatus()) {
+      exitEventType match {
+        case WorkerEventType.Graceful => transitionState(State.InGraceFul)
+        case _ =>
+          exitEventType = WorkerEventType.Immediately
+          transitionState(State.InExit)
+      }
+    }
+    exitEventType
+  }
+
   def checkIfNeedTransitionStatus(): Unit = this.synchronized {
     currentWorkerStatus.getState match {
       case State.InDecommissionThenIdle if decommissionThenIdleFinished() =>
@@ -123,8 +137,11 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
       case _ => // ignore
     }
 
-    startExitThread()
+    systemExitAction()
   }
+
+  // Tests replace it to avoid a real System.exit.
+  @volatile private[worker] var systemExitAction: () => Unit = () => startExitThread()
 
   // Stop taking new writes and tell the master right away, instead of waiting for the shutdown
   // hook that only starts after the exit delay. The hook reports to the master again.
@@ -184,7 +201,7 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     currentWorkerStatus.getState
   }
 
-  private def inExitStatus(): Boolean = {
+  private[worker] def inExitStatus(): Boolean = {
     exitStatus.contains(currentWorkerStatus.getState)
   }
 }

@@ -54,6 +54,7 @@ import org.apache.celeborn.common.util.{CelebornExitKind, CollectionUtils, JavaU
 import org.apache.celeborn.common.util.FunctionConverter._
 import org.apache.celeborn.server.common.{HttpService, Service}
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
+import org.apache.celeborn.service.deploy.worker.decommission.DecommissionSignalMonitor
 import org.apache.celeborn.service.deploy.worker.memory.{ChannelsLimiter, MemoryManager}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.ServingState
 import org.apache.celeborn.service.deploy.worker.metrics.{ScaleMetricCollector, ScaleMetricCollectorContext}
@@ -93,6 +94,9 @@ private[celeborn] class Worker(
     JavaUtils.newConcurrentHashMap[String, UserIdentifier]()
 
   val workerStatusManager = new WorkerStatusManager(conf)
+  // Created at the start of initialize() so a failing constructor never leaks the checker, while a
+  // misconfigured checker still fails startup before the worker registers with the master.
+  @volatile private[worker] var decommissionSignalMonitor: DecommissionSignalMonitor = _
   private val authEnabled = conf.authEnabled
   private val secretRegistry = new WorkerSecretRegistryImpl(conf.workerApplicationRegistryCacheSize)
 
@@ -612,7 +616,18 @@ private[celeborn] class Worker(
     }
   }
 
+  private[worker] def createDecommissionSignalMonitor(): Unit = {
+    // Validate the interval first, so a bad value can't leave a constructed checker unclosed.
+    val intervalMs = conf.workerDecommissionSignalCheckInterval
+    decommissionSignalMonitor = new DecommissionSignalMonitor(
+      DecommissionSignalMonitor.createChecker(conf),
+      intervalMs,
+      () => workerStatusManager.inExitStatus(),
+      () => exit("DECOMMISSION"))
+  }
+
   override def initialize(): Unit = {
+    createDecommissionSignalMonitor()
     // Exit requests can arrive as soon as the HTTP server or heartbeats start.
     workerStatusManager.init(this)
     super.initialize()
@@ -666,6 +681,7 @@ private[celeborn] class Worker(
     pushDataHandler.init(this)
     replicateHandler.init(this)
     fetchHandler.init(this)
+    decommissionSignalMonitor.start()
 
     controller.init(this)
     rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
@@ -689,6 +705,9 @@ private[celeborn] class Worker(
       }
       if (jvmQuake != null) {
         jvmQuake.stop()
+      }
+      if (decommissionSignalMonitor != null) {
+        decommissionSignalMonitor.stop()
       }
       if (sendHeartbeatTask != null) {
         if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
@@ -1140,7 +1159,9 @@ private[celeborn] class Worker(
     // add this worker to master's excluded list. When restart, register worker will
     // make master remove this worker from excluded list.
     logInfo("Worker start to shutdown gracefully")
-    workerStatusManager.transitionState(State.InGraceFul)
+    if (workerStatusManager.currentWorkerStatus.getState != State.InGraceFul) {
+      workerStatusManager.transitionState(State.InGraceFul)
+    }
     // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
     try {
@@ -1223,7 +1244,9 @@ private[celeborn] class Worker(
     // add this worker to master's excluded list. When restart, register worker will
     // make master remove this worker from excluded list.
     logInfo("Worker start to exit immediately")
-    workerStatusManager.transitionState(State.InExit)
+    if (workerStatusManager.currentWorkerStatus.getState != State.InExit) {
+      workerStatusManager.transitionState(State.InExit)
+    }
     // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
     try {
@@ -1245,26 +1268,38 @@ private[celeborn] class Worker(
     workerStatusManager.transitionState(State.Exit)
   }
 
+  private[worker] def runShutdownHook(): Unit = {
+    logInfo("Shutdown hook called.")
+    try {
+      val exitMode = workerStatusManager.claimShutdownExit()
+      exitMode match {
+        case WorkerEventType.Graceful =>
+          shutdownGracefully()
+        case WorkerEventType.Decommission =>
+          decommissionWorker()
+        case _ =>
+          exitImmediately()
+      }
+
+      if (exitMode == WorkerEventType.Graceful) {
+        stop(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      } else {
+        stop(CelebornExitKind.EXIT_IMMEDIATELY)
+      }
+    } finally {
+      // ShutdownHookManager interrupts a hook that times out, which can end the drain early and
+      // skip stop(). The checker still gets its close() attempt. The monitor stops only once.
+      val monitor = decommissionSignalMonitor
+      if (monitor != null) {
+        monitor.stop()
+      }
+    }
+  }
+
   ShutdownHookManager.get().addShutdownHook(
     ThreadUtils.newThread(
       new Runnable {
-        override def run(): Unit = {
-          logInfo("Shutdown hook called.")
-          workerStatusManager.exitEventType match {
-            case WorkerEventType.Graceful =>
-              shutdownGracefully()
-            case WorkerEventType.Decommission =>
-              decommissionWorker()
-            case _ =>
-              exitImmediately()
-          }
-
-          if (workerStatusManager.exitEventType == WorkerEventType.Graceful) {
-            stop(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-          } else {
-            stop(CelebornExitKind.EXIT_IMMEDIATELY)
-          }
-        }
+        override def run(): Unit = runShutdownHook()
       },
       "worker-shutdown-hook-thread"),
     WORKER_SHUTDOWN_PRIORITY)
