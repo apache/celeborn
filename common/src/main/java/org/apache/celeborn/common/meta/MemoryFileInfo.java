@@ -78,7 +78,10 @@ public class MemoryFileInfo extends FileInfo {
     // the completed sorted buffer, or this method runs first and the sort fails cleanly
     // instead of leaking the sorted buffer's references forever. The buffers are nulled
     // out so a later reader observes the cleaned-up state rather than freed memory.
-    synchronized (((ReduceFileMeta) getFileMeta()).getSorted()) {
+    synchronized (
+        getFileMeta() instanceof ReduceFileMeta
+            ? ((ReduceFileMeta) getFileMeta()).getSorted()
+            : this) {
       if (buffer != null) {
         bufferSize = buffer.writerIndex();
       }
