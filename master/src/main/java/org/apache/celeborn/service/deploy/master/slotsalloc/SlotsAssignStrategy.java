@@ -24,8 +24,8 @@ import org.apache.celeborn.common.meta.WorkerInfo;
 
 /**
  * Computes per-disk slot budgets for {@link SlotsAllocator}. The allocator owns worker placement,
- * replication, rack awareness, interruption awareness, and best-effort placement after the budgets
- * are exhausted.
+ * replication, rack awareness, interruption awareness, overflow to the available slots of remote
+ * storage, and best-effort placement after the budgets are exhausted.
  */
 public interface SlotsAssignStrategy {
 
