@@ -946,6 +946,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     get(METRICS_EXTRA_LABELS).map(Utils.parseKeyValuePair).toMap
   def clientMetricsAppLabels: Map[String, String] =
     get(CLIENT_METRICS_APP_LABELS).map(Utils.parseKeyValuePair).toMap
+  def clientMetricsFinalHeartbeatTimeoutMs: Long = get(CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT)
   def metricsWorkerAppTopResourceConsumptionCount: Int =
     get(METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_COUNT)
   def metricsWorkerAppTopResourceConsumptionBytesWrittenThreshold: Long =
@@ -6269,6 +6270,15 @@ object CelebornConf extends Logging {
         labels => labels.map(_ => Try(Utils.parseKeyValuePair(_))).forall(_.isSuccess),
         "Allowed pattern is: `<label1_key>=<label1_value>[,<label2_key>=<label2_value>]*`")
       .createWithDefault(Seq.empty)
+
+  val CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT: ConfigEntry[Long] =
+    buildConf("celeborn.client.metrics.finalHeartbeat.timeout")
+      .categories("client", "metrics")
+      .doc("Maximum time to wait for the master to acknowledge the final application heartbeat " +
+        "sent on shutdown, which flushes the remaining client metrics.")
+      .version("0.7.0")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("5s")
 
   val METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_COUNT: ConfigEntry[Int] =
     buildConf("celeborn.metrics.worker.app.topResourceConsumption.count")

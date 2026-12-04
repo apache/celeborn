@@ -18,7 +18,7 @@
 package org.apache.celeborn.client
 
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, ScheduledFuture, TimeoutException, TimeUnit}
 import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
@@ -49,6 +49,7 @@ class ApplicationHeartbeater(
 
   private var stopped = false
   private val reviseLostShuffles = conf.reviseLostShufflesEnabled
+  private val finalHeartbeatTimeoutMs = conf.clientMetricsFinalHeartbeatTimeoutMs
   private val appMetricLabels: util.Map[String, String] =
     conf.clientMetricsAppLabels.asJava
 
@@ -65,6 +66,9 @@ class ApplicationHeartbeater(
         "client metrics will reach the master. Set " +
         s"'${CelebornConf.METRICS_ENABLED.key}'=true to enable emission.")
   }
+
+  private val clientMetricsEnabled =
+    conf.metricsSystemEnable && conf.clientMetricsEnabled && !appMetricLabels.isEmpty
 
   // Use independent app heartbeat threads to avoid being blocked by other operations.
   private val appHeartbeatIntervalMs = conf.appHeartbeatIntervalMs
@@ -83,36 +87,7 @@ class ApplicationHeartbeater(
       new Runnable {
         override def run(): Unit = {
           try {
-            require(masterClient != null, "When sending a heartbeat, client shouldn't be null.")
-            val (
-              (tmpTotalWritten, tmpTotalFileCount),
-              (
-                tmpShuffleCount,
-                tmpApplicationCount,
-                tmpShuffleFallbackCounts,
-                tmpApplicationFallbackCounts)) = shuffleMetrics()
-            logInfo("Send app heartbeat with " +
-              s"written: ${Utils.bytesToString(tmpTotalWritten)}, file count: $tmpTotalFileCount, " +
-              s"shuffle count: $tmpShuffleCount, shuffle fallback counts: $tmpShuffleFallbackCounts, " +
-              s"application count: $tmpApplicationCount, application fallback counts: $tmpApplicationFallbackCounts")
-            // UserResourceConsumption and DiskInfo are eliminated from WorkerInfo
-            // during serialization of HeartbeatFromApplication
-            val appHeartbeat =
-              HeartbeatFromApplication(
-                appId,
-                tmpTotalWritten,
-                tmpTotalFileCount,
-                tmpShuffleCount,
-                tmpApplicationCount,
-                tmpShuffleFallbackCounts.asJava,
-                tmpApplicationFallbackCounts.asJava,
-                workerStatusTracker.getNeedCheckedWorkers().toList.asJava,
-                ZERO_UUID,
-                true,
-                if (appMetricLabels.isEmpty) java.util.Collections.emptyMap[String, ClientMetric]()
-                else clientMetrics(),
-                appMetricLabels)
-            val response = requestHeartbeat(appHeartbeat)
+            val response = sendHeartbeat()
             if (response.statusCode == StatusCode.SUCCESS) {
               logDebug("Successfully send app heartbeat.")
               workerStatusTracker.handleHeartbeatResponse(response)
@@ -157,6 +132,40 @@ class ApplicationHeartbeater(
       TimeUnit.MILLISECONDS)
   }
 
+  private def sendHeartbeat(terminal: Boolean = false): HeartbeatFromApplicationResponse = {
+    require(masterClient != null, "When sending a heartbeat, client shouldn't be null.")
+    val (
+      (tmpTotalWritten, tmpTotalFileCount),
+      (
+        tmpShuffleCount,
+        tmpApplicationCount,
+        tmpShuffleFallbackCounts,
+        tmpApplicationFallbackCounts)) = shuffleMetrics()
+    logInfo("Send app heartbeat with " +
+      s"written: ${Utils.bytesToString(tmpTotalWritten)}, file count: $tmpTotalFileCount, " +
+      s"shuffle count: $tmpShuffleCount, shuffle fallback counts: $tmpShuffleFallbackCounts, " +
+      s"application count: $tmpApplicationCount, application fallback counts: $tmpApplicationFallbackCounts")
+    // UserResourceConsumption and DiskInfo are eliminated from WorkerInfo
+    // during serialization of HeartbeatFromApplication
+    val appHeartbeat =
+      HeartbeatFromApplication(
+        appId,
+        tmpTotalWritten,
+        tmpTotalFileCount,
+        tmpShuffleCount,
+        tmpApplicationCount,
+        tmpShuffleFallbackCounts.asJava,
+        tmpApplicationFallbackCounts.asJava,
+        workerStatusTracker.getNeedCheckedWorkers().toList.asJava,
+        ZERO_UUID,
+        true,
+        if (appMetricLabels.isEmpty) java.util.Collections.emptyMap[String, ClientMetric]()
+        else clientMetrics(),
+        appMetricLabels,
+        terminal)
+    requestHeartbeat(appHeartbeat)
+  }
+
   private def requestHeartbeat(message: HeartbeatFromApplication)
       : HeartbeatFromApplicationResponse = {
     try {
@@ -189,6 +198,25 @@ class ApplicationHeartbeater(
     }
   }
 
+  private def sendFinalHeartbeat(): Unit = {
+    if (appHeartbeat == null || !clientMetricsEnabled) return
+    val finalHeartbeat =
+      appHeartbeatHandlerThread.submit(new Callable[HeartbeatFromApplicationResponse] {
+        override def call(): HeartbeatFromApplicationResponse = sendHeartbeat(terminal = true)
+      })
+    try {
+      val response = finalHeartbeat.get(finalHeartbeatTimeoutMs, TimeUnit.MILLISECONDS)
+      logInfo(s"Sent final app heartbeat of $appId with response status: ${response.statusCode}")
+    } catch {
+      case _: TimeoutException =>
+        finalHeartbeat.cancel(true)
+        logWarning(
+          s"Final app heartbeat of $appId not acknowledged within ${finalHeartbeatTimeoutMs}ms.")
+      case t: Throwable =>
+        logWarning("Failed to send final app heartbeat.", t)
+    }
+  }
+
   private def checkQuotaExceeds(response: CheckQuotaResponse): Unit = {
     if (conf.quotaInterruptShuffleEnabled && !response.isAvailable) {
       cancelAllActiveStages(
@@ -204,6 +232,7 @@ class ApplicationHeartbeater(
         if (appHeartbeat != null) {
           appHeartbeat.cancel(true)
         }
+        sendFinalHeartbeat()
         ThreadUtils.shutdown(appHeartbeatHandlerThread)
         if (applicationUnregisterEnabled) {
           unregisterApplication()
