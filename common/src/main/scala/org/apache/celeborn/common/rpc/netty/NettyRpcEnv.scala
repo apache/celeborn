@@ -30,7 +30,10 @@ import scala.reflect.ClassTag
 import scala.util.{DynamicVariable, Failure, Success}
 import scala.util.control.NonFatal
 
+import io.netty.channel.Channel
+
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.client.MasterNotLeaderException
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.network.TransportContext
 import org.apache.celeborn.common.network.client._
@@ -140,15 +143,24 @@ class NettyRpcEnv(
   }
 
   /**
-   * Like [[removeOutbox]], but leaves an Outbox that is still connecting: a channel closed during
-   * its bootstrap (e.g. a follower master rejecting registration) must not fail the pending
-   * messages with OutboxStoppedException before the connect task fails them with the real cause.
+   * Like [[removeOutbox]], but leaves an Outbox that is still connecting when its channel was
+   * closed because a follower master rejected the registration bootstrap. Its connect task then
+   * fails the pending messages with the MasterNotLeaderException, so the caller can follow the
+   * redirect instead of seeing OutboxStoppedException.
    */
-  private[netty] def removeOutboxUnlessConnecting(address: RpcAddress): Unit = {
+  private[netty] def removeOutboxUnlessRedirected(address: RpcAddress, channel: Channel): Unit = {
     val outbox = outboxes.get(address)
-    if (outbox == null || !outbox.isConnecting) {
+    if (outbox == null || !outbox.isConnecting || !rejectedByFollower(channel)) {
       removeOutbox(address)
     }
+  }
+
+  private def rejectedByFollower(channel: Channel): Boolean = {
+    var cause = channel.attr(TransportClientFactory.BOOTSTRAP_FAILURE).get()
+    while (cause != null && !cause.isInstanceOf[MasterNotLeaderException]) {
+      cause = cause.getCause
+    }
+    cause != null
   }
 
   private def createServerBootstraps(): java.util.List[TransportServerBootstrap] = {
@@ -715,7 +727,7 @@ private[celeborn] class NettyRpcHandler(
     val addr = client.getChannel.remoteAddress().asInstanceOf[InetSocketAddress]
     if (addr != null) {
       val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
-      nettyEnv.removeOutboxUnlessConnecting(clientAddr)
+      nettyEnv.removeOutboxUnlessRedirected(clientAddr, client.getChannel)
       dispatcher.postToAll(RemoteProcessDisconnected(clientAddr))
       val remoteEnvAddress = remoteAddresses.remove(clientAddr)
       // If the remove RpcEnv listens to some address, we should also  fire a

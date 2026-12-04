@@ -213,20 +213,22 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     }
   }
 
-  test("registration rejected by a follower master fails with the redirect") {
-    val conf = createCelebornConf()
-    // A follower master rejects application registration with MasterNotLeaderException.
-    val followerRegistry = new SecretRegistry {
+  /**
+   * Sets up an endpoint ref from an application with a registration bootstrap to a server whose
+   * registration check is `checkRegistration`, and returns the failure.
+   */
+  private def failedRegistration(
+      conf: CelebornConf,
+      checkRegistration: () => Boolean): Exception = {
+    val registry = new SecretRegistry {
       override def register(appId: String, secret: String): Unit = {}
       override def unregister(appId: String): Unit = {}
       override def isRegistered(appId: String): Boolean = false
       override def getSecretKey(appId: String): String = null
-      override def registrationEnabled(): Boolean =
-        throw new RuntimeException(
-          new MasterNotLeaderException("follower:9097", "leader:9097", null))
+      override def registrationEnabled(): Boolean = checkRegistration()
     }
     val serverEnv = RpcEnv.create(
-      "follower",
+      "server",
       transportModule,
       "localhost",
       0,
@@ -235,7 +237,7 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
       Some(new RpcSecurityContextBuilder()
         .withServerSaslContext(new ServerSaslContextBuilder()
           .withAddRegistrationBootstrap(true)
-          .withSecretRegistry(followerRegistry)
+          .withSecretRegistry(registry)
           .build())
         .build()))
     val clientEnv = RpcEnv.create(
@@ -255,23 +257,45 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
           .build())
         .build()))
     try {
-      val e = failAfter(30.seconds) {
-        intercept[Exception] {
-          clientEnv.setupEndpointRef(serverEnv.address, RpcEndpointVerifier.NAME)
-        }
+      intercept[Exception] {
+        clientEnv.setupEndpointRef(serverEnv.address, RpcEndpointVerifier.NAME)
       }
-      val causes = Throwables.getCausalChain(e)
-      assert(
-        causes.stream().anyMatch(_.isInstanceOf[MasterNotLeaderException]),
-        Throwables.getStackTraceAsString(e))
-      assert(
-        !causes.stream().anyMatch(_.isInstanceOf[OutboxStoppedException]),
-        Throwables.getStackTraceAsString(e))
     } finally {
       clientEnv.shutdown()
       clientEnv.awaitTermination()
       serverEnv.shutdown()
       serverEnv.awaitTermination()
     }
+  }
+
+  test("registration rejected by a follower master fails with the redirect") {
+    val e = failAfter(30.seconds) {
+      failedRegistration(
+        createCelebornConf(),
+        () =>
+          throw new RuntimeException(
+            new MasterNotLeaderException("follower:9097", "leader:9097", null)))
+    }
+    val causes = Throwables.getCausalChain(e)
+    assert(
+      causes.stream().anyMatch(_.isInstanceOf[MasterNotLeaderException]),
+      Throwables.getStackTraceAsString(e))
+    assert(
+      !causes.stream().anyMatch(_.isInstanceOf[OutboxStoppedException]),
+      Throwables.getStackTraceAsString(e))
+  }
+
+  test("registration rejected for another reason still fails without retrying") {
+    // A retry would first wait 30 seconds.
+    val conf = createCelebornConf()
+      .set(s"celeborn.$transportModule.io.maxRetries", "3")
+      .set(s"celeborn.$transportModule.io.retryWait", "30s")
+    val start = System.nanoTime()
+    val e = failedRegistration(conf, () => false)
+    val elapsed = (System.nanoTime() - start).nanos
+    assert(
+      !Throwables.getCausalChain(e).stream().anyMatch(_.isInstanceOf[MasterNotLeaderException]),
+      Throwables.getStackTraceAsString(e))
+    assert(elapsed < 15.seconds, s"registration failure took ${elapsed.toMillis} ms")
   }
 }

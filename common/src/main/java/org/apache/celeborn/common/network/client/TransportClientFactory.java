@@ -36,6 +36,7 @@ import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.*;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 import org.slf4j.Logger;
@@ -61,6 +62,10 @@ import org.apache.celeborn.common.util.Utils;
  * <p>TransportClients will be reused whenever possible.
  */
 public class TransportClientFactory implements Closeable {
+
+  /** The failure of a client bootstrap, set on the channel before the channel is closed. */
+  public static final AttributeKey<Throwable> BOOTSTRAP_FAILURE =
+      AttributeKey.valueOf("celeborn.bootstrapFailure");
 
   /** A simple data structure to track the pool of clients between two peer nodes. */
   private static class ClientPool {
@@ -405,6 +410,7 @@ public class TransportClientFactory implements Closeable {
               Utils.nanoDurationToString(bootstrapTime),
               e);
         }
+        client.getChannel().attr(BOOTSTRAP_FAILURE).set(e);
         client.close();
         Throwables.throwIfUnchecked(e);
         throw new RuntimeException(e);
