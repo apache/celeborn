@@ -987,10 +987,26 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private[client] def reportShuffleCommit(
       shuffleId: Int,
       commitFilesTimeMs: Long,
+      committed: ShuffleCommittedInfo,
       dataLost: Boolean): Unit = {
     shuffleCommitListener.foreach { listener =>
       try {
-        listener.onShuffleCommitted(shuffleId, commitFilesTimeMs, dataLost)
+        val partitions = Option(latestPartitionLocation.get(shuffleId))
+          .iterator.flatMap(_.values().iterator().asScala)
+        var minEpoch = Int.MaxValue
+        var maxEpoch = -1
+        partitions.foreach { location =>
+          minEpoch = math.min(minEpoch, location.getEpoch)
+          maxEpoch = math.max(maxEpoch, location.getEpoch)
+        }
+        listener.onShuffleCommitted(
+          shuffleId,
+          commitFilesTimeMs,
+          committed.currentShuffleFileCount.sum(),
+          committed.currentShuffleWritten.sum(),
+          if (maxEpoch < 0) -1 else minEpoch,
+          maxEpoch,
+          dataLost)
       } catch {
         case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
       }

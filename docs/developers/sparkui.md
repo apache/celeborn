@@ -42,7 +42,9 @@ The **Registered Shuffles** table shows mapper and partition counts for each Spa
 
 With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. An invalidated ID stays **Unavailable** in **Fetch Status** for as long as its row is retained.
 
-**Celeborn Commit Infos** shows the recorded result of the final commit for each retained Celeborn reduce shuffle ID. **Commit Files Time (ms)** measures the final parallel file commit, including its retries. **Commit Result** reports whether the final data-loss check found missing shuffle data. The table appears when the UI has recorded at least one result and retains up to `spark.ui.retainedStages` rows.
+**Celeborn Commit Infos** shows the final commit for each retained Celeborn reduce shuffle ID. **Commit Time** measures the final parallel file commit, including its retries. **Files (Total Size)** sums the file counts and sizes reported by workers for the shuffle. Workers count files at or above `celeborn.master.estimatedPartitionSize.minSize`, which defaults to 8 MiB. **Min Partition Epoch** and **Max Partition Epoch** summarize the latest successfully allocated primary location for each tracked partition. **Result** comes from the final data-loss check.
+
+The table retains up to `spark.ui.retainedStages` commit results and shows the most recently reported results first. Fields missing from older event logs are blank.
 
 ## Spark History Server
 

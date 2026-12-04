@@ -206,11 +206,21 @@ class CelebornPluginSuite {
         CelebornRegisteredShuffleEvent(1, 5, 4, false, true),
         CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true)),
         CelebornShuffleStageEvent(1, 6, 1, Some(8), Some(true)),
-        CelebornShuffleCommitEvent(6, 10L, dataLost = false),
-        CelebornShuffleCommitEvent(7, 0L, dataLost = false),
-        CelebornShuffleCommitEvent(8, 120L, dataLost = true))
+        CelebornShuffleCommitEvent(9, 10L, dataLost = false))
+      val eventClass = classOf[CelebornShuffleCommitEvent].getName
+      val legacy =
+        s"""{"Event":"$eventClass","shuffleId":7,"commitFilesTimeMs":0,"dataLost":false}"""
+      val failed = CelebornShuffleCommitEvent(
+        8,
+        12L,
+        dataLost = true,
+        files = Some(2L),
+        bytes = Some(20L * 1024 * 1024),
+        minEpoch = Some(1),
+        maxEpoch = Some(3))
       assertTrue(replayBus.replay(
-        events.iterator.map(event => mapper.writeValueAsString(event)),
+        events.iterator.map(event => mapper.writeValueAsString(event)) ++
+          Iterator(legacy, mapper.writeValueAsString(failed)),
         "commit-events",
         false,
         _ => true))
@@ -218,8 +228,16 @@ class CelebornPluginSuite {
       val store = new CelebornStatusStore(sc.statusStore.store)
       assertEquals(
         Seq(
-          ShuffleCommitUIData(8, 120L, dataLost = true),
-          ShuffleCommitUIData(7, 0L, dataLost = false)),
+          ShuffleCommitUIData(
+            8,
+            12L,
+            dataLost = true,
+            files = Some(2L),
+            bytes = Some(20L * 1024 * 1024),
+            minEpoch = Some(1),
+            maxEpoch = Some(3),
+            sequence = 3L),
+          ShuffleCommitUIData(7, 0L, dataLost = false, sequence = 2L)),
         store.shuffleCommits())
       val params = Map(
         "sparkShuffleId" -> "1",
@@ -228,11 +246,17 @@ class CelebornPluginSuite {
         "commits.page" -> "2",
         "commits.pageSize" -> "1")
       val second = page(ui, params)
-      val lostRow = """<td>8</td>\s*<td>120</td>\s*<td>Data lost</td>""".r
-      val succeededRow = """<td>7</td>\s*<td>0</td>\s*<td>Succeeded</td>""".r
+      val lostRow = (
+        """<td>8</td>\s*<td>12 ms</td>\s*<td>2 \(20.0 MiB\)</td>\s*<td>1</td>\s*<td>3</td>\s*""" +
+          """<td class="text-danger">\s*Failed\s*</td>""").r
+      val succeededRow = (
+        """<td>7</td>\s*<td>0 ms</td>\s*<td></td>\s*<td></td>\s*<td></td>\s*""" +
+          """<td class="text-success">\s*Success\s*</td>""").r
       assertTrue(second.contains("/stages/stage/?id=6&amp;attempt=0"))
       assertFalse(second.contains("/stages/stage/?id=6&amp;attempt=1"))
-      assertTrue(second.contains("Commit Files Time (ms)"))
+      assertTrue(second.contains("Files (Total Size)"))
+      assertTrue(second.contains("Min Partition Epoch"))
+      assertTrue(second.contains("Max Partition Epoch"))
       assertTrue(succeededRow.findFirstIn(second).isDefined)
       assertFalse(lostRow.findFirstIn(second).isDefined)
       assertTrue(second.contains("commits.page=2&amp;commits.pageSize=1&amp;sparkShuffleId=1"))
@@ -242,6 +266,24 @@ class CelebornPluginSuite {
       val firstCommitPage = page(ui, params + ("commits.page" -> "1"))
       assertTrue(firstCommitPage.contains("/stages/stage/?id=6&amp;attempt=0"))
       assertTrue(lostRow.findFirstIn(firstCommitPage).isDefined)
+
+      val zero =
+        CelebornShuffleCommitEvent(7, 16L, dataLost = false, files = Some(0L), bytes = Some(0L))
+      assertTrue(replayBus.replay(
+        Iterator(mapper.writeValueAsString(zero)),
+        "commit-update",
+        false,
+        _ => true))
+      assertEquals(Seq(7, 8), store.shuffleCommits().map(_.shuffleId))
+      val firstWithZero = page(ui, params + ("commits.page" -> "1"))
+      assertTrue(firstWithZero.contains("<td>0 (0.0 B)</td>"))
+      val sorted = page(
+        ui,
+        params ++ Map(
+          "commits.page" -> "1",
+          "commits.sort" -> "Files (Total Size)",
+          "commits.desc" -> "true"))
+      assertTrue(lostRow.findFirstIn(sorted).isDefined)
     } finally {
       sc.stop()
     }

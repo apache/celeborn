@@ -19,5 +19,12 @@ package org.apache.celeborn.client.listener;
 
 @FunctionalInterface
 public interface ShuffleCommitListener {
-  void onShuffleCommitted(int shuffleId, long commitFilesTimeMs, boolean dataLost);
+  void onShuffleCommitted(
+      int shuffleId,
+      long commitFilesTimeMs,
+      long files,
+      long bytes,
+      int minEpoch,
+      int maxEpoch,
+      boolean dataLost);
 }

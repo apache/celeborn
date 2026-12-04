@@ -28,7 +28,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
 import org.apache.spark.util.Utils
-import org.apache.spark.util.kvstore.KVStore
+import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 import org.roaringbitmap.RoaringBitmap
 
 /**
@@ -67,6 +67,7 @@ private[celeborn] class CelebornListener(
   private val retainedShuffles = conf.get(MAX_RETAINED_STAGES)
   // Only accessed from the listener bus thread.
   private var assignedShuffles = 0L
+  private var commitSequence = 0L
   private val workerShuffles = mutable.HashMap[String, Int]()
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
@@ -124,8 +125,17 @@ private[celeborn] class CelebornListener(
       onShuffleInvalidated(e)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
     case e: CelebornShuffleCommitEvent if pluginEnabled =>
-      kvstore.write(ShuffleCommitUIData(e.shuffleId, e.commitFilesTimeMs, e.dataLost))
-      trimShuffles(classOf[ShuffleCommitUIData])(_.id)
+      commitSequence += 1
+      kvstore.write(ShuffleCommitUIData(
+        e.shuffleId,
+        e.commitFilesTimeMs,
+        e.dataLost,
+        e.files,
+        e.bytes,
+        e.minEpoch,
+        e.maxEpoch,
+        commitSequence))
+      trimShuffles(classOf[ShuffleCommitUIData], ShuffleCommitUIData.COMPLETION_ORDER)(_.id)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
     case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
@@ -238,11 +248,13 @@ private[celeborn] class CelebornListener(
     rows.foreach(row => kvstore.write(row.copy(available = Some(false))))
   }
 
-  private def trimShuffles[T](uiDataClass: Class[T])(key: T => Any): Unit = {
+  private def trimShuffles[T](
+      uiDataClass: Class[T],
+      index: String = KVIndex.NATURAL_INDEX_NAME)(key: T => Any): Unit = {
     val excess = kvstore.count(uiDataClass) - retainedShuffles
     if (excess > 0) {
       val dropped = Utils.tryWithResource(
-        kvstore.view(uiDataClass).max(excess).closeableIterator()) { iter =>
+        kvstore.view(uiDataClass).index(index).max(excess).closeableIterator()) { iter =>
         iter.asScala.map(key).toList
       }
       dropped.foreach(id => kvstore.delete(uiDataClass, id))

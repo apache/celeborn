@@ -22,4 +22,8 @@ import org.apache.spark.scheduler.SparkListenerEvent
 private[celeborn] case class CelebornShuffleCommitEvent(
     shuffleId: Int,
     commitFilesTimeMs: Long,
-    dataLost: Boolean) extends SparkListenerEvent
+    dataLost: Boolean,
+    files: Option[java.lang.Long] = None,
+    bytes: Option[java.lang.Long] = None,
+    minEpoch: Option[Int] = None,
+    maxEpoch: Option[Int] = None) extends SparkListenerEvent
