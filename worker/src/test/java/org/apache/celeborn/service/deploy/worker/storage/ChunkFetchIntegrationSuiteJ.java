@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +37,10 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.meta.DiskFileInfo;
+import org.apache.celeborn.common.meta.ReduceFileMeta;
 import org.apache.celeborn.common.network.TransportContext;
+import org.apache.celeborn.common.network.buffer.FileChunkBuffers;
 import org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer;
 import org.apache.celeborn.common.network.buffer.ManagedBuffer;
 import org.apache.celeborn.common.network.buffer.NioManagedBuffer;
@@ -59,6 +63,7 @@ public class ChunkFetchIntegrationSuiteJ {
   static final long STREAM_ID = 1;
   static final int BUFFER_CHUNK_INDEX = 0;
   static final int FILE_CHUNK_INDEX = 1;
+  static final int RELEASED_FILE_CHUNK_INDEX = 2;
 
   static TransportContext transportContext;
   static TransportServer server;
@@ -97,8 +102,19 @@ public class ChunkFetchIntegrationSuiteJ {
     }
 
     final TransportConf conf = new TransportConf(TEST_MODULE, celebornConf);
-    fileChunk = new FileSegmentManagedBuffer(conf, testFile, 10, testFile.length() - 25);
+    byte[] expected = Files.readAllBytes(testFile.toPath());
+    fileChunk =
+        new NioManagedBuffer(
+            ByteBuffer.wrap(Arrays.copyOfRange(expected, 10, expected.length - 15)));
 
+    FileChunkBuffers chunks =
+        new FileChunkBuffers(
+            new DiskFileInfo(
+                null,
+                new ReduceFileMeta(Arrays.asList(10L, testFile.length() - 15)),
+                testFile.getCanonicalPath()),
+            conf);
+    File releasedFile = new File(testFile.getCanonicalPath() + ".released");
     chunkStreamManager =
         new ChunkStreamManager() {
           @Override
@@ -107,7 +123,9 @@ public class ChunkFetchIntegrationSuiteJ {
             if (chunkIndex == BUFFER_CHUNK_INDEX) {
               return new NioManagedBuffer(buf);
             } else if (chunkIndex == FILE_CHUNK_INDEX) {
-              return new FileSegmentManagedBuffer(conf, testFile, 10, testFile.length() - 25);
+              return chunks.chunk(0, offset, len);
+            } else if (chunkIndex == RELEASED_FILE_CHUNK_INDEX) {
+              return new FileSegmentManagedBuffer(conf, releasedFile, 0, 1);
             } else {
               throw new IllegalArgumentException("Invalid chunk index: " + chunkIndex);
             }
@@ -233,6 +251,13 @@ public class ChunkFetchIntegrationSuiteJ {
     assertTrue(res.failedChunks.isEmpty());
     assertBufferListsEqual(Arrays.asList(fileChunk), res.buffers);
     res.releaseBuffers();
+  }
+
+  @Test
+  public void fetchReleasedFileCompletesWithFailure() throws Exception {
+    FetchResult res = fetchChunks(Collections.singletonList(RELEASED_FILE_CHUNK_INDEX));
+    assertEquals(Collections.singleton(RELEASED_FILE_CHUNK_INDEX), res.failedChunks);
+    assertTrue(res.successChunks.isEmpty());
   }
 
   @Test

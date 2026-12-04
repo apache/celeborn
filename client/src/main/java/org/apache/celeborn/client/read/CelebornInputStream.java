@@ -259,6 +259,7 @@ public abstract class CelebornInputStream extends InputStream {
     private PartitionReader currentReader;
     private final int fetchChunkMaxRetry;
     private int fetchChunkRetryCnt = 0;
+    private boolean localFileAccessDenied;
     int retryWaitMs;
     private int fileIndex;
     private int position;
@@ -442,6 +443,7 @@ public abstract class CelebornInputStream extends InputStream {
       }
 
       fetchChunkRetryCnt = 0;
+      localFileAccessDenied = false;
 
       return new Tuple2(
           currentLocation, streamHandlers == null ? null : streamHandlers.get(fileIndex));
@@ -590,6 +592,15 @@ public abstract class CelebornInputStream extends InputStream {
             }
             throw interrupted;
           }
+          if (currentReader instanceof LocalPartitionReader
+              && LocalPartitionReader.shouldFetchFromWorker(e)) {
+            PartitionLocation location = currentReader.getLocation();
+            logger.debug("Cannot open {} locally, fetching from the worker", location, e);
+            localFileAccessDenied = true;
+            currentReader.close();
+            currentReader = createReaderWithRetry(location, null);
+            continue;
+          }
           shuffleClient.excludeFailedFetchLocation(
               currentReader.getLocation().hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
@@ -664,6 +675,7 @@ public abstract class CelebornInputStream extends InputStream {
         case SSD:
         case MEMORY:
           if (enabledReadLocalShuffle
+              && !localFileAccessDenied
               && location.getHost().equals(localHostAddress)
               && storageInfo.getType() != StorageInfo.Type.MEMORY) {
             logger.debug("Read local shuffle file {}", localHostAddress);

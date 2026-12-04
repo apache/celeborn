@@ -46,7 +46,7 @@ class StoragePolicyReplicaSuite extends CelebornFunSuite {
   val mockedDiskFile: DiskFileInfo = mock[DiskFileInfo]
   when(mockedDiskFile.getStorageType).thenAnswer(StorageInfo.Type.SSD)
   when(
-    mockedStorageManager.createDiskFile(
+    mockedStorageManager.createDiskFileDuringRegistration(
       any(),
       any(),
       any(),

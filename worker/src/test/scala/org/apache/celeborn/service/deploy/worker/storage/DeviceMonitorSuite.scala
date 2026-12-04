@@ -356,11 +356,7 @@ class DeviceMonitorSuite extends AnyFunSuite {
   }
 
   test("tryWithTimeoutAndCallback") {
-    val pool = Option(DeviceMonitor.deviceCheckThreadPool).getOrElse {
-      // Initialize a temporary pool for test
-      ThreadUtils.newDaemonCachedThreadPool("test-worker-device-checker")
-    }
-
+    val pool = ThreadUtils.newDaemonCachedThreadPool("test-worker-device-checker")
     val fn = (i: Int) => {
       0 until 100 foreach (x => {
         // scalastyle:off println
@@ -370,13 +366,16 @@ class DeviceMonitorSuite extends AnyFunSuite {
       })
       true
     }
-    0 until 3 foreach (i => {
-      val result = Utils.tryWithTimeoutAndCallback({
-        fn(i)
-      })(false)(pool, 1000)
-      assert(!result)
-    })
-    pool.shutdownNow()
+    try {
+      0 until 3 foreach { i =>
+        val result = Utils.tryWithTimeoutAndCallback({
+          fn(i)
+        })(false)(pool, 1000)
+        assert(!result)
+      }
+    } finally {
+      pool.shutdownNow()
+    }
   }
 
   test("monitor non-critical error metrics") {

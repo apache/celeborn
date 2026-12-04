@@ -19,6 +19,8 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.util.control.NonFatal
+
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.internal.Logging
@@ -110,24 +112,26 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
               null
             } else if (location.getStorageInfo.memoryAvailable() && MemoryManager.instance().memoryFileStorageAvailable()) {
               logDebug(s"Create memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
-              val memoryFileInfo = storageManager.createMemoryFileInfo(
-                partitionDataWriterContext.getAppId,
-                partitionDataWriterContext.getShuffleId,
-                location.getFileName,
-                partitionDataWriterContext.getUserIdentifier,
-                partitionDataWriterContext.getPartitionType,
-                partitionDataWriterContext.isPartitionSplitEnabled)
-              val metaHandler = getPartitionMetaHandler(memoryFileInfo)
-              new MemoryTierWriter(
-                conf,
-                metaHandler,
-                numPendingWrites,
-                notifier,
-                source,
-                memoryFileInfo,
-                storageInfoType,
-                partitionDataWriterContext,
-                storageManager)
+              storageManager.withFileCreation(partitionDataWriterContext.getShuffleKey) {
+                val memoryFileInfo = storageManager.createMemoryFileInfo(
+                  partitionDataWriterContext.getAppId,
+                  partitionDataWriterContext.getShuffleId,
+                  location.getFileName,
+                  partitionDataWriterContext.getUserIdentifier,
+                  partitionDataWriterContext.getPartitionType,
+                  partitionDataWriterContext.isPartitionSplitEnabled)
+                val metaHandler = getPartitionMetaHandler(memoryFileInfo)
+                new MemoryTierWriter(
+                  conf,
+                  metaHandler,
+                  numPendingWrites,
+                  notifier,
+                  source,
+                  memoryFileInfo,
+                  storageInfoType,
+                  partitionDataWriterContext,
+                  storageManager)
+              }
             } else {
               logWarning(
                 s"Not creating ${storageInfoType} file from ${location.getStorageInfo.getType} for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
@@ -137,43 +141,61 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
             if (storageManager.localOrDfsStorageAvailable) {
               logDebug(
                 s"create non-memory file type $storageInfoType (evict=$evict, override=$overrideType) for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
-              val (flusher, diskFileInfo, workingDir) = storageManager.createDiskFile(
-                location,
-                partitionDataWriterContext.getAppId,
-                partitionDataWriterContext.getShuffleId,
-                location.getFileName,
-                partitionDataWriterContext.getUserIdentifier,
-                partitionDataWriterContext.getPartitionType,
-                partitionDataWriterContext.isPartitionSplitEnabled,
-                overrideType)
-              partitionDataWriterContext.setWorkingDir(workingDir)
-              val metaHandler = getPartitionMetaHandler(diskFileInfo)
-              if (flusher.isInstanceOf[LocalFlusher]
-                && location.getStorageInfo.localDiskAvailable()) {
-                new LocalTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
-              } else {
-                new DfsTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
-              }
+              val shuffleKey = partitionDataWriterContext.getShuffleKey
+              storageManager.startFileCreation(shuffleKey, evict)
+              try {
+                val (flusher, diskFileInfo, workingDir) =
+                  storageManager.createDiskFileDuringRegistration(
+                    location,
+                    partitionDataWriterContext.getAppId,
+                    partitionDataWriterContext.getShuffleId,
+                    location.getFileName,
+                    partitionDataWriterContext.getUserIdentifier,
+                    partitionDataWriterContext.getPartitionType,
+                    partitionDataWriterContext.isPartitionSplitEnabled,
+                    overrideType)
+                partitionDataWriterContext.setWorkingDir(workingDir)
+                val metaHandler =
+                  try getPartitionMetaHandler(diskFileInfo)
+                  catch {
+                    case NonFatal(e) =>
+                      try storageManager.abortDiskFileCreation(
+                        shuffleKey,
+                        location.getFileName,
+                        diskFileInfo)
+                      catch {
+                        case NonFatal(rollbackError) =>
+                          e.addSuppressed(rollbackError)
+                      }
+                      throw e
+                  }
+                if (flusher.isInstanceOf[LocalFlusher]
+                  && location.getStorageInfo.localDiskAvailable()) {
+                  new LocalTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                } else {
+                  new DfsTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                }
+              } finally storageManager.finishFileCreation(shuffleKey)
             } else {
               logError(
                 s"CANNOT create non-memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName} because localOrDfsStorageAvailable is false")

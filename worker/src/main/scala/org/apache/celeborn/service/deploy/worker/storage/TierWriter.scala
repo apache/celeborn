@@ -461,7 +461,9 @@ class LocalTierWriter(
     fileInfo.asInstanceOf[DiskFileInfo])
 
   private lazy val channel: FileChannel =
-    FileChannelUtils.createWritableFileChannel(diskFileInfo.getFilePath)
+    FileChannelUtils.createWritableFileChannel(
+      diskFileInfo.getFilePath,
+      diskFileInfo.getLocalStorageRoot)
 
   val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
   val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
