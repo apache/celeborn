@@ -23,11 +23,12 @@ import java.util
 import java.util.{Map => JMap}
 import java.util.Collections
 import java.util.concurrent.{ExecutorService, ScheduledFuture, ThreadLocalRandom, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.ToLongFunction
 
 import scala.collection.JavaConverters._
 import scala.util.Random
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import org.apache.commons.lang3.function.FailableConsumer
@@ -41,7 +42,7 @@ import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerStatus}
-import org.apache.celeborn.common.metrics.{ClientMetric, MetricsSystem, MetricType}
+import org.apache.celeborn.common.metrics.{ClientMetric, MetricsSystem, MetricType, WorkerStats}
 import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
 import org.apache.celeborn.common.network.CelebornRackResolver
 import org.apache.celeborn.common.network.protocol.{TransportMessage, TransportMessagesHelper}
@@ -57,6 +58,7 @@ import org.apache.celeborn.service.deploy.master.audit.ShuffleAuditLogger
 import org.apache.celeborn.service.deploy.master.clustermeta.SingleMasterMetaManager
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAHelper, HAMasterMetaManager, MetaHandler}
 import org.apache.celeborn.service.deploy.master.quota.QuotaManager
+import org.apache.celeborn.service.deploy.master.scale.ScaleManager
 import org.apache.celeborn.service.deploy.master.slotsalloc.{SlotsAllocator, SlotsAssignStrategyManager}
 import org.apache.celeborn.service.deploy.master.tags.TagsManager
 
@@ -65,6 +67,7 @@ private[celeborn] class Master(
     val masterArgs: MasterArguments)
   extends HttpService with RpcEndpoint with Logging {
 
+  @volatile private var stopping = false
   @volatile private var stopped = false
 
   override def serviceName: String = Service.MASTER
@@ -100,6 +103,18 @@ private[celeborn] class Master(
   if (conf.logCelebornConfEnabled) {
     logInfo(getConf)
   }
+
+  private var scaleManager: Option[ScaleManager] =
+    conf.get(CelebornConf.SCALE_MANAGER_CLASS_NAME).map { className =>
+      val instance = Utils.instantiateClassWithCelebornConf[AnyRef](className, conf)
+      instance match {
+        case manager: ScaleManager => manager
+        case _ =>
+          throw new IllegalArgumentException(
+            s"${CelebornConf.SCALE_MANAGER_CLASS_NAME.key} class $className must implement " +
+              classOf[ScaleManager].getName)
+      }
+    }
 
   override val rpcEnv: RpcEnv =
     if (!authEnabled) {
@@ -316,7 +331,9 @@ private[celeborn] class Master(
     }
   }
 
-  private val threadsStarted: AtomicBoolean = new AtomicBoolean(false)
+  private val lifecycleLock = new Object
+  private var threadsStarted = false
+  private var threadsStopped = false
   rpcEnv.setupEndpoint(RpcNameConstants.MASTER_EP, this)
   // Visible for testing
   private[master] var internalRpcEndpoint: RpcEndpoint = _
@@ -336,10 +353,11 @@ private[celeborn] class Master(
   private val messagesHelper: TransportMessagesHelper = new TransportMessagesHelper()
 
   // start threads to check timeout for workers and applications
-  override def onStart(): Unit = {
-    if (!threadsStarted.compareAndSet(false, true)) {
+  override def onStart(): Unit = lifecycleLock.synchronized {
+    if (threadsStarted || threadsStopped) {
       return
     }
+    threadsStarted = true
     if (authEnabled) {
       sendApplicationMetaExecutor = ThreadUtils.newDaemonFixedThreadPool(
         sendApplicationMetaThreads,
@@ -361,6 +379,29 @@ private[celeborn] class Master(
         scheduleCheckTask(dfsExpireDirsTimeoutMS, CheckForDFSExpiredDirsTimeout)
     }
 
+    if (!stopping) {
+      scaleManager.foreach { manager =>
+        try {
+          manager.init(statusSystem)
+          if (!stopping) {
+            manager.start()
+          }
+        } catch {
+          case NonFatal(e) =>
+            logError(
+              s"Failed to start ScaleManager ${manager.getClass.getName}. Autoscaling is disabled.",
+              e)
+            stopScaleManager()
+        }
+      }
+    }
+  }
+
+  private def stopScaleManager(): Unit = {
+    scaleManager.foreach { manager =>
+      scaleManager = None
+      Utils.tryLogNonFatalError(manager.stop())
+    }
   }
 
   private def scheduleCheckTask[T](timeoutMS: Long, message: T): ScheduledFuture[_] = {
@@ -375,11 +416,18 @@ private[celeborn] class Master(
       TimeUnit.MILLISECONDS)
   }
 
-  override def onStop(): Unit = {
-    if (!threadsStarted.compareAndSet(true, false)) {
+  override def onStop(): Unit = lifecycleLock.synchronized {
+    if (threadsStopped) {
+      return
+    }
+    threadsStopped = true
+    if (!threadsStarted) {
+      stopScaleManager()
       return
     }
     logInfo("Stopping Celeborn Master.")
+
+    stopScaleManager()
 
     Option(checkForWorkerTimeoutTask).foreach(_.cancel(true))
     Option(checkForUnavailableWorkerTimeOutTask).foreach(_.cancel(true))
@@ -435,6 +483,21 @@ private[celeborn] class Master(
             HAHelper.getRatisServer(statusSystem),
             e,
             bindPreferIP)
+      }
+    }
+  }
+
+  // Authentication requires a dedicated internal port. Its service traffic and local management
+  // calls remain trusted; external callers may only use the existing application operations.
+  override def authorize(origin: RpcMessageOrigin, message: Any): Unit = {
+    if (authEnabled && !origin.isLocal &&
+      !origin.receivingRpcEnv.contains(internalRpcEnvInUse)) {
+      if (!origin.receivingRpcEnv.contains(rpcEnv)) {
+        throw new SecurityException("Master RPC request has no recognized receiver origin.")
+      }
+      if (!Master.ExternalApplicationOperations.exists(_.isInstance(message))) {
+        throw new SecurityException(
+          s"External Master RPC is not authorized to handle ${message.getClass.getSimpleName}.")
       }
     }
   }
@@ -580,23 +643,24 @@ private[celeborn] class Master(
           activeShuffleKey,
           highWorkload,
           workerStatus,
+          workerStats,
           requestId) =>
       logDebug(s"Received heartbeat from" +
         s" worker $host:$rpcPort:$pushPort:$fetchPort:$replicatePort with $disks.")
+      val targetWorker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort)
+      val statsRef = Option(statusSystem.prepareWorkerStatsUpdate(targetWorker))
       executeWithLeaderChecker(
         context,
         handleHeartbeatFromWorker(
           context,
-          host,
-          rpcPort,
-          pushPort,
-          fetchPort,
-          replicatePort,
+          targetWorker,
+          statsRef,
           disks,
           userResourceConsumption,
           activeShuffleKey,
           highWorkload,
           workerStatus,
+          workerStats,
           requestId))
 
     case ReportWorkerUnavailable(failedWorkers: util.List[WorkerInfo], requestId: String) =>
@@ -730,35 +794,33 @@ private[celeborn] class Master(
 
   private def handleHeartbeatFromWorker(
       context: RpcCallContext,
-      host: String,
-      rpcPort: Int,
-      pushPort: Int,
-      fetchPort: Int,
-      replicatePort: Int,
+      targetWorker: WorkerInfo,
+      statsRef: Option[AtomicReference[WorkerStats]],
       disks: Seq[DiskInfo],
       userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption],
       activeShuffleKeys: util.Set[String],
       highWorkload: Boolean,
       workerStatus: WorkerStatus,
+      workerStats: Option[WorkerStats],
       requestId: String): Unit = {
-    val targetWorker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort)
     val registered = statusSystem.workersMap.containsKey(targetWorker.toUniqueId)
     if (!registered) {
-      logWarning(s"Received heartbeat from unknown worker " +
-        s"$host:$rpcPort:$pushPort:$fetchPort:$replicatePort.")
+      logWarning(s"Received heartbeat from unknown worker ${targetWorker.toUniqueId}.")
     } else {
       statusSystem.handleWorkerHeartbeat(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
+        targetWorker.host,
+        targetWorker.rpcPort,
+        targetWorker.pushPort,
+        targetWorker.fetchPort,
+        targetWorker.replicatePort,
         disks.map { disk => disk.mountPoint -> disk }.toMap.asJava,
         userResourceConsumption,
         System.currentTimeMillis(),
         highWorkload,
         workerStatus,
         requestId)
+      // Later admissions, membership changes and leadership changes detach this reference.
+      statsRef.foreach(_.set(workerStats.orNull))
     }
 
     val expiredShuffleKeys = new util.HashSet[String]
@@ -1703,6 +1765,7 @@ private[celeborn] class Master(
 
   override def stop(exitKind: Int): Unit = synchronized {
     if (!stopped) {
+      stopping = true
       logInfo("Stopping Master")
       // Transfer Raft leadership before shutting down so other masters can
       // immediately take over without waiting for heartbeat timeout.
@@ -1741,6 +1804,20 @@ private[celeborn] class Master(
 }
 
 private[deploy] object Master extends Logging {
+  // Keep this allowlist in sync when adding application messages to the external Master RPC endpoint.
+  private val ExternalApplicationOperations: Set[Class[_]] = Set(
+    classOf[RegisterApplicationInfo],
+    classOf[HeartbeatFromApplication],
+    classOf[RequestSlots],
+    classOf[PbRequestWorkers],
+    classOf[PbBatchUnregisterShuffles],
+    classOf[PbUnregisterShuffle],
+    classOf[ApplicationLost],
+    classOf[PbReviseLostShuffles],
+    classOf[CheckQuota],
+    classOf[PbCheckWorkersAvailable],
+    classOf[PbApplicationMetaRequest])
+
   def main(args: Array[String]): Unit = {
     SignalUtils.registerLogger(log)
     val conf = new CelebornConf()

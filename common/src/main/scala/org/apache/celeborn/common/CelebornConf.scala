@@ -548,6 +548,18 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
       CelebornConf.networkIoMode())
   }
 
+  def clientBootstrapClasses(module: String): java.util.List[String] = {
+    val entry = TRANSPORT_CLIENT_BOOTSTRAP_CLASSES
+    entry.valueConverter(
+      get(entry.key.replace("<module>", module), entry.defaultValueString)).asJava
+  }
+
+  def serverBootstrapClasses(module: String): java.util.List[String] = {
+    val entry = TRANSPORT_SERVER_BOOTSTRAP_CLASSES
+    entry.valueConverter(
+      get(entry.key.replace("<module>", module), entry.defaultValueString)).asJava
+  }
+
   def networkIoPreferDirectBufs(module: String): Boolean = {
     getTransportConfBoolean(module, NETWORK_IO_PREFER_DIRECT_BUFS)
   }
@@ -952,6 +964,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def metricsWorkerAppLevelEnabled: Boolean = get(METRICS_WORKER_APP_LEVEL_ENABLED)
   def metricsLoggerSinkScrapeInterval: Long = get(METRICS_LOGGERSINK_SCRAPE_INTERVAL)
   def metricsLoggerSinkScrapeOutputEnabled: Boolean = get(METRICS_LOGGERSINK_SCRAPE_OUTPUT_ENABLED)
+  def scaleMetricsEnabled: Boolean = get(SCALE_METRICS_ENABLED)
+  def scaleMetricCollectorClassName: String = get(SCALE_METRIC_COLLECTOR_CLASS_NAME)
+  def scaleMetricInterval: Long = get(SCALE_METRIC_INTERVAL)
+  def scaleMetricMemoryWindowSize: Int = get(SCALE_METRIC_MEMORY_WINDOW_SIZE)
 
   // //////////////////////////////////////////////////////
   //                      Quota                         //
@@ -1600,6 +1616,14 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
    */
   def sslEnabled(module: String): Boolean = {
     getSslConfig(SSL_ENABLED, module)
+  }
+
+  /**
+   * Whether SSL is explicitly enabled for the module itself, ignoring the global
+   * `celeborn.ssl.enabled` default and parent module fallbacks.
+   */
+  def sslEnabledExplicitly(module: String): Boolean = {
+    getOption(SSL_ENABLED.key.replace("<module>", module)).exists(SSL_ENABLED.valueConverter)
   }
 
   /**
@@ -6269,7 +6293,8 @@ object CelebornConf extends Logging {
     buildConf("celeborn.metrics.worker.app.topResourceConsumption.count")
       .categories("metrics")
       .doc("Size for top items about top resource consumption applications list of worker. " +
-        "The top resource consumption is determined by sum of diskBytesWritten and hdfsBytesWritten. " +
+        "The top resource consumption is determined by sum of diskBytesWritten, hdfsBytesWritten, " +
+        "s3BytesWritten and ossBytesWritten. " +
         "The top resource consumption count prevents the total number of metrics from exceeding the metrics capacity. " +
         "Note: This will add applicationId as label which is considered as a high cardinality label, " +
         "be careful enabling it on metrics systems that are not optimized for high cardinality columns.")
@@ -6282,7 +6307,8 @@ object CelebornConf extends Logging {
       .categories("metrics")
       .doc("Threshold of bytes written for top resource consumption applications list of worker. " +
         "The application which has bytes written less than this threshold will not be included " +
-        "in the top resource consumption list, including diskBytesWritten and hdfsBytesWritten.")
+        "in the top resource consumption list, including diskBytesWritten, hdfsBytesWritten, " +
+        "s3BytesWritten and ossBytesWritten.")
       .version("0.6.0")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(0)
@@ -6352,6 +6378,234 @@ object CelebornConf extends Logging {
         " do add `org.apache.celeborn.common.metrics.sink.LoggerSink` to metrics.properties.")
       .booleanConf
       .createWithDefault(false)
+
+  val SCALE_METRICS_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.metrics.worker.scale.enabled")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Whether to collect worker metrics for automatic scaling and report them through " +
+        "worker heartbeats. Independent of celeborn.metrics.enabled. " +
+        "When false, the collector is not created or started.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SCALE_METRIC_COLLECTOR_CLASS_NAME: ConfigEntry[String] =
+    buildConf("celeborn.metrics.worker.scale.collector.class")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Class name of the worker metric collector used by automatic scaling.")
+      .stringConf
+      .createWithDefault(
+        "org.apache.celeborn.service.deploy.worker.metrics.DefaultScaleMetricCollector")
+
+  val SCALE_METRIC_INTERVAL: ConfigEntry[Long] =
+    buildConf("celeborn.metrics.worker.scale.collect.interval")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Delay between collection tasks in the default worker scaling metric collector. " +
+        "The first sample is collected after this delay. " +
+        "Reporting follows the worker heartbeat schedule, independently of this interval.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Worker metric interval must be positive")
+      .createWithDefaultString("5s")
+
+  val SCALE_METRIC_MEMORY_WINDOW_SIZE: ConfigEntry[Int] =
+    buildConf("celeborn.metrics.worker.scale.memory.slidingWindow.size")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Number of memory usage samples averaged by the default worker scaling metric " +
+        "collector. Only MemoryPressureRatio uses this window; disk and system load metrics " +
+        "do not. Each sample follows MemoryManager pressure accounting: Netty-tracked direct " +
+        "memory plus memory reserved for sorting. The averaged value is divided by the worker's " +
+        "maximum direct memory. This is not a measurement of total actual direct memory usage. " +
+        "The collector reports NaN for memory pressure until the window fills.")
+      .intConf
+      .checkValue(_ > 0, "Worker metric memory window size must be positive")
+      .createWithDefault(6)
+
+  val SCALE_MANAGER_CLASS_NAME: OptionalConfigEntry[String] =
+    buildConf("celeborn.scale.manager.class")
+      .categories("master")
+      .version("1.0.0")
+      .doc("ScaleManager implementation class with a CelebornConf constructor. " +
+        "Master calls init, start and stop; init and start must return promptly and schedule " +
+        "background work asynchronously, and the implementation must handle HA leadership. " +
+        "If init or start fails with a non-fatal exception, Master disables autoscaling and " +
+        "calls stop for cleanup. " +
+        "The implementation must tolerate stop after partial startup. " +
+        "Unset disables autoscaling.")
+      .stringConf
+      .checkValue(_.trim.nonEmpty, "ScaleManager class name must not be empty.")
+      .createOptional
+
+  val SCALE_CHECK_INTERVAL: ConfigEntry[Long] =
+    buildConf("celeborn.scale.check.interval")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Interval between checks in AbstractScaleManager. Must be at least 1 ms.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Scale check interval must be positive.")
+      .createWithDefaultString("30s")
+
+  val SCALE_WORKER_NUMBER_MIN: ConfigEntry[Int] =
+    buildConf("celeborn.scale.workerNumber.min")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Minimum worker count used for scale-down. Active alignment below this minimum " +
+        "is controlled by celeborn.scale.workerNumber.min.alignEnabled. " +
+        "Excluded workers increase the minimum for the corresponding decision branch.")
+      .intConf
+      .checkValue(_ > 0, "Minimum worker count must be positive")
+      .createWithDefault(10)
+
+  val SCALE_WORKER_NUMBER_MAX: ConfigEntry[Int] =
+    buildConf("celeborn.scale.workerNumber.max")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Maximum worker count used for demand estimates and exclusion compensation. " +
+        "Excess pending replicas can be canceled directly. Retirement of registered workers " +
+        "follows the scale-down step budget.")
+      .intConf
+      .checkValue(_ > 0, "Maximum worker count must be positive")
+      .createWithDefault(2000)
+
+  val SCALE_WORKER_NUMBER_MIN_ALIGN_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.scale.workerNumber.min.alignEnabled")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Whether to use the configured minimum as a floor for calculated replica targets. " +
+        "Excluded workers are added to this floor, which is capped by the maximum worker count. " +
+        "Minimum alignment can exceed the scale-up step budget. " +
+        "Worker count limits, load thresholds, and step budgets take effect only when a scale " +
+        "manager uses the worker-count calculator and applies its targets to the platform. " +
+        "Worker metric collection supplies inputs to the calculator.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SCALE_UP_MEMORY_PRESSURE_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.memoryPressure.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average MemoryPressureRatio above which to consider scale-up. The metric averages " +
+        "Netty-tracked direct memory plus sorting reservations over the memory window and divides " +
+        "by maximum direct memory; it does not measure total actual direct memory usage. " +
+        "Also divides the sum of worker ratios to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-up memory pressure ratio must be in (0, 1]")
+      .createWithDefault(0.5)
+
+  val SCALE_DOWN_MEMORY_PRESSURE_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.memoryPressure.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average MemoryPressureRatio below which to consider scale-down. The metric averages " +
+        "Netty-tracked direct memory plus sorting reservations over the memory window and divides " +
+        "by maximum direct memory; it does not measure total actual direct memory usage. " +
+        "Must be below the scale-up ratio; also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-down memory pressure ratio must be in (0, 1]")
+      .createWithDefault(0.3)
+
+  val SCALE_UP_SYSTEM_LOAD_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.systemLoad.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average last-minute system load divided by processor count above which to consider " +
+        "scale-up. Also used to estimate the required worker count; values above one are allowed.")
+      .doubleConf
+      .checkValue(
+        v => v > 0 && !v.isInfinity,
+        "Scale-up system load ratio must be finite and positive")
+      .createWithDefault(0.5)
+
+  val SCALE_DOWN_SYSTEM_LOAD_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.systemLoad.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average normalized system load below which to consider scale-down. " +
+        "Must be below the scale-up ratio; also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(
+        v => v > 0 && !v.isInfinity,
+        "Scale-down system load ratio must be finite and positive")
+      .createWithDefault(0.3)
+
+  val SCALE_UP_DISK_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.diskSpace.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average allocatable disk used ratio above which to consider scale-up. " +
+        "Also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-up disk ratio must be in (0, 1]")
+      .createWithDefault(0.5)
+
+  val SCALE_DOWN_DISK_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.diskSpace.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average allocatable disk used ratio below which to consider scale-down. " +
+        "Must be below the scale-up ratio; also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-down disk ratio must be in (0, 1]")
+      .createWithDefault(0.3)
+
+  val SCALE_UP_POLICY_STEP_NUMBER: ConfigEntry[Int] =
+    buildConf("celeborn.scale.up.policy.step.number")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Fixed scale-up budget. The policy uses the largest of this value, three workers, " +
+        "and the scale-up percentage budget, capped by the estimated difference.")
+      .intConf
+      .checkValue(_ > 0, "Scale-up step number must be positive")
+      .createWithDefault(5)
+
+  val SCALE_DOWN_POLICY_STEP_NUMBER: ConfigEntry[Int] =
+    buildConf("celeborn.scale.down.policy.step.number")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Maximum fixed budget for retiring registered workers. The policy uses the smallest " +
+        "of this value, the percentage budget, and the estimated difference, with at least one " +
+        "worker if needed. Pending replicas can be canceled without consuming this budget.")
+      .intConf
+      .checkValue(_ > 0, "Scale-down step number must be positive")
+      .createWithDefault(5)
+
+  val SCALE_UP_POLICY_PERCENT: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.policy.percent")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Scale-up budget as a fraction of the available workers selected for metric " +
+        "calculation (excluding excluded workers), rounded down. " +
+        "Combined with the fixed budget and the three-worker minimum budget using the maximum.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-up percent must be in (0, 1]")
+      .createWithDefault(0.1)
+
+  val SCALE_DOWN_POLICY_PERCENT: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.policy.percent")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Scale-down budget as a fraction of registered workers (including Idle, automatically " +
+        "decommissioning and excluded workers), rounded down. Combined with the fixed budget " +
+        "and the estimated difference using the minimum. Pending replicas can be canceled " +
+        "without consuming this budget.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-down percent must be in (0, 1]")
+      .createWithDefault(0.1)
 
   val IDENTITY_PROVIDER: ConfigEntry[String] =
     buildConf("celeborn.identity.provider")
@@ -6858,6 +7112,37 @@ object CelebornConf extends Logging {
       .version("0.5.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("30s")
+
+  val TRANSPORT_CLIENT_BOOTSTRAP_CLASSES: ConfigEntry[Seq[String]] =
+    buildConf("celeborn.<module>.client.bootstrap.classes")
+      .categories("network", "security")
+      .version("1.0.0")
+      .doc("Ordered TransportClientBootstrap classes with a public TransportConf or no-argument " +
+        "constructor. Run before the caller's bootstraps, including native SASL when enabled. " +
+        "Applies only to the exact transport module; does not inherit parent module settings. " +
+        "Instances are owned and closed by the transport context. " +
+        "When composing with native authentication, leave `TransportClient.clientId` to the native " +
+        "layer or set the same Celeborn application ID. Keep independent plugin identities in " +
+        "per-connection state.")
+      .stringConf
+      .toSequence
+      .createWithDefault(Seq.empty)
+
+  val TRANSPORT_SERVER_BOOTSTRAP_CLASSES: ConfigEntry[Seq[String]] =
+    buildConf("celeborn.<module>.server.bootstrap.classes")
+      .categories("network", "security")
+      .version("1.0.0")
+      .doc("Ordered TransportServerBootstrap classes with a public TransportConf or no-argument " +
+        "constructor. Receive requests in configuration order before the caller's handlers, " +
+        "including native SASL when enabled. Applies only to the exact transport module; " +
+        "does not inherit parent module settings. " +
+        "Instances are owned and closed by the transport context. " +
+        "When composing with native authentication, leave `TransportClient.clientId` to the native " +
+        "layer or set the same Celeborn application ID. Keep independent plugin identities in " +
+        "per-connection state.")
+      .stringConf
+      .toSequence
+      .createWithDefault(Seq.empty)
 
   val INTERNAL_PORT_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.internal.port.enabled")
