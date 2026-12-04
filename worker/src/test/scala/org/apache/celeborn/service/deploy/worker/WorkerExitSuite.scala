@@ -36,9 +36,10 @@ class WorkerExitSuite extends AnyFunSuite {
   private val configuredTimeoutMs = TimeUnit.HOURS.toMillis(6)
   private val requestedTimeoutMs = TimeUnit.MINUTES.toMillis(30)
 
-  private class ExitFixture {
+  private class ExitFixture(gracefulShutdown: Boolean = false) {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key, "6h")
+      .set(CelebornConf.WORKER_GRACEFUL_SHUTDOWN_ENABLED.key, gracefulShutdown.toString)
     val worker = mock[Worker]
     val shutdownHooks = mock[ShutdownHookManager]
     val exitTimeouts = new ConcurrentLinkedQueue[Long]()
@@ -143,6 +144,34 @@ class WorkerExitSuite extends AnyFunSuite {
       assert(fixture.exitTimeouts.size() == 1)
       verify(fixture.worker, never).configureDecommissionTimeout(any[Option[Long]]())
       Mockito.verifyNoInteractions(fixture.shutdownHooks)
+    }
+  }
+
+  for ((exitType, eventType, state) <- Seq(
+      ("DECOMMISSION", WorkerEventType.Decommission, State.InDecommission),
+      ("GRACEFUL", WorkerEventType.Graceful, State.InGraceFul),
+      ("IMMEDIATELY", WorkerEventType.Immediately, State.InExit))) {
+    test(s"$exitType sets the exit mode and timeout before publishing the exit state") {
+      val fixture = new ExitFixture(gracefulShutdown = eventType == WorkerEventType.Immediately)
+      val initialTimeoutMs = fixture.worker.decommissionTimeoutMs
+      val workerInfo = fixture.worker.workerInfo
+      val published = new ConcurrentLinkedQueue[(State, WorkerEventType, Long)]()
+      // The shutdown hook reads the exit mode without the status manager's lock, so another
+      // thread can act on it as soon as the new state is published.
+      Mockito.doAnswer(_ => {
+        published.add((
+          fixture.statusManager.getWorkerState(),
+          fixture.statusManager.exitEventType,
+          fixture.worker.decommissionTimeoutMs))
+        null
+      }).when(workerInfo).setWorkerStatus(any())
+
+      fixture.exit(exitType, "30m")
+
+      val expectedTimeoutMs =
+        if (eventType == WorkerEventType.Decommission) requestedTimeoutMs else initialTimeoutMs
+      assert(published.size() == 1)
+      assert(published.peek() == ((state, eventType, expectedTimeoutMs)))
     }
   }
 
