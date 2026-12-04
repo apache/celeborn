@@ -29,6 +29,7 @@ import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.KVStore
+import org.roaringbitmap.RoaringBitmap
 
 /**
  * Collects Celeborn shuffle metrics into the Spark KVStore for live UI and
@@ -70,6 +71,7 @@ private[celeborn] class CelebornListener(
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
   private val workerRevives = mutable.HashMap[String, mutable.HashMap[String, Int]]()
+  private val invalidatedPhysicalShuffleIds = new RoaringBitmap()
 
   def register(sc: org.apache.spark.SparkContext): Unit = {
     sc.addSparkListener(this)
@@ -108,6 +110,18 @@ private[celeborn] class CelebornListener(
         totalCompressedWriteBytes.addAndGet(e.getCompressedBytesWritten)
         mayUpdate()
       }
+    case e: CelebornRegisteredShuffleEvent if pluginEnabled =>
+      kvstore.write(RegisteredShuffleUIData(
+        e.appShuffleId,
+        e.mappers,
+        e.partitions,
+        e.fallback,
+        e.stageRerun))
+      trimShuffles(classOf[RegisteredShuffleUIData])(_.id)
+    case e: CelebornShuffleStageEvent if pluginEnabled =>
+      onShuffleStage(e)
+    case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
+      onShuffleInvalidated(e)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
@@ -158,7 +172,7 @@ private[celeborn] class CelebornListener(
       slots.sum,
       if (slots.isEmpty) 0 else slots.min,
       if (slots.isEmpty) 0 else slots.max))
-    dropLowestShuffleAssignments()
+    trimShuffles(classOf[ShuffleAssignmentUIData])(_.id)
 
     assignedShuffles += 1
     event.workerSlots.foreach { case (worker, numSlots) =>
@@ -180,16 +194,55 @@ private[celeborn] class CelebornListener(
     }.toMap))
   }
 
-  // Drops the lowest Celeborn shuffle ids, which roughly are the oldest shuffles.
-  private def dropLowestShuffleAssignments(): Unit = {
-    val uiDataClass = classOf[ShuffleAssignmentUIData]
+  private def onShuffleStage(event: CelebornShuffleStageEvent): Unit = {
+    val available =
+      if (event.shuffleId.exists(invalidatedPhysicalShuffleIds.contains(_))) {
+        Some(false)
+      } else {
+        event.available
+      }
+    val row = ShuffleStageUIData(
+      event.appShuffleId,
+      event.stageId,
+      event.attempt,
+      event.shuffleId,
+      available)
+    val rowClass = classOf[ShuffleStageUIData]
+    if (row.shuffleId.isDefined || !hasShuffleStage(row)) {
+      kvstore.write(row)
+      if (row.shuffleId.isDefined) {
+        kvstore.delete(rowClass, row.copy(shuffleId = None).id)
+      }
+      trimShuffles(rowClass)(_.id)
+    }
+  }
+
+  private def hasShuffleStage(row: ShuffleStageUIData): Boolean = {
+    val existing = kvstore.view(classOf[ShuffleStageUIData])
+      .first(row.id).last(row.copy(shuffleId = Some(Int.MaxValue)).id).max(1L)
+    Utils.tryWithResource(existing.closeableIterator())(_.hasNext)
+  }
+
+  private def onShuffleInvalidated(event: CelebornShuffleInvalidatedEvent): Unit = {
+    invalidatedPhysicalShuffleIds.add(event.shuffleId)
+    val matching = kvstore.view(classOf[ShuffleStageUIData])
+      .index(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
+      .first(event.shuffleId).last(event.shuffleId)
+    val rows = Utils.tryWithResource(matching.closeableIterator()) { iter =>
+      iter.asScala.filter(row =>
+        row.appShuffleId == event.appShuffleId && !row.available.contains(false)).toList
+    }
+    rows.foreach(row => kvstore.write(row.copy(available = Some(false))))
+  }
+
+  private def trimShuffles[T](uiDataClass: Class[T])(key: T => Any): Unit = {
     val excess = kvstore.count(uiDataClass) - retainedShuffles
     if (excess > 0) {
       val dropped = Utils.tryWithResource(
         kvstore.view(uiDataClass).max(excess).closeableIterator()) { iter =>
-        iter.asScala.map(_.shuffleId).toList
+        iter.asScala.map(key).toList
       }
-      dropped.foreach(shuffleId => kvstore.delete(uiDataClass, shuffleId))
+      dropped.foreach(id => kvstore.delete(uiDataClass, id))
     }
   }
 

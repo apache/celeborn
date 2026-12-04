@@ -164,6 +164,32 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     assert(!shuffleId(manager, 2).getSuccess)
   }
 
+  test("shuffle mapping reports the reused physical ID and its invalidation") {
+    val (manager, _, _) = fixture()
+    setField(manager, "celebornSkewShuffleCheckCallback", None)
+    manager.registerAppShuffleDeterminate(10, determinate = true)
+
+    val observations = mutable.ArrayBuffer.empty[(Int, String, Int, Boolean)]
+    manager.registerShuffleMappingListener((appId, identifier, id, available) => {
+      observations += ((appId, identifier, id, available))
+    })
+
+    val first = shuffleId(manager, 0).getShuffleId
+    assert(shuffleId(manager, 1).getShuffleId == first)
+    assert(fetchFailure(manager, first))
+    fetchFailure(manager, first)
+    val second = shuffleId(manager, 2).getShuffleId
+    assert(first != second)
+    manager.unregisterAppShuffle(10, hasMapping = true)
+
+    assert(observations.toList == List(
+      (10, "10-0-0", first, true),
+      (10, "10-0-1", first, true),
+      (10, "10-0-0", first, false),
+      (10, "10-0-2", second, true),
+      (10, "10-0-2", second, false)))
+  }
+
   test("ordinary fetch failure and full-partition integrity failure retain stage rerun") {
     val (manager, commit, callbacks) = fixture()
     val first = shuffleId(manager, 0).getShuffleId
