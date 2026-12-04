@@ -4663,7 +4663,7 @@ object CelebornConf extends Logging {
     buildConf("celeborn.worker.decommission.signal.file.path")
       .categories("worker")
       .doc("Path polled by `FileDecommissionSignalChecker`: the worker decommissions itself " +
-        "once this file exists. Required when that checker is configured.")
+        "once a regular file exists at this path. Required when that checker is configured.")
       .version("1.0.0")
       .stringConf
       .createOptional
