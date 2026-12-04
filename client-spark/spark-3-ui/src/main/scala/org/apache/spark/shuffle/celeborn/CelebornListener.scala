@@ -130,6 +130,9 @@ private[celeborn] class CelebornListener(
     case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
       updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, FetchStatus.UNAVAILABLE)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
+    case e: CelebornShuffleCommitEvent if pluginEnabled =>
+      kvstore.write(ShuffleCommitUIData(e.shuffleId, e.commitFilesTimeMs, e.dataLost))
+      trimShuffles(classOf[ShuffleCommitUIData])(_.id)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
     case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
