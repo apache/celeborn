@@ -111,9 +111,10 @@ Things to know:
 
 ### File-based checker
 
-Celeborn ships `FileDecommissionSignalChecker`, which signals once the file at
-`celeborn.worker.decommission.signal.file.path` exists. For example, with this in
-`celeborn-defaults.conf`, a spot-notice agent can run `touch /var/run/celeborn/decommission`:
+Celeborn ships `FileDecommissionSignalChecker`, which signals once a regular file exists at
+`celeborn.worker.decommission.signal.file.path`. A directory at that path doesn't count. For
+example, with this in `celeborn-defaults.conf`, a spot-notice agent can run
+`touch /var/run/celeborn/decommission`:
 
 ```properties
 celeborn.worker.decommission.signal.checker org.apache.celeborn.service.deploy.worker.decommission.FileDecommissionSignalChecker
@@ -198,7 +199,7 @@ a `CelebornConf`. The worker calls the checker like this:
 1. `shouldDecommission` runs every check interval on a single dedicated thread, so calls never
    overlap.
 2. The first time it returns `true`, the worker triggers the decommission, stops polling, and then
-   calls `getReason` once for its log.
+   calls `getReason` once for its log. It skips that call if the worker has started stopping.
 3. When the worker stops, it interrupts the polling thread, waits up to 5s for an in-flight check,
    and then calls `close` once.
 
@@ -207,9 +208,10 @@ Implementations must follow these rules:
 - `shouldDecommission`, `getReason` and `close` must all return quickly and put their own timeouts
   on any I/O, such as an HTTP call to a metadata endpoint. The worker doesn't time them out, and a
   check that blocks forever means the signal is never acted on.
-- `close` can run while a `shouldDecommission` call is still in flight, if that call ignored the
-  interrupt and outlived the 5s wait. So `close` must be thread-safe against that call and must not
-  wait for it. The worker also stops waiting for `close` after 5s and keeps shutting down.
+- `close` can run while a `shouldDecommission` or `getReason` call is still in flight, if that
+  call ignored the interrupt and outlived the 5s wait. No new call starts once the worker begins
+  stopping. So `close` must be thread-safe against that call and must not wait for it. The worker
+  also stops waiting for `close` after 5s and keeps shutting down.
 
 ```java
 import org.apache.celeborn.common.CelebornConf;

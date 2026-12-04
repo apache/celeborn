@@ -28,7 +28,7 @@ import org.apache.celeborn.common.util.JavaUtils
 
 class FileDecommissionSignalCheckerSuite extends AnyFunSuite {
 
-  test("signals once the configured file exists") {
+  test("signals once the configured file exists, but not for a directory") {
     val dir = Files.createTempDirectory("celeborn-decommission-signal")
     try {
       val signalFile = dir.resolve("decommission")
@@ -37,6 +37,9 @@ class FileDecommissionSignalCheckerSuite extends AnyFunSuite {
       val checker = new FileDecommissionSignalChecker(conf)
 
       assert(!checker.shouldDecommission())
+      Files.createDirectory(signalFile)
+      assert(!checker.shouldDecommission())
+      Files.delete(signalFile)
       Files.createFile(signalFile)
       assert(checker.shouldDecommission())
       assert(checker.getReason.contains(signalFile.toString))

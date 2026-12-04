@@ -104,8 +104,13 @@ class DecommissionSignalMonitor(
               task.cancel(false)
             }
           }
-          // Only after the trigger, so a slow getReason() can't hold back the decommission.
-          logInfo(s"Self-decommission reason from $checkerName: ${reason()}")
+          // Only after the trigger, so a slow getReason() can't hold back the decommission. stop()
+          // sets `closed` before it closes the checker, so no new call starts on a closed checker.
+          if (closed.get) {
+            logInfo(s"Worker is stopping, skip the self-decommission reason from $checkerName")
+          } else {
+            logInfo(s"Self-decommission reason from $checkerName: ${reason()}")
+          }
         }
       }
     } catch {

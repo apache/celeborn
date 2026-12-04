@@ -33,6 +33,16 @@ object AlwaysDecommissionSignalChecker {
   val closeCount = new AtomicInteger(0)
 }
 
+class CountingDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {
+  CountingDecommissionSignalChecker.constructed.incrementAndGet()
+
+  override def shouldDecommission(): Boolean = false
+}
+
+object CountingDecommissionSignalChecker {
+  val constructed = new AtomicInteger(0)
+}
+
 class ThrowingThenTrueDecommissionSignalChecker(
     failures: Int,
     newError: () => Throwable = () => new RuntimeException("checker failure"))
