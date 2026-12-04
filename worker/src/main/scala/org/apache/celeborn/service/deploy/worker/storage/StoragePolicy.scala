@@ -20,6 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.ListBuffer
+import scala.util.control.NonFatal
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornIOException
@@ -174,33 +175,48 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                 partitionDataWriterContext.getPartitionType,
                 partitionDataWriterContext.isPartitionSplitEnabled,
                 overrideType)
-              partitionDataWriterContext.setWorkingDir(workingDir)
-              val metaHandler = getPartitionMetaHandler(diskFileInfo)
-              if (flusher.isInstanceOf[LocalFlusher]
-                && location.getStorageInfo.localDiskAvailable()) {
-                new LocalTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
-              } else {
-                new DfsTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
+              try {
+                partitionDataWriterContext.setWorkingDir(workingDir)
+                val metaHandler = getPartitionMetaHandler(diskFileInfo)
+                if (flusher.isInstanceOf[LocalFlusher]
+                  && location.getStorageInfo.localDiskAvailable()) {
+                  new LocalTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                } else {
+                  new DfsTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                }
+              } catch {
+                case t: Throwable =>
+                  // No writer took the file, so undo createDiskFile.
+                  try {
+                    storageManager.discardCreatedDiskFile(
+                      partitionDataWriterContext.getShuffleKey,
+                      location.getFileName,
+                      diskFileInfo)
+                  } catch {
+                    case NonFatal(e) =>
+                      t.addSuppressed(e)
+                  }
+                  throw t
               }
             } else {
               logFailure(

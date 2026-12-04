@@ -592,6 +592,19 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
+  /** Undoes createDiskFile for a file that no writer took: forgets the file and deletes it. */
+  def discardCreatedDiskFile(shuffleKey: String, fileName: String, fileInfo: DiskFileInfo): Unit = {
+    val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
+    if (shuffleDiskFileInfos != null) {
+      shuffleDiskFileInfos.remove(fileName, fileInfo)
+    }
+    if (fileInfo.isDFS) {
+      fileInfo.deleteAllFiles(StorageManager.hadoopFs.get(fileInfo.getStorageType))
+    } else {
+      fileInfo.deleteAllFiles(null)
+    }
+  }
+
   def getFileInfo(
       shuffleKey: String,
       fileName: String): FileInfo = {
@@ -1323,11 +1336,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             diskFileInfo,
             dir)
         } catch {
+          // StoragePolicy logs the failure, or aggregates it for an eviction.
           case fe: FileAlreadyExistsException =>
-            logError("Failed to create fileWriter because of existed file", fe)
+            logDebug("Failed to create fileWriter because of existed file", fe)
             throw fe
           case t: Throwable =>
-            logError(
+            logDebug(
               s"Create FileWriter for ${file.getAbsolutePath} of mount $mountPoint " +
                 s"failed, report to DeviceMonitor",
               t)

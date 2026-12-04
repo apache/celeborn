@@ -332,7 +332,7 @@ public class MemoryManager {
     if (candidates.isEmpty()) {
       return;
     }
-    logger.info("Start evicting {} memory file infos", candidates.size());
+    logger.debug("Start evicting {} memory file infos", candidates.size());
     candidates.sort(Map.Entry.<Long, PartitionDataWriter>comparingByKey().reversed());
     for (Map.Entry<Long, PartitionDataWriter> candidate : candidates) {
       if (!shouldContinue.getAsBoolean()) {
