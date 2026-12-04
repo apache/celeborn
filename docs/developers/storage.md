@@ -104,7 +104,8 @@ better [slots allocation](../../developers/master#slots-allocation):
 
 ## Multi-layered Storage
 Celeborn aims to store data in multiple layers, i.e. memory, local disks and distributed file systems(or object store
-like S3, OSS). To the time this article is written, Celeborn supports local disks and HDFS.
+like S3, OSS). To the time this article is written, Celeborn supports local disks, HDFS and Hadoop compatible
+file systems such as Azure Data Lake Storage Gen2 (`abfs://`, `abfss://`).
 
 The principles of data placement are:
 
