@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util
 
-import scala.collection.JavaConverters.{mapAsJavaMapConverter, mapAsScalaMapConverter}
+import scala.collection.JavaConverters.{mapAsJavaMapConverter, mapAsScalaMapConverter, seqAsJavaListConverter}
 import scala.util.Random
 
 import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
@@ -91,7 +91,7 @@ class QuotaManagerSuite extends CelebornFunSuite
       "master",
       None)
     statusSystem = new SingleMasterMetaManager(rpcEnv, conf)
-    statusSystem.availableWorkers.add(worker)
+    statusSystem.workersMap.put(worker.toUniqueId, worker)
     quotaManager = new QuotaManager(
       statusSystem,
       new MasterSource(conf),
@@ -524,7 +524,7 @@ class QuotaManagerSuite extends CelebornFunSuite
       "master",
       None)
     val statusSystem1 = new SingleMasterMetaManager(rpcEnv, conf)
-    statusSystem1.availableWorkers.add(worker)
+    statusSystem1.workersMap.put(worker.toUniqueId, worker)
     val quotaManager1 = new QuotaManager(
       statusSystem1,
       new MasterSource(conf1),
@@ -645,7 +645,7 @@ class QuotaManagerSuite extends CelebornFunSuite
       "master",
       None)
     val statusSystem1 = new SingleMasterMetaManager(rpcEnv, conf)
-    statusSystem1.availableWorkers.add(worker)
+    statusSystem1.workersMap.put(worker.toUniqueId, worker)
     val quotaManager1 = new QuotaManager(
       statusSystem1,
       new MasterSource(conf1),
@@ -976,12 +976,107 @@ class QuotaManagerSuite extends CelebornFunSuite
     }
   }
 
+  test("test count identical consumption reports of different workers") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.cluster.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |""".stripMargin)
+    try {
+      val user = UserIdentifier("tenant_w", "user_w")
+      qm.registerApps(user, "w_app1")
+      qm.setWorkerConsumption(0, user, "w_app1" -> 60)
+      qm.setWorkerConsumption(1, user, "w_app1" -> 50)
+      qm.update()
+      assertFalse(qm.isAppAvailable("w_app1"))
+
+      // Still 110G in total, so the application must stay interrupted.
+      qm.setWorkerConsumption(0, user, "w_app1" -> 55)
+      qm.setWorkerConsumption(1, user, "w_app1" -> 55)
+      qm.update()
+      assertFalse(qm.isAppAvailable("w_app1"))
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test keep counting consumption of excluded workers") {
+    val qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.cluster.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |""".stripMargin)
+    try {
+      val user = UserIdentifier("tenant_e", "user_e")
+      qm.registerApps(user, "e_app1")
+      qm.setWorkerConsumption(0, user, "e_app1" -> 60)
+      qm.setWorkerConsumption(1, user, "e_app1" -> 50)
+      qm.update()
+      assertFalse(qm.isAppAvailable("e_app1"))
+
+      // The excluded worker still holds its shuffle files.
+      qm.excludeWorker(1)
+      qm.update()
+      assertFalse(qm.isAppAvailable("e_app1"))
+    } finally {
+      qm.close()
+    }
+  }
+
+  test("test keep application interrupted when it is handed over from user to tenant quota") {
+    var qm: IsolatedQuotaManager = null
+    @volatile var checkTenant = false
+    @volatile var availableDuringTenantCheck = true
+    qm = new IsolatedQuotaManager(
+      """- level: SYSTEM
+        |  config:
+        |    celeborn.quota.user.diskBytesWritten: 100G
+        |    celeborn.quota.interruptShuffle.enabled: true
+        |- tenantId: tenant_h
+        |  level: TENANT
+        |  config:
+        |    celeborn.quota.tenant.diskBytesWritten: 150G
+        |""".stripMargin,
+      // An application heartbeat between the user and the tenant decisions.
+      () => if (checkTenant) availableDuringTenantCheck = qm.isAppAvailable("h_app1"))
+    try {
+      val user1 = UserIdentifier("tenant_h", "user_h1")
+      val user2 = UserIdentifier("tenant_h", "user_h2")
+      qm.registerApps(user1, "h_app1", "h_app2")
+      qm.registerApps(user2, "h_app3")
+
+      // user_h1: 120G >= 100G, so h_app1 (80G) is interrupted by the user quota.
+      // tenant_h: 190G - 80G = 110G < 150G.
+      qm.setConsumption(user1, "h_app1" -> 80, "h_app2" -> 40)
+      qm.setConsumption(user2, "h_app3" -> 70)
+      qm.update()
+      assertTrue(qm.appStatus("h_app1").exceedReason.startsWith(QuotaStatus.USER_EXHAUSTED))
+
+      // user_h1 recovers (90G < 100G), but tenant_h is exceeded (160G >= 150G), so h_app1 is
+      // interrupted by the tenant quota instead, without being released in between.
+      qm.setConsumption(user1, "h_app1" -> 80, "h_app2" -> 10)
+      checkTenant = true
+      qm.update()
+      assertFalse(availableDuringTenantCheck)
+      assertFalse(qm.isAppAvailable("h_app1"))
+      assertTrue(qm.appStatus("h_app1").exceedReason.startsWith(QuotaStatus.TENANT_EXHAUSTED))
+      assertTrue(qm.isAppAvailable("h_app2"))
+      assertTrue(qm.isAppAvailable("h_app3"))
+    } finally {
+      qm.close()
+    }
+  }
+
   /**
-   * A [[QuotaManager]] with its own worker, meta manager and dynamic config file, so that a test
+   * A [[QuotaManager]] with its own workers, meta manager and dynamic config file, so that a test
    * can change the reported consumption and the quota config across update cycles without
    * interfering with the shared fixtures of this suite.
    */
-  private class IsolatedQuotaManager(initialConfig: String) {
+  private class IsolatedQuotaManager(
+      initialConfig: String,
+      beforeTenantCheck: () => Unit = () => ()) {
     private val configDir = Utils.createTempDir(namePrefix = "quota-manager-suite")
     private val configFile = new File(configDir, "dynamicConfig.yaml")
     writeConfig(initialConfig)
@@ -996,15 +1091,35 @@ class QuotaManagerSuite extends CelebornFunSuite
     private val isolatedRpcEnv =
       RpcEnv.create("test-rpc", "rpc", "localhost", 0, isolatedConf, "master", None)
     private val isolatedStatusSystem = new SingleMasterMetaManager(isolatedRpcEnv, isolatedConf)
-    private val isolatedWorker = new WorkerInfo("localhost", 20001, 20002, 20003, 20004)
-    isolatedStatusSystem.availableWorkers.add(isolatedWorker)
+    private val isolatedWorkers = Seq(
+      new WorkerInfo("localhost", 20001, 20002, 20003, 20004),
+      new WorkerInfo("localhost", 20011, 20012, 20013, 20014))
+    isolatedWorkers.foreach { worker =>
+      isolatedStatusSystem.workersMap.put(worker.toUniqueId, worker)
+      isolatedStatusSystem.availableWorkers.add(worker)
+    }
 
     val quotaManager = new QuotaManager(
       isolatedStatusSystem,
       new MasterSource(isolatedConf),
       new ResourceConsumptionSource(isolatedConf, Role.MASTER),
       isolatedConf,
-      configService)
+      configService) {
+      override def checkTenantResourceConsumption(
+          tenantId: String,
+          consumptions: Seq[(
+              Option[Seq[(String, ResourceConsumption)]],
+              Seq[ResourceConsumption])],
+          usedResourceConsumption: ResourceConsumption,
+          nextAppQuotaStatus: util.Map[String, QuotaStatus]): Seq[(String, ResourceConsumption)] = {
+        beforeTenantCheck()
+        super.checkTenantResourceConsumption(
+          tenantId,
+          consumptions,
+          usedResourceConsumption,
+          nextAppQuotaStatus)
+      }
+    }
     // Wait for the initial scheduled update, so that it can not race with the test's updates.
     quotaManager.quotaChecker.submit(new Runnable { override def run(): Unit = {} }).get()
 
@@ -1012,18 +1127,30 @@ class QuotaManagerSuite extends CelebornFunSuite
       appIds.foreach(isolatedStatusSystem.updateApplicationInfo(_, user, extraInfo))
 
     /** Reports the disk bytes written, in GiB, of each application of the user. */
-    def setConsumption(user: UserIdentifier, appDiskGiB: (String, Long)*): Unit = {
+    def setConsumption(user: UserIdentifier, appDiskGiB: (String, Long)*): Unit =
+      setWorkerConsumption(0, user, appDiskGiB: _*)
+
+    /** Reports, from the given worker, the disk bytes written in GiB of each application. */
+    def setWorkerConsumption(
+        workerIndex: Int,
+        user: UserIdentifier,
+        appDiskGiB: (String, Long)*): Unit = {
       val appConsumptions = appDiskGiB.map { case (appId, gib) =>
         appId -> ResourceConsumption(Utils.byteStringAsBytes(s"${gib}G"), 0, 0, 0)
       }.toMap
       val userConsumption =
         appConsumptions.values.foldLeft(ResourceConsumption(0, 0, 0, 0))(_ add _)
       userConsumption.withSubResourceConsumptions(appConsumptions.asJava)
-      isolatedWorker.userResourceConsumption.put(user, userConsumption)
+      isolatedWorkers(workerIndex).userResourceConsumption.put(user, userConsumption)
     }
 
     def removeConsumption(user: UserIdentifier): Unit =
-      isolatedWorker.userResourceConsumption.remove(user)
+      isolatedWorkers.foreach(_.userResourceConsumption.remove(user))
+
+    def excludeWorker(workerIndex: Int): Unit =
+      isolatedStatusSystem.updateExcludedWorkersMeta(
+        Seq(isolatedWorkers(workerIndex)).asJava,
+        Seq.empty[WorkerInfo].asJava)
 
     def update(): Unit = quotaManager.updateResourceConsumption()
 
