@@ -34,6 +34,7 @@ import org.mockito.Mockito;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.FileInfo;
+import org.apache.celeborn.common.meta.MapFileMeta;
 import org.apache.celeborn.common.meta.MemoryFileInfo;
 import org.apache.celeborn.common.meta.ReduceFileMeta;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
@@ -296,6 +297,19 @@ public class MemoryPartitionFilesSorterSuiteJ {
       // expected: the sorted read observes the cleaned-up state instead of touching
       // freed memory or leaking the sorted buffer.
     }
+  }
+
+  @Test
+  public void testReleaseMemoryBuffersWithMapFileMeta() {
+    prepare(1);
+    CompositeByteBuf originBuffer = fileInfo.getBuffer();
+    int bufferSize = originBuffer.writerIndex();
+    fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
+
+    Assert.assertEquals(bufferSize, fileInfo.releaseMemoryBuffers());
+    Assert.assertEquals(0, originBuffer.refCnt());
+    Assert.assertNull(fileInfo.getBuffer());
+    fileInfo.releaseMemoryBuffers();
   }
 
   @Test
