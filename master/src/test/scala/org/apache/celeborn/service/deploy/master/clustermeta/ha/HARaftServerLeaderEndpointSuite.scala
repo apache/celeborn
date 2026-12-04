@@ -24,32 +24,71 @@ class HARaftServerLeaderEndpointSuite extends CelebornFunSuite {
 
   private val prefix = "celeborn.master.ha.node"
 
-  test("leader with an explicit client host is suggested from configuration, unresolved") {
-    val conf = new CelebornConf()
-      .set(s"$prefix.1.host", "clb-1")
-      .set(s"$prefix.1.port", "9097")
-      .set(s"$prefix.1.client.host", "clb-1.gateway.invalid")
-    // The Raft peer metadata may still carry the client address the group started with.
-    val pair = HARaftServer.leaderClientEndpointPair(conf, "1", "127.0.0.1:9097")
+  // The Raft peer metadata may still carry the addresses the group was first started with.
+  private val staleClientAddress = "127.0.0.9:9097"
+  private val staleAdminAddress = "127.0.0.9:8097"
+
+  private def node(clientHost: String = null, internalRpcPort: Int = 8097): MasterNode = {
+    val builder = new MasterNode.Builder()
+      .setNodeId("1")
+      .setHost("localhost")
+      .setRpcPort(9097)
+      .setInternalRpcPort(internalRpcPort)
+    if (clientHost != null) {
+      builder.setClientHost(clientHost)
+    }
+    builder.build
+  }
+
+  test("configured leader with a client host is suggested from configuration, unresolved") {
+    val conf = new CelebornConf().set(s"$prefix.1.client.host", "clb-1.gateway.invalid")
+    val pair = HARaftServer.leaderClientEndpointPair(
+      conf,
+      node(clientHost = "clb-1.gateway.invalid"),
+      staleClientAddress)
     assert(pair._1 === "clb-1.gateway.invalid:9097")
     assert(pair._2 === "clb-1.gateway.invalid:9097")
   }
 
-  test("leader without a client host keeps the resolved (ip, host) pair") {
-    val conf = new CelebornConf().set(s"$prefix.1.host", "localhost")
-    val pair = HARaftServer.leaderClientEndpointPair(conf, "1", "localhost:9097")
+  test("configured leader without a client host is suggested from its configured host") {
+    // e.g. client.host was removed: the persisted client address may still be the old gateway.
+    val pair = HARaftServer.leaderClientEndpointPair(new CelebornConf(), node(), staleClientAddress)
     assert(pair._1 === "127.0.0.1:9097")
     assert(pair._2 === "localhost:9097")
   }
 
-  test("internal endpoint uses the admin address when present") {
-    val pair = HARaftServer.leaderInternalEndpointPair("localhost:8097", "localhost:9097")
+  test("unconfigured leader is suggested from its client address") {
+    val pair = HARaftServer.leaderClientEndpointPair(new CelebornConf(), null, "localhost:9097")
+    assert(pair._1 === "127.0.0.1:9097")
+    assert(pair._2 === "localhost:9097")
+  }
+
+  test("configured leader's internal endpoint uses its configured internal port") {
+    val pair =
+      HARaftServer.leaderInternalEndpointPair(node(), staleAdminAddress, staleClientAddress)
     assert(pair._1 === "127.0.0.1:8097")
     assert(pair._2 === "localhost:8097")
   }
 
-  test("internal endpoint falls back to the client address when the admin address is absent") {
-    val pair = HARaftServer.leaderInternalEndpointPair("", "localhost:9097")
+  test("configured leader's internal endpoint is the rpc port when the internal port is disabled") {
+    // MasterClusterInfo sets the internal rpc port to the rpc port when the internal port is
+    // disabled, while the persisted admin address may still carry the old internal port.
+    val pair = HARaftServer.leaderInternalEndpointPair(
+      node(internalRpcPort = 9097),
+      staleAdminAddress,
+      staleClientAddress)
+    assert(pair._1 === "127.0.0.1:9097")
+    assert(pair._2 === "localhost:9097")
+  }
+
+  test("unconfigured leader's internal endpoint uses the admin address when present") {
+    val pair = HARaftServer.leaderInternalEndpointPair(null, "localhost:8097", "localhost:9097")
+    assert(pair._1 === "127.0.0.1:8097")
+    assert(pair._2 === "localhost:8097")
+  }
+
+  test("unconfigured leader's internal endpoint falls back to the client address") {
+    val pair = HARaftServer.leaderInternalEndpointPair(null, "", "localhost:9097")
     assert(pair._1 === "127.0.0.1:9097")
     assert(pair._2 === "localhost:9097")
   }
