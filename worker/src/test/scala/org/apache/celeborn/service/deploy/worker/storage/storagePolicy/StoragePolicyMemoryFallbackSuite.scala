@@ -345,4 +345,27 @@ class StoragePolicyMemoryFallbackSuite extends CelebornFunSuite {
       assert(f.files.isEmpty)
     }
   }
+
+  // Revived and split locations carry the client's storage hint (HDD by default), which
+  // the worker's creation policy may not include.
+  test("location type outside the creation policy starts at the first backend") {
+    withStorage(new Fixture(
+      allowedTypes = StorageInfo.LOCAL_DISK_MASK | StorageInfo.HDFS_MASK | StorageInfo.S3_MASK,
+      locationType = Type.HDD,
+      createOrder = "HDFS,S3",
+      backends = Set(Type.HDFS, Type.S3))) { f =>
+      f.assertRemoteWriter(f.create(), Type.HDFS)
+    }
+  }
+
+  test("location type outside the creation policy is not used as the backend") {
+    withStorage(new Fixture(
+      allowedTypes = StorageInfo.OSS_MASK | StorageInfo.S3_MASK,
+      locationType = Type.OSS,
+      createOrder = "S3",
+      backends = Set(Type.OSS, Type.S3))) { f =>
+      f.assertRemoteWriter(f.create(), Type.S3)
+      Mockito.verifyNoInteractions(f.fileSystems.get(Type.OSS))
+    }
+  }
 }
