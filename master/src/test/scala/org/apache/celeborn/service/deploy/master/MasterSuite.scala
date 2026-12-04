@@ -28,12 +28,13 @@ import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
-import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRegisterWorker, PbRequestWorkers, PbRequestWorkersResponse}
+import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbPendingScaleOperation, PbRequestWorkers, PbRequestWorkersResponse, PbScaleCheckpoint, PbScaleOperation, PbScaleWorkerMembership, PbWorkerEventResponse, WorkerEventType}
 import org.apache.celeborn.common.protocol.StorageInfo
-import org.apache.celeborn.common.protocol.message.ControlMessages.{RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{RegisterWorker, RequestSlots, RequestSlotsResponse, ReviseLostShuffles, WorkerEventRequest}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
@@ -140,10 +141,16 @@ class MasterSuite extends AnyFunSuite
         PbCheckForWorkerTimeout.newBuilder().build(),
         (_: Any) => fail("Unexpected message"))
 
-      master.internalRpcEndpoint.receiveAndReply(
-        mock(classOf[org.apache.celeborn.common.rpc.RpcCallContext])).applyOrElse(
-        PbRegisterWorker.newBuilder().build(),
-        (_: Any) => fail("Unexpected message"))
+      Seq(-1, 0, 7, -1).foreach { index =>
+        val registration =
+          RegisterWorker("localhost", 1, 2, 3, 4, 5, "", Map.empty, Map.empty, "", index)
+        assert(registration.hasWorkerIndex == (index >= 0))
+        master.internalRpcEndpoint.receiveAndReply(mock(classOf[RpcCallContext])).applyOrElse(
+          registration,
+          (_: Any) => fail("Unexpected message"))
+        assert(master.statusSystem.workersMap.size() == 1)
+        assert(master.statusSystem.workersMap.values().iterator().next().workerIndex == index)
+      }
       master.stop(CelebornExitKind.EXIT_IMMEDIATELY)
       master.rpcEnv.shutdown()
       master.internalRpcEnvInUse.shutdown()
@@ -225,6 +232,142 @@ class MasterSuite extends AnyFunSuite
     assert(response.status === StatusCode.WORKER_EXCLUDED)
 
     master.rpcEnv.shutdown()
+  }
+
+  Seq(false, true).foreach { removeAll =>
+    test(
+      s"handleRequestSlots rechecks Worker admission after its snapshot (removeAll=$removeAll)") {
+      val conf = new CelebornConf()
+      conf.set(CelebornConf.HA_ENABLED.key, "false")
+      conf.set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
+      conf.set(CelebornConf.MASTER_SLOT_ASSIGN_EXTRA_SLOTS.key, "2")
+      val args = new MasterArguments(
+        Array("-h", "localhost", "-p", selectRandomPort().toString),
+        conf)
+      val master = new Master(conf, args) {
+        override protected[master] def workersAvailable(
+            excluded: Set[WorkerInfo]): util.List[WorkerInfo] = {
+          val snapshot = super.workersAvailable(excluded)
+          assert(snapshot.size() === 4)
+          val target = PbScaleOperation.newBuilder()
+            .setExpectedWorkerReplicaNumber(if (removeAll) 0 else 3)
+          if (!removeAll) {
+            target.addReserveWorkerNumbers(1)
+          }
+          val pending = PbPendingScaleOperation.newBuilder()
+            .setOperation(target)
+            .setRemovesWorkerIndices(true)
+          assert(statusSystem.compareAndSetScaleCheckpoint(
+            0,
+            PbScaleCheckpoint.newBuilder().setPending(pending).build()))
+          snapshot
+        }
+      }
+      try {
+        (0 until 4).foreach { index =>
+          master.statusSystem.updateRegisterWorkerMeta(
+            s"worker-$index",
+            1,
+            2,
+            3,
+            4,
+            5,
+            "/rack",
+            util.Collections.singletonMap(
+              "/disk",
+              new DiskInfo("/disk", 1024L, 0L, 0L, 0L, StorageInfo.Type.HDD)),
+            index)
+        }
+        val request = RequestSlots(
+          "app1",
+          0,
+          new util.ArrayList[Integer](util.Collections.singletonList(Int.box(0))),
+          "localhost",
+          shouldReplicate = true,
+          shouldRackAware = false,
+          new UserIdentifier("tenant", "user"),
+          maxWorkers = 2,
+          availableStorageTypes = StorageInfo.LOCAL_DISK_MASK)
+        val context = mock(classOf[RpcCallContext])
+        val captor = ArgumentCaptor.forClass(classOf[Any])
+        master.handleRequestSlots(context, request)
+        verify(context).reply(captor.capture())
+        val response = captor.getValue.asInstanceOf[RequestSlotsResponse]
+        if (removeAll) {
+          assert(response.status === StatusCode.WORKER_EXCLUDED)
+          assert(response.workerResource.isEmpty)
+        } else {
+          assert(response.status === StatusCode.SUCCESS)
+          val slots = response.workerResource.asScala
+          assert(slots.keySet.map(_.workerIndex).toSet === Set(0, 2, 3))
+          assert(slots.values.count(_._1.size() == 1) === 1)
+          assert(slots.values.count(_._2.size() == 1) === 1)
+          assert(slots.values.count { case (primary, replica) =>
+            primary.isEmpty && replica.isEmpty
+          } === 1)
+        }
+      } finally {
+        master.rpcEnv.shutdown()
+      }
+    }
+  }
+
+  test("operator parking rejects the whole request if scaling excludes an ordinal") {
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.HA_ENABLED.key, "false")
+      .set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
+    val args = new MasterArguments(
+      Array("-h", "localhost", "-p", selectRandomPort().toString),
+      conf)
+    val master = new Master(conf, args)
+    val meta = master.statusSystem
+    try {
+      val workers = (0 until 2).map { index =>
+        val host = s"worker-$index"
+        meta.updateRegisterWorkerMeta(
+          host,
+          1,
+          2,
+          3,
+          4,
+          5,
+          "/rack",
+          util.Collections.emptyMap[String, DiskInfo](),
+          index)
+        meta.workersMap.get(new WorkerInfo(host, 1, 2, 3, 4).toUniqueId)
+      }
+      val pending = PbPendingScaleOperation.newBuilder()
+        .setOperation(PbScaleOperation.newBuilder().setExpectedWorkerReplicaNumber(1))
+        .setRemovesWorkerIndices(true)
+      assert(meta.compareAndSetScaleCheckpoint(
+        0,
+        PbScaleCheckpoint.newBuilder().setPending(pending).build()))
+
+      def assertRejected(): Unit = {
+        val response = master.self.askSync[PbWorkerEventResponse](WorkerEventRequest(
+          workers.asJava,
+          WorkerEventType.DecommissionThenIdle,
+          MasterClient.genRequestId()))
+        assert(!response.getSuccess)
+        assert(response.getMessage.nonEmpty)
+        val (success, message) =
+          master.handleWorkerEvent(WorkerEventType.DecommissionThenIdle, workers)
+        assert(!success)
+        assert(message.contains(response.getMessage))
+        assert(meta.operatorParkedWorkers.isEmpty)
+        assert(meta.workerEventInfos.isEmpty)
+        assert(meta.availableWorkers.contains(workers.head))
+      }
+
+      assertRejected()
+      assert(meta.compareAndSetScaleCheckpoint(
+        1,
+        PbScaleCheckpoint.newBuilder().setConfirmedWorkerMembership(
+          PbScaleWorkerMembership.newBuilder().addWorkerIndices(0)).build()))
+      assertRejected()
+    } finally {
+      master.rpcEnv.shutdown()
+    }
   }
 
   test("handleRequestWorkers returns one failure when no workers are available") {

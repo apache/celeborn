@@ -572,6 +572,7 @@ private[celeborn] class Master(
       val fetchPort = pbRegisterWorker.getFetchPort
       val replicatePort = pbRegisterWorker.getReplicatePort
       val internalPort = pbRegisterWorker.getInternalPort
+      val workerIndex = if (pbRegisterWorker.hasWorkerIndex) pbRegisterWorker.getWorkerIndex else -1
       val networkLocation = pbRegisterWorker.getNetworkLocation
       val disks = pbRegisterWorker.getDisksList.asScala
         .map { pbDiskInfo => pbDiskInfo.getMountPoint -> PbSerDeUtils.fromPbDiskInfo(pbDiskInfo) }
@@ -594,6 +595,7 @@ private[celeborn] class Master(
           networkLocation,
           disks,
           userResourceConsumption,
+          workerIndex,
           requestId))
 
     case requestSlots @ RequestSlots(applicationId, _, _, _, _, _, _, _, _, _, _, _, _) =>
@@ -922,6 +924,7 @@ private[celeborn] class Master(
       networkLocation: String,
       disks: util.Map[String, DiskInfo],
       userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption],
+      workerIndex: Int,
       requestId: String): Unit = {
     val workerToRegister =
       new WorkerInfo(
@@ -957,6 +960,7 @@ private[celeborn] class Master(
         networkLocation,
         disks,
         userResourceConsumption,
+        workerIndex,
         requestId)
       context.reply(RegisterWorkerResponse(true, "Worker in snapshot, re-register."))
     } else if (statusSystem.workerLostEvents.contains(workerToRegister)) {
@@ -973,6 +977,7 @@ private[celeborn] class Master(
         networkLocation,
         disks,
         userResourceConsumption,
+        workerIndex,
         requestId)
       context.reply(RegisterWorkerResponse(true, "Worker in workerLostEvents, re-register."))
     } else {
@@ -986,6 +991,7 @@ private[celeborn] class Master(
         networkLocation,
         disks,
         userResourceConsumption,
+        workerIndex,
         requestId)
       logInfo(s"Registered worker $workerToRegister.")
       context.reply(RegisterWorkerResponse(true, ""))
@@ -1020,36 +1026,64 @@ private[celeborn] class Master(
         availableWorkers)
     }
 
-    val numAvailableWorkers = availableWorkers.size()
-
-    if (numAvailableWorkers == 0) {
-      logError(s"Offer slots for $shuffleKey failed due to all workers are excluded!")
-      masterSource.incRequestSlotsFailed(StatusCode.WORKER_EXCLUDED)
-      context.reply(
-        RequestSlotsResponse(StatusCode.WORKER_EXCLUDED, new WorkerResource(), requestSlots.packed))
-      return
-    }
-
-    val selectedWorkers = selectWorkers(
-      availableWorkers,
-      requestSlots.maxWorkers,
-      slotsAssignMaxWorkers,
-      requestSlots.shouldReplicate)
-    // offer slots
-    val slots =
-      masterSource.sample(MasterSource.OFFER_SLOTS_TIME, s"offerSlots-${Random.nextInt()}") {
-        statusSystem.workersMap.synchronized {
-          SlotsAllocator.offerSlots(
-            selectedWorkers,
-            requestSlots.partitionIdList,
-            requestSlots.shouldReplicate,
-            requestSlots.shouldRackAware,
-            requestSlots.availableStorageTypes,
-            slotsAssignInterruptionAware,
-            slotsAssignInterruptionAwareThreshold,
-            slotsAssignStrategyManager.getStrategy)
+    val allocation =
+      if (availableWorkers.isEmpty) {
+        None
+      } else {
+        masterSource.sample(MasterSource.OFFER_SLOTS_TIME, s"offerSlots-${Random.nextInt()}") {
+          statusSystem.workersMap.synchronized {
+            val currentAvailable = new util.ArrayList[WorkerInfo](availableWorkers)
+            currentAvailable.retainAll(statusSystem.availableWorkers)
+            if (currentAvailable.isEmpty) {
+              None
+            } else {
+              val selectedWorkers = selectWorkers(
+                currentAvailable,
+                requestSlots.maxWorkers,
+                slotsAssignMaxWorkers,
+                requestSlots.shouldReplicate)
+              val slots = SlotsAllocator.offerSlots(
+                selectedWorkers,
+                requestSlots.partitionIdList,
+                requestSlots.shouldReplicate,
+                requestSlots.shouldRackAware,
+                requestSlots.availableStorageTypes,
+                slotsAssignInterruptionAware,
+                slotsAssignInterruptionAwareThreshold,
+                slotsAssignStrategyManager.getStrategy)
+              val extraWorkers =
+                if (slots == null || slots.isEmpty) {
+                  Seq.empty[WorkerInfo]
+                } else {
+                  val workersNotSelected = currentAvailable.asScala.filterNot(slots.containsKey)
+                  val extraSize = Math.min(
+                    Math.max(slotsAssignExtraSlots, slotsAssignMinWorkers - slots.size()),
+                    workersNotSelected.size)
+                  if (extraSize > 0) {
+                    val startIndex = Random.nextInt(workersNotSelected.size)
+                    Vector.tabulate(extraSize)(offset =>
+                      workersNotSelected((startIndex + offset) % workersNotSelected.size))
+                  } else {
+                    Seq.empty[WorkerInfo]
+                  }
+                }
+              Some((slots, extraWorkers))
+            }
+          }
         }
       }
+
+    val (slots, extraWorkers) = allocation match {
+      case Some(result) => result
+      case None =>
+        logError(s"Offer slots for $shuffleKey failed due to all workers are excluded!")
+        masterSource.incRequestSlotsFailed(StatusCode.WORKER_EXCLUDED)
+        context.reply(RequestSlotsResponse(
+          StatusCode.WORKER_EXCLUDED,
+          new WorkerResource(),
+          requestSlots.packed))
+        return
+    }
 
     if (log.isDebugEnabled()) {
       val distributions = SlotsAllocator.slotsToDiskAllocations(slots)
@@ -1082,20 +1116,13 @@ private[celeborn] class Master(
       .mapValues(locations => locations.size)
     var offerSlotsMsg = s"Successfully offered slots for $numReducers reducers of $shuffleKey" +
       s" on ${slots.size()} workers, primary types: $primaryLocationsByType"
-    val workersNotSelected = availableWorkers.asScala.filter(!slots.containsKey(_))
-    val offerSlotsExtraSize = Math.min(
-      Math.max(
-        slotsAssignExtraSlots,
-        slotsAssignMinWorkers - slots.size()),
-      workersNotSelected.size)
-    if (offerSlotsExtraSize > 0) {
-      var index = Random.nextInt(workersNotSelected.size)
-      (1 to offerSlotsExtraSize).foreach(_ => {
+    val offerSlotsExtraSize = extraWorkers.size
+    if (extraWorkers.nonEmpty) {
+      extraWorkers.foreach { worker =>
         slots.put(
-          workersNotSelected(index),
+          worker,
           (new util.ArrayList[PartitionLocation](), new util.ArrayList[PartitionLocation]()))
-        index = (index + 1) % workersNotSelected.size
-      })
+      }
       offerSlotsMsg += s", offered $offerSlotsExtraSize extra slots"
     }
     logInfo(offerSlotsMsg + ".")
@@ -1445,20 +1472,20 @@ private[celeborn] class Master(
       workerEventTypeValue: Int,
       workers: util.List[WorkerInfo],
       context: RpcCallContext): Unit = {
-    statusSystem.handleWorkerEvent(workerEventTypeValue, workers, requestId)
-    context.reply(PbWorkerEventResponse.newBuilder().setSuccess(true).build())
+    context.reply(statusSystem.handleWorkerEvent(workerEventTypeValue, workers, requestId))
   }
 
-  private def workersAvailable(
-      tmpExcludedWorkerList: Set[WorkerInfo] = Set.empty): util.List[WorkerInfo] = {
-    if (tmpExcludedWorkerList.isEmpty) {
-      new util.ArrayList[WorkerInfo](statusSystem.availableWorkers)
-    } else {
-      val availableWorkers = new util.HashSet(statusSystem.availableWorkers)
-      tmpExcludedWorkerList.foreach(availableWorkers.remove)
-      new util.ArrayList[WorkerInfo](availableWorkers)
+  protected[master] def workersAvailable(
+      tmpExcludedWorkerList: Set[WorkerInfo] = Set.empty): util.List[WorkerInfo] =
+    statusSystem.workersMap.synchronized {
+      if (tmpExcludedWorkerList.isEmpty) {
+        new util.ArrayList[WorkerInfo](statusSystem.availableWorkers)
+      } else {
+        val availableWorkers = new util.HashSet(statusSystem.availableWorkers)
+        tmpExcludedWorkerList.foreach(availableWorkers.remove)
+        new util.ArrayList[WorkerInfo](availableWorkers)
+      }
     }
-  }
 
   private def handleRequestForApplicationMeta(
       context: RpcCallContext,
@@ -1506,6 +1533,9 @@ private[celeborn] class Master(
       } else {
         sb.append(
           s"handle $workerEventType for ${workers.map(_.readableAddress).mkString(",")} failed")
+        if (workerEventResponse.getMessage.nonEmpty) {
+          sb.append(s", message: ${workerEventResponse.getMessage}")
+        }
       }
       workerEventResponse.getSuccess -> sb.toString()
     } catch {
