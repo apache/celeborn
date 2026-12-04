@@ -302,22 +302,34 @@ private class CommitInfosTable(
     registeredParameters) {
 
   override protected val columns = Seq(
-    column("Celeborn Shuffle ID")(_.shuffleId),
-    column("Commit Files Time (ms)")(_.commitFilesTimeMs),
-    column("Commit Result")(resultText))
+    column("Shuffle ID")(_.shuffleId),
+    column("Commit Time")(_.commitFilesTimeMs),
+    column("Files (Total Size)")(commit => (commit.files, commit.bytes)),
+    column("Min Partition Epoch")(_.minEpoch),
+    column("Max Partition Epoch")(_.maxEpoch),
+    column("Result")(commit => !commit.dataLost))
   override protected val visibleRows: Seq[ShuffleCommitUIData] = parent.store.shuffleCommits()
 
   def render(): Seq[Node] =
     if (visibleRows.isEmpty) Nil
-    else renderSection("Celeborn Commit Infos")(renderPage())
+    else renderSection("Celeborn Commit Infos") {
+      <p>{s"Retained ${visibleRows.size} records."}</p> ++ renderPage()
+    }
 
-  override def row(commit: ShuffleCommitUIData): Seq[Node] =
+  override def row(commit: ShuffleCommitUIData): Seq[Node] = {
+    val files = for {
+      count <- commit.files
+      bytes <- commit.bytes
+    } yield s"$count (${Utils.bytesToString(bytes)})"
     <tr>
       <td>{commit.shuffleId}</td>
-      <td>{commit.commitFilesTimeMs}</td>
-      <td>{resultText(commit)}</td>
+      <td>{UIUtils.formatDuration(commit.commitFilesTimeMs)}</td>
+      <td>{files.getOrElse("")}</td>
+      <td>{commit.minEpoch.map(_.toString).getOrElse("")}</td>
+      <td>{commit.maxEpoch.map(_.toString).getOrElse("")}</td>
+      <td class={if (commit.dataLost) "text-danger" else "text-success"}>
+        {if (commit.dataLost) "Failed" else "Success"}
+      </td>
     </tr>
-
-  private def resultText(commit: ShuffleCommitUIData): String =
-    if (commit.dataLost) "Data lost" else "Succeeded"
+  }
 }

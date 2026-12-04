@@ -218,8 +218,9 @@ class ReducePartitionCommitHandler(
     try {
       // ask allLocations workers holding partitions to commit files
       val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
+      val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
       val (dataLost, commitFailedWorkers, commitFilesTimeMs) =
-        handleFinalCommitFiles(shuffleId, allocatedWorkers)
+        handleFinalCommitFiles(shuffleId, allocatedWorkers, shuffleCommittedInfo)
       recordWorkerFailure(commitFailedWorkers)
       // reply
       if (!dataLost) {
@@ -234,7 +235,11 @@ class ReducePartitionCommitHandler(
         // record in stageEndShuffleSet
         setStageEnd(shuffleId)
       }
-      lifecycleManager.reportShuffleCommit(shuffleId, commitFilesTimeMs, dataLost)
+      lifecycleManager.reportShuffleCommit(
+        shuffleId,
+        commitFilesTimeMs,
+        shuffleCommittedInfo,
+        dataLost)
       true
     } finally {
       // Clear the in-process marker even if the commit threw, so stage-end can be retried
@@ -245,10 +250,8 @@ class ReducePartitionCommitHandler(
 
   private def handleFinalCommitFiles(
       shuffleId: Int,
-      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo])
-      : (Boolean, ShuffleFailedWorkers, Long) = {
-    val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
-
+      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo],
+      shuffleCommittedInfo: ShuffleCommittedInfo): (Boolean, ShuffleFailedWorkers, Long) = {
     // commit files
     val commitFilesStart = System.nanoTime()
     val parallelCommitResult = parallelCommitFiles(shuffleId, allocatedWorkers, None)
