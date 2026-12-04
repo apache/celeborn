@@ -38,6 +38,8 @@ import org.apache.celeborn.client.LifecycleManager;
 import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.listener.PartitionReviveListener;
 import org.apache.celeborn.client.listener.ShuffleAssignmentListener;
+import org.apache.celeborn.client.listener.ShuffleCommitListener;
+import org.apache.celeborn.client.listener.ShuffleMappingListener;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.protocol.FallbackPolicy;
@@ -102,6 +104,9 @@ public class SparkShuffleManager implements ShuffleManager {
 
   private LifecycleManager lifecycleManager;
   private ShuffleAssignmentListener shuffleAssignmentListener;
+  private ShuffleCommitListener shuffleCommitListener;
+  private ShuffleMappingListener shuffleMappingListener;
+  private volatile ShuffleRegistrationListener shuffleRegistrationListener;
   private PartitionReviveListener partitionReviveListener;
   private ShuffleClient shuffleClient;
   private volatile SortShuffleManager _sortShuffleManager;
@@ -199,6 +204,12 @@ public class SparkShuffleManager implements ShuffleManager {
           if (shuffleAssignmentListener != null) {
             lifecycleManager.registerShuffleAssignmentListener(shuffleAssignmentListener);
           }
+          if (shuffleCommitListener != null) {
+            lifecycleManager.registerShuffleCommitListener(shuffleCommitListener);
+          }
+          if (shuffleMappingListener != null) {
+            lifecycleManager.registerShuffleMappingListener(shuffleMappingListener);
+          }
           if (partitionReviveListener != null) {
             lifecycleManager.registerPartitionReviveListener(partitionReviveListener);
           }
@@ -277,7 +288,9 @@ public class SparkShuffleManager implements ShuffleManager {
     initializeLifecycleManager(appId);
 
     lifecycleManager.shuffleCount().increment();
-    if (fallbackPolicyRunner.applyFallbackPolicies(dependency, lifecycleManager)) {
+    boolean fallback = fallbackPolicyRunner.applyFallbackPolicies(dependency, lifecycleManager);
+    ShuffleHandle handle;
+    if (fallback) {
       if (isUnsafeDraFallback(conf)) {
         logger.error(
             "DRA is enabled but we fallback to vanilla Spark SortShuffleManager for "
@@ -290,23 +303,38 @@ public class SparkShuffleManager implements ShuffleManager {
         logger.warn("Fallback to vanilla Spark SortShuffleManager for shuffle: {}", shuffleId);
       }
       sortShuffleIds.add(shuffleId);
-      return sortShuffleManager().registerShuffle(shuffleId, dependency);
+      handle = sortShuffleManager().registerShuffle(shuffleId, dependency);
     } else {
       lifecycleManager.registerAppShuffleDeterminate(
           shuffleId,
           !DeterministicLevel.INDETERMINATE()
               .equals(dependency.rdd().getOutputDeterministicLevel()));
 
-      return new CelebornShuffleHandle<>(
-          appUniqueId,
-          lifecycleManager.getHost(),
-          lifecycleManager.getPort(),
-          lifecycleManager.getUserIdentifier(),
-          shuffleId,
-          celebornConf.clientStageRerunEnabled(),
-          dependency.rdd().getNumPartitions(),
-          dependency);
+      handle =
+          new CelebornShuffleHandle<>(
+              appUniqueId,
+              lifecycleManager.getHost(),
+              lifecycleManager.getPort(),
+              lifecycleManager.getUserIdentifier(),
+              shuffleId,
+              celebornConf.clientStageRerunEnabled(),
+              dependency.rdd().getNumPartitions(),
+              dependency);
     }
+    ShuffleRegistrationListener listener = shuffleRegistrationListener;
+    if (listener != null) {
+      try {
+        listener.onShuffleRegistered(
+            shuffleId,
+            dependency.rdd().getNumPartitions(),
+            dependency.partitioner().numPartitions(),
+            fallback,
+            celebornConf.clientStageRerunEnabled());
+      } catch (RuntimeException e) {
+        logger.warn("Failed to report shuffle registration for {}", shuffleId, e);
+      }
+    }
+    return handle;
   }
 
   @Override
@@ -576,9 +604,27 @@ public class SparkShuffleManager implements ShuffleManager {
     shuffleAssignmentListener = listener;
   }
 
+  public synchronized void registerShuffleMappingListener(ShuffleMappingListener listener) {
+    shuffleMappingListener = listener;
+    if (lifecycleManager != null) {
+      lifecycleManager.registerShuffleMappingListener(listener);
+    }
+  }
+
+  public void registerShuffleRegistrationListener(ShuffleRegistrationListener listener) {
+    shuffleRegistrationListener = listener;
+  }
+
   // for testing
   public synchronized ShuffleAssignmentListener getShuffleAssignmentListener() {
     return shuffleAssignmentListener;
+  }
+
+  public synchronized void registerShuffleCommitListener(ShuffleCommitListener listener) {
+    shuffleCommitListener = listener;
+    if (lifecycleManager != null) {
+      lifecycleManager.registerShuffleCommitListener(listener);
+    }
   }
 
   /** Registers a listener for the LifecycleManager, which is created on the first shuffle. */
@@ -598,5 +644,11 @@ public class SparkShuffleManager implements ShuffleManager {
 
   public FailedShuffleCleaner getFailedShuffleCleaner() {
     return this.failedShuffleCleaner;
+  }
+
+  @FunctionalInterface
+  interface ShuffleRegistrationListener {
+    void onShuffleRegistered(
+        int appShuffleId, int mappers, int partitions, boolean fallback, boolean stageRerun);
   }
 }

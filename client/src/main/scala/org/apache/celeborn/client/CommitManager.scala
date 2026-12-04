@@ -66,7 +66,9 @@ case class ShuffleCommittedInfo(
     // for ReducePartition, number of in flight commit requests to worker
     allInFlightCommitRequestNum: AtomicInteger,
     // for MapPartition, partition id -> number of in flight commit requests
-    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger])
+    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger]) {
+  private[client] val currentShuffleWritten = new LongAdder()
+}
 
 object CommitManager {
   type CommittedPartitionInfo = ConcurrentHashMap[Int, ShuffleCommittedInfo]
