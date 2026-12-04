@@ -301,6 +301,7 @@ abstract class CommitHandler(
         totalWritten.add(res.totalWritten)
         fileCount.add(res.fileCount)
         shuffleCommittedInfo.currentShuffleFileCount.add(res.fileCount)
+        shuffleCommittedInfo.currentShuffleWritten.add(res.totalWritten)
       }
     }
 
