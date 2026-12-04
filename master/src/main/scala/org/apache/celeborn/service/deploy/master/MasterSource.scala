@@ -79,7 +79,17 @@ object MasterSource {
   val OFFER_SLOTS_TIME = "OfferSlotsTime"
   val REQUEST_SLOTS_FAILED_COUNT = "RequestSlotsFailed"
 
+  val STEP_DOWN_REASON_LABEL = "reason"
+
   val RATIS_APPLY_COMPLETED_INDEX = "RatisApplyCompletedIndex"
+
+  val RATIS_PENDING_SUBMIT_COUNT = "RatisPendingSubmitCount"
+
+  val RATIS_OLDEST_PENDING_SUBMIT_AGE_MS = "RatisOldestPendingSubmitAgeMs"
+
+  val RATIS_SUBMIT_TIMEOUT_COUNT = "RatisSubmitTimeoutCount"
+
+  val RATIS_LEADER_STEP_DOWN_COUNT = "RatisLeaderStepDownCount"
 
   // Capacity
   val DEVICE_CELEBORN_FREE_CAPACITY = "DeviceCelebornFreeBytes"

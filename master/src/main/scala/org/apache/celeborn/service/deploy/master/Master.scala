@@ -56,7 +56,7 @@ import org.apache.celeborn.common.util.{CelebornExitKind, CelebornHadoopUtils, J
 import org.apache.celeborn.server.common.{HttpService, Service}
 import org.apache.celeborn.service.deploy.master.audit.ShuffleAuditLogger
 import org.apache.celeborn.service.deploy.master.clustermeta.SingleMasterMetaManager
-import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAHelper, HAMasterMetaManager, MetaHandler}
+import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAHelper, HAMasterMetaManager, HARaftServer, MetaHandler}
 import org.apache.celeborn.service.deploy.master.quota.QuotaManager
 import org.apache.celeborn.service.deploy.master.scale.ScaleManager
 import org.apache.celeborn.service.deploy.master.slotsalloc.{SlotsAllocator, SlotsAssignStrategyManager}
@@ -78,7 +78,7 @@ private[celeborn] class Master(
   private val resourceConsumptionSource =
     new ResourceConsumptionSource(conf, Role.MASTER)
   private val threadPoolSource = ThreadPoolSource(conf, Role.MASTER)
-  private val masterSource = new MasterSource(conf)
+  private[master] val masterSource = new MasterSource(conf)
   private val jvmSource = new JVMSource(conf, Role.MASTER)
   private val jvmCpuSource = new JVMCPUSource(conf, Role.MASTER)
   private val systemMiscSource = new SystemMiscSource(conf, Role.MASTER)
@@ -328,6 +328,22 @@ private[celeborn] class Master(
   if (haEnabled) {
     masterSource.addGauge(MasterSource.RATIS_APPLY_COMPLETED_INDEX) { () =>
       getRatisApplyCompletedIndex
+    }
+    masterSource.addGauge(MasterSource.RATIS_PENDING_SUBMIT_COUNT) { () =>
+      getRatisPendingSubmitCount
+    }
+    masterSource.addGauge(MasterSource.RATIS_OLDEST_PENDING_SUBMIT_AGE_MS) { () =>
+      getRatisOldestPendingSubmitAgeMs
+    }
+    masterSource.addGauge(MasterSource.RATIS_SUBMIT_TIMEOUT_COUNT) { () =>
+      getRatisSubmitTimeoutCount
+    }
+    HARaftServer.StepDownReason.values().foreach { reason =>
+      masterSource.addGauge(
+        MasterSource.RATIS_LEADER_STEP_DOWN_COUNT,
+        Map(MasterSource.STEP_DOWN_REASON_LABEL -> reason.label())) { () =>
+        getRatisLeaderStepDownCount(reason)
+      }
     }
   }
 
@@ -1719,12 +1735,65 @@ private[celeborn] class Master(
     }
   }
 
+  private def getRatisServer: HARaftServer = {
+    if (haEnabled) {
+      statusSystem.asInstanceOf[HAMasterMetaManager].getRatisServer
+    } else {
+      null
+    }
+  }
+
   private def getRatisApplyCompletedIndex: Long = {
-    val ratisServer = statusSystem.asInstanceOf[HAMasterMetaManager].getRatisServer
+    val ratisServer = getRatisServer
     if (ratisServer != null) {
       ratisServer.getMasterStateMachine.getLastAppliedTermIndex.getIndex
     } else {
       0
+    }
+  }
+
+  private def getRatisPendingSubmitCount: Int = {
+    val ratisServer = getRatisServer
+    if (ratisServer != null) {
+      ratisServer.getPendingSubmitCount
+    } else {
+      0
+    }
+  }
+
+  private def getRatisOldestPendingSubmitAgeMs: Long = {
+    val ratisServer = getRatisServer
+    if (ratisServer != null) {
+      ratisServer.getOldestPendingSubmitAgeMs
+    } else {
+      0L
+    }
+  }
+
+  private def getRatisSubmitTimeoutCount: Long = {
+    val ratisServer = getRatisServer
+    if (ratisServer != null) {
+      ratisServer.getSubmitTimeoutCount
+    } else {
+      0L
+    }
+  }
+
+  private def getRatisLeaderStepDownCount(reason: HARaftServer.StepDownReason): Long = {
+    val ratisServer = getRatisServer
+    if (ratisServer != null) {
+      ratisServer.getStepDownCount(reason)
+    } else {
+      0L
+    }
+  }
+
+  override def healthCheck(): HandleResponse = {
+    val ratisServer = getRatisServer
+    if (ratisServer != null && ratisServer.isLeader && ratisServer.isLeaderStalled) {
+      (false, ratisServer.getLeaderStallReason)
+    } else {
+      super.healthCheck()
     }
   }
 

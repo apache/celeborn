@@ -122,6 +122,10 @@ These metrics are exposed by Celeborn master.
     | IsActiveMaster               | Whether the current master is active.                                                     |
     | RatisApplyCompletedIndex     | The ApplyCompletedIndex of the current master node in HA mode.                            |
     | RatisApplyCompletedIndexDiff | The difference value of ApplyCompletedIndex of the master nodes in HA mode.               |
+    | RatisPendingSubmitCount      | The number of in-flight Raft client submit requests on this master in HA mode.            |
+    | RatisOldestPendingSubmitAgeMs | The age in milliseconds of the oldest in-flight Raft submit request on this master.      |
+    | RatisSubmitTimeoutCount      | The cumulative count of Raft submit requests that timed out waiting for completion.       |
+    | RatisLeaderStepDownCount     | The cumulative count of Raft leader step-downs on this master, labeled by `reason`.       |
     | PartitionSize                | The size of estimated shuffle partition.                                                  |
     | OfferSlotsTime               | The time for masters to handle `RequestSlots` request when registering shuffle.           |
     | RequestSlotsFailed           | The count of failed `RequestSlots` requests, labeled by the failure status code.           |

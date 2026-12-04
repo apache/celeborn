@@ -829,6 +829,17 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def haMasterRatisRpcSlownessTimeout: Long = get(HA_MASTER_RATIS_RPC_SLOWNESS_TIMEOUT)
   def haMasterRatisRoleCheckInterval: Long = get(HA_MASTER_RATIS_ROLE_CHECK_INTERVAL)
   def haMasterRatisUnexpectedCloseAction: String = get(HA_MASTER_RATIS_UNEXPECTED_CLOSE_ACTION)
+  def haMasterRatisRequestSubmitTimeoutMs: Long = get(HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT)
+  def haMasterRatisLeaderProgressCheckEnabled: Boolean =
+    get(HA_MASTER_RATIS_LEADER_PROGRESS_CHECK_ENABLED)
+  def haMasterRatisLeaderProgressStallThresholdMs: Long =
+    get(HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD)
+  def haMasterRatisLeaderStepDownCooldownMs: Long =
+    get(HA_MASTER_RATIS_LEADER_STEP_DOWN_COOLDOWN)
+  def haMasterRatisLeaderStepDownMaxPerWindow: Int =
+    get(HA_MASTER_RATIS_LEADER_STEP_DOWN_MAX_PER_WINDOW)
+  def haMasterRatisLeaderStepDownRateWindowMs: Long =
+    get(HA_MASTER_RATIS_LEADER_STEP_DOWN_RATE_WINDOW)
   def haMasterRatisSnapshotAutoTriggerEnabled: Boolean =
     get(HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_ENABLED)
   def haMasterRatisSnapshotAutoTriggerThreshold: Long =
@@ -3040,6 +3051,70 @@ object CelebornConf extends Logging {
       .stringConf
       .checkValues(Set("exit", "none"))
       .createWithDefault("exit")
+
+  val HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT: ConfigEntry[Long] =
+    buildConf("celeborn.master.ha.ratis.request.submit.timeout")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Maximum time to wait for a Ratis client request future in HARaftServer.submitRequest " +
+        "before failing the RPC with a retryable error and releasing the dispatcher thread. " +
+        "Keep it below celeborn.masterClient.rpc.askTimeout so clients receive the retryable " +
+        "error before their own ask times out. Set to 0 to disable the timeout and wait " +
+        "indefinitely.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ >= 0, "must be non-negative")
+      .createWithDefaultString("30s")
+
+  val HA_MASTER_RATIS_LEADER_PROGRESS_CHECK_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.master.ha.ratis.leader.progress.check.enabled")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("When true, the periodic role check on the Raft leader verifies that pending Raft " +
+        "submissions are making progress. If pending requests stall beyond " +
+        "celeborn.master.ha.ratis.leader.progress.stall.threshold, the leader steps down " +
+        "so another master can take over.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD: ConfigEntry[Long] =
+    buildConf("celeborn.master.ha.ratis.leader.progress.stall.threshold")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Duration for which pending Raft submissions may remain uncompleted or fail to " +
+        "advance the Ratis applied index before the leader is considered stalled.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefaultString("30s")
+
+  val HA_MASTER_RATIS_LEADER_STEP_DOWN_COOLDOWN: ConfigEntry[Long] =
+    buildConf("celeborn.master.ha.ratis.leader.step.down.cooldown")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Minimum interval between consecutive automatic progress-stall leader step-downs " +
+        "on this master to prevent leadership flapping during cluster-wide storage stalls.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ >= 0, "must be non-negative")
+      .createWithDefaultString("60s")
+
+  val HA_MASTER_RATIS_LEADER_STEP_DOWN_MAX_PER_WINDOW: ConfigEntry[Int] =
+    buildConf("celeborn.master.ha.ratis.leader.step.down.max.per.window")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Maximum number of automatic progress-stall leader step-downs allowed within " +
+        "celeborn.master.ha.ratis.leader.step.down.rate.window on this master.")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(3)
+
+  val HA_MASTER_RATIS_LEADER_STEP_DOWN_RATE_WINDOW: ConfigEntry[Long] =
+    buildConf("celeborn.master.ha.ratis.leader.step.down.rate.window")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Sliding time window for celeborn.master.ha.ratis.leader.step.down.max.per.window " +
+        "limiting automatic progress-stall leader step-downs.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefaultString("10m")
 
   val HA_MASTER_RATIS_SERVER_RETRY_CACHE_EXPIRY_TIME: ConfigEntry[Long] =
     buildConf("celeborn.master.ha.ratis.raft.server.retrycache.expirytime")

@@ -486,4 +486,92 @@ class MasterSuite extends AnyFunSuite
       master.rpcEnv.shutdown()
     }
   }
+
+  test("HA master healthCheck reports unhealthy when leader progress is stalled") {
+    val conf = new CelebornConf()
+    val randomMasterPort = selectRandomPort()
+    val randomHttpPort = selectRandomPort()
+    val randomRatisPort = selectRandomPort()
+    val ratisDir = Files.createTempDirectory("celeborn-master-healthz-test").toFile
+    ratisDir.deleteOnExit()
+
+    conf.set(CelebornConf.HA_ENABLED.key, "true")
+    conf.set(CelebornConf.HA_MASTER_NODE_ID.key, "1")
+    conf.set("celeborn.master.ha.node.1.host", "127.0.0.1")
+    conf.set("celeborn.master.ha.node.1.port", randomMasterPort.toString)
+    conf.set("celeborn.master.ha.node.1.ratis.port", randomRatisPort.toString)
+    conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR.key, ratisDir.getAbsolutePath)
+    conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT.key, "50ms")
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD.key, "1000ms")
+    conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL.key, "60s")
+    conf.set(CelebornConf.MASTER_HTTP_HOST.key, "127.0.0.1")
+    conf.set(CelebornConf.MASTER_HTTP_PORT.key, randomHttpPort.toString)
+
+    val args = Array("-h", "127.0.0.1", "-p", randomMasterPort.toString)
+    val masterArgs = new MasterArguments(args, conf)
+    val master = new Master(conf, masterArgs)
+
+    try {
+      val haMeta = master.statusSystem.asInstanceOf[
+        org.apache.celeborn.service.deploy.master.clustermeta.ha.HAMasterMetaManager]
+      val ratisServer = haMeta.getRatisServer
+      val deadline = System.currentTimeMillis() + 30000L
+      while (!ratisServer.isLeader && System.currentTimeMillis() < deadline) {
+        Thread.sleep(100L)
+      }
+      assert(ratisServer.isLeader)
+      assert(master.healthCheck() == (true, ""))
+
+      val clock = new java.util.concurrent.atomic.AtomicLong(10000L)
+      ratisServer.setMonotonicTimeMsSupplier(new java.util.function.LongSupplier {
+        override def getAsLong: Long = clock.get()
+      })
+      val stalledFuture = new java.util.concurrent.CompletableFuture[
+        org.apache.ratis.protocol.RaftClientReply]()
+      ratisServer.setClientRequestSubmitter(
+        new org.apache.celeborn.service.deploy.master.clustermeta.ha.HARaftServer.ClientRequestSubmitter {
+          override def submit(
+              request: org.apache.ratis.protocol.RaftClientRequest)
+              : java.util.concurrent.CompletableFuture[org.apache.ratis.protocol.RaftClientReply] =
+            stalledFuture
+        })
+
+      intercept[org.apache.celeborn.common.exception.CelebornRuntimeException] {
+        ratisServer.submitRequest(
+          org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceRequest
+            .newBuilder()
+            .setCmdType(
+              org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.Type.UnRegisterShuffle)
+            .setRequestId(org.apache.celeborn.common.client.MasterClient.genRequestId())
+            .setUnregisterShuffleRequest(
+              org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.UnregisterShuffleRequest
+                .newBuilder()
+                .setShuffleKey("app-healthz")
+                .build())
+            .build())
+      }
+
+      clock.addAndGet(2000L)
+      ratisServer.checkLeaderProgress()
+
+      val (healthy, reason) = master.healthCheck()
+      assert(!healthy)
+      assert(reason.contains("progress stalled"))
+
+      val metrics = master.masterSource.getMetrics
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_PENDING_SUBMIT_COUNT}_Value"))
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_OLDEST_PENDING_SUBMIT_AGE_MS}_Value"))
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_SUBMIT_TIMEOUT_COUNT}_Value"))
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_LEADER_STEP_DOWN_COUNT}_Value"))
+      assert(metrics.contains("""reason="progress_stall""""))
+      assert(metrics.contains("""reason="log_failed""""))
+      assert(metrics.contains("""reason="graceful_shutdown""""))
+
+      stalledFuture.completeExceptionally(new java.io.IOException("cleanup"))
+      ratisServer.checkLeaderProgress()
+      assert(master.healthCheck() == (true, ""))
+    } finally {
+      master.stop(CelebornExitKind.EXIT_IMMEDIATELY)
+    }
+  }
 }
