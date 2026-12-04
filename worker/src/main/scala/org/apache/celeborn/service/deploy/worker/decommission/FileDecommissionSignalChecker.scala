@@ -24,8 +24,9 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DECOMMISSION_SIGNAL_FILE_PATH
 
 /**
- * Signals decommission once the file at `celeborn.worker.decommission.signal.file.path` exists,
- * for example after a Kubernetes preStop hook or a spot-notice agent touches it.
+ * Signals decommission once a regular file exists at
+ * `celeborn.worker.decommission.signal.file.path`, for example after a Kubernetes preStop hook or a
+ * spot-notice agent touches it.
  */
 class FileDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {
   private val path: Path = Paths.get(
@@ -35,10 +36,10 @@ class FileDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSign
 
   // Not Files.exists: it also returns false when the file can't be checked, such as when a parent
   // directory isn't traversable, which would hide a missed signal. Throwing lets the monitor warn.
+  // A directory at the path is not a marker.
   override def shouldDecommission(): Boolean = {
     try {
-      Files.readAttributes(path, classOf[BasicFileAttributes])
-      true
+      Files.readAttributes(path, classOf[BasicFileAttributes]).isRegularFile
     } catch {
       case _: NoSuchFileException => false
     }
