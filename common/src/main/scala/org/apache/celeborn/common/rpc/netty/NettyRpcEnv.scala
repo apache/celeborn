@@ -30,10 +30,7 @@ import scala.reflect.ClassTag
 import scala.util.{DynamicVariable, Failure, Success}
 import scala.util.control.NonFatal
 
-import io.netty.channel.Channel
-
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.client.MasterNotLeaderException
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.network.TransportContext
 import org.apache.celeborn.common.network.client._
@@ -709,7 +706,7 @@ private[celeborn] class NettyRpcHandler(
       // When a follower master rejected the registration bootstrap, the Outbox's connect task
       // fails the pending messages with the MasterNotLeaderException, so the caller can follow
       // the redirect instead of seeing OutboxStoppedException.
-      if (!rejectedByFollower(client.getChannel)) {
+      if (!client.isRejectedByFollower) {
         nettyEnv.removeOutbox(clientAddr)
       }
       dispatcher.postToAll(RemoteProcessDisconnected(clientAddr))
@@ -724,16 +721,5 @@ private[celeborn] class NettyRpcHandler(
       // we can ignore it since we don't fire "Associated".
       // See java.net.Socket.getRemoteSocketAddress
     }
-  }
-
-  private def rejectedByFollower(channel: Channel): Boolean = {
-    if (!channel.hasAttr(TransportClientFactory.BOOTSTRAP_FAILURE)) {
-      return false
-    }
-    var cause = channel.attr(TransportClientFactory.BOOTSTRAP_FAILURE).get()
-    while (cause != null && !cause.isInstanceOf[MasterNotLeaderException]) {
-      cause = cause.getCause
-    }
-    cause != null
   }
 }
