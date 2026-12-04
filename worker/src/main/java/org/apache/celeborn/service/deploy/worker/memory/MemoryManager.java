@@ -24,9 +24,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
+
+import scala.util.control.NonFatal;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -35,9 +40,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornIOException;
+import org.apache.celeborn.common.meta.MemoryFileInfo;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.network.util.NettyUtils;
 import org.apache.celeborn.common.protocol.TransportModuleConstants;
+import org.apache.celeborn.common.util.ExceptionUtils;
 import org.apache.celeborn.common.util.ThreadUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.reflect.DynMethods;
@@ -95,6 +103,8 @@ public class MemoryManager {
   private long memoryFileStorageThreshold;
   private final LongAdder memoryFileStorageCounter = new LongAdder();
   private final StorageManager storageManager;
+  private final EvictionFailureReporter evictionFailureReporter =
+      new EvictionFailureReporter(TimeUnit.MINUTES.toMillis(1), System::currentTimeMillis);
   private boolean pinnedMemoryCheckEnabled;
   private long pinnedMemoryCheckInterval;
   private long pinnedMemoryLastCheckTime = 0;
@@ -259,30 +269,24 @@ public class MemoryManager {
           ThreadUtils.newDaemonSingleThreadScheduledExecutor("memory-file-storage-checker");
       memoryFileStorageService.scheduleWithFixedDelay(
           () -> {
+            // An escaping throwable would cancel all future runs of this periodic task, so only
+            // fatal errors may escape.
             try {
               if (shouldEvict(aggressiveEvictModeEnabled, evictRatio)) {
-                List<PartitionDataWriter> memoryWriters =
-                    new ArrayList<>(storageManager.memoryWriters().values());
-                if (memoryWriters.isEmpty()) {
-                  return;
-                }
-                logger.info("Start evicting {} memory file infos", memoryWriters.size());
-                // always evict the largest memory file info first
-                memoryWriters.sort(
-                    Comparator.comparingLong(
-                            (PartitionDataWriter o) -> o.getMemoryFileInfo().getFileLength())
-                        .reversed());
-                for (PartitionDataWriter writer : memoryWriters) {
-                  // this branch means that there is no memory pressure
-                  if (!shouldEvict(aggressiveEvictModeEnabled, evictRatio)) {
-                    break;
-                  }
-                  logger.debug("Evict writer {}", writer);
-                  writer.evict(true);
-                }
+                evictMemoryWriters(
+                    storageManager.memoryWriters(),
+                    () -> shouldEvict(aggressiveEvictModeEnabled, evictRatio),
+                    evictionFailureReporter);
               }
-            } catch (Exception e) {
-              logger.error("Evict thread encounter error", e);
+            } catch (Throwable t) {
+              if (isInterrupted(t)) {
+                logger.warn("Evict thread is interrupted", t);
+                return;
+              }
+              if (!NonFatal.apply(t)) {
+                throw t;
+              }
+              logger.error("Evict thread encounter error", t);
             }
           },
           checkInterval,
@@ -306,6 +310,155 @@ public class MemoryManager {
         Utils.bytesToString(memoryFileStorageThreshold),
         directMemoryResumeRatio,
         pinnedMemoryResumeRatio);
+  }
+
+  /**
+   * Evicts memory writers, largest first, while {@code shouldContinue} holds. A non-fatal failure
+   * to evict one writer, e.g. no storage to evict it to, does not stop the eviction of the others,
+   * and is reported by {@code failureReporter}. An interruption stops the eviction with the
+   * interrupt status of the thread set, and a fatal error is rethrown.
+   */
+  @VisibleForTesting
+  public static void evictMemoryWriters(
+      Map<MemoryFileInfo, PartitionDataWriter> memoryWriters,
+      BooleanSupplier shouldContinue,
+      EvictionFailureReporter failureReporter) {
+    // Writers keep growing while this runs, so sort on a snapshot of their sizes.
+    List<Map.Entry<Long, PartitionDataWriter>> candidates = new ArrayList<>();
+    for (Map.Entry<MemoryFileInfo, PartitionDataWriter> entry : memoryWriters.entrySet()) {
+      candidates.add(
+          new AbstractMap.SimpleImmutableEntry<>(entry.getKey().getFileLength(), entry.getValue()));
+    }
+    if (candidates.isEmpty()) {
+      return;
+    }
+    logger.debug("Start evicting {} memory file infos", candidates.size());
+    candidates.sort(Map.Entry.<Long, PartitionDataWriter>comparingByKey().reversed());
+    for (Map.Entry<Long, PartitionDataWriter> candidate : candidates) {
+      if (!shouldContinue.getAsBoolean()) {
+        break;
+      }
+      PartitionDataWriter writer = candidate.getValue();
+      logger.debug("Evict writer {}", writer);
+      try {
+        writer.evict(true);
+      } catch (Throwable t) {
+        if (isInterrupted(t)) {
+          logger.warn("Interrupted while evicting writer {}, stop evicting", writer, t);
+          break;
+        }
+        if (!NonFatal.apply(t)) {
+          // Fatal errors other than an interruption are unchecked, so they are rethrown as is.
+          Throwables.throwIfUnchecked(t);
+          throw new IllegalStateException(t);
+        }
+        failureReporter.record(writer, t);
+      }
+    }
+    failureReporter.report();
+  }
+
+  /**
+   * Reports the failures to evict memory files. While the memory pressure lasts, the checker evicts
+   * every few milliseconds and meets the same failures again, so the failures are aggregated by
+   * reason. Each reason is reported at most once per interval, with the number of its failures
+   * since its last report and the first of them.
+   */
+  @VisibleForTesting
+  public static class EvictionFailureReporter {
+    private static final String NO_EVICT_FILE = "no file to evict to could be created";
+    private static final String ERROR = "error";
+
+    private static class Failures {
+      private boolean reported = false;
+      private long lastReportTimeMs;
+      private int count = 0;
+      private String firstWriter;
+      private Throwable firstFailure;
+    }
+
+    private final long intervalMs;
+    private final LongSupplier clockMs;
+    private final Map<String, Failures> failuresByReason = new LinkedHashMap<>();
+
+    public EvictionFailureReporter(long intervalMs, LongSupplier clockMs) {
+      this.intervalMs = intervalMs;
+      this.clockMs = clockMs;
+    }
+
+    public synchronized void record(PartitionDataWriter writer, Throwable failure) {
+      String reason;
+      if (failure instanceof CelebornIOException) {
+        // PartitionDataWriter#evict throws a CelebornIOException when it can not create a file to
+        // evict to.
+        reason = NO_EVICT_FILE;
+      } else {
+        reason = ERROR;
+      }
+      Failures failures = failuresByReason.computeIfAbsent(reason, r -> new Failures());
+      if (failures.count == 0) {
+        failures.firstWriter = String.valueOf(writer);
+        failures.firstFailure = failure;
+      }
+      failures.count++;
+    }
+
+    /**
+     * Logs the failures of each reason that was not reported within the interval.
+     *
+     * @return the number of reasons reported.
+     */
+    public synchronized int report() {
+      long now = clockMs.getAsLong();
+      int reported = 0;
+      for (Map.Entry<String, Failures> entry : failuresByReason.entrySet()) {
+        Failures failures = entry.getValue();
+        if (!shouldReport(failures, now)) {
+          continue;
+        }
+        String msg =
+            "Failed to evict memory files {} times since the last report, reason: {}. "
+                + "The first failure was evicting {}";
+        if (NO_EVICT_FILE.equals(entry.getKey())) {
+          logger.warn(
+              msg, failures.count, entry.getKey(), failures.firstWriter, failures.firstFailure);
+        } else {
+          logger.error(
+              msg, failures.count, entry.getKey(), failures.firstWriter, failures.firstFailure);
+        }
+        failures.reported = true;
+        failures.lastReportTimeMs = now;
+        failures.count = 0;
+        failures.firstWriter = null;
+        failures.firstFailure = null;
+        reported++;
+      }
+      return reported;
+    }
+
+    private boolean shouldReport(Failures failures, long now) {
+      if (failures.count == 0) {
+        return false;
+      }
+      if (!failures.reported) {
+        return true;
+      }
+      long timeSinceLastReportMs = now - failures.lastReportTimeMs;
+      return timeSinceLastReportMs >= intervalMs;
+    }
+  }
+
+  /**
+   * Returns whether {@code t} is caused by an interruption, which may be wrapped, for example in an
+   * IOException. If so, restores the interrupt status of the current thread, which was cleared when
+   * the InterruptedException was thrown.
+   */
+  private static boolean isInterrupted(Throwable t) {
+    if (ExceptionUtils.findInterruptedException(t) == null) {
+      return false;
+    }
+    Thread.currentThread().interrupt();
+    return true;
   }
 
   public boolean shouldEvict(boolean aggressiveMemoryFileEvictEnabled, double evictRatio) {

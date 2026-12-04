@@ -32,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.protocol.PartitionSplitMode;
@@ -213,9 +214,19 @@ public class PartitionDataWriter implements DeviceObserver {
     return currentTierWriter.closed();
   }
 
-  // evict and flush method need to be in a same synchronized block
-  // because memory manager may want to evict a file under memory pressure
-  public synchronized void evict(boolean checkClose) {
+  /**
+   * Evicts this memory file to the storage chosen by the evict policy. It is synchronized with
+   * flush, because the memory manager may evict a file under memory pressure. When the data of the
+   * memory file can not be handed to the new file, the new file is discarded and this memory file
+   * is kept, so that it can be evicted again.
+   *
+   * @param checkClose true when the memory manager evicts under memory pressure, then a closed file
+   *     is skipped. false when a write exceeds the max memory file size or the worker shuts down
+   *     gracefully.
+   * @throws CelebornIOException if there is no storage to evict to, or creating the file to evict
+   *     to is interrupted. The file stays in memory.
+   */
+  public synchronized void evict(boolean checkClose) throws CelebornIOException {
     // close and evict might be invoked concurrently
     // do not evict committed files from memory manager
     // evict memory file info if worker is shutdown gracefully
@@ -224,10 +235,24 @@ public class PartitionDataWriter implements DeviceObserver {
         return;
       }
     }
+    // Only memory files can be evicted. The memory manager works on a snapshot of memory writers,
+    // so it may reach a writer that a push has already evicted to disk.
+    if (!(currentTierWriter.fileInfo() instanceof MemoryFileInfo)) {
+      return;
+    }
+    // A file left by a failed eviction blocks creating the same file again.
+    if (currentTierWriter instanceof MemoryTierWriter) {
+      ((MemoryTierWriter) currentTierWriter).deleteUndeletedEvictionTarget();
+    }
+    // Returns null when there is no evict policy for memory files, and throws a
+    // CelebornIOException when no storage in the evict policy is available.
     TierWriterBase newTierWriter =
         storageManager
             .storagePolicy()
             .getEvictedFileWriter(currentTierWriter, writerContext, numPendingWrites, notifier);
+    if (newTierWriter == null) {
+      throw new CelebornIOException("No evict policy for " + this);
+    }
     currentTierWriter.evict(newTierWriter);
     currentTierWriter = newTierWriter;
   }

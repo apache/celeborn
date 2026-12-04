@@ -17,7 +17,7 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.{ByteArrayOutputStream, DataOutputStream, IOException}
+import java.io.{ByteArrayOutputStream, DataOutputStream, File, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.TimeUnit
@@ -77,7 +77,7 @@ abstract class TierWriterBase(
     else
       null
 
-  takeBuffer()
+  flushBuffer = takeBuffer()
 
   def write(buf: ByteBuf): Unit = {
     ensureNotClosed()
@@ -232,22 +232,14 @@ abstract class TierWriterBase(
       var flushTask: FlushTask = null
       if (numBytes != 0) {
         if (rebuildChunkOffsets) {
-          val dupBuf = flushBuffer.retainedDuplicate()
           // this flusher buffer is from memory tier writer, so that we can not keep the buffer
           flushTask = genFlushTask(finalFlush, false)
-          if (numBytes > chunkSize) {
-            val headerBuf = ByteBuffer.allocate(16)
-            while (dupBuf.isReadable) {
-              headerBuf.rewind
-              dupBuf.readBytes(headerBuf)
-              val batchHeader = headerBuf.array
-              val compressedSize = Platform.getInt(batchHeader, Platform.BYTE_ARRAY_OFFSET + 12)
-              dupBuf.skipBytes(compressedSize)
-              metaHandler.afterFlush(compressedSize + 16)
-            }
-            dupBuf.release
-          } else {
-            metaHandler.afterFlush(numBytes)
+          try {
+            rebuildChunkOffsetsAfterFlush(numBytes)
+          } catch {
+            case t: Throwable =>
+              cancelFlushTask(flushTask)
+              throw t
           }
         } else {
           notifier.checkException()
@@ -258,20 +250,63 @@ abstract class TierWriterBase(
       // task won't be null in real workloads unless it is a memory file
       // task will be null in UT to check chunk size and offset
       if (flushTask != null) {
-        addFlushTask(flushTask)
-        flushBuffer = null
+        // Take the next buffer before queueing, as nothing may fail once the flusher owns the data.
+        var nextBuffer: CompositeByteBuf = null
+        try {
+          if (!finalFlush) {
+            nextBuffer = takeBuffer()
+          }
+          addFlushTask(flushTask)
+        } catch {
+          case t: Throwable =>
+            cancelFlushTask(flushTask)
+            if (nextBuffer != null) {
+              returnUnusedBuffer(nextBuffer)
+            }
+            throw t
+        }
+        flushBuffer = nextBuffer
         if (!rebuildChunkOffsets) {
           metaHandler.afterFlush(numBytes)
-        }
-        if (!finalFlush) {
-          takeBuffer()
         }
       }
     }
 
   }
 
-  private def takeBuffer(): Unit = {
+  private def rebuildChunkOffsetsAfterFlush(numBytes: Int): Unit = {
+    if (numBytes > chunkSize) {
+      val dupBuf = flushBuffer.retainedDuplicate()
+      try {
+        val headerBuf = ByteBuffer.allocate(16)
+        while (dupBuf.isReadable) {
+          headerBuf.rewind
+          dupBuf.readBytes(headerBuf)
+          val batchHeader = headerBuf.array
+          val compressedSize = Platform.getInt(batchHeader, Platform.BYTE_ARRAY_OFFSET + 12)
+          dupBuf.skipBytes(compressedSize)
+          metaHandler.afterFlush(compressedSize + 16)
+        }
+      } finally {
+        dupBuf.release
+      }
+    } else {
+      metaHandler.afterFlush(numBytes)
+    }
+  }
+
+  /**
+   * genFlushTask counts a pending flush, which the flusher finishes after it runs the task. A task
+   * that is not queued never runs, so its pending flush is finished here, or closing would time out
+   * waiting for it.
+   */
+  private def cancelFlushTask(flushTask: FlushTask): Unit = {
+    if (flushTask != null) {
+      notifier.numPendingFlushes.decrementAndGet()
+    }
+  }
+
+  private def takeBuffer(): CompositeByteBuf = {
     var metricsName: String = null
     var fileAbsPath: String = null
     if (metricsCollectCriticalEnabled) {
@@ -280,11 +315,16 @@ abstract class TierWriterBase(
       source.startTimer(metricsName, fileAbsPath)
     }
 
-    flushLock.synchronized {
-      flushBuffer = takeBufferInternal()
+    val buffer = flushLock.synchronized {
+      takeBufferInternal()
     }
 
     if (metricsCollectCriticalEnabled) source.stopTimer(metricsName, fileAbsPath)
+    buffer
+  }
+
+  protected def returnUnusedBuffer(buffer: CompositeByteBuf): Unit = {
+    buffer.release()
   }
 
   def addFlushTask(task: FlushTask): Unit
@@ -306,6 +346,37 @@ abstract class TierWriterBase(
       destroyed = true
       cleanLocalOrDfsFiles()
     }
+  }
+
+  /**
+   * Discards this writer after a memory file failed to be evicted to it, before any flush to it was
+   * queued. Its files are deleted and it is unregistered, so that the eviction can be retried.
+   * Unlike destroy, it does not set the exception of the notifier, which this writer shares with
+   * the memory file. Every step is attempted, even when an earlier one fails.
+   */
+  def discard(): Unit = {
+    closed = true
+    destroyed = true
+    val cleanup = new CleanupSteps
+    cleanup.attempt(metaHandler.beforeDestroy())
+    cleanup.attempt(returnBuffer(false))
+    discardFiles(cleanup)
+    cleanup.attempt {
+      if (!deleteDiscardedFiles()) {
+        throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
+      }
+    }
+    cleanup.throwIfFailed()
+  }
+
+  // Only a disk or DFS file can be a file to evict to.
+  protected def discardFiles(cleanup: CleanupSteps): Unit = {
+    throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
+  }
+
+  /** Returns whether the files are gone. */
+  def deleteDiscardedFiles(): Boolean = {
+    throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
   }
 
   def returnBuffer(destroy: Boolean): Unit = {
@@ -352,6 +423,9 @@ class MemoryTierWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     fileInfo)
 
+  // A failed eviction target whose files could not be deleted, which blocks creating it again.
+  @volatile private var undeletedEvictionTarget: TierWriterBase = _
+
   override def needEvict(): Boolean = {
     flushBuffer.readableBytes() > memoryFileStorageMaxFileSize && storageManager.localOrDfsStorageAvailable
   }
@@ -361,12 +435,19 @@ class MemoryTierWriter(
       val numBytes = flushBuffer.readableBytes()
       logDebug(s"Evict ${Utils.bytesToString(
         numBytes)} from memory to other tier ${file.filename} on ${file.storageType} for ${file.shuffleKey}")
-      file.metaHandler.inheritFrom(metaHandler)
-      // swap tier writer's flush buffer to memory tier writer's
-      // and handle its release
-      file.swapFlushBuffer(flushBuffer)
-      // close memory file writer after evict happened
-      file.flush(false, true)
+      try {
+        file.metaHandler.inheritFrom(metaHandler)
+        // swap tier writer's flush buffer to memory tier writer's
+        // and handle its release
+        file.swapFlushBuffer(flushBuffer)
+        // close memory file writer after evict happened
+        file.flush(false, true)
+      } catch {
+        case t: Throwable =>
+          // Neither a failed swap nor a failed flush hands the buffer to the flusher.
+          discardEvictionTarget(file, t)
+          throw t
+      }
       MemoryManager.instance.releaseMemoryFileStorage(numBytes)
       MemoryManager.instance.incrementDiskBuffer(numBytes)
       storageManager.unregisterMemoryPartitionWriterAndFileInfo(fileInfo, shuffleKey, filename)
@@ -378,6 +459,44 @@ class MemoryTierWriter(
         storageManager.evictedDfsFileCount.incrementAndGet()
       }
     }
+  }
+
+  /**
+   * Keeps the data of this memory file, whose flush to `file` was not queued, and discards `file`,
+   * so that the eviction can be retried.
+   */
+  private def discardEvictionTarget(file: TierWriterBase, failure: Throwable): Unit = {
+    if (file.flushBuffer eq flushBuffer) {
+      file.flushBuffer = null
+    }
+    val cleanup = new CleanupSteps
+    cleanup.attempt(file.discard())
+    if (cleanup.failed) {
+      undeletedEvictionTarget = file
+    }
+    cleanup.addSuppressedTo(failure)
+  }
+
+  def deleteUndeletedEvictionTarget(): Unit = {
+    val target = undeletedEvictionTarget
+    if (target != null) {
+      try {
+        if (target.deleteDiscardedFiles()) {
+          undeletedEvictionTarget = null
+        }
+      } catch {
+        case NonFatal(e) =>
+          logDebug(s"Failed to delete discarded file ${target.fileInfo.getFilePath}", e)
+      }
+    }
+  }
+
+  override def notifyFileCommitted(): Unit = {
+    deleteUndeletedEvictionTarget()
+  }
+
+  override def cleanLocalOrDfsFiles(): Unit = {
+    deleteUndeletedEvictionTarget()
   }
 
   // Memory file won't produce flush task
@@ -455,9 +574,10 @@ class LocalTierWriter(
   assert(storageType == StorageInfo.Type.HDD || storageType == StorageInfo.Type.SSD)
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
+  private val workingDir: File = partitionDataWriterContext.getWorkingDir
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
-    partitionDataWriterContext.getWorkingDir,
+    workingDir,
     fileInfo.asInstanceOf[DiskFileInfo])
 
   private lazy val channel: FileChannel =
@@ -471,8 +591,12 @@ class LocalTierWriter(
   }
 
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
+    val flushTask =
+      new LocalFlushTask(flushBuffer, channel, notifier, true, source, gatherApiEnabled)
+    // Count the pending flush once the task is created, so that a failure to create it, e.g. to
+    // open the channel, leaves no pending flush behind.
     notifier.numPendingFlushes.incrementAndGet()
-    new LocalFlushTask(flushBuffer, channel, notifier, true, source, gatherApiEnabled)
+    flushTask
   }
 
   override def writeInternal(buf: ByteBuf): Unit = {
@@ -488,7 +612,8 @@ class LocalTierWriter(
     MemoryManager.instance.incrementDiskBuffer(numBytes)
   }
 
-  override def evict(file: TierWriterBase): Unit = ???
+  override def evict(file: TierWriterBase): Unit =
+    throw new UnsupportedOperationException(s"Cannot evict $storageType file $filename")
 
   override def finalFlush(): Unit = {
     flushLock.synchronized {
@@ -528,8 +653,28 @@ class LocalTierWriter(
       partitionDataWriterContext.getPartitionDataWriter)
   }
 
+  override protected def discardFiles(cleanup: CleanupSteps): Unit = {
+    cleanup.attempt(closeResource())
+    cleanup.attempt(storageManager.unregisterDiskFilePartitionWriter(
+      partitionDataWriterContext.getPartitionDataWriter,
+      workingDir,
+      shuffleKey,
+      filename,
+      diskFileInfo))
+  }
+
+  // deleteAllFiles ignores whether File#delete succeeds.
+  override def deleteDiscardedFiles(): Boolean = {
+    diskFileInfo.deleteAllFiles(null)
+    !diskFileInfo.getFile.exists()
+  }
+
   override def takeBufferInternal(): CompositeByteBuf = {
     flusher.takeBuffer()
+  }
+
+  override protected def returnUnusedBuffer(buffer: CompositeByteBuf): Unit = {
+    flusher.returnBuffer(buffer, true)
   }
 
   override def returnBufferInternal(destroy: Boolean): Unit = {
@@ -598,54 +743,69 @@ class DfsTierWriter(
     }
 
   try {
-    hdfsStream = hadoopFs.create(dfsFileInfo.getDfsPath, true)
-    if (!workerReuseHdfsOutputStreamEnabled) {
-      closeHdfsStream()
-    }
-    hadoopFs.setReplication(dfsFileInfo.getDfsPath, conf.workerDfsReplicationFactor.toShort);
-    if (dfsFileInfo.isS3) {
-      val uri = hadoopFs.getUri
-      val bucketName = uri.getHost
-      val index = dfsFileInfo.getFilePath.indexOf(bucketName)
-      val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
-
-      this.s3MultipartUploadHandler = TierWriterHelper.getS3MultipartUploadHandler(
-        storageManager.s3MultipartUploadHandlerSharedState,
-        key)
-      s3MultipartUploadHandler.startUpload()
-    } else if (dfsFileInfo.isOSS) {
-      val configuration = hadoopFs.getConf
-      val ossEndpoint = configuration.get("fs.oss.endpoint")
-      val ossAccessKey = configuration.get("fs.oss.accessKeyId")
-      val ossSecretKey = configuration.get("fs.oss.accessKeySecret")
-
-      val uri = hadoopFs.getUri
-      val bucketName = uri.getHost
-      val index = dfsFileInfo.getFilePath.indexOf(bucketName)
-      val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
-
-      this.ossMultipartUploadHandler = TierWriterHelper.getOssMultipartUploadHandler(
-        ossEndpoint,
-        bucketName,
-        ossAccessKey,
-        ossSecretKey,
-        key)
-      ossMultipartUploadHandler.startUpload()
-    }
+    openFile()
   } catch {
-    case _: IOException =>
-      try
-      // If create file failed, wait 10 ms and retry
-      Thread.sleep(10)
-      catch {
-        case ex: InterruptedException =>
-          throw new RuntimeException(ex)
-      }
-      closeHdfsStream()
+    case t: Throwable =>
+      // An open stream would keep a retry from creating the file again.
+      val cleanup = new CleanupSteps
+      cleanup.attempt(closeHdfsStream())
+      abortMultipartUploads(cleanup)
+      cleanup.attempt(returnBuffer(false))
+      cleanup.addSuppressedTo(t)
+      throw t
+  }
+
+  private def openFile(): Unit = {
+    try {
       hdfsStream = hadoopFs.create(dfsFileInfo.getDfsPath, true)
       if (!workerReuseHdfsOutputStreamEnabled) {
-        hdfsStream.close()
+        closeHdfsStream()
       }
+      hadoopFs.setReplication(dfsFileInfo.getDfsPath, conf.workerDfsReplicationFactor.toShort);
+      if (dfsFileInfo.isS3) {
+        val uri = hadoopFs.getUri
+        val bucketName = uri.getHost
+        val index = dfsFileInfo.getFilePath.indexOf(bucketName)
+        val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
+
+        this.s3MultipartUploadHandler = TierWriterHelper.getS3MultipartUploadHandler(
+          storageManager.s3MultipartUploadHandlerSharedState,
+          key)
+        s3MultipartUploadHandler.startUpload()
+      } else if (dfsFileInfo.isOSS) {
+        val configuration = hadoopFs.getConf
+        val ossEndpoint = configuration.get("fs.oss.endpoint")
+        val ossAccessKey = configuration.get("fs.oss.accessKeyId")
+        val ossSecretKey = configuration.get("fs.oss.accessKeySecret")
+
+        val uri = hadoopFs.getUri
+        val bucketName = uri.getHost
+        val index = dfsFileInfo.getFilePath.indexOf(bucketName)
+        val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
+
+        this.ossMultipartUploadHandler = TierWriterHelper.getOssMultipartUploadHandler(
+          ossEndpoint,
+          bucketName,
+          ossAccessKey,
+          ossSecretKey,
+          key)
+        ossMultipartUploadHandler.startUpload()
+      }
+    } catch {
+      case _: IOException =>
+        try
+        // If create file failed, wait 10 ms and retry
+        Thread.sleep(10)
+        catch {
+          case ex: InterruptedException =>
+            throw new RuntimeException(ex)
+        }
+        closeHdfsStream()
+        hdfsStream = hadoopFs.create(dfsFileInfo.getDfsPath, true)
+        if (!workerReuseHdfsOutputStreamEnabled) {
+          hdfsStream.close()
+        }
+    }
   }
 
   storageManager.registerDiskFilePartitionWriter(
@@ -665,11 +825,12 @@ class DfsTierWriter(
   }
 
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
-    notifier.numPendingFlushes.incrementAndGet()
+    var flushTask: FlushTask = null
     if (dfsFileInfo.isHdfs) {
-      new HdfsFlushTask(flushBuffer, hdfsStream, dfsFileInfo.getDfsPath(), notifier, true, source)
+      flushTask =
+        new HdfsFlushTask(flushBuffer, hdfsStream, dfsFileInfo.getDfsPath(), notifier, true, source)
     } else if (dfsFileInfo.isOSS) {
-      val flushTask = new OssFlushTask(
+      flushTask = new OssFlushTask(
         flushBuffer,
         notifier,
         true,
@@ -678,9 +839,8 @@ class DfsTierWriter(
         partNumber,
         finalFlush)
       partNumber = partNumber + 1
-      flushTask
     } else {
-      val flushTask = new S3FlushTask(
+      flushTask = new S3FlushTask(
         flushBuffer,
         notifier,
         true,
@@ -689,8 +849,11 @@ class DfsTierWriter(
         partNumber,
         finalFlush)
       partNumber = partNumber + 1
-      flushTask
     }
+    // Count the pending flush once the task is created, so that a failure to create it leaves no
+    // pending flush behind.
+    notifier.numPendingFlushes.incrementAndGet()
+    flushTask
   }
 
   override def writeInternal(buf: ByteBuf): Unit = {
@@ -706,7 +869,8 @@ class DfsTierWriter(
     MemoryManager.instance.incrementDiskBuffer(numBytes)
   }
 
-  override def evict(file: TierWriterBase): Unit = ???
+  override def evict(file: TierWriterBase): Unit =
+    throw new UnsupportedOperationException(s"Cannot evict $storageType file $filename")
 
   override def finalFlush(): Unit = {
     flushLock.synchronized {
@@ -785,8 +949,31 @@ class DfsTierWriter(
     dfsFileInfo.deleteAllFiles(hadoopFs)
   }
 
+  override protected def discardFiles(cleanup: CleanupSteps): Unit = {
+    cleanup.attempt(closeHdfsStream())
+    // No part was uploaded, because no flush was queued, so the multipart upload is aborted.
+    abortMultipartUploads(cleanup)
+    // A DFS file has no working dir.
+    cleanup.attempt(storageManager.unregisterDiskFilePartitionWriter(
+      partitionDataWriterContext.getPartitionDataWriter,
+      null,
+      shuffleKey,
+      filename,
+      dfsFileInfo))
+  }
+
+  // deleteAllFiles ignores the failures to delete.
+  override def deleteDiscardedFiles(): Boolean = {
+    dfsFileInfo.deleteAllFiles(hadoopFs)
+    !hadoopFs.exists(dfsFileInfo.getDfsPath)
+  }
+
   override def takeBufferInternal(): CompositeByteBuf = {
     flusher.takeBuffer()
+  }
+
+  override protected def returnUnusedBuffer(buffer: CompositeByteBuf): Unit = {
+    flusher.returnBuffer(buffer, true)
   }
 
   override def returnBufferInternal(destroy: Boolean): Unit = {
@@ -809,15 +996,74 @@ class DfsTierWriter(
   }
 
   override def handleException(): Unit = {
+    val cleanup = new CleanupSteps
+    abortMultipartUploads(cleanup)
+    cleanup.throwIfFailed()
+  }
+
+  // Each handler is closed even when aborting its upload fails.
+  private def abortMultipartUploads(cleanup: CleanupSteps): Unit = {
     if (s3MultipartUploadHandler != null) {
       logWarning(s"Abort s3 multipart upload for ${fileInfo.getFilePath}")
-      s3MultipartUploadHandler.abort()
-      s3MultipartUploadHandler.close()
+      cleanup.attempt(s3MultipartUploadHandler.abort())
+      cleanup.attempt(s3MultipartUploadHandler.close())
     }
     if (ossMultipartUploadHandler != null) {
       logWarning(s"Abort Oss multipart upload for ${fileInfo.getFilePath}")
-      ossMultipartUploadHandler.abort()
-      ossMultipartUploadHandler.close()
+      cleanup.attempt(ossMultipartUploadHandler.abort())
+      cleanup.attempt(ossMultipartUploadHandler.close())
+    }
+  }
+}
+
+/**
+ * Runs every cleanup step even if one fails, keeping the first failure with the others suppressed.
+ * An interruption is recorded and restored once the failure is thrown.
+ */
+private[storage] class CleanupSteps {
+  private var failure: Throwable = _
+  private var interrupted = false
+
+  def attempt(step: => Unit): Unit = {
+    try {
+      step
+    } catch {
+      case e: InterruptedException =>
+        interrupted = true
+        add(e)
+      case NonFatal(e) =>
+        add(e)
+    }
+  }
+
+  private def add(e: Throwable): Unit = {
+    if (failure == null) {
+      failure = e
+    } else if (failure ne e) {
+      failure.addSuppressed(e)
+    }
+  }
+
+  def failed: Boolean = failure != null
+
+  def throwIfFailed(): Unit = {
+    if (failure != null) {
+      restoreInterrupt()
+      throw failure
+    }
+  }
+
+  /** Adds the failures to `primary`, which the caller is about to throw. */
+  def addSuppressedTo(primary: Throwable): Unit = {
+    if (failure != null && (failure ne primary)) {
+      restoreInterrupt()
+      primary.addSuppressed(failure)
+    }
+  }
+
+  private def restoreInterrupt(): Unit = {
+    if (interrupted) {
+      Thread.currentThread().interrupt()
     }
   }
 }
