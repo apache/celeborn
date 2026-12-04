@@ -142,27 +142,6 @@ class NettyRpcEnv(
     }
   }
 
-  /**
-   * Like [[removeOutbox]], but leaves an Outbox that is still connecting when its channel was
-   * closed because a follower master rejected the registration bootstrap. Its connect task then
-   * fails the pending messages with the MasterNotLeaderException, so the caller can follow the
-   * redirect instead of seeing OutboxStoppedException.
-   */
-  private[netty] def removeOutboxUnlessRedirected(address: RpcAddress, channel: Channel): Unit = {
-    val outbox = outboxes.get(address)
-    if (outbox == null || !outbox.isConnecting || !rejectedByFollower(channel)) {
-      removeOutbox(address)
-    }
-  }
-
-  private def rejectedByFollower(channel: Channel): Boolean = {
-    var cause = channel.attr(TransportClientFactory.BOOTSTRAP_FAILURE).get()
-    while (cause != null && !cause.isInstanceOf[MasterNotLeaderException]) {
-      cause = cause.getCause
-    }
-    cause != null
-  }
-
   private def createServerBootstraps(): java.util.List[TransportServerBootstrap] = {
     val bootstrapOpt = securityContext.flatMap(_.serverSaslContext.map { serverSaslContext =>
       if (serverSaslContext.addRegistrationBootstrap) {
@@ -727,7 +706,12 @@ private[celeborn] class NettyRpcHandler(
     val addr = client.getChannel.remoteAddress().asInstanceOf[InetSocketAddress]
     if (addr != null) {
       val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
-      nettyEnv.removeOutboxUnlessRedirected(clientAddr, client.getChannel)
+      // When a follower master rejected the registration bootstrap, the Outbox's connect task
+      // fails the pending messages with the MasterNotLeaderException, so the caller can follow
+      // the redirect instead of seeing OutboxStoppedException.
+      if (!rejectedByFollower(client.getChannel)) {
+        nettyEnv.removeOutbox(clientAddr)
+      }
       dispatcher.postToAll(RemoteProcessDisconnected(clientAddr))
       val remoteEnvAddress = remoteAddresses.remove(clientAddr)
       // If the remove RpcEnv listens to some address, we should also  fire a
@@ -740,5 +724,16 @@ private[celeborn] class NettyRpcHandler(
       // we can ignore it since we don't fire "Associated".
       // See java.net.Socket.getRemoteSocketAddress
     }
+  }
+
+  private def rejectedByFollower(channel: Channel): Boolean = {
+    if (!channel.hasAttr(TransportClientFactory.BOOTSTRAP_FAILURE)) {
+      return false
+    }
+    var cause = channel.attr(TransportClientFactory.BOOTSTRAP_FAILURE).get()
+    while (cause != null && !cause.isInstanceOf[MasterNotLeaderException]) {
+      cause = cause.getCause
+    }
+    cause != null
   }
 }
