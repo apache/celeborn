@@ -17,22 +17,48 @@
 
 package org.apache.celeborn.service.deploy.worker;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 
+import scala.Tuple2;
+
+import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.worker.shuffledb.StoreVersion;
 
 public abstract class ShuffleRecoverHelper {
   protected final String SHUFFLE_KEY_PREFIX = "SHUFFLE-KEY;";
+  private final byte[] shuffleKeyPrefixBytes = SHUFFLE_KEY_PREFIX.getBytes(StandardCharsets.UTF_8);
   protected StoreVersion CURRENT_VERSION = new StoreVersion(1, 0);
 
   protected byte[] dbShuffleKey(String shuffleKey) {
     return (SHUFFLE_KEY_PREFIX + shuffleKey).getBytes(StandardCharsets.UTF_8);
   }
 
-  protected String parseDbShuffleKey(String s) {
-    if (!s.startsWith(SHUFFLE_KEY_PREFIX) || s.length() == SHUFFLE_KEY_PREFIX.length()) {
-      throw new IllegalArgumentException("Expected a string starting with " + SHUFFLE_KEY_PREFIX);
+  protected boolean isDbShuffleKey(byte[] key) {
+    if (key.length < shuffleKeyPrefixBytes.length) {
+      return false;
     }
-    return s.substring(SHUFFLE_KEY_PREFIX.length());
+    for (int i = 0; i < shuffleKeyPrefixBytes.length; i++) {
+      if (key[i] != shuffleKeyPrefixBytes[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  protected String parseDbShuffleKey(byte[] key) throws CharacterCodingException {
+    int offset = shuffleKeyPrefixBytes.length;
+    String shuffleKey =
+        StandardCharsets.UTF_8
+            .newDecoder()
+            .decode(ByteBuffer.wrap(key, offset, key.length - offset))
+            .toString();
+    Tuple2<String, Object> identity = Utils.splitShuffleKey(shuffleKey);
+    Utils.validateApplicationId(identity._1());
+    if (!shuffleKey.equals(Utils.makeShuffleKey(identity._1(), (Integer) identity._2()))) {
+      throw new IllegalArgumentException("Noncanonical shuffle recovery key");
+    }
+    return shuffleKey;
   }
 }

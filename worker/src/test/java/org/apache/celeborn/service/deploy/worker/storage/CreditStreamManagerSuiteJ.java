@@ -32,6 +32,7 @@ import java.util.function.Consumer;
 import io.netty.channel.Channel;
 import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -45,6 +46,7 @@ import org.apache.celeborn.common.meta.DiskFileInfo;
 import org.apache.celeborn.common.meta.MapFileMeta;
 import org.apache.celeborn.common.util.FileChannelUtils;
 import org.apache.celeborn.common.util.JavaUtils;
+import org.apache.celeborn.common.util.SecureLocalFileOperations;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager;
 
@@ -55,7 +57,12 @@ public class CreditStreamManagerSuiteJ {
   private static CelebornConf conf = new CelebornConf();
 
   @BeforeClass
-  public static void beforeAll() {
+  public static void beforeAll() throws IOException {
+    try {
+      SecureLocalFileOperations.checkStorageDirectory(tempDir.toPath());
+    } catch (SecureLocalFileOperations.UnsupportedStorageDirectoryException e) {
+      Assume.assumeNoException(e);
+    }
     conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_PAUSE_RECEIVE().key(), "0.8");
     conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_PAUSE_REPLICATE().key(), "0.9");
     conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_RESUME().key(), "0.5");

@@ -19,6 +19,8 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.util.control.NonFatal
+
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.internal.Logging
@@ -110,24 +112,26 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
               null
             } else if (location.getStorageInfo.memoryAvailable() && MemoryManager.instance().memoryFileStorageAvailable()) {
               logDebug(s"Create memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
-              val memoryFileInfo = storageManager.createMemoryFileInfo(
-                partitionDataWriterContext.getAppId,
-                partitionDataWriterContext.getShuffleId,
-                location.getFileName,
-                partitionDataWriterContext.getUserIdentifier,
-                partitionDataWriterContext.getPartitionType,
-                partitionDataWriterContext.isPartitionSplitEnabled)
-              val metaHandler = getPartitionMetaHandler(memoryFileInfo)
-              new MemoryTierWriter(
-                conf,
-                metaHandler,
-                numPendingWrites,
-                notifier,
-                source,
-                memoryFileInfo,
-                storageInfoType,
-                partitionDataWriterContext,
-                storageManager)
+              storageManager.withFileCreation(partitionDataWriterContext.getShuffleKey) {
+                val memoryFileInfo = storageManager.createMemoryFileInfo(
+                  partitionDataWriterContext.getAppId,
+                  partitionDataWriterContext.getShuffleId,
+                  location.getFileName,
+                  partitionDataWriterContext.getUserIdentifier,
+                  partitionDataWriterContext.getPartitionType,
+                  partitionDataWriterContext.isPartitionSplitEnabled)
+                val metaHandler = getPartitionMetaHandler(memoryFileInfo)
+                new MemoryTierWriter(
+                  conf,
+                  metaHandler,
+                  numPendingWrites,
+                  notifier,
+                  source,
+                  memoryFileInfo,
+                  storageInfoType,
+                  partitionDataWriterContext,
+                  storageManager)
+              }
             } else {
               logWarning(
                 s"Not creating ${storageInfoType} file from ${location.getStorageInfo.getType} for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
@@ -151,7 +155,20 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                     partitionDataWriterContext.isPartitionSplitEnabled,
                     overrideType)
                 partitionDataWriterContext.setWorkingDir(workingDir)
-                val metaHandler = getPartitionMetaHandler(diskFileInfo)
+                val metaHandler =
+                  try getPartitionMetaHandler(diskFileInfo)
+                  catch {
+                    case NonFatal(e) =>
+                      try storageManager.abortDiskFileCreation(
+                        shuffleKey,
+                        location.getFileName,
+                        diskFileInfo)
+                      catch {
+                        case NonFatal(rollbackError) =>
+                          e.addSuppressed(rollbackError)
+                      }
+                      throw e
+                  }
                 if (flusher.isInstanceOf[LocalFlusher]
                   && location.getStorageInfo.localDiskAvailable()) {
                   new LocalTierWriter(

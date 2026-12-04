@@ -460,16 +460,15 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       itr.seek(SHUFFLE_KEY_PREFIX.getBytes(StandardCharsets.UTF_8));
       while (itr.hasNext()) {
         Map.Entry<byte[], byte[]> entry = itr.next();
-        String key = new String(entry.getKey(), StandardCharsets.UTF_8);
-        if (key.startsWith(SHUFFLE_KEY_PREFIX)) {
+        if (isDbShuffleKey(entry.getKey())) {
           try {
-            String shuffleKey = parseDbShuffleKey(key);
+            String shuffleKey = parseDbShuffleKey(entry.getKey());
             Set<String> sortedFiles = PbSerDeUtils.fromPbSortedShuffleFileSet(entry.getValue());
             logger.debug("Reload DB: {} -> {}", shuffleKey, sortedFiles);
             sortedShuffleFiles.put(shuffleKey, sortedFiles);
             sortedFilesDb.delete(entry.getKey());
           } catch (Exception exception) {
-            logger.error("Reload DB: {} failed.", key, exception);
+            logger.error("Failed to reload a sorted shuffle recovery entry.", exception);
           }
         }
       }
