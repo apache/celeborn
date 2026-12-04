@@ -55,6 +55,46 @@ private[celeborn] class CelebornBuildInfoUIData(
   def id: String = classOf[CelebornBuildInfoUIData].getName
 }
 
+private[celeborn] case class RegisteredShuffleUIData(
+    appShuffleId: Int,
+    mappers: Int,
+    partitions: Int,
+    fallback: Boolean,
+    stageRerun: Boolean) {
+  @JsonIgnore
+  @KVIndex
+  def id: Int = appShuffleId
+}
+
+private[celeborn] case class ShuffleStageUIData(
+    appShuffleId: Int,
+    stageId: Int,
+    attempt: Int,
+    shuffleId: Option[Int],
+    available: Option[Boolean] = None) {
+  @JsonIgnore
+  @KVIndex
+  def id: Array[Int] = Array(stageId, attempt, appShuffleId, physicalShuffleId)
+
+  @JsonIgnore
+  @KVIndex(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
+  def physicalShuffleId: Int = shuffleId.getOrElse(-1)
+}
+
+private[celeborn] object ShuffleStageUIData {
+  final val PHYSICAL_SHUFFLE_ID = "physicalShuffleId"
+}
+
+private[celeborn] case class RegisteredShuffleRow(
+    appShuffleId: Int,
+    registration: Option[RegisteredShuffleUIData],
+    stage: Option[ShuffleStageUIData],
+    assignment: Option[ShuffleAssignmentUIData]) {
+  def shuffleId: Option[Int] = stage.flatMap(_.shuffleId)
+    .orElse(assignment.map(_.shuffleId))
+    .orElse(registration.filter(r => !r.fallback && !r.stageRerun).map(_.appShuffleId))
+}
+
 private[celeborn] case class ShuffleAssignmentUIData(
     shuffleId: Int,
     appShuffleId: Int,
@@ -128,6 +168,42 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
     } catch {
       case _: NoSuchElementException => new CelebornBuildInfoUIData(Seq.empty)
     }
+  }
+
+  def registeredShuffles(): Seq[RegisteredShuffleRow] = {
+    val stages =
+      Utils.tryWithResource(store.view(classOf[ShuffleStageUIData]).closeableIterator()) {
+        iter => iter.asScala.toList
+      }
+    val registrations = Utils.tryWithResource(
+      store.view(classOf[RegisteredShuffleUIData]).closeableIterator()) { iter =>
+      iter.asScala.map(r => r.appShuffleId -> r).toMap
+    }
+    val assignments = shuffleAssignments()
+    val assignmentsById = assignments.map(a => (a.appShuffleId, a.shuffleId) -> a).toMap
+
+    val stageRows = stages.map { stage =>
+      val row = RegisteredShuffleRow(
+        stage.appShuffleId,
+        registrations.get(stage.appShuffleId),
+        Some(stage),
+        None)
+      row.copy(assignment =
+        row.shuffleId.flatMap(id => assignmentsById.get((row.appShuffleId, id))))
+    }
+    val stageAssignments =
+      stageRows.flatMap(_.assignment).map(a => (a.appShuffleId, a.shuffleId)).toSet
+    val assignmentRows = assignments.collect {
+      case a if !stageAssignments.contains((a.appShuffleId, a.shuffleId)) =>
+        RegisteredShuffleRow(a.appShuffleId, registrations.get(a.appShuffleId), None, Some(a))
+    }
+    val represented = (stageRows.iterator ++ assignmentRows.iterator).map(_.appShuffleId).toSet
+    val registrationRows =
+      registrations.valuesIterator.filterNot(r => represented.contains(r.appShuffleId))
+        .map(r => RegisteredShuffleRow(r.appShuffleId, Some(r), None, None)).toList
+
+    (stageRows ++ assignmentRows ++ registrationRows).sortBy(row =>
+      (row.appShuffleId, row.stage.map(_.stageId), row.stage.map(_.attempt), row.shuffleId)).reverse
   }
 
   def shuffleAssignments(): Seq[ShuffleAssignmentUIData] = {
