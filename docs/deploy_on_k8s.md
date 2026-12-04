@@ -56,6 +56,30 @@ The configuration in `./charts/celeborn/values.yaml` you should focus on modifyi
 * volumes - How and where to mount volumes
 (For more information, [Volumes](https://kubernetes.io/docs/concepts/storage/volumes))
 
+### Autoscaling compatibility
+
+Configure one StatefulSet as the autoscaling target. Set `celeborn.worker.index` to the Pod
+ordinal for Workers in that StatefulSet. Leave it at `-1` for all other Workers, including
+Workers in other StatefulSets. Pod ordinals can repeat across StatefulSets.
+
+During an HA Master upgrade from a version without scale checkpoints, keep
+`celeborn.scale.up.enabled` and `celeborn.scale.down.enabled` set to `false` in both static and
+dynamic configuration until every Master supports scale checkpoint entries. After a Master
+commits a scale checkpoint entry, keep all Masters on versions that can replay those entries.
+Turning the switches off leaves committed entries in the Raft log and allows pending operations
+to reconcile. A rollback to an older version requires Raft state compatible with that version.
+
+After a confirmed removal, Master retains the confirmed ordinal set across leader changes and
+snapshot recovery. Removed ordinals remain ineligible for new slots until the platform confirms
+they are members again, even while autoscaling is disabled.
+
+The `BaseK8sScaleManager` passes the observed workload UID and platform version from the
+checkpoint to the adapter's platform update. An adapter that uses a version change as proof
+that an earlier request is stale must enforce the original UID and version together in the
+platform write. Adapters using a different recovery mechanism must confirm the outcome of
+unacknowledged requests or report them as unresolved. Successful cancellation means the
+platform can no longer apply the outstanding request.
+
 ### [Optional] Build Celeborn Docker Image
 
 Maybe you want to make your own celeborn docker image, you can use `docker build . -f docker/Dockerfile` in Celeborn
