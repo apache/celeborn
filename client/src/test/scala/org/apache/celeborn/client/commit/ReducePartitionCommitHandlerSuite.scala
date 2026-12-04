@@ -23,19 +23,20 @@ import java.util.concurrent.{ScheduledExecutorService, ThreadPoolExecutor}
 import scala.collection.JavaConverters._
 
 import org.mockito.ArgumentCaptor
-import org.mockito.ArgumentMatchers.{any, anyInt, eq => eqTo}
+import org.mockito.ArgumentMatchers.{any, anyInt, eq => eqTo, longThat}
 import org.mockito.Mockito.{mock, never, spy, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 
 import org.apache.celeborn.CelebornFunSuite
-import org.apache.celeborn.client.{LifecycleManager, WorkerStatusTracker}
+import org.apache.celeborn.client.{CommitManager, LifecycleManager, WorkerStatusTracker}
 import org.apache.celeborn.client.CommitManager.CommittedPartitionInfo
 import org.apache.celeborn.client.LifecycleManager.ShuffleAllocatedWorkers
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.meta.{ShufflePartitionLocationInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.RpcResponseCallback
 import org.apache.celeborn.common.network.protocol.{SerdeVersion, TransportMessage}
+import org.apache.celeborn.common.protocol.PartitionType
 import org.apache.celeborn.common.protocol.message.ControlMessages
 import org.apache.celeborn.common.protocol.message.ControlMessages.GetReducerFileGroupResponse
 import org.apache.celeborn.common.protocol.message.StatusCode
@@ -44,6 +45,43 @@ import org.apache.celeborn.common.util.JavaUtils
 
 class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
   private val shuffleId = 1
+
+  Seq(false, true).foreach { dataLost =>
+    val result = if (dataLost) "missing shuffle data" else "success"
+    test(s"report final commit result once for $result") {
+      val conf = new CelebornConf()
+        .set(CelebornConf.CLIENT_BATCH_HANDLE_COMMIT_PARTITION_ENABLED, false)
+        .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, false)
+      val lifecycleManager = mock(classOf[LifecycleManager])
+      when(lifecycleManager.getPartitionType(shuffleId)).thenReturn(PartitionType.REDUCE)
+      when(lifecycleManager.shuffleAllocatedWorkers).thenReturn(new ShuffleAllocatedWorkers())
+      val commitManager = new CommitManager("test-app", conf, lifecycleManager)
+      commitManager.start()
+      try {
+        commitManager.registerShuffle(
+          shuffleId,
+          numMappers = 1,
+          isSegmentGranularityVisible = false,
+          numPartitions = 1)
+        if (dataLost) {
+          commitManager.committedPartitionInfo.get(shuffleId).failedPrimaryPartitionIds.put(
+            "0-0",
+            worker("lost"))
+        }
+        val handler = commitManager.getCommitHandler(shuffleId)
+
+        assert(handler.tryFinalCommit(shuffleId, _ => ()))
+        assert(handler.isStageDataLost(shuffleId) == dataLost)
+        assert(!handler.tryFinalCommit(shuffleId, _ => ()))
+        verify(lifecycleManager).reportShuffleCommit(
+          eqTo(shuffleId),
+          longThat(_ >= 0L),
+          eqTo(dataLost))
+      } finally {
+        commitManager.stop()
+      }
+    }
+  }
 
   test("mark data lost when an allocated worker becomes unknown") {
     // Heartbeats may report a different WorkerInfo instance for the same worker identity.
