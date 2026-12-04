@@ -38,6 +38,7 @@ import org.apache.celeborn.client.LifecycleManager;
 import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.listener.PartitionReviveListener;
 import org.apache.celeborn.client.listener.ShuffleAssignmentListener;
+import org.apache.celeborn.client.listener.ShuffleCommitListener;
 import org.apache.celeborn.client.listener.ShuffleMappingListener;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
@@ -103,6 +104,7 @@ public class SparkShuffleManager implements ShuffleManager {
 
   private LifecycleManager lifecycleManager;
   private ShuffleAssignmentListener shuffleAssignmentListener;
+  private ShuffleCommitListener shuffleCommitListener;
   private ShuffleMappingListener shuffleMappingListener;
   private volatile ShuffleRegistrationListener shuffleRegistrationListener;
   private PartitionReviveListener partitionReviveListener;
@@ -201,6 +203,9 @@ public class SparkShuffleManager implements ShuffleManager {
           lifecycleManager.registerCancelShuffleCallback(SparkUtils::cancelShuffle);
           if (shuffleAssignmentListener != null) {
             lifecycleManager.registerShuffleAssignmentListener(shuffleAssignmentListener);
+          }
+          if (shuffleCommitListener != null) {
+            lifecycleManager.registerShuffleCommitListener(shuffleCommitListener);
           }
           if (shuffleMappingListener != null) {
             lifecycleManager.registerShuffleMappingListener(shuffleMappingListener);
@@ -613,6 +618,13 @@ public class SparkShuffleManager implements ShuffleManager {
   // for testing
   public synchronized ShuffleAssignmentListener getShuffleAssignmentListener() {
     return shuffleAssignmentListener;
+  }
+
+  public synchronized void registerShuffleCommitListener(ShuffleCommitListener listener) {
+    shuffleCommitListener = listener;
+    if (lifecycleManager != null) {
+      lifecycleManager.registerShuffleCommitListener(listener);
+    }
   }
 
   /** Registers a listener for the LifecycleManager, which is created on the first shuffle. */

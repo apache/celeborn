@@ -39,7 +39,7 @@ import com.google.common.annotations.VisibleForTesting
 import com.google.common.cache.{Cache, CacheBuilder}
 
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
-import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleMappingListener, WorkerStatusListener}
+import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, WorkerStatusListener}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.CelebornConf.ACTIVE_STORAGE_TYPES
 import org.apache.celeborn.common.client.{ApplicationInfoProvider, MasterClient}
@@ -980,6 +980,19 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       } catch {
         case NonFatal(e) =>
           logWarning(s"Failed to report the slot assignment of shuffle $shuffleId.", e)
+      }
+    }
+  }
+
+  private[client] def reportShuffleCommit(
+      shuffleId: Int,
+      commitFilesTimeMs: Long,
+      dataLost: Boolean): Unit = {
+    shuffleCommitListener.foreach { listener =>
+      try {
+        listener.onShuffleCommitted(shuffleId, commitFilesTimeMs, dataLost)
+      } catch {
+        case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
       }
     }
   }
@@ -2396,6 +2409,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   @volatile private var shuffleAssignmentListener: Option[ShuffleAssignmentListener] = None
   def registerShuffleAssignmentListener(listener: ShuffleAssignmentListener): Unit = {
     shuffleAssignmentListener = Some(listener)
+  }
+
+  @volatile private var shuffleCommitListener: Option[ShuffleCommitListener] = None
+  def registerShuffleCommitListener(listener: ShuffleCommitListener): Unit = {
+    shuffleCommitListener = Some(listener)
   }
 
   @volatile private var partitionReviveListener: Option[PartitionReviveListener] = None
