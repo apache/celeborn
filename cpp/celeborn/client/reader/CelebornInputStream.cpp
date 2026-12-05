@@ -16,15 +16,50 @@
  */
 
 #include "celeborn/client/reader/CelebornInputStream.h"
+#include <folly/ScopeGuard.h>
 #include <lz4.h>
 #include <thread>
-#include "CelebornInputStream.h"
+#include <unordered_set>
+#include <utility>
 #include "celeborn/client/ShuffleClient.h"
 #include "celeborn/client/compress/Decompressor.h"
+#include "celeborn/client/reader/LocalPartitionReader.h"
+#include "celeborn/client/reader/WorkerPartitionReader.h"
 #include "celeborn/utils/CelebornUtils.h"
+#include "celeborn/utils/ProcessBase.h"
 
 namespace celeborn {
 namespace client {
+namespace {
+std::string localReadLocationKey(const protocol::PartitionLocation& location) {
+  return location.hostAndFetchPort() + "/" + location.filename();
+}
+} // namespace
+
+CelebornInputStream::LocalReadReport::LocalReadReport(
+    LocalReadReport&& other) noexcept
+    : openedLocalReader(std::exchange(other.openedLocalReader, false)) {}
+
+CelebornInputStream::LocalReadReport&
+CelebornInputStream::LocalReadReport::operator=(
+    LocalReadReport&& other) noexcept {
+  if (this != &other) {
+    printIfLocalReaderOpened();
+    openedLocalReader = std::exchange(other.openedLocalReader, false);
+  }
+  return *this;
+}
+
+void CelebornInputStream::LocalReadReport::printIfLocalReaderOpened() const {
+  if (openedLocalReader) {
+    ShuffleClient::printReadStats();
+  }
+}
+
+CelebornInputStream::~CelebornInputStream() {
+  localReadReport_.printIfLocalReaderOpened();
+}
+
 CelebornInputStream::CelebornInputStream(
     const std::string& shuffleKey,
     const std::shared_ptr<const conf::CelebornConf>& conf,
@@ -42,6 +77,10 @@ CelebornInputStream::CelebornInputStream(
     : shuffleKey_(shuffleKey),
       conf_(conf),
       clientFactory_(clientFactory),
+      localReadHost_(
+          conf_->clientReadLocalShuffleFileEnabled()
+              ? utils::getCelebornLocalHostName()
+              : std::string{}),
       locations_(std::move(locations)),
       attempts_(attempts),
       attemptNumber_(attemptNumber),
@@ -50,10 +89,9 @@ CelebornInputStream::CelebornInputStream(
       currLocationIndex_(0),
       currBatchPos_(0),
       currBatchSize_(0),
-      shouldDecompress_(
-          conf_->shuffleCompressionCodec() !=
-              protocol::CompressionCodec::NONE &&
-          needCompression),
+      compressionCodec_(
+          needCompression ? conf_->shuffleCompressionCodec()
+                          : protocol::CompressionCodec::NONE),
       fetchChunkRetryCnt_(0),
       fetchChunkMaxRetry_(
           conf_->clientPushReplicateEnabled()
@@ -61,6 +99,9 @@ CelebornInputStream::CelebornInputStream(
               : conf_->clientFetchMaxRetriesForEachReplica()),
       retryWait_(conf_->networkIoRetryWait()),
       fetchExcludedWorkers_(fetchExcludedWorkers),
+      workersWithLocalOpenFailures_(
+          shuffleClient ? shuffleClient->workersWithLocalOpenFailures()
+                        : nullptr),
       fetchExcludedWorkerExpireTimeoutMs_(
           std::chrono::duration_cast<std::chrono::milliseconds>(
               conf_->clientFetchExcludedWorkerExpireTimeout())
@@ -70,9 +111,9 @@ CelebornInputStream::CelebornInputStream(
           startMapIndex > endMapIndex),
       pushFailedBatches_(std::move(pushFailedBatches)),
       shuffleClient_(shuffleClient) {
-  if (shouldDecompress_) {
-    decompressor_ = compress::Decompressor::createDecompressor(
-        conf_->shuffleCompressionCodec());
+  if (compressionCodec_ != protocol::CompressionCodec::NONE) {
+    decompressor_ =
+        compress::Decompressor::createDecompressor(compressionCodec_);
   }
   moveToNextReader();
 }
@@ -81,7 +122,7 @@ CelebornInputStream::CelebornInputStream()
     : attemptNumber_(0),
       startMapIndex_(0),
       endMapIndex_(0),
-      shouldDecompress_(false),
+      compressionCodec_(protocol::CompressionCodec::NONE),
       currLocationIndex_(0),
       currBatchPos_(0),
       currBatchSize_(0),
@@ -142,7 +183,7 @@ bool CelebornInputStream::fillBuffer() {
     // lands on the next batch header (like the Java reader, which `continue`s
     // on skipped batches).
     std::unique_ptr<memory::ReadOnlyByteBuffer> rawBatch;
-    if (shouldDecompress_) {
+    if (decompressor_) {
       if (size > compressedBuf_.size()) {
         compressedBuf_.resize(size);
       }
@@ -171,21 +212,32 @@ bool CelebornInputStream::fillBuffer() {
     if (batchRecord.count(batchId) > 0) {
       continue;
     }
-    batchRecord.insert(batchId);
-    if (shouldDecompress_) {
-      const auto originalLength =
-          decompressor_->getOriginalLen(compressedBuf_.data());
-      std::unique_ptr<folly::IOBuf> decompressedBuf_ =
-          folly::IOBuf::createCombined(originalLength);
-      decompressedBuf_->append(originalLength);
-      currBatchSize_ = decompressor_->decompress(
-          compressedBuf_.data(), decompressedBuf_->writableData(), 0);
-      decompressedChunk_ = memory::ByteBuffer::createReadOnly(
-          std::move(decompressedBuf_), false);
+    if (decompressor_) {
+      try {
+        const auto originalLength =
+            compress::Decompressor::validatedOriginalLen(
+                compressionCodec_, compressedBuf_.data(), size);
+        auto decompressedBuf = folly::IOBuf::createCombined(originalLength);
+        decompressedBuf->append(originalLength);
+        currBatchSize_ = decompressor_->decompress(
+            compressedBuf_.data(), decompressedBuf->writableData(), 0);
+        decompressedChunk_ = memory::ByteBuffer::createReadOnly(
+            std::move(decompressedBuf), false);
+      } catch (const utils::CelebornException& e) {
+        if (!tryFallbackToNetwork(e)) {
+          throw;
+        }
+        if (!moveToNextChunk()) {
+          return false;
+        }
+        continue;
+      }
     } else {
       currBatchSize_ = size;
       decompressedChunk_ = std::move(rawBatch);
     }
+    // A failed decode can be replayed by the network reader.
+    batchRecord.insert(batchId);
     currBatchPos_ = 0;
     hasData = true;
     break;
@@ -214,8 +266,9 @@ bool CelebornInputStream::moveToNextChunk() {
 std::unique_ptr<memory::ReadOnlyByteBuffer>
 CelebornInputStream::getNextChunk() {
   while (fetchChunkRetryCnt_ < fetchChunkMaxRetry_) {
+    const bool excluded = isExcluded(currReader_->getLocation());
     try {
-      if (isExcluded(currReader_->getLocation())) {
+      if (excluded) {
         CELEBORN_FAIL(
             "Fetch data from excluded worker! {}",
             currReader_->getLocation().hostAndFetchPort());
@@ -227,6 +280,9 @@ CelebornInputStream::getNextChunk() {
       verifyChunk(chunk);
       return std::move(chunk);
     } catch (const std::exception& e) {
+      if (!excluded && tryFallbackToNetwork(e)) {
+        continue;
+      }
       auto failedLocation = currReader_->getLocation();
       shuffleClient_->excludeFailedFetchLocation(
           failedLocation.hostAndFetchPort(), e);
@@ -268,6 +324,33 @@ CelebornInputStream::getNextChunk() {
   CELEBORN_FAIL("Fetch chunk failed!");
 }
 
+bool CelebornInputStream::tryFallbackToNetwork(const std::exception& error) {
+  auto client = currReader_->getClientForNetworkFallback();
+  if (!client || isExcluded(currReader_->getLocation())) {
+    return false;
+  }
+  auto failedLocation = currReader_->getLocation();
+  LOG(WARNING) << "Local shuffle read failed for "
+               << failedLocation.hostAndFetchPort()
+               << ", falling back to network reads: " << error.what();
+  networkOnlyLocations_.insert(localReadLocationKey(failedLocation));
+  currChunk_.reset();
+  const auto peer = client->peerAddress();
+  auto pendingStreamId = currReader_->takeStreamIdForClose();
+  currReader_.reset();
+  SCOPE_EXIT {
+    if (pendingStreamId) {
+      LocalPartitionReader::scheduleStreamEnd(
+          clientFactory_, failedLocation, *pendingStreamId, peer);
+    }
+  };
+  // TODO: Pass checkpoint metadata when reopening over the network to
+  // avoid fetching batches already delivered by the local reader.
+  currReader_ = createReaderWithRetry(
+      failedLocation, std::move(client), &pendingStreamId);
+  return true;
+}
+
 void CelebornInputStream::verifyChunk(
     const std::unique_ptr<memory::ReadOnlyByteBuffer>& chunk) {
   auto data = chunk->clone();
@@ -304,11 +387,15 @@ void CelebornInputStream::moveToNextReader() {
 }
 
 std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
-    const protocol::PartitionLocation& location) {
+    const protocol::PartitionLocation& location,
+    std::shared_ptr<network::TransportClient> fallbackClient,
+    std::optional<int64_t>* pendingStreamId) {
   const protocol::PartitionLocation* currentLocation = &location;
   std::exception_ptr lastException;
 
   while (fetchChunkRetryCnt_ < fetchChunkMaxRetry_) {
+    // The local reader's connection is valid only for the original location.
+    auto networkClient = std::move(fallbackClient);
     // TODO (Investigate): When a location is already in the exclusion list, the
     // code throws and then retries/sleeps (especially in the no-peer branch).
     // Since isExcluded(*currentLocation) will keep returning true until the
@@ -323,8 +410,13 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
             "Fetch data from excluded worker! {}",
             currentLocation->hostAndFetchPort());
       }
-      auto reader = createReader(*currentLocation);
-      return reader;
+      const bool closeOnThisWorker = pendingStreamId &&
+          currentLocation->host == location.host &&
+          currentLocation->fetchPort == location.fetchPort;
+      return createReader(
+          *currentLocation,
+          std::move(networkClient),
+          closeOnThisWorker ? pendingStreamId : nullptr);
     } catch (const std::exception& e) {
       lastException = std::current_exception();
       shuffleClient_->excludeFailedFetchLocation(
@@ -364,18 +456,60 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
 }
 
 std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
-    const protocol::PartitionLocation& location) {
+    const protocol::PartitionLocation& location,
+    std::shared_ptr<network::TransportClient> networkClient,
+    std::optional<int64_t>* pendingStreamId) {
   switch (location.storageInfo->type) {
     case protocol::StorageInfo::HDD:
     case protocol::StorageInfo::SSD: {
-      // TODO: support localPartitionReader...
+      auto connect = [&] {
+        CELEBORN_CHECK_NOT_NULL(clientFactory_);
+        auto client =
+            clientFactory_->createClient(location.host, location.fetchPort);
+        CELEBORN_CHECK_NOT_NULL(client);
+        return client;
+      };
+      if (!networkClient || !networkClient->active()) {
+        networkClient = connect();
+      }
+      if (pendingStreamId && *pendingStreamId && networkClient->active()) {
+        LocalPartitionReader::sendStreamEnd(
+            *networkClient, clientFactory_, location, **pendingStreamId);
+        // The write-failure callback now owns any retry for this ID.
+        pendingStreamId->reset();
+        if (!networkClient->active()) {
+          networkClient = connect();
+        }
+      }
+      if (!localReadHost_.empty() && location.host == localReadHost_) {
+        auto locationKey = localReadLocationKey(location);
+        if (networkOnlyLocations_.count(locationKey) == 0) {
+          auto localReader = LocalPartitionReader::tryCreate(
+              conf_,
+              shuffleKey_,
+              location,
+              startMapIndex_,
+              endMapIndex_,
+              networkClient,
+              clientFactory_,
+              workersWithLocalOpenFailures_.get());
+          if (localReader) {
+            localReadReport_.openedLocalReader = true;
+            return localReader;
+          }
+          networkOnlyLocations_.insert(std::move(locationKey));
+          if (!networkClient->active()) {
+            networkClient = connect();
+          }
+        }
+      }
       return WorkerPartitionReader::create(
           conf_,
           shuffleKey_,
           location,
           startMapIndex_,
           endMapIndex_,
-          clientFactory_.get());
+          std::move(networkClient));
     }
     case protocol::StorageInfo::HDFS:
     default:

@@ -77,6 +77,10 @@ class MessageDispatcher : public wangle::ClientDispatcherBase<
   virtual void sendRpcRequestWithoutResponse(
       std::unique_ptr<Message> toSendMsg);
 
+  void sendRpcRequestWithoutResponse(
+      std::unique_ptr<Message> toSendMsg,
+      std::function<void(bool)> onWriteComplete);
+
   folly::Future<std::unique_ptr<Message>> operator()(
       std::unique_ptr<Message> toSendMsg) override;
 

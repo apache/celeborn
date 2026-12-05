@@ -16,16 +16,24 @@
  */
 
 #include <cassert>
-#include <cstdio>
+#include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 #include <celeborn/client/ShuffleClient.h>
+#include <celeborn/network/TransportClient.h>
 
 int main(int argc, char** argv) {
   // Read the configs.
-  assert(argc == 9);
+  if (argc != 9 && argc != 11 && argc != 13) {
+    std::cerr << "Expected reader arguments, optional local map range, and "
+                 "optional worker host and fetch port for the disconnect test"
+              << std::endl;
+    return 1;
+  }
   std::string lifecycleManagerHost = argv[1];
   int lifecycleManagerPort = std::atoi(argv[2]);
   std::string appUniqueId = argv[3];
@@ -34,6 +42,18 @@ int main(int argc, char** argv) {
   int numPartitions = std::atoi(argv[6]);
   std::string resultFile = argv[7];
   std::string compressCodec = argv[8];
+  const bool readLocalRange = argc >= 11;
+  const bool waitForDisconnect = argc == 13;
+  const int startMapIndex = readLocalRange ? std::atoi(argv[9]) : 0;
+  const int endMapIndex = readLocalRange ? std::atoi(argv[10]) : INT_MAX;
+  if (readLocalRange &&
+      (numPartitions != 1 || startMapIndex < 0 ||
+       startMapIndex >= endMapIndex || endMapIndex == INT_MAX)) {
+    std::cerr
+        << "Local range reads require one partition and a nonempty map range"
+        << std::endl;
+    return 1;
+  }
   std::cout << "lifecycleManagerHost = " << lifecycleManagerHost
             << ", lifecycleManagerPort = " << lifecycleManagerPort
             << ", appUniqueId = " << appUniqueId
@@ -46,6 +66,11 @@ int main(int argc, char** argv) {
   auto conf = std::make_shared<celeborn::conf::CelebornConf>();
   conf->registerProperty(
       celeborn::conf::CelebornConf::kShuffleCompressionCodec, compressCodec);
+  if (readLocalRange) {
+    conf->registerProperty(
+        celeborn::conf::CelebornConf::kClientReadLocalShuffleFileEnabled,
+        "true");
+  }
   auto clientEndpoint =
       std::make_shared<celeborn::client::ShuffleClientEndpoint>(conf);
   auto shuffleClient = celeborn::client::ShuffleClientImpl::create(
@@ -53,18 +78,53 @@ int main(int argc, char** argv) {
   shuffleClient->setupLifecycleManagerRef(
       lifecycleManagerHost, lifecycleManagerPort);
 
-  // Read data, parse data and sum up.
-  std::vector<long> result(numPartitions, 0);
+  std::ofstream output(resultFile, std::ios::binary);
+  if (!output) {
+    std::cerr << "Could not open result file " << resultFile << std::endl;
+    return 1;
+  }
   shuffleClient->updateReducerFileGroup(shuffleId);
   for (int partitionId = 0; partitionId < numPartitions; partitionId++) {
     auto inputStream = shuffleClient->readPartition(
-        shuffleId, partitionId, attemptId, 0, INT_MAX);
+        shuffleId, partitionId, attemptId, startMapIndex, endMapIndex);
+    if (readLocalRange) {
+      uint8_t buffer[4096];
+      if (waitForDisconnect) {
+        // Hold the reader's pooled fetch connection before signaling the test.
+        auto fetchClient = clientEndpoint->clientFactory()->createClient(
+            argv[11], std::atoi(argv[12]), partitionId);
+        if (inputStream->read(buffer, 0, 1) != 1 ||
+            !output.write(reinterpret_cast<const char*>(buffer), 1).flush()) {
+          std::cerr << "Failed to signal the first local byte" << std::endl;
+          return 1;
+        }
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (fetchClient->active() &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (fetchClient->active()) {
+          std::cerr
+              << "Timed out waiting for the Worker to close the fetch connection"
+              << std::endl;
+          return 1;
+        }
+      }
+      int bytesRead;
+      while ((bytesRead = inputStream->read(buffer, 0, sizeof(buffer))) > 0) {
+        output.write(reinterpret_cast<const char*>(buffer), bytesRead);
+      }
+      continue;
+    }
+
     char c;
     long data = 0;
+    long sum = 0;
     int dataCnt = 0;
     while (inputStream->read((uint8_t*)&c, 0, 1) > 0) {
       if (c == '-') {
-        result[partitionId] += data;
+        sum += data;
         data = 0;
         dataCnt++;
         continue;
@@ -76,19 +136,12 @@ int main(int argc, char** argv) {
       data *= 10;
       data += c - '0';
     }
-    result[partitionId] += data;
-    std::cout << "partition " << partitionId
-              << " sum result = " << result[partitionId]
+    sum += data;
+    std::cout << "partition " << partitionId << " sum result = " << sum
               << ", dataCnt = " << dataCnt << std::endl;
+    output << sum << '\n';
   }
 
-  // Write result to resultFile.
-  remove(resultFile.c_str());
-  std::ofstream of(resultFile);
-  for (int partitionId = 0; partitionId < numPartitions; partitionId++) {
-    of << result[partitionId] << std::endl;
-  }
-  of.close();
-
-  return 0;
+  output.close();
+  return output ? 0 : 1;
 }

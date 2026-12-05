@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include "celeborn/network/TransportClient.h"
+#include "celeborn/network/internal/TransportClientAddress.h"
 
 using namespace celeborn;
 using namespace celeborn::network;
@@ -169,6 +170,19 @@ class TransportClientTest : public testing::Test {
 
 std::unique_ptr<folly::Init> TransportClientTest::follyInit_ = {};
 std::mutex TransportClientTest::initMutex_ = {};
+
+TEST_F(TransportClientTest, resolvesWorkerSocketAddresses) {
+  const uint16_t port = 7338;
+  for (const auto* host : {"[::1]", "::1"}) {
+    SCOPED_TRACE(host);
+    EXPECT_EQ(
+        network::detail::resolveAddress(host, port),
+        folly::SocketAddress("::1", port));
+  }
+  EXPECT_EQ(
+      network::detail::resolveAddress("127.0.0.1", port),
+      folly::SocketAddress("127.0.0.1", port));
+}
 
 TEST_F(TransportClientTest, sendRpcRequestSync) {
   auto mockDispatcher = std::make_unique<MockDispatcher>();

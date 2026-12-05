@@ -18,10 +18,15 @@
 #pragma once
 
 #include <fmt/chrono.h>
+#include <folly/SocketAddress.h>
+#include <folly/futures/Future.h>
 #include <folly/io/IOBuf.h>
 #include <wangle/bootstrap/ClientBootstrap.h>
 #include <wangle/channel/EventBaseHandler.h>
 #include <wangle/service/ClientDispatcher.h>
+#include <chrono>
+#include <mutex>
+#include <optional>
 
 #include "celeborn/conf/CelebornConf.h"
 #include "celeborn/network/Message.h"
@@ -31,6 +36,7 @@
 
 namespace celeborn {
 namespace network {
+
 /**
  * MessageSerializeHandler serializes Message into folly::IOBuf when write(),
  * and deserializes folly::IOBuf into Message when read().
@@ -74,7 +80,9 @@ class TransportClient {
   TransportClient(
       std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
       std::unique_ptr<MessageDispatcher> dispatcher,
-      Timeout defaultTimeout);
+      Timeout defaultTimeout,
+      std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor = nullptr,
+      std::optional<folly::SocketAddress> peerAddress = std::nullopt);
 
   virtual RpcResponse sendRpcRequestSync(const RpcRequest& request) {
     return sendRpcRequestSync(request, defaultTimeout_);
@@ -103,16 +111,30 @@ class TransportClient {
       FetchChunkSuccessCallback onSuccess,
       FetchChunkFailureCallback onFailure);
 
+  // Report socket write success or failure, inline or on the transport thread.
+  virtual void sendRpcRequestWithoutResponse(
+      const RpcRequest& request,
+      std::function<void(bool)> onWriteComplete);
+
   bool active() const {
     return dispatcher_->isAvailable();
+  }
+
+  const std::optional<folly::SocketAddress>& peerAddress() const {
+    return peerAddress_;
   }
 
   ~TransportClient() = default;
 
  private:
+  // The bootstrap releases its executor reference before destroying the
+  // pipeline. Keep the event bases alive until all pipeline handlers have been
+  // destroyed.
+  std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor_;
   std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client_;
   std::unique_ptr<MessageDispatcher> dispatcher_;
   Timeout defaultTimeout_;
+  const std::optional<folly::SocketAddress> peerAddress_;
 };
 
 class MessagePipelineFactory
@@ -123,6 +145,8 @@ class MessagePipelineFactory
 };
 
 class TransportClientFactory {
+  friend class TransportClientFactoryTestPeer;
+
  public:
   TransportClientFactory(const std::shared_ptr<const conf::CelebornConf>& conf);
 
@@ -132,6 +156,19 @@ class TransportClientFactory {
 
   virtual std::shared_ptr<TransportClient>
   createClient(const std::string& host, uint16_t port, int32_t partitionId);
+
+  // Called and completed on the cleanup EventBase. A null client means the
+  // pool is busy. Connection failures complete the future with an exception.
+  virtual folly::Future<std::shared_ptr<TransportClient>>
+  getClientForStreamCleanupAsync(
+      const std::string& host,
+      uint16_t port,
+      std::chrono::steady_clock::time_point deadline,
+      const std::optional<folly::SocketAddress>& peerAddress = std::nullopt);
+
+ protected:
+  virtual std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>>
+  makeStreamCleanupBootstrap();
 
  private:
   struct ClientPool {

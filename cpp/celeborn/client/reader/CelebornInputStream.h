@@ -17,17 +17,25 @@
 
 #pragma once
 
-#include <map>
-#include <set>
+#include <exception>
+#include <memory>
+#include <optional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "celeborn/client/compress/Decompressor.h"
-#include "celeborn/client/reader/WorkerPartitionReader.h"
+#include "celeborn/client/reader/PartitionReader.h"
 #include "celeborn/conf/CelebornConf.h"
 #include "celeborn/protocol/PushFailedBatches.h"
 #include "celeborn/utils/CelebornUtils.h"
 
 namespace celeborn {
+namespace network {
+class TransportClient;
+class TransportClientFactory;
+} // namespace network
+
 namespace client {
 class ShuffleClient;
 
@@ -54,6 +62,10 @@ class CelebornInputStream {
       std::shared_ptr<const protocol::PartitionPushFailedBatches>
           pushFailedBatches = nullptr);
 
+  ~CelebornInputStream();
+  CelebornInputStream(CelebornInputStream&&) = default;
+  CelebornInputStream& operator=(CelebornInputStream&&) = default;
+
   // Returns an empty, no-op stream whose read() immediately yields -1, for a
   // partition with no data.
   static std::unique_ptr<CelebornInputStream> empty();
@@ -70,15 +82,21 @@ class CelebornInputStream {
 
   std::unique_ptr<memory::ReadOnlyByteBuffer> getNextChunk();
 
+  bool tryFallbackToNetwork(const std::exception& error);
+
   void verifyChunk(const std::unique_ptr<memory::ReadOnlyByteBuffer>& chunk);
 
   void moveToNextReader();
 
   std::shared_ptr<PartitionReader> createReaderWithRetry(
-      const protocol::PartitionLocation& location);
+      const protocol::PartitionLocation& location,
+      std::shared_ptr<network::TransportClient> fallbackClient = nullptr,
+      std::optional<int64_t>* pendingStreamId = nullptr);
 
   std::shared_ptr<PartitionReader> createReader(
-      const protocol::PartitionLocation& location);
+      const protocol::PartitionLocation& location,
+      std::shared_ptr<network::TransportClient> networkClient,
+      std::optional<int64_t>* pendingStreamId);
 
   bool isExcluded(const protocol::PartitionLocation& location);
 
@@ -96,15 +114,26 @@ class CelebornInputStream {
 
   void cleanupReader();
 
+  // Transfer the pending close report when the stream moves. Replacing a
+  // stream by move assignment also releases its previous read state.
+  struct LocalReadReport {
+    bool openedLocalReader{false};
+    LocalReadReport() = default;
+    LocalReadReport(LocalReadReport&& other) noexcept;
+    LocalReadReport& operator=(LocalReadReport&& other) noexcept;
+    void printIfLocalReaderOpened() const;
+  } localReadReport_;
+
   std::string shuffleKey_;
   std::shared_ptr<const conf::CelebornConf> conf_;
   std::shared_ptr<network::TransportClientFactory> clientFactory_;
+  std::string localReadHost_;
   std::vector<std::shared_ptr<const protocol::PartitionLocation>> locations_;
   std::vector<int> attempts_;
   int attemptNumber_;
   int startMapIndex_;
   int endMapIndex_;
-  bool shouldDecompress_;
+  protocol::CompressionCodec compressionCodec_;
   std::unique_ptr<compress::Decompressor> decompressor_;
   std::vector<uint8_t> compressedBuf_;
 
@@ -114,12 +143,15 @@ class CelebornInputStream {
   size_t currBatchPos_;
   size_t currBatchSize_;
   std::shared_ptr<PartitionReader> currReader_;
+  std::unordered_set<std::string> networkOnlyLocations_;
   std::vector<std::unique_ptr<std::unordered_set<int>>> batchRecords_;
 
   int fetchChunkRetryCnt_;
   int fetchChunkMaxRetry_;
   utils::Timeout retryWait_;
   std::shared_ptr<FetchExcludedWorkers> fetchExcludedWorkers_;
+  std::shared_ptr<utils::ConcurrentHashSet<std::string>>
+      workersWithLocalOpenFailures_;
   int64_t fetchExcludedWorkerExpireTimeoutMs_;
   bool readSkewPartitionWithoutMapRange_;
   // partitionUniqueId -> "<mapId>-<attemptId>" -> failed batchIds. May be

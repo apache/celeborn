@@ -15,7 +15,12 @@
  * limitations under the License.
  */
 
-#include <stdexcept>
+#include "celeborn/client/compress/Decompressor.h"
+
+#include <zstd.h>
+#include <cstring>
+#include <limits>
+#include <string_view>
 
 #include "celeborn/client/compress/Lz4Decompressor.h"
 #include "celeborn/client/compress/ZstdDecompressor.h"
@@ -24,6 +29,90 @@
 namespace celeborn {
 namespace client {
 namespace compress {
+namespace {
+uint32_t readUInt32LE(const uint8_t* data) {
+  return uint32_t{data[0]} | (uint32_t{data[1]} << 8) |
+      (uint32_t{data[2]} << 16) | (uint32_t{data[3]} << 24);
+}
+} // namespace
+
+int Decompressor::validatedOriginalLen(
+    protocol::CompressionCodec codec,
+    const uint8_t* src,
+    size_t srcSize) {
+  const bool lz4 = codec == protocol::CompressionCodec::LZ4;
+  CELEBORN_CHECK(lz4 || codec == protocol::CompressionCodec::ZSTD);
+  const auto magic = lz4
+      ? std::string_view(Lz4Trait::kMagic, Lz4Trait::kMagicLength)
+      : std::string_view(ZstdTrait::kMagic, ZstdTrait::kMagicLength);
+  const auto headerSize =
+      lz4 ? Lz4Trait::kHeaderLength : ZstdTrait::kHeaderLength;
+  CELEBORN_CHECK_GE(
+      srcSize, headerSize, "Truncated shuffle compression header");
+  CELEBORN_CHECK_EQ(
+      std::memcmp(src, magic.data(), magic.size()),
+      0,
+      "Invalid shuffle compression magic");
+
+  const auto* fields = src + magic.size();
+  const auto method = fields[0];
+  const auto rawMethod =
+      lz4 ? Lz4Trait::kCompressionMethodRaw : ZstdTrait::kCompressionMethodRaw;
+  const auto compressedMethod =
+      lz4 ? Lz4Trait::kCompressionMethodLZ4 : ZstdTrait::kCompressionMethodZstd;
+  const bool raw = method == rawMethod;
+  CELEBORN_CHECK(
+      raw || method == compressedMethod,
+      "Unsupported shuffle compression method {}",
+      method);
+
+  const auto compressedSize = readUInt32LE(fields + 1);
+  const auto originalSize = readUInt32LE(fields + 5);
+  constexpr auto maxSize = std::numeric_limits<int32_t>::max();
+  CELEBORN_CHECK_LE(compressedSize, maxSize, "Invalid compressed shuffle size");
+  CELEBORN_CHECK_LE(originalSize, maxSize, "Invalid original shuffle size");
+  CELEBORN_CHECK_EQ(
+      compressedSize,
+      srcSize - headerSize,
+      "Shuffle compression payload length mismatch");
+  if (raw) {
+    CELEBORN_CHECK_EQ(
+        compressedSize, originalSize, "Invalid raw shuffle block sizes");
+    return static_cast<int>(originalSize);
+  }
+  CELEBORN_CHECK_GT(compressedSize, 0, "Empty compressed shuffle block");
+
+  if (lz4) {
+    // A length extension byte adds at most 255 bytes to the match length.
+    CELEBORN_CHECK_LE(
+        originalSize,
+        uint64_t{255} * compressedSize,
+        "Invalid LZ4 block expansion");
+  } else {
+    // A Zstd block has a 3-byte header and produces at most 128 KiB.
+    constexpr uint64_t maxBlockSize = 128 * 1024;
+    CELEBORN_CHECK_LE(
+        originalSize,
+        (compressedSize / 3) * maxBlockSize,
+        "Invalid Zstd block expansion");
+    const auto* frame = src + headerSize;
+    const auto contentSize = ZSTD_getFrameContentSize(frame, compressedSize);
+    CELEBORN_CHECK_NE(
+        contentSize, ZSTD_CONTENTSIZE_ERROR, "Invalid Zstd frame");
+    if (contentSize != ZSTD_CONTENTSIZE_UNKNOWN &&
+        contentSize != originalSize) {
+      // For concatenated frames, the first frame describes only part of the
+      // output.
+      const auto firstFrameSize =
+          ZSTD_findFrameCompressedSize(frame, compressedSize);
+      CELEBORN_CHECK(
+          !ZSTD_isError(firstFrameSize) && firstFrameSize < compressedSize &&
+              contentSize <= originalSize,
+          "Zstd shuffle frame size mismatch");
+    }
+  }
+  return static_cast<int>(originalSize);
+}
 
 std::unique_ptr<Decompressor> Decompressor::createDecompressor(
     protocol::CompressionCodec codec) {

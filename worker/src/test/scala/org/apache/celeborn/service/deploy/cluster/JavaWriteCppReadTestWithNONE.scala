@@ -21,7 +21,14 @@ import org.apache.celeborn.common.protocol.CompressionCodec
 
 object JavaWriteCppReadTestWithNONE extends JavaCppHybridReadWriteTestBase {
 
-  def main(args: Array[String]) = {
-    testJavaWriteCppRead(CompressionCodec.NONE)
+  def main(args: Array[String]): Unit = {
+    args.toList match {
+      case Nil => testJavaWriteCppRead(CompressionCodec.NONE)
+      case "--local" :: Nil => testJavaWriteCppLocalRead()
+      case "--local-disconnect" :: Nil =>
+        testJavaWriteCppLocalReadAfterDisconnect(failLocalRead = false)
+        testJavaWriteCppLocalReadAfterDisconnect(failLocalRead = true)
+      case _ => throw new IllegalArgumentException("Expected --local or --local-disconnect")
+    }
   }
 }

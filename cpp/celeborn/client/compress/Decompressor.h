@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "celeborn/protocol/CompressionCodec.h"
@@ -32,6 +34,12 @@ class Decompressor {
   virtual int decompress(const uint8_t* src, uint8_t* dst, int dst_off) = 0;
 
   virtual int getOriginalLen(const uint8_t* src) = 0;
+
+  // Validate the block before allocating its declared output size.
+  static int validatedOriginalLen(
+      protocol::CompressionCodec codec,
+      const uint8_t* src,
+      size_t srcSize);
 
   static std::unique_ptr<Decompressor> createDecompressor(
       protocol::CompressionCodec codec);
