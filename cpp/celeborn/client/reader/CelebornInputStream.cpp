@@ -335,12 +335,13 @@ bool CelebornInputStream::tryFallbackToNetwork(const std::exception& error) {
                << ", falling back to network reads: " << error.what();
   networkOnlyLocations_.insert(localReadLocationKey(failedLocation));
   currChunk_.reset();
+  const auto peer = client->peerAddress();
   auto pendingStreamId = currReader_->takeStreamIdForClose();
   currReader_.reset();
   SCOPE_EXIT {
     if (pendingStreamId) {
       LocalPartitionReader::scheduleStreamEnd(
-          clientFactory_, failedLocation, *pendingStreamId);
+          clientFactory_, failedLocation, *pendingStreamId, peer);
     }
   };
   // TODO: Pass checkpoint metadata when reopening over the network to

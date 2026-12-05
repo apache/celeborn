@@ -490,13 +490,13 @@ void MessageDispatcher::sendRpcRequestWithoutResponse(
 
 void MessageDispatcher::sendRpcRequestWithoutResponse(
     std::unique_ptr<Message> toSendMsg,
-    std::function<void()> onWriteFailure) {
+    std::function<void(bool)> onWriteComplete) {
   CELEBORN_CHECK(toSendMsg->type() == Message::RPC_REQUEST);
   const long requestId =
       reinterpret_cast<RpcRequest*>(toSendMsg.get())->requestId();
-  auto notifyFailure = [callback = std::move(onWriteFailure)] {
+  auto notify = [callback = std::move(onWriteComplete)](bool written) {
     if (callback) {
-      folly::makeTryWith(callback);
+      folly::makeTryWith([&] { callback(written); });
     }
   };
 
@@ -507,7 +507,7 @@ void MessageDispatcher::sendRpcRequestWithoutResponse(
     // a response -- and no live socket to write to either.
     LOG(WARNING) << "connection closed before sending requestId " << requestId
                  << " without response";
-    notifyFailure();
+    notify(false);
     return;
   }
 
@@ -528,29 +528,30 @@ void MessageDispatcher::sendRpcRequestWithoutResponse(
     // connection available for other requests.
     LOG(ERROR) << "failed to send requestId " << requestId
                << " without response, errorMsg: " << e.what();
-    notifyFailure();
+    notify(false);
     return;
   } catch (...) {
     // A handler is free to throw something that does not derive from
     // std::exception, and that must not escape a destructor either.
     LOG(ERROR) << "failed to send requestId " << requestId
                << " without response, errorMsg: unknown exception";
-    notifyFailure();
+    notify(false);
     return;
   }
-  std::move(written).thenError(
-      [weakState, requestId, notifyFailure = std::move(notifyFailure)](
-          const folly::exception_wrapper& e) {
-        SCOPE_EXIT {
-          notifyFailure();
-        };
-        if (auto state = weakState.lock()) {
-          state->retire(fmt::format(
-              "Failed to send request {} without response, errorMsg: {}",
-              requestId,
-              e.what().toStdString()));
-        }
-      });
+  std::move(written).thenTry([weakState, requestId, notify = std::move(notify)](
+                                 folly::Try<folly::Unit>&& result) {
+    SCOPE_EXIT {
+      notify(result.hasValue());
+    };
+    if (result.hasException()) {
+      if (auto state = weakState.lock()) {
+        state->retire(fmt::format(
+            "Failed to send request {} without response, errorMsg: {}",
+            requestId,
+            result.exception().what().toStdString()));
+      }
+    }
+  });
 }
 
 void MessageDispatcher::readEOF(Context* ctx) {

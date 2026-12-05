@@ -703,7 +703,7 @@ TEST(MessageDispatcherTest, failedWriteWithoutResponseRetiresConnection) {
 TEST(MessageDispatcherTest, oneWayWriteReportsItsOutcomeAfterClientRelease) {
   for (bool failWrite : {false, true}) {
     SCOPED_TRACE(failWrite);
-    int failures = 0;
+    std::vector<bool> outcomes;
     std::unique_ptr<Message> sentMsg;
     folly::Promise<folly::Unit> writePromise;
     auto pipeline = createMockedPipeline(MockHandler(sentMsg, writePromise));
@@ -712,16 +712,17 @@ TEST(MessageDispatcherTest, oneWayWriteReportsItsOutcomeAfterClientRelease) {
       dispatcher->setPipeline(pipeline.get());
       TransportClient client(nullptr, std::move(dispatcher), Timeout(1000));
       RpcRequest request(6004, toReadOnlyByteBuffer("test-request-body"));
-      client.sendRpcRequestWithoutResponse(request, [&] { ++failures; });
+      client.sendRpcRequestWithoutResponse(
+          request, [&](bool written) { outcomes.push_back(written); });
       ASSERT_NE(sentMsg, nullptr);
-      EXPECT_EQ(failures, 0);
+      EXPECT_TRUE(outcomes.empty());
     }
     if (failWrite) {
       writePromise.setException(std::runtime_error("delayed socket failure"));
     } else {
       writePromise.setValue(folly::unit);
     }
-    EXPECT_EQ(failures, failWrite ? 1 : 0);
+    EXPECT_EQ(outcomes, std::vector<bool>{!failWrite});
   }
 }
 
@@ -744,7 +745,10 @@ TEST(MessageDispatcherTest, throwingWriteWithoutResponseIsReported) {
   EXPECT_NO_THROW(dispatcher->sendRpcRequestWithoutResponse(
       std::make_unique<RpcRequest>(
           /*requestId=*/7007, toReadOnlyByteBuffer("test-request-body")),
-      [&] { ++failures; }));
+      [&](bool written) {
+        EXPECT_FALSE(written);
+        ++failures;
+      }));
   EXPECT_EQ(failures, 1);
 
   // The message was rejected, not the connection.
@@ -786,7 +790,10 @@ TEST(MessageDispatcherTest, sendWithoutResponseAfterCloseIsSkipped) {
   dispatcher->sendRpcRequestWithoutResponse(
       std::make_unique<RpcRequest>(
           /*requestId=*/6003, toReadOnlyByteBuffer("test-request-body")),
-      [&] { ++failures; });
+      [&](bool written) {
+        EXPECT_FALSE(written);
+        ++failures;
+      });
 
   EXPECT_EQ(failures, 1);
   EXPECT_EQ(sentMsg, nullptr);

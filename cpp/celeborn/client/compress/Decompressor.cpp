@@ -71,10 +71,10 @@ int Decompressor::validatedOriginalLen(
   constexpr auto maxSize = std::numeric_limits<int32_t>::max();
   CELEBORN_CHECK_LE(compressedSize, maxSize, "Invalid compressed shuffle size");
   CELEBORN_CHECK_LE(originalSize, maxSize, "Invalid original shuffle size");
-  CELEBORN_CHECK_LE(
+  CELEBORN_CHECK_EQ(
       compressedSize,
       srcSize - headerSize,
-      "Truncated shuffle compression data");
+      "Shuffle compression payload length mismatch");
   if (raw) {
     CELEBORN_CHECK_EQ(
         compressedSize, originalSize, "Invalid raw shuffle block sizes");

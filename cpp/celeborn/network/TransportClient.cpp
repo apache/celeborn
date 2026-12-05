@@ -126,11 +126,13 @@ TransportClient::TransportClient(
     std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
     std::unique_ptr<MessageDispatcher> dispatcher,
     Timeout defaultTimeout,
-    std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor)
+    std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor,
+    std::optional<folly::SocketAddress> peerAddress)
     : clientExecutor_(std::move(clientExecutor)),
       client_(std::move(client)),
       dispatcher_(std::move(dispatcher)),
-      defaultTimeout_(defaultTimeout) {}
+      defaultTimeout_(defaultTimeout),
+      peerAddress_(std::move(peerAddress)) {}
 
 RpcResponse TransportClient::sendRpcRequestSync(
     const RpcRequest& request,
@@ -170,18 +172,18 @@ void TransportClient::sendRpcRequestWithoutResponse(const RpcRequest& request) {
 
 void TransportClient::sendRpcRequestWithoutResponse(
     const RpcRequest& request,
-    std::function<void()> onWriteFailure) {
+    std::function<void(bool)> onWriteComplete) {
   // Keep the callback here until the dispatcher has accepted the request.
   // Cloning the request or submitting it can throw before any write starts.
   auto submission = folly::makeTryWith([&] {
     dispatcher_->sendRpcRequestWithoutResponse(
-        std::make_unique<RpcRequest>(request), onWriteFailure);
+        std::make_unique<RpcRequest>(request), onWriteComplete);
   });
   if (submission.hasException()) {
     LOG(ERROR) << "Failed to submit one-way request " << request.requestId()
                << ": " << submission.exception().what();
-    if (onWriteFailure) {
-      folly::makeTryWith(onWriteFailure);
+    if (onWriteComplete) {
+      folly::makeTryWith([&] { onWriteComplete(false); });
     }
   }
 }
@@ -330,21 +332,6 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
     const std::string& host,
     uint16_t port,
     int32_t partitionId) {
-  return createClient(host, port, partitionId, /*waitForPool=*/true);
-}
-
-std::shared_ptr<TransportClient>
-TransportClientFactory::tryCreateClientForStreamCleanup(
-    const std::string& host,
-    uint16_t port) {
-  return createClient(host, port, /*partitionId=*/0, /*waitForPool=*/false);
-}
-
-std::shared_ptr<TransportClient> TransportClientFactory::createClient(
-    const std::string& host,
-    uint16_t port,
-    int32_t partitionId,
-    bool waitForPool) {
   const auto address = detail::resolveAddress(host, port);
   auto pool = clientPools_.withLock([&](auto& registry) {
     auto iter = registry.find(address);
@@ -358,21 +345,9 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
   });
   auto clientId = partitionId % numConnectionsPerPeer_;
   {
-    std::unique_lock<std::mutex> lock(pool->mutex, std::defer_lock);
-    if (waitForPool) {
-      lock.lock();
-    } else if (!lock.try_lock()) {
-      return nullptr;
-    }
+    std::lock_guard<std::mutex> lock(pool->mutex);
     // TODO: auto-disconnect if the connection is idle for a long time?
-    if (!waitForPool) {
-      // Cleanup can use any live connection to this worker.
-      for (const auto& client : pool->clients) {
-        if (client && client->active()) {
-          return client;
-        }
-      }
-    } else if (pool->clients[clientId] && pool->clients[clientId]->active()) {
+    if (pool->clients[clientId] && pool->clients[clientId]->active()) {
       VLOG(1) << "reusing client for address host " << host << " port " << port;
       return pool->clients[clientId];
     }
@@ -390,7 +365,8 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
           std::move(bootstrap),
           std::move(dispatcher),
           connectTimeout_,
-          clientExecutor_);
+          clientExecutor_,
+          address);
       return pool->clients[clientId];
     } catch (const std::exception& e) {
       std::string errorMsg = fmt::format(
@@ -416,6 +392,87 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
           /*isRetriable=*/true);
     }
   }
+}
+
+std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>>
+TransportClientFactory::makeStreamCleanupBootstrap() {
+  return std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+}
+
+folly::Future<std::shared_ptr<TransportClient>>
+TransportClientFactory::getClientForStreamCleanupAsync(
+    const std::string& host,
+    uint16_t port,
+    std::chrono::steady_clock::time_point deadline,
+    const std::optional<folly::SocketAddress>& peerAddress) {
+  if (std::chrono::steady_clock::now() >= deadline) {
+    return folly::makeFuture<std::shared_ptr<TransportClient>>(
+        folly::FutureTimeout());
+  }
+  // Reuse the address that opened this stream. Resolving a hostname again
+  // could block the cleanup loop or select a different Worker.
+  const auto address =
+      peerAddress ? *peerAddress : folly::SocketAddress(host, port, false);
+  std::shared_ptr<ClientPool> pool;
+  {
+    auto registry = clientPools_.tryLock();
+    if (!registry) {
+      return folly::makeFuture(std::shared_ptr<TransportClient>{});
+    }
+    auto it = registry->find(address);
+    if (it == registry->end()) {
+      return folly::makeFuture<std::shared_ptr<TransportClient>>(
+          std::runtime_error(
+              "No pool for the Worker that opened the local stream"));
+    }
+    pool = it->second;
+  }
+  {
+    std::unique_lock<std::mutex> lock(pool->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return folly::makeFuture(std::shared_ptr<TransportClient>{});
+    }
+    for (const auto& client : pool->clients) {
+      if (client && client->active()) {
+        return folly::makeFuture(client);
+      }
+    }
+  }
+
+  auto* eventBase = folly::EventBaseManager::get()->getExistingEventBase();
+  CELEBORN_CHECK_NOT_NULL(eventBase);
+  auto bootstrap = makeStreamCleanupBootstrap();
+  // Without a thread pool, Wangle connects on the current EventBase. This
+  // private client and its pipeline also get destroyed on that EventBase.
+  bootstrap->pipelineFactory(std::make_shared<MessagePipelineFactory>());
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+      deadline - std::chrono::steady_clock::now());
+  if (remaining.count() <= 0) {
+    return folly::makeFuture<std::shared_ptr<TransportClient>>(
+        folly::FutureTimeout());
+  }
+  return bootstrap->connect(address, remaining)
+      .via(eventBase)
+      .thenValue([bootstrap = std::move(bootstrap),
+                  deadline,
+                  timeout = connectTimeout_,
+                  address](SerializePipeline* pipeline) mutable {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          throw folly::FutureTimeout();
+        }
+        if (!pipeline || !pipeline->getTransport() ||
+            !pipeline->getTransport()->good()) {
+          throw std::runtime_error("Stream cleanup connection closed");
+        }
+        auto dispatcher = std::make_unique<MessageDispatcher>();
+        dispatcher->setPipeline(pipeline);
+        return std::make_shared<TransportClient>(
+            std::move(bootstrap),
+            std::move(dispatcher),
+            timeout,
+            nullptr,
+            address);
+      });
 }
 } // namespace network
 } // namespace celeborn

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <folly/SocketAddress.h>
 #include <fstream>
 
 #include "celeborn/client/reader/PartitionReader.h"
@@ -66,7 +67,8 @@ class LocalPartitionReader : public PartitionReader {
   static void scheduleStreamEnd(
       const std::shared_ptr<network::TransportClientFactory>& clientFactory,
       const protocol::PartitionLocation& location,
-      int64_t streamId) noexcept;
+      int64_t streamId,
+      const std::optional<folly::SocketAddress>& peer = std::nullopt) noexcept;
 
   std::shared_ptr<network::TransportClient> getClientForNetworkFallback()
       const override {

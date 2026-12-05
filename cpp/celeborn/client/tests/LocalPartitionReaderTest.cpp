@@ -48,12 +48,13 @@ class StreamHandlerClient : public TransportClient {
 
   void sendRpcRequestWithoutResponse(
       const RpcRequest& request,
-      std::function<void()>) override {
+      std::function<void(bool)> onWriteComplete) override {
     TransportMessage message(request.body());
     ASSERT_EQ(message.type(), BUFFER_STREAM_END);
     PbBufferStreamEnd end;
     ASSERT_TRUE(end.ParseFromString(message.payload()));
     closedStreamIds.push_back(end.streamid());
+    onWriteComplete(true);
   }
 
   PbStreamHandler handler;
