@@ -19,7 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.IOException
-import java.nio.file.Files
+import java.nio.file.{FileAlreadyExistsException, Files}
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -376,6 +376,35 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     } finally {
       StorageManager.hadoopFs = hadoopFsBefore
       FileUtils.deleteDirectory(hdfsDir.toFile)
+    }
+  }
+
+  test("a discarded file that could not be deleted is deleted again before its path is reused") {
+    withDiskFile(gracefulShutdown = false) { (storageManager, fileInfo, _) =>
+      def createFile(): DiskFileInfo = storageManager.createDiskFile(
+        genPartitionLocation(0, Array(0L)),
+        "app-1",
+        0,
+        "0-0-0",
+        new UserIdentifier("t1", "u1"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)._2
+
+      val shuffleDir = fileInfo.getFile.getParentFile
+      assert(shuffleDir.setWritable(false))
+      try {
+        assume(!shuffleDir.canWrite, "files can still be deleted from a read-only dir")
+        intercept[IOException](
+          storageManager.discardCreatedDiskFile("app-1-0", "0-0-0", fileInfo))
+        assert(storageManager.getFileInfo("app-1-0", "0-0-0") == null)
+        // Still undeletable, so it still blocks its path.
+        intercept[FileAlreadyExistsException](createFile())
+      } finally {
+        shuffleDir.setWritable(true)
+      }
+
+      val recreated = createFile()
+      assert(recreated.getFilePath === fileInfo.getFilePath)
     }
   }
 

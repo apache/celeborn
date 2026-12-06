@@ -55,7 +55,11 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
       numPendingWrites: AtomicInteger,
       notifier: FlushNotifier): TierWriterBase = {
     val storageType = celebornFile.storageType.name()
-    val evictOrder: Option[List[String]] = evictFileOrder.flatMap(policy => policy.get(storageType))
+    // Never evict a file to its own storage type, e.g. MEMORY to MEMORY.
+    val evictOrder: Option[List[String]] = evictFileOrder
+      .flatMap(policy => policy.get(storageType))
+      .map(_.filterNot(StorageInfo.fromStrToType(_) == celebornFile.storageType))
+      .filter(_.nonEmpty)
     evictOrder match {
       case Some(orderList) =>
         createFileWriter(

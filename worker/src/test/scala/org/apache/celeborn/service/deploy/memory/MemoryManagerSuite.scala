@@ -23,6 +23,7 @@ import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 import scala.concurrent.duration.DurationInt
 
 import org.mockito.{Mockito, MockitoSugar}
+import org.mockito.ArgumentMatchers.any
 import org.mockito.MockitoSugar.mock
 import org.scalatest.concurrent.Eventually.eventually
 import org.scalatest.concurrent.Futures.{interval, timeout}
@@ -565,6 +566,30 @@ class MemoryManagerSuite extends CelebornFunSuite {
       }
       Mockito.verify(next, Mockito.never()).evict(true)
     }
+  }
+
+  test("memory file eviction stops when a rollback restores the interrupt status") {
+    val interrupted = mock[PartitionDataWriter]
+    val next = mock[PartitionDataWriter]
+    // The rollback's InterruptedException is suppressed, not a cause.
+    val failure = new IOException("Add flush task timeout.")
+    failure.addSuppressed(new InterruptedException("injected"))
+    Mockito.doAnswer(_ => {
+      Thread.currentThread().interrupt()
+      throw failure
+    }).when(interrupted).evict(true)
+    val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
+    writers.put(memoryFile(2048), interrupted)
+    writers.put(memoryFile(1024), next)
+    val failureReporter = MockitoSugar.spy(reporter())
+    try {
+      MemoryManager.evictMemoryWriters(writers, () => true, failureReporter)
+      assert(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+    }
+    Mockito.verify(next, Mockito.never()).evict(true)
+    Mockito.verify(failureReporter, Mockito.never()).record(any(), any())
   }
 
   test("memory file eviction rethrows a fatal error") {

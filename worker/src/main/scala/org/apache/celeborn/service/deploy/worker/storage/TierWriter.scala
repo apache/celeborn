@@ -247,7 +247,14 @@ abstract class TierWriterBase(
           if (!finalFlush) {
             nextBuffer = takeBuffer()
           }
-          addFlushTask(flushTask)
+          if (!addFlushTask(flushTask)) {
+            val e = new IOException("Add flush task timeout.")
+            // A failed eviction is rolled back, so it must not fail the memory file's notifier.
+            if (!rebuildChunkOffsets) {
+              notifier.setException(e)
+            }
+            throw e
+          }
         } catch {
           case t: Throwable =>
             cancelFlushTask(flushTask)
@@ -318,7 +325,8 @@ abstract class TierWriterBase(
     buffer.release()
   }
 
-  def addFlushTask(task: FlushTask): Unit
+  /** Returns false if the task could not be queued in time. */
+  def addFlushTask(task: FlushTask): Boolean
 
   def takeBufferInternal(): CompositeByteBuf
 
@@ -342,8 +350,9 @@ abstract class TierWriterBase(
   /**
    * Discards this writer after a memory file failed to be evicted to it, before any flush to it was
    * queued. Its files are deleted and it is unregistered, so that the eviction can be retried.
-   * Unlike destroy, it does not set the exception of the notifier, which this writer shares with
-   * the memory file. Every step is attempted, even when an earlier one fails.
+   * Undeletable files are handed to the storage manager to retry. Unlike destroy, it does not
+   * set the exception of the notifier, which this writer shares with the memory file. Every step is
+   * attempted, even when an earlier one fails.
    */
   def discard(): Unit = {
     closed = true
@@ -353,7 +362,9 @@ abstract class TierWriterBase(
     cleanup.attempt(returnBuffer(false))
     discardFiles(cleanup)
     cleanup.attempt {
-      if (!deleteDiscardedFiles()) {
+      val diskFileInfo = fileInfo.asInstanceOf[DiskFileInfo]
+      if (!StorageManager.deleteDiscardedFiles(diskFileInfo)) {
+        storageManager.keepUndeletedDiscardedFile(shuffleKey, diskFileInfo)
         throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
       }
     }
@@ -362,11 +373,6 @@ abstract class TierWriterBase(
 
   // Only a disk or DFS file can be a file to evict to.
   protected def discardFiles(cleanup: CleanupSteps): Unit = {
-    throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
-  }
-
-  /** Returns whether the files are gone. */
-  def deleteDiscardedFiles(): Boolean = {
     throw new UnsupportedOperationException(s"Cannot discard $storageType file $filename")
   }
 
@@ -414,9 +420,6 @@ class MemoryTierWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     fileInfo)
 
-  // A failed eviction target whose files could not be deleted, which blocks creating it again.
-  @volatile private var undeletedEvictionTarget: TierWriterBase = _
-
   override def needEvict(): Boolean = {
     flushBuffer.readableBytes() > memoryFileStorageMaxFileSize && storageManager.localOrDfsStorageAvailable
   }
@@ -462,32 +465,7 @@ class MemoryTierWriter(
     }
     val cleanup = new CleanupSteps
     cleanup.attempt(file.discard())
-    if (cleanup.failed) {
-      undeletedEvictionTarget = file
-    }
     cleanup.addSuppressedTo(failure)
-  }
-
-  def deleteUndeletedEvictionTarget(): Unit = {
-    val target = undeletedEvictionTarget
-    if (target != null) {
-      try {
-        if (target.deleteDiscardedFiles()) {
-          undeletedEvictionTarget = null
-        }
-      } catch {
-        case NonFatal(e) =>
-          logDebug(s"Failed to delete discarded file ${target.fileInfo.getFilePath}", e)
-      }
-    }
-  }
-
-  override def notifyFileCommitted(): Unit = {
-    deleteUndeletedEvictionTarget()
-  }
-
-  override def cleanLocalOrDfsFiles(): Unit = {
-    deleteUndeletedEvictionTarget()
   }
 
   // Memory file won't produce flush task
@@ -528,8 +506,9 @@ class MemoryTierWriter(
     }
   }
 
-  override def addFlushTask(task: FlushTask): Unit = {
+  override def addFlushTask(task: FlushTask): Boolean = {
     // memory tier write does not need flush tasks
+    true
   }
 
   override def getFlusher(): Flusher = {
@@ -654,12 +633,6 @@ class LocalTierWriter(
       diskFileInfo))
   }
 
-  // deleteAllFiles ignores whether File#delete succeeds.
-  override def deleteDiscardedFiles(): Boolean = {
-    diskFileInfo.deleteAllFiles(null)
-    !diskFileInfo.getFile.exists()
-  }
-
   override def takeBufferInternal(): CompositeByteBuf = {
     flusher.takeBuffer()
   }
@@ -675,12 +648,8 @@ class LocalTierWriter(
     }
   }
 
-  override def addFlushTask(task: FlushTask): Unit = {
-    if (!flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)) {
-      val e = new IOException("Add flush task timeout.")
-      notifier.setException(e)
-      throw e
-    }
+  override def addFlushTask(task: FlushTask): Boolean = {
+    flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)
   }
 
   def getFlusher(): Flusher = {
@@ -748,42 +717,9 @@ class DfsTierWriter(
 
   private def openFile(): Unit = {
     try {
-      hdfsStream = hadoopFs.create(dfsFileInfo.getDfsPath, true)
-      if (!workerReuseHdfsOutputStreamEnabled) {
-        closeHdfsStream()
-      }
-      hadoopFs.setReplication(dfsFileInfo.getDfsPath, conf.workerDfsReplicationFactor.toShort);
-      if (dfsFileInfo.isS3) {
-        val uri = hadoopFs.getUri
-        val bucketName = uri.getHost
-        val index = dfsFileInfo.getFilePath.indexOf(bucketName)
-        val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
-
-        this.s3MultipartUploadHandler = TierWriterHelper.getS3MultipartUploadHandler(
-          storageManager.s3MultipartUploadHandlerSharedState,
-          key)
-        s3MultipartUploadHandler.startUpload()
-      } else if (dfsFileInfo.isOSS) {
-        val configuration = hadoopFs.getConf
-        val ossEndpoint = configuration.get("fs.oss.endpoint")
-        val ossAccessKey = configuration.get("fs.oss.accessKeyId")
-        val ossSecretKey = configuration.get("fs.oss.accessKeySecret")
-
-        val uri = hadoopFs.getUri
-        val bucketName = uri.getHost
-        val index = dfsFileInfo.getFilePath.indexOf(bucketName)
-        val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
-
-        this.ossMultipartUploadHandler = TierWriterHelper.getOssMultipartUploadHandler(
-          ossEndpoint,
-          bucketName,
-          ossAccessKey,
-          ossSecretKey,
-          key)
-        ossMultipartUploadHandler.startUpload()
-      }
+      createFile()
     } catch {
-      case _: IOException =>
+      case e: IOException =>
         try
         // If create file failed, wait 10 ms and retry
         Thread.sleep(10)
@@ -791,11 +727,52 @@ class DfsTierWriter(
           case ex: InterruptedException =>
             throw new RuntimeException(ex)
         }
+        // Start over, so the retry is fully initialized and leaves no closed stream behind.
         closeHdfsStream()
-        hdfsStream = hadoopFs.create(dfsFileInfo.getDfsPath, true)
-        if (!workerReuseHdfsOutputStreamEnabled) {
-          hdfsStream.close()
+        try {
+          createFile()
+        } catch {
+          case t: Throwable =>
+            t.addSuppressed(e)
+            throw t
         }
+    }
+  }
+
+  private def createFile(): Unit = {
+    hdfsStream = hadoopFs.create(dfsFileInfo.getDfsPath, true)
+    if (!workerReuseHdfsOutputStreamEnabled) {
+      closeHdfsStream()
+    }
+    hadoopFs.setReplication(dfsFileInfo.getDfsPath, conf.workerDfsReplicationFactor.toShort);
+    if (dfsFileInfo.isS3) {
+      val uri = hadoopFs.getUri
+      val bucketName = uri.getHost
+      val index = dfsFileInfo.getFilePath.indexOf(bucketName)
+      val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
+
+      this.s3MultipartUploadHandler = TierWriterHelper.getS3MultipartUploadHandler(
+        storageManager.s3MultipartUploadHandlerSharedState,
+        key)
+      s3MultipartUploadHandler.startUpload()
+    } else if (dfsFileInfo.isOSS) {
+      val configuration = hadoopFs.getConf
+      val ossEndpoint = configuration.get("fs.oss.endpoint")
+      val ossAccessKey = configuration.get("fs.oss.accessKeyId")
+      val ossSecretKey = configuration.get("fs.oss.accessKeySecret")
+
+      val uri = hadoopFs.getUri
+      val bucketName = uri.getHost
+      val index = dfsFileInfo.getFilePath.indexOf(bucketName)
+      val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
+
+      this.ossMultipartUploadHandler = TierWriterHelper.getOssMultipartUploadHandler(
+        ossEndpoint,
+        bucketName,
+        ossAccessKey,
+        ossSecretKey,
+        key)
+      ossMultipartUploadHandler.startUpload()
     }
   }
 
@@ -953,12 +930,6 @@ class DfsTierWriter(
       dfsFileInfo))
   }
 
-  // deleteAllFiles ignores the failures to delete.
-  override def deleteDiscardedFiles(): Boolean = {
-    dfsFileInfo.deleteAllFiles(hadoopFs)
-    !hadoopFs.exists(dfsFileInfo.getDfsPath)
-  }
-
   override def takeBufferInternal(): CompositeByteBuf = {
     flusher.takeBuffer()
   }
@@ -974,12 +945,8 @@ class DfsTierWriter(
     }
   }
 
-  override def addFlushTask(task: FlushTask): Unit = {
-    if (!flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)) {
-      val e = new IOException("Add flush task timeout.")
-      notifier.setException(e)
-      throw e
-    }
+  override def addFlushTask(task: FlushTask): Boolean = {
+    flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)
   }
 
   def getFlusher(): Flusher = {

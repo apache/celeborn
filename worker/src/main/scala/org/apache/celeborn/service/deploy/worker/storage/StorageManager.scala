@@ -28,6 +28,7 @@ import java.util.function.{BiConsumer, IntUnaryOperator}
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import io.netty.buffer.ByteBufAllocator
@@ -50,7 +51,7 @@ import org.apache.celeborn.service.deploy.worker._
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.MemoryPressureListener
 import org.apache.celeborn.service.deploy.worker.shuffledb.{DB, DBBackend, DBProvider}
-import org.apache.celeborn.service.deploy.worker.storage.StorageManager.hadoopFs
+import org.apache.celeborn.service.deploy.worker.storage.StorageManager.{hadoopFs, UndeletedFile}
 
 final private[worker] class StorageManager(conf: CelebornConf, workerSource: AbstractSource)
   extends ShuffleRecoverHelper with DeviceObserver with Logging with MemoryPressureListener {
@@ -65,6 +66,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   // (shuffleKey->(filename->DiskFileInfo))
   private val diskFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, DiskFileInfo]]()
+
+  // (filePath->UndeletedFile) discarded files that could not be deleted. Deleted again before
+  // their path is reused, or when their shuffle expires.
+  private val undeletedDiscardedFiles =
+    JavaUtils.newConcurrentHashMap[String, UndeletedFile]()
+
   // (shuffleKey->(filename->MemoryFileInfo))
   val memoryFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, MemoryFileInfo]]()
@@ -598,10 +605,34 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (shuffleDiskFileInfos != null) {
       shuffleDiskFileInfos.remove(fileName, fileInfo)
     }
-    if (fileInfo.isDFS) {
-      fileInfo.deleteAllFiles(StorageManager.hadoopFs.get(fileInfo.getStorageType))
-    } else {
-      fileInfo.deleteAllFiles(null)
+    if (!StorageManager.deleteDiscardedFiles(fileInfo)) {
+      keepUndeletedDiscardedFile(shuffleKey, fileInfo)
+      throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
+    }
+  }
+
+  def keepUndeletedDiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo): Unit = {
+    logWarning(s"Failed to delete discarded file ${fileInfo.getFilePath}, will retry later.")
+    undeletedDiscardedFiles.put(fileInfo.getFilePath, UndeletedFile(shuffleKey, fileInfo))
+  }
+
+  /** Returns true if `file` was a kept discarded file and is now deleted. */
+  private def retryDeleteDiscardedFile(file: File): Boolean = {
+    val undeleted = undeletedDiscardedFiles.get(file.getAbsolutePath)
+    if (undeleted == null || !StorageManager.deleteDiscardedFiles(undeleted.fileInfo)) {
+      return false
+    }
+    undeletedDiscardedFiles.remove(file.getAbsolutePath, undeleted)
+    true
+  }
+
+  private def deleteDiscardedFilesOfShuffle(shuffleKey: String): Unit = {
+    undeletedDiscardedFiles.asScala.foreach { case (path, undeleted) =>
+      if (undeleted.shuffleKey == shuffleKey && undeletedDiscardedFiles.remove(path, undeleted)) {
+        if (!StorageManager.deleteDiscardedFiles(undeleted.fileInfo)) {
+          logWarning(s"Failed to delete discarded file $path of expired shuffle $shuffleKey.")
+        }
+      }
     }
   }
 
@@ -756,6 +787,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       cleanDB: Boolean = true): Unit = {
     expiredShuffleKeys.asScala.foreach { shuffleKey =>
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
+      deleteDiscardedFilesOfShuffle(shuffleKey)
       if (diskFileInfos.containsKey(shuffleKey)) {
         val removedFileInfos = diskFileInfos.remove(shuffleKey)
         val expireStorageTypes = mutable.Set[StorageInfo.Type]()
@@ -1308,7 +1340,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         shuffleDir.mkdirs()
         val file = new File(shuffleDir, fileName)
         try {
-          if (file.exists()) {
+          if (file.exists() && !retryDeleteDiscardedFile(file)) {
             throw new FileAlreadyExistsException(
               s"Shuffle data file ${file.getAbsolutePath} already exists.")
           } else {
@@ -1391,6 +1423,27 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 }
 
-object StorageManager {
+object StorageManager extends Logging {
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
+
+  private case class UndeletedFile(shuffleKey: String, fileInfo: DiskFileInfo)
+
+  /** Returns true if the data file is gone. */
+  def deleteDiscardedFiles(fileInfo: DiskFileInfo): Boolean = {
+    try {
+      if (fileInfo.isDFS) {
+        val fs = hadoopFs.get(fileInfo.getStorageType)
+        fileInfo.deleteAllFiles(fs)
+        !fs.exists(fileInfo.getDfsPath)
+      } else {
+        // deleteAllFiles ignores whether File#delete succeeds.
+        fileInfo.deleteAllFiles(null)
+        !fileInfo.getFile.exists()
+      }
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Failed to delete discarded file ${fileInfo.getFilePath}", e)
+        false
+    }
+  }
 }

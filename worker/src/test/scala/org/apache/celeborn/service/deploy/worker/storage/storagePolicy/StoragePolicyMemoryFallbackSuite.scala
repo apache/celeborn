@@ -46,10 +46,13 @@ class StoragePolicyMemoryFallbackSuite extends CelebornFunSuite {
       val locationType: Type = Type.MEMORY,
       createOrder: String = "MEMORY,S3",
       backends: Set[Type] = Set(Type.S3),
-      val memoryAvailable: Boolean = false) {
+      val memoryAvailable: Boolean = false,
+      evictOrder: String = null) {
     val conf = new CelebornConf()
       .set("celeborn.worker.storage.storagePolicy.createFilePolicy", createOrder)
-      .set("celeborn.worker.storage.storagePolicy.evictPolicy", createOrder)
+      .set(
+        "celeborn.worker.storage.storagePolicy.evictPolicy",
+        Option(evictOrder).getOrElse(createOrder))
     val manager = Mockito.mock(classOf[StorageManager])
     val source = Mockito.mock(classOf[AbstractSource])
     val hdfsFlusher = Mockito.mock(classOf[HdfsFlusher])
@@ -291,6 +294,37 @@ class StoragePolicyMemoryFallbackSuite extends CelebornFunSuite {
         new AtomicInteger(),
         new FlushNotifier)
       f.assertRemoteWriter(writer, Type.HDFS)
+    }
+  }
+
+  Seq("MEMORY,MEMORY,HDFS", "MEMORY,MEMORY").foreach { evictOrder =>
+    test(s"a memory file is not evicted to memory with evict policy $evictOrder") {
+      withStorage(new Fixture(
+        allowedTypes = StorageInfo.ALL_TYPES_AVAILABLE_MASK,
+        createOrder = "MEMORY,HDFS",
+        backends = Set(Type.HDFS),
+        memoryAvailable = true,
+        evictOrder = evictOrder)) { f =>
+        val memoryWriter = Mockito.mock(classOf[MemoryTierWriter])
+        Mockito.when(memoryWriter.storageType).thenReturn(Type.MEMORY)
+        val writer = f.policy.getEvictedFileWriter(
+          memoryWriter,
+          f.context,
+          new AtomicInteger(),
+          new FlushNotifier)
+        if (evictOrder.endsWith("HDFS")) {
+          f.assertRemoteWriter(writer, Type.HDFS)
+        } else {
+          assert(writer == null)
+        }
+        Mockito.verify(f.manager, Mockito.never()).createMemoryFileInfo(
+          anyString(),
+          anyInt(),
+          anyString(),
+          any[UserIdentifier](),
+          any[PartitionType](),
+          anyBoolean())
+      }
     }
   }
 

@@ -343,7 +343,8 @@ public class MemoryManager {
       try {
         writer.evict(true);
       } catch (Throwable t) {
-        if (isInterrupted(t)) {
+        // An interrupted rollback only restores the interrupt status, its cause chain has none.
+        if (isInterrupted(t) || Thread.currentThread().isInterrupted()) {
           logger.warn("Interrupted while evicting writer {}, stop evicting", writer, t);
           break;
         }

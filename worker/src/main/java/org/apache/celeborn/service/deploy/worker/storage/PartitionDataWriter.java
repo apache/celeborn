@@ -221,10 +221,6 @@ public class PartitionDataWriter implements DeviceObserver {
     if (!(currentTierWriter.fileInfo() instanceof MemoryFileInfo)) {
       return;
     }
-    // A file left by a failed eviction blocks creating the same file again.
-    if (currentTierWriter instanceof MemoryTierWriter) {
-      ((MemoryTierWriter) currentTierWriter).deleteUndeletedEvictionTarget();
-    }
     // Returns null when there is no evict policy for memory files, and throws a
     // CelebornIOException when no storage in the evict policy is available.
     TierWriterBase newTierWriter =
@@ -300,6 +296,10 @@ public class PartitionDataWriter implements DeviceObserver {
     // A committed file is already flushed and visible to fetch requests,
     // a device error broadcast must not destroy it.
     if (currentTierWriter.committed()) {
+      return;
+    }
+    // The error may be for a discarded eviction target, while the current file is not on disk.
+    if (!(currentTierWriter instanceof LocalTierWriter)) {
       return;
     }
     destroy(

@@ -460,6 +460,12 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       .doCallRealMethod()
       .when(flusher).addTask(any[FlushTask], any[Long], any[Int]))
 
+  testEvictionRetry[IOException](
+    "a failed eviction can be retried when queueing its flush times out")((flusher, _) =>
+    Mockito.doReturn(false, Nil: _*)
+      .doCallRealMethod()
+      .when(flusher).addTask(any[FlushTask], any[Long], any[Int]))
+
   testEvictionRetry[OutOfMemoryError](
     "a failed eviction can be retried when the buffer for the next writes can not be taken")(
     (flusher, _) =>
@@ -474,7 +480,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     (_, _) => Thread.currentThread().interrupt())
 
   testEvictionRetry[InterruptedException](
-    "a failed eviction can be retried once the target that could not be deleted is deleted")(
+    "a failed eviction hands the target that could not be deleted to the storage manager")(
     (flusher, dir) => {
       Mockito.doAnswer(_ => throw new InterruptedException("injected"))
         .doCallRealMethod()
@@ -482,14 +488,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       assert(dir.setWritable(false))
       assume(!dir.canWrite, "files can still be deleted from a read-only dir")
     },
-    (memoryTierWriter, target, _, failure) => {
-      val file = target.fileInfo.asInstanceOf[DiskFileInfo].getFile
-      assert(file.exists())
+    (_, target, storageManager, failure) => {
+      val fileInfo = target.fileInfo.asInstanceOf[DiskFileInfo]
+      assert(fileInfo.getFile.exists())
       assert(failure.getSuppressed.exists(_.getMessage.startsWith("Failed to delete")))
+      // StorageManagerSuite covers the retried deletion.
+      Mockito.verify(storageManager).keepUndeletedDiscardedFile(target.shuffleKey, fileInfo)
 
-      file.getParentFile.setWritable(true)
-      memoryTierWriter.deleteUndeletedEvictionTarget()
-      assert(!file.exists())
+      fileInfo.getFile.getParentFile.setWritable(true)
+      assert(fileInfo.getFile.delete())
     })
 
   test("memory tier eviction keeps map ids written before the eviction") {
@@ -559,6 +566,19 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       any[FlushNotifier])
     assert(writer.getCurrentFileInfo eq localTierWriter.fileInfo)
     localTierWriter.close()
+  }
+
+  test("a device error does not destroy a memory file") {
+    val memoryTierWriter = prepareMemoryWriter
+    val writer = partitionDataWriterOver(memoryTierWriter, Mockito.mock(classOf[StoragePolicy]))
+    try {
+      // E.g. an in-flight error for an eviction target that was rolled back.
+      writer.notifyError("disk1", DiskStatus.CRITICAL_ERROR)
+      assert(!memoryTierWriter.closed)
+      assert(writer.getException == null)
+    } finally {
+      memoryTierWriter.destroy(new IOException("test cleanup"))
+    }
   }
 
   /**
@@ -948,12 +968,20 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     super.afterAll()
   }
 
-  /** Runs `body` on a DFS writer holding 1024 bytes; creating a file ending in `failOn` fails. */
-  private def withDfsTierWriter(failOn: String = null, failAppendClose: Boolean = false)(
+  /**
+   * Runs `body` on a DFS writer holding 1024 bytes. Creating a file ending in `failOn` fails, and
+   * so do the first `failedDataFileCreates` creates of the data file.
+   */
+  private def withDfsTierWriter(
+      failOn: String = null,
+      failAppendClose: Boolean = false,
+      failedDataFileCreates: Int = 0,
+      setReplicationCalls: AtomicInteger = new AtomicInteger())(
       body: (DfsTierWriter, DiskFileInfo, FileSystem) => Unit): Unit = {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES.key, "0")
       .set(CelebornConf.WORKER_REUSE_HDFS_OUTPUT_STREAM_ENABLED.key, "false")
+    val dataFileCreatesToFail = new AtomicInteger(failedDataFileCreates)
     val fs = new RawLocalFileSystem() {
       override def create(
           f: Path,
@@ -963,7 +991,17 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
           blockSize: Long,
           progress: Progressable): FSDataOutputStream = {
         if (failOn != null && f.getName.endsWith(failOn)) throw new IOException("injected")
-        super.create(f, overwrite, bufferSize, replication, blockSize, progress)
+        val out = super.create(f, overwrite, bufferSize, replication, blockSize, progress)
+        if (f.getName == "1-0-0" && dataFileCreatesToFail.getAndDecrement() > 0) {
+          out.close()
+          throw new IOException("injected data file create failure")
+        }
+        out
+      }
+
+      override def setReplication(src: Path, replication: Short): Boolean = {
+        setReplicationCalls.incrementAndGet()
+        super.setReplication(src, replication)
       }
 
       // Drops the appended bytes and fails on close, like an append that never persisted.
@@ -1033,6 +1071,17 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
       assert(fs.exists(fileInfo.getDfsIndexPath))
       assert(fs.exists(fileInfo.getDfsWriterSuccessPath))
+    }
+  }
+
+  test("dfs tier writer persists its data and is initialized when creating its file is retried") {
+    val setReplicationCalls = new AtomicInteger()
+    withDfsTierWriter(failedDataFileCreates = 1, setReplicationCalls = setReplicationCalls) {
+      (dfsTierWriter, fileInfo, fs) =>
+        assert(setReplicationCalls.get() === 1)
+        assert(dfsTierWriter.close() === 1024)
+        // The data was persisted, not written to a closed stream.
+        assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
     }
   }
 
