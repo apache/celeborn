@@ -153,20 +153,29 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
   }
 
   /**
-   * Native transports require a DefaultFileRegion for sendfile. Open it when the channel is
-   * writable.
+   * Native transports require a DefaultFileRegion for sendfile. In lazy mode, hold the queue
+   * position until Netty completes the region write. The callback resumes the channel's writer.
    */
-  public Object convertToNettyForNativeWrite() throws IOException {
+  public Object convertToNettyForNativeWrite(Runnable resumeTransfer) throws IOException {
     if (!conf.lazyFileDescriptor()) {
       return openFileRegion();
     }
     return new ChunkedInput<DefaultFileRegion>() {
       private boolean emitted;
+      private boolean finished;
 
       @Override
       public DefaultFileRegion readChunk(ByteBufAllocator allocator) throws IOException {
         if (emitted) return null;
-        DefaultFileRegion result = openFileRegion();
+        DefaultFileRegion result =
+            new NativeFileRegion(
+                FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot),
+                offset,
+                length,
+                () -> {
+                  finished = true;
+                  resumeTransfer.run();
+                });
         emitted = true;
         return result;
       }
@@ -178,7 +187,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
       @Override
       public boolean isEndOfInput() {
-        return emitted;
+        return finished;
       }
 
       @Override
@@ -188,7 +197,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
       @Override
       public long progress() {
-        return emitted ? length : 0;
+        return finished ? length : 0;
       }
 
       @Override
@@ -197,6 +206,20 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
         emitted = true;
       }
     };
+  }
+
+  /** File region sent directly by the native transport with a successful-write callback. */
+  public static final class NativeFileRegion extends DefaultFileRegion {
+    private final Runnable onSuccess;
+
+    private NativeFileRegion(FileChannel channel, long offset, long length, Runnable onSuccess) {
+      super(channel, offset, length);
+      this.onSuccess = onSuccess;
+    }
+
+    public void writeSucceeded() {
+      onSuccess.run();
+    }
   }
 
   private final class LazyFileRegion extends AbstractFileRegion {

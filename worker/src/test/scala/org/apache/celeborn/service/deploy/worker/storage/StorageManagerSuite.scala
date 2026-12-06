@@ -1253,6 +1253,58 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  localStorageTest("a recovered directory serves and cleans old partitions before restart") {
+    withDiskFile(gracefulShutdown = true) { (manager, info, conf) =>
+      val root = info.getLocalStorageRoot
+      val offline = root.resolveSibling("offline")
+      val base = Paths.get(conf.workerBaseDirs.head._1)
+      val healthyBase = base.resolveSibling("healthy-disk")
+      conf.set(WORKER_STORAGE_DIRS, Seq(base.toString, healthyBase.toString))
+      conf.set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, 100L)
+      Files.write(info.getFile.toPath, Array[Byte](42))
+      info.getReduceFileMeta.addChunkOffset(1)
+      val expired = createTestPartition(manager, 1, "0-0-0")
+      manager.notifyFileInfoCommitted("app-1-0", "0-0-0", info)
+      manager.notifyFileInfoCommitted("app-1", "0-0-0", expired)
+      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      Files.move(root, offline)
+      Files.createFile(root)
+      val running = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(running.getFileInfo("app-1-0", "0-0-0") == null)
+        running.cleanupExpiredShuffleKey(new util.HashSet[String](Seq("app-1").asJava))
+
+        // An empty directory at the mount path cannot satisfy either pending operation.
+        Files.delete(root)
+        Files.createDirectory(root)
+        running.saveAllCommittedFileInfosToDB()
+        assert(running.getFileInfo("app-1-0", "0-0-0") == null)
+        assert(running.shuffleKeySet().contains("app-1"))
+
+        Files.move(offline, root, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        awaitCondition(running.getFileInfo("app-1-0", "0-0-0") != null)
+        awaitCondition(!running.shuffleKeySet().contains("app-1"))
+        assert(running.getFileInfo("app-1", "0-0-0") == null)
+        assert(!expired.getFile.getParentFile.exists())
+
+        val recovered = running.getFileInfo("app-1-0", "0-0-0").asInstanceOf[DiskFileInfo]
+        val chunks = new FileChunkBuffers(recovered, new TransportConf("fetch", conf))
+        assert(chunks.chunk(0, 0, 1).nioByteBuffer().get() == 42)
+        running.cleanFile("app-1-0", "0-0-0")
+        assert(!info.getFile.exists())
+        running.cleanupExpiredShuffleKey(new util.HashSet[String](Seq("app-1-0").asJava))
+        awaitCondition(!info.getFile.getParentFile.exists())
+
+        assert(!running.healthyLocalWorkingDirs().contains(root.toFile))
+        assert(!running.allDisksSnapshot().exists(_.dirs.contains(root.toFile)))
+        running.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        val fresh = createTestPartition(running, 2, "0-0-0")
+        assert(fresh.getFile.toPath.startsWith(healthyBase.toRealPath()))
+      } finally running.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+  }
+
   localStorageTest("queued shuffle cleanup rechecks disk health before opening the directory") {
     withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
       val disk = manager.localDisksSnapshot().head

@@ -38,6 +38,7 @@ import io.netty.handler.stream.ChunkedInput;
 import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer.NativeFileRegion;
 import org.apache.celeborn.common.network.util.TransportConf;
 
 public class FileSegmentManagedBufferSuiteJ {
@@ -54,7 +55,8 @@ public class FileSegmentManagedBufferSuiteJ {
       FileRegion unused = (FileRegion) segment.convertToNetty();
       assertTrue(unused.release());
       FileRegion lazy = (FileRegion) segment.convertToNetty();
-      ChunkedInput<?> nativeWrite = (ChunkedInput<?>) segment.convertToNettyForNativeWrite();
+      ChunkedInput<?> nativeWrite =
+          (ChunkedInput<?>) segment.convertToNettyForNativeWrite(() -> {});
       try {
         assertFalse(nativeWrite.isEndOfInput());
         Files.write(file, new byte[] {1, 2, 3, 4});
@@ -72,14 +74,17 @@ public class FileSegmentManagedBufferSuiteJ {
             assertThrows(IOException.class, pastEnd::createInputStream).getCause()
                 instanceof EOFException);
         assertRegion(lazy);
-        DefaultFileRegion nativeRegion =
-            (DefaultFileRegion) nativeWrite.readChunk(UnpooledByteBufAllocator.DEFAULT);
+        NativeFileRegion nativeRegion =
+            (NativeFileRegion) nativeWrite.readChunk(UnpooledByteBufAllocator.DEFAULT);
         try {
           assertRegion(nativeRegion);
-          assertTrue(nativeWrite.isEndOfInput());
+          assertFalse(nativeWrite.isEndOfInput());
+          assertNull(nativeWrite.readChunk(UnpooledByteBufAllocator.DEFAULT));
         } finally {
           nativeRegion.release();
         }
+        nativeRegion.writeSucceeded();
+        assertTrue(nativeWrite.isEndOfInput());
         when(conf.lazyFileDescriptor()).thenReturn(false);
         FileRegion eager = (DefaultFileRegion) segment.convertToNetty();
         try {
