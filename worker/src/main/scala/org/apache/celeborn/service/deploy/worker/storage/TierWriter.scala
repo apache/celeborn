@@ -247,16 +247,13 @@ abstract class TierWriterBase(
           if (!finalFlush) {
             nextBuffer = takeBuffer()
           }
-          if (!addFlushTask(flushTask)) {
-            val e = new IOException("Add flush task timeout.")
-            // A failed eviction is rolled back, so it must not fail the memory file's notifier.
-            if (!rebuildChunkOffsets) {
-              notifier.setException(e)
-            }
-            throw e
-          }
+          addFlushTask(flushTask)
         } catch {
           case t: Throwable =>
+            // A failed eviction is rolled back, so it must not fail the memory file's notifier.
+            if (t.isInstanceOf[FlushTaskTimeoutException] && !rebuildChunkOffsets) {
+              notifier.setException(t.asInstanceOf[IOException])
+            }
             cancelFlushTask(flushTask)
             if (nextBuffer != null) {
               returnUnusedBuffer(nextBuffer)
@@ -325,8 +322,7 @@ abstract class TierWriterBase(
     buffer.release()
   }
 
-  /** Returns false if the task could not be queued in time. */
-  def addFlushTask(task: FlushTask): Boolean
+  def addFlushTask(task: FlushTask): Unit
 
   def takeBufferInternal(): CompositeByteBuf
 
@@ -506,9 +502,8 @@ class MemoryTierWriter(
     }
   }
 
-  override def addFlushTask(task: FlushTask): Boolean = {
+  override def addFlushTask(task: FlushTask): Unit = {
     // memory tier write does not need flush tasks
-    true
   }
 
   override def getFlusher(): Flusher = {
@@ -648,8 +643,10 @@ class LocalTierWriter(
     }
   }
 
-  override def addFlushTask(task: FlushTask): Boolean = {
-    flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)
+  override def addFlushTask(task: FlushTask): Unit = {
+    if (!flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)) {
+      throw new FlushTaskTimeoutException
+    }
   }
 
   def getFlusher(): Flusher = {
@@ -945,8 +942,10 @@ class DfsTierWriter(
     }
   }
 
-  override def addFlushTask(task: FlushTask): Boolean = {
-    flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)
+  override def addFlushTask(task: FlushTask): Unit = {
+    if (!flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)) {
+      throw new FlushTaskTimeoutException
+    }
   }
 
   def getFlusher(): Flusher = {
@@ -973,6 +972,8 @@ class DfsTierWriter(
     }
   }
 }
+
+private[storage] class FlushTaskTimeoutException extends IOException("Add flush task timeout.")
 
 /**
  * Runs every cleanup step even if one fails, keeping the first failure with the others suppressed.
