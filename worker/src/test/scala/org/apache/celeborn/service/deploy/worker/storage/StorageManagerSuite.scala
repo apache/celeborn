@@ -1277,6 +1277,10 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       MemoryManager.initialize(conf)
       manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
       val location = genPartitionLocation(0, Array(0L))
+      location.setStorageInfo(new StorageInfo(
+        "/",
+        StorageInfo.Type.HDD,
+        StorageInfo.LOCAL_DISK_MASK))
       val dir =
         Files.createDirectories(info.getFile.getParentFile.getParentFile.toPath.resolve("1"))
       val data = dir.resolve(location.getFileName)

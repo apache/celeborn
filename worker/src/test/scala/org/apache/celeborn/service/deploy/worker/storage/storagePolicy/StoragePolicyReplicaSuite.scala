@@ -34,7 +34,7 @@ import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.storage._
 
 class StoragePolicyReplicaSuite extends CelebornFunSuite {
-  val mockedStorageManager: StorageManager = mock[StorageManager]
+  val mockedStorageManager: StorageManager = StoragePolicyTestSupport.mockStorageManager()
   val mockedSource: AbstractSource = mock[AbstractSource]
 
   when(

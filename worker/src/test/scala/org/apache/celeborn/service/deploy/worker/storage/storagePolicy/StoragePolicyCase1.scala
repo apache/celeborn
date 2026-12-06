@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import io.netty.buffer.UnpooledByteBufAllocator
 import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito
 import org.mockito.MockitoSugar.{mock, when}
 
 import org.apache.celeborn.CelebornFunSuite
@@ -33,21 +34,9 @@ import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.storage._
 
 class StoragePolicyCase1 extends CelebornFunSuite {
-  val mockedStorageManager: StorageManager = mock[StorageManager]
+  val mockedStorageManager: StorageManager = StoragePolicyTestSupport.mockStorageManager()
   val mockedSource: AbstractSource = mock[AbstractSource]
   val mockedPartitionWriterContext: PartitionDataWriterContext = mock[PartitionDataWriterContext]
-
-  val conf = new CelebornConf
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_PAUSE_RECEIVE.key, "0.8")
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_PAUSE_REPLICATE.key, "0.9")
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_RESUME.key, "0.5")
-  conf.set(CelebornConf.WORKER_PARTITION_SORTER_DIRECT_MEMORY_RATIO_THRESHOLD.key, "0.6")
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_FOR_READ_BUFFER.key, "0.1")
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_RATIO_FOR_MEMORY_FILE_STORAGE.key, "0.1")
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_CHECK_INTERVAL.key, "10")
-  conf.set(CelebornConf.WORKER_DIRECT_MEMORY_REPORT_INTERVAL.key, "10")
-  conf.set(CelebornConf.WORKER_READBUFFER_ALLOCATIONWAIT.key, "10ms")
-  MemoryManager.initialize(conf)
 
   val mockedCelebornMemoryFile = mock[MemoryFileInfo]
   when(
@@ -102,16 +91,35 @@ class StoragePolicyCase1 extends CelebornFunSuite {
     when(mockedPartitionWriterContext.getPartitionLocation).thenAnswer(memoryHintPartitionLocation)
     when(mockedPartitionWriterContext.getPartitionType).thenAnswer(PartitionType.REDUCE)
     val conf = new CelebornConf()
-    val flushLock = new AnyRef
     conf.set("celeborn.worker.storage.storagePolicy.createFilePolicy", "MEMORY,SSD,HDD,HDFS,OSS,S3")
     val storagePolicy = new StoragePolicy(conf, mockedStorageManager, mockedSource)
     val pendingWriters = new AtomicInteger()
     val notifier = new FlushNotifier
-    val file = storagePolicy.createFileWriter(
-      mockedPartitionWriterContext,
-      pendingWriters,
-      notifier)
-    assert(file.isInstanceOf[MemoryTierWriter])
+    val memoryManager = mock[MemoryManager]
+    when(memoryManager.memoryFileStorageAvailable()).thenReturn(true)
+    val memoryManagerStatic = Mockito.mockStatic(classOf[MemoryManager])
+    try {
+      memoryManagerStatic.when[MemoryManager](() => MemoryManager.instance()).thenReturn(
+        memoryManager)
+      val file = storagePolicy.createFileWriter(
+        mockedPartitionWriterContext,
+        pendingWriters,
+        notifier)
+      assert(file.isInstanceOf[MemoryTierWriter])
+    } finally {
+      memoryManagerStatic.close()
+    }
   }
 
+}
+
+private[storagePolicy] object StoragePolicyTestSupport {
+  def mockStorageManager(): StorageManager = {
+    val manager = Mockito.mock(classOf[StorageManager])
+    val shuffleKey = any[String]()
+    // Register the matcher before the by-name argument is wrapped in a thunk.
+    val createWriter = any[() => TierWriterBase]()
+    Mockito.when(manager.withFileCreation(shuffleKey)(createWriter())).thenCallRealMethod()
+    manager
+  }
 }
