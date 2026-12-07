@@ -49,6 +49,7 @@ import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.util.FileChannelUtils;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.InvalidStoragePathException;
 import org.apache.celeborn.common.util.SecureLocalFileOperations.UnsupportedStorageDirectoryException;
 import org.apache.celeborn.common.util.ThreadUtils;
 
@@ -150,7 +151,9 @@ public class LocalPartitionReader implements PartitionReader {
   }
 
   static boolean shouldFetchFromWorker(Exception e) {
-    return e instanceof AccessDeniedException || e instanceof UnsupportedStorageDirectoryException;
+    return e instanceof AccessDeniedException
+        || e instanceof InvalidStoragePathException
+        || e instanceof UnsupportedStorageDirectoryException;
   }
 
   private void doFetchChunks(int chunkIndex, int toFetch) {

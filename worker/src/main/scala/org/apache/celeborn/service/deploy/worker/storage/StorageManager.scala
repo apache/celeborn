@@ -19,8 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, NoSuchFileException, Path => LocalPath, Paths}
-import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException, Path => LocalPath, Paths}
 import java.util
 import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
@@ -167,8 +166,15 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 
   private val cleanupLock = new Object
-  private val remoteCleanupExecutor =
-    ThreadUtils.newDaemonFixedThreadPool(4, "worker-remote-shuffle-cleanup")
+  private val remoteCleanupExecutors: Map[StorageInfo.Type, ThreadPoolExecutor] =
+    remoteStorageDirs.map { dirs =>
+      val threadsPerBackend = 4 / dirs.size
+      dirs.iterator.map { case (backend, _) =>
+        backend -> ThreadUtils.newDaemonFixedThreadPool(
+          threadsPerBackend,
+          s"worker-$backend-shuffle-cleanup")
+      }.toMap
+    }.getOrElse(Map.empty)
   private val recoveryCleanupExecutor =
     ThreadUtils.newDaemonFixedThreadPool(1, "worker-recovered-directory-cleanup")
   // A directory stays pending after a failure. A true value means its task is queued or running.
@@ -698,6 +704,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         if (info.getFileMeta.isInstanceOf[MapFileMeta]) {
           SecureLocalFileOperations.validateFile(root, Paths.get(info.getIndexPath))
         }
+        if (workerGracefulShutdown) {
+          info.setLocalStorageRootKey(SecureLocalFileOperations.storageDirectoryKey(root))
+        }
       } else {
         SecureLocalFileOperations.validatePathForDeletion(root, actual)
       }
@@ -1124,16 +1133,20 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               requireFileExists = false,
               localRoot = Some(dir))
           }
-          if (pendingFiles.nonEmpty) {
-            // An unavailable mount can leave an empty directory at its configured path.
-            // Retain the expiry target until the shuffle directory itself is visible.
-            Files.readAttributes(
-              shuffleDir.toPath,
-              classOf[BasicFileAttributes],
-              LinkOption.NOFOLLOW_LINKS)
-          }
+          val shuffleDirExists =
+            if (pendingFiles.nonEmpty) {
+              val rootKeys = pendingFiles.map(_._2.getLocalStorageRootKey).distinct
+              val expectedRootKey = if (rootKeys.size == 1) rootKeys.head else ""
+              SecureLocalFileOperations.shuffleDirectoryExistsForCleanup(
+                root,
+                appId,
+                shuffleId,
+                expectedRootKey)
+            } else {
+              true
+            }
           localFiles.foreach { case (_, info) => cleanFileInternal(shuffleKey, info) }
-          deleteDirectoryWithRetry(dir, shuffleDir)
+          if (shuffleDirExists) deleteDirectoryWithRetry(dir, shuffleDir)
           cleanupLock.synchronized {
             localFiles.foreach { case (name, info) => files.remove(name, info) }
             pending.foreach(catalog =>
@@ -1304,7 +1317,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             entries.foreach {
               case (backend, entries) if cleanup.runningBackends.add(backend) =>
                 val fs = Option(hadoopFs).map(_.get(backend)).orNull
-                try remoteCleanupExecutor.execute(() =>
+                try remoteCleanupExecutors(backend).execute(() =>
                   cleanRemoteShuffle(
                     shuffleKey,
                     appId,
@@ -1494,7 +1507,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       }
     }
     if (!graceful) cleanupOnWorkerExit(deadline)
-    remoteCleanupExecutor.shutdown()
+    remoteCleanupExecutors.values.foreach(_.shutdown())
     val operators = cleanupLock.synchronized {
       val pools =
         diskOperators.values().asScala.toSet ++ retiringOperators + recoveryCleanupExecutor
@@ -1994,6 +2007,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           // The configured root is trusted; application-controlled components are created
           // only through the secure directory handles below.
           val root = Files.createDirectories(dir.toPath).toRealPath()
+          val rootKey =
+            if (workerGracefulShutdown) SecureLocalFileOperations.storageDirectoryKey(root) else ""
           val filePath = SecureLocalFileOperations.createFile(
             root,
             appId,
@@ -2009,6 +2024,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             filePath,
             storageType)
           diskFileInfo.setLocalStorageRoot(root)
+          diskFileInfo.setLocalStorageRootKey(rootKey)
           logInfo(s"created file at $filePath")
           diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
             fileName,

@@ -1099,6 +1099,58 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     } finally StorageManager.hadoopFs = previous
   }
 
+  test("blocked HDFS cleanup leaves S3 cleanup available") {
+    val root = Files.createTempDirectory("remote-cleanup-backends-")
+    val hdfsPath = root.resolve("hdfs").toUri.toString
+    val s3Path = root.resolve("s3").toUri.toString
+    val hdfsType = StorageInfo.Type.HDFS
+    val s3Type = StorageInfo.Type.S3
+    val conf = spy(new CelebornConf()
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS,S3")
+      .set(CelebornConf.HDFS_DIR.key, hdfsPath)
+      .set(CelebornConf.S3_ENDPOINT_REGION.key, "us-east-1")
+      .set(CelebornConf.S3_DIR.key, "s3a://cleanup-test/"))
+    // Use the local Hadoop provider for setup without contacting a remote service.
+    when(conf.remoteStorageDirs).thenReturn(Some(Set(hdfsType -> hdfsPath, s3Type -> s3Path)))
+    when(conf.s3Dir).thenReturn(s3Path)
+    val previous = StorageManager.hadoopFs
+    val manager = new StorageManager(conf, new WorkerSource(conf))
+    val entered = new CountDownLatch(2)
+    val release = new CountDownLatch(1)
+    try {
+      val blockedShuffles = (0 until 4).map { shuffle =>
+        createTestPartition(manager, shuffle, "0-0-0", storage = hdfsType)
+        s"app-$shuffle"
+      }
+      val s3File = createTestPartition(manager, 4, "0-0-0", storage = s3Type)
+      val hdfs = mock[FileSystem]
+      when(hdfs.delete(any[org.apache.hadoop.fs.Path], eqTo(true))).thenAnswer {
+        (_: InvocationOnMock) =>
+          entered.countDown()
+          assert(release.await(30, TimeUnit.SECONDS))
+          true
+      }
+      val s3 = mock[FileSystem]
+      when(s3.delete(s3File.getDfsPath.getParent, true)).thenReturn(true)
+      StorageManager.hadoopFs = Map[StorageInfo.Type, FileSystem](hdfsType -> hdfs, s3Type -> s3)
+        .asJava
+
+      manager.cleanupExpiredShuffleKey(new util.HashSet[String](blockedShuffles.asJava))
+      assert(entered.await(10, TimeUnit.SECONDS))
+      manager.cleanupExpiredShuffleKey(new util.HashSet[String](Seq("app-4").asJava))
+      awaitCondition(!manager.shuffleKeySet().contains("app-4"))
+      verify(s3).delete(s3File.getDfsPath.getParent, true)
+      assert(blockedShuffles.forall(manager.shuffleKeySet().contains))
+    } finally {
+      release.countDown()
+      try manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      finally {
+        StorageManager.hadoopFs = previous
+        JavaUtils.deleteRecursively(root.toFile)
+      }
+    }
+  }
+
   test("immediate shutdown drains owned files while a registration is active") {
     val previous = StorageManager.hadoopFs
     try withRemoteStorageManager(new CelebornConf()) { manager =>
@@ -1249,6 +1301,28 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         restarted.cleanupExpiredShuffleKey(restarted.shuffleKeySet())
         awaitCondition(
           !info.getFile.getParentFile.exists() && !restarted.shuffleKeySet().contains(key))
+      } finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+  }
+
+  localStorageTest("expiry retires a checkpoint when its healthy root has no shuffle directory") {
+    withDiskFile(gracefulShutdown = true) { (manager, info, conf) =>
+      val key = "app-1-0"
+      val checkpoint = s"SHUFFLE-KEY;$key".getBytes(StandardCharsets.UTF_8)
+      val expiryMarker = s"EXPIRED-SHUFFLE-KEY;$key".getBytes(StandardCharsets.UTF_8)
+      assume(info.getLocalStorageRootKey.nonEmpty, "The storage provider supplies directory keys")
+      manager.notifyFileInfoCommitted(key, "0-0-0", info)
+      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      JavaUtils.deleteRecursively(info.getFile.getParentFile)
+
+      val restarted = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(restarted.getFileInfo(key, "0-0-0") == null)
+        assert(restarted.shuffleKeySet().contains(key))
+        restarted.cleanupExpiredShuffleKey(restarted.shuffleKeySet())
+        awaitCondition(!restarted.shuffleKeySet().contains(key))
+        awaitCondition(recoveryDb(restarted).get(checkpoint) == null &&
+          recoveryDb(restarted).get(expiryMarker) == null)
       } finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
     }
   }

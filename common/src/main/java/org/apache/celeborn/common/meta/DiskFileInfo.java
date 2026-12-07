@@ -44,6 +44,7 @@ public class DiskFileInfo extends FileInfo {
   private final StorageInfo.Type storageType;
   // Assigned from the worker configuration on creation or after validating a recovered entry.
   private java.nio.file.Path localStorageRoot;
+  private String localStorageRootKey = "";
 
   public java.nio.file.Path getLocalStorageRoot() {
     return localStorageRoot;
@@ -51,6 +52,14 @@ public class DiskFileInfo extends FileInfo {
 
   public void setLocalStorageRoot(java.nio.file.Path root) {
     this.localStorageRoot = root;
+  }
+
+  public String getLocalStorageRootKey() {
+    return localStorageRootKey;
+  }
+
+  public void setLocalStorageRootKey(String rootKey) {
+    this.localStorageRootKey = rootKey;
   }
 
   public DiskFileInfo(

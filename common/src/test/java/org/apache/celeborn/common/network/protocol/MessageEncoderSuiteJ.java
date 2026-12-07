@@ -34,22 +34,25 @@ import io.netty.channel.DefaultFileRegion;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.unix.FileDescriptor;
 import io.netty.channel.unix.UnixChannel;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.util.SecureLocalFileOperations;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.UnsupportedStorageDirectoryException;
 
 public class MessageEncoderSuiteJ {
   @Rule public TemporaryFolder folder = new TemporaryFolder();
 
   @Test
   public void nativeWriteWaitsForThePreviousRegionBeforeSendingTheNextHeader() throws Exception {
+    Path file = createNativeRegionFile();
     BlockingFileWriter writer = new BlockingFileWriter();
     EmbeddedChannel channel = new NativeChannel(writer);
     try {
-      Path file = Files.write(folder.newFile().toPath(), new byte[] {1, 2});
       ChannelFuture first = channel.writeAndFlush(response(file, 0));
       ChannelFuture second = channel.writeAndFlush(response(file, 1));
       assertHeader(channel);
@@ -89,10 +92,10 @@ public class MessageEncoderSuiteJ {
   }
 
   private void assertQueuedNativeWriteFails(boolean closeChannel) throws Exception {
+    Path file = createNativeRegionFile();
     BlockingFileWriter writer = new BlockingFileWriter();
     EmbeddedChannel channel = new NativeChannel(writer);
     try {
-      Path file = Files.write(folder.newFile().toPath(), new byte[] {1, 2});
       ChannelFuture first = channel.writeAndFlush(response(file, 0));
       ChannelFuture second = channel.writeAndFlush(response(file, 1));
       DefaultFileRegion region = writer.region;
@@ -115,6 +118,16 @@ public class MessageEncoderSuiteJ {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private Path createNativeRegionFile() throws IOException {
+    Path root = folder.getRoot().toPath().toRealPath();
+    try {
+      SecureLocalFileOperations.checkStorageDirectory(root);
+    } catch (UnsupportedStorageDirectoryException unsupported) {
+      Assume.assumeNoException(unsupported);
+    }
+    return Files.write(Files.createTempFile(root, "native-region-", ".data"), new byte[] {1, 2});
   }
 
   private static ChunkFetchSuccess response(Path file, int chunk) {

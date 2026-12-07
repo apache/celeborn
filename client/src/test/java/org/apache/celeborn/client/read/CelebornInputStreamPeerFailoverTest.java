@@ -92,6 +92,7 @@ import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.common.util.ExceptionMaker;
 import org.apache.celeborn.common.util.FileChannelUtils;
 import org.apache.celeborn.common.util.SecureLocalFileOperations;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.InvalidStoragePathException;
 import org.apache.celeborn.common.util.SecureLocalFileOperations.UnsupportedStorageDirectoryException;
 import org.apache.celeborn.common.util.Utils;
 
@@ -353,8 +354,12 @@ public class CelebornInputStreamPeerFailoverTest {
     }
   }
 
-  private void verifyLocalOpenFailureFallsBack(UnsupportedStorageDirectoryException unsupported)
-      throws Exception {
+  @Test
+  public void testRejectedLocalStoragePathReadsFromSameWorker() throws Exception {
+    verifyLocalOpenFailureFallsBack(new InvalidStoragePathException("Executor-side path rejected"));
+  }
+
+  private void verifyLocalOpenFailureFallsBack(IOException openFailure) throws Exception {
     conf.set(CelebornConf.READ_LOCAL_SHUFFLE_FILE().key(), "true");
     conf.set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED().key(), "false");
     conf.set(CelebornConf.CLIENT_FETCH_MAX_RETRIES_FOR_EACH_REPLICA().key(), "1");
@@ -363,7 +368,7 @@ public class CelebornInputStreamPeerFailoverTest {
     PartitionLocation second = createPartitionLocation(host);
     second.setEpoch(1);
     Path shared = temporaryFolder.newFolder("shared").toPath();
-    if (unsupported == null) {
+    if (openFailure == null) {
       assumeTrue(Files.getFileStore(shared).supportsFileAttributeView("posix"));
       try {
         SecureLocalFileOperations.checkStorageDirectory(shared);
@@ -421,7 +426,7 @@ public class CelebornInputStreamPeerFailoverTest {
         .when(client)
         .fetchChunk(eq(13L), eq(0), anyLong(), any(ChunkReceivedCallback.class));
 
-    if (unsupported == null) {
+    if (openFailure == null) {
       Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(shared);
       try {
         Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("--x------"));
@@ -455,7 +460,7 @@ public class CelebornInputStreamPeerFailoverTest {
               withSettings().mockMaker(MockMakers.INLINE).defaultAnswer(CALLS_REAL_METHODS))) {
         channels
             .when(() -> FileChannelUtils.openReadableFileChannel(firstFile.toString()))
-            .thenThrow(unsupported);
+            .thenThrow(openFailure);
         try (CelebornInputStream stream =
             createInputStream(
                 new ArrayList<>(Collections.singletonList(first)),

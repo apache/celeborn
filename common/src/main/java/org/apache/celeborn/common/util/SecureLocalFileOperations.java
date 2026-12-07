@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -115,6 +116,12 @@ public final class SecureLocalFileOperations {
       } else {
         descendChild(name, false);
       }
+    }
+
+    private String rootKey() throws IOException {
+      BasicFileAttributes attributes =
+          root.getFileAttributeView(BasicFileAttributeView.class).readAttributes();
+      return Objects.toString(attributes.fileKey(), "");
     }
 
     private void descendChild(String name, boolean create) throws IOException {
@@ -223,6 +230,29 @@ public final class SecureLocalFileOperations {
 
   public static void validatePathForDeletion(Path root, Path file) throws IOException {
     validateFile(root, file, true);
+  }
+
+  public static String storageDirectoryKey(Path root) throws IOException {
+    try (Directory directory = new Directory(root)) {
+      return directory.rootKey();
+    }
+  }
+
+  /** A missing shuffle directory is conclusive only on the checkpoint's storage root. */
+  public static boolean shuffleDirectoryExistsForCleanup(
+      Path root, String appId, int shuffleId, String expectedRootKey) throws IOException {
+    try (Directory directory = new Directory(root)) {
+      try {
+        directory.descend(appId, false);
+        directory.descend(Integer.toString(shuffleId), false);
+        return true;
+      } catch (NoSuchFileException missing) {
+        if (!expectedRootKey.isEmpty() && expectedRootKey.equals(directory.rootKey())) {
+          return false;
+        }
+        throw new IOException("Cannot verify the storage root for an absent shuffle", missing);
+      }
+    }
   }
 
   private static void validateFile(Path root, Path file, boolean allowMissing) throws IOException {
