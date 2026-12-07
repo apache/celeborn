@@ -1,0 +1,107 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.celeborn.service.deploy.worker.storage
+
+import java.io.File
+import java.util.concurrent.{Executor, RejectedExecutionException}
+
+import scala.collection.mutable
+import scala.util.control.NonFatal
+
+import org.apache.celeborn.common.internal.Logging
+
+/** Coordinates queued local cleanup tasks with file registration under the same lock. */
+final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends Logging {
+  private val pending = mutable.Map.empty[String, mutable.Map[File, Runnable]]
+  private val deleting = mutable.Set.empty[File]
+
+  def cancelPending(appId: String): Unit = lock.synchronized {
+    pending.remove(appId)
+  }
+
+  def isDeleting(dir: File): Boolean = lock.synchronized {
+    deleting.contains(dir)
+  }
+
+  def submit(
+      candidates: List[(File, Executor)],
+      expireBefore: Long,
+      activeApplications: => Set[String],
+      canDelete: => Boolean = true)(delete: File => Unit): Unit = {
+    if (candidates.isEmpty) return
+    val tasks = lock.synchronized {
+      val active = activeApplications
+      candidates.flatMap { case (dir, executor) =>
+        val appId = dir.getName
+        if (active.contains(appId) || deleting.contains(dir)) {
+          None
+        } else {
+          val appTasks = pending.getOrElseUpdate(appId, mutable.Map.empty)
+          if (appTasks.contains(dir)) {
+            None
+          } else {
+            val task = new Runnable {
+              override def run(): Unit = {
+                val claimed = lock.synchronized {
+                  removePending(dir, this) && canDelete && deleting.add(dir)
+                }
+                if (claimed) {
+                  try {
+                    if (dir.lastModified() < expireBefore) {
+                      logInfo(s"Deleting expired application directory $dir.")
+                      delete(dir)
+                    }
+                  } catch {
+                    case NonFatal(e) =>
+                      logWarning(s"Failed to clean up application directory $dir.", e)
+                  } finally lock.synchronized {
+                    deleting -= dir
+                  }
+                }
+              }
+            }
+            appTasks.put(dir, task)
+            Some((dir, executor, task))
+          }
+        }
+      }
+    }
+
+    tasks.foreach { case (dir, executor, task) =>
+      try executor.execute(task)
+      catch {
+        case e: RejectedExecutionException =>
+          lock.synchronized { removePending(dir, task) }
+          logDebug(s"Disk cleaner stopped before scheduling cleanup for $dir.", e)
+      }
+    }
+  }
+
+  private def removePending(dir: File, task: Runnable): Boolean = {
+    val appId = dir.getName
+    pending.get(appId).exists { appTasks =>
+      if (appTasks.get(dir).contains(task)) {
+        appTasks.remove(dir)
+        if (appTasks.isEmpty) pending.remove(appId)
+        true
+      } else {
+        false
+      }
+    }
+  }
+}

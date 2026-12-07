@@ -126,7 +126,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   private val applicationDirectoryLock = new Object
   private val activeAppFileCreations = mutable.Map.empty[String, Int]
-  private val deletingApplicationDirs = mutable.Set.empty[String]
+  @VisibleForTesting
+  private[storage] val applicationDirectoryCleanup =
+    new ApplicationDirectoryCleanup(applicationDirectoryLock)
 
   private val diskOperators: ConcurrentHashMap[String, ThreadPoolExecutor] = {
     val cleaners = JavaUtils.newConcurrentHashMap[String, ThreadPoolExecutor]()
@@ -869,54 +871,40 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     TimeUnit.MINUTES)
 
   private[storage] def cleanupExpiredAppDirs(expireDuration: Long): Unit = {
-    val diskInfoAndAppDirs = localDisksSnapshot()
+    val candidates = localDisksSnapshot()
       .filter(diskInfo =>
         diskInfo.status == DiskStatus.HEALTHY
           || diskInfo.status == DiskStatus.HIGH_DISK_USAGE)
-      .map(diskInfo =>
-        (diskInfo, diskInfo.dirs.filter(_.exists).flatMap(_.listFiles())))
-    val appIds = shuffleKeySet().asScala.map(key => Utils.splitShuffleKey(key)._1)
-
-    diskInfoAndAppDirs.foreach { case (diskInfo, appDirs) =>
-      appDirs.foreach { appDir =>
-        // Don't delete shuffleKey's data that exist correct shuffle file info.
-        if (!appIds.contains(appDir.getName) && appDir.lastModified() < expireDuration) {
-          val threadPool = diskOperators.get(diskInfo.mountPoint)
-          deleteExpiredApplicationDir(appDir, expireDuration, threadPool)
-          logInfo(s"Delete expired app dir $appDir.")
+      .flatMap { diskInfo =>
+        Option(diskOperators.get(diskInfo.mountPoint)).toList.flatMap { executor =>
+          diskInfo.dirs.flatMap(dir => Option(dir.listFiles()).toList.flatten)
+            .filter(_.lastModified() < expireDuration)
+            .map(dir => (dir, executor))
         }
       }
-    }
+    applicationDirectoryCleanup.submit(
+      candidates,
+      expireDuration,
+      shuffleKeySet().asScala.iterator.map(key => Utils.splitShuffleKey(key)._1).toSet ++
+        activeAppFileCreations.keySet)(deleteDirectoryWithRetry)
   }
 
-  private def deleteExpiredApplicationDir(
-      dir: File,
-      expireDuration: Long,
-      threadPool: ThreadPoolExecutor): Unit = {
-    threadPool.submit(new Runnable {
-      override def run(): Unit = {
-        val appId = dir.getName
-        val reserved = applicationDirectoryLock.synchronized {
-          !activeAppFileCreations.contains(appId) &&
-          !shuffleKeySet().asScala.exists(key => Utils.splitShuffleKey(key)._1 == appId) &&
-          deletingApplicationDirs.add(appId)
-        }
-        if (reserved) {
-          try {
-            if (dir.lastModified() < expireDuration) deleteDirectoryWithRetry(dir)
-          } finally applicationDirectoryLock.synchronized {
-            deletingApplicationDirs -= appId
-          }
-        }
-      }
-    })
+  private def availableLocalWorkingDir(appId: String, dirs: List[File]): File = {
+    def available(dir: File): Boolean =
+      !applicationDirectoryCleanup.isDeleting(new File(dir, appId))
+
+    val preferred = dirs(getNextIndex % dirs.size)
+    if (available(preferred)) preferred
+    else {
+      dirs.find(available).orElse(healthyLocalWorkingDirs().find(available))
+        .getOrElse(throw new IOException(
+          s"No local working directory available for $appId during cleanup"))
+    }
   }
 
   private def startApplicationFileCreation(appId: String): Unit =
     applicationDirectoryLock.synchronized {
-      if (deletingApplicationDirs.contains(appId)) {
-        throw new IOException(s"Application directory cleanup is in progress for $appId")
-      }
+      applicationDirectoryCleanup.cancelPending(appId)
       activeAppFileCreations(appId) = activeAppFileCreations.getOrElse(appId, 0) + 1
     }
 
@@ -931,6 +919,15 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     startApplicationFileCreation(appId)
     try create
     finally finishApplicationFileCreation(appId)
+  }
+
+  private def registerRemoteFile(
+      appId: String,
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo): Unit = applicationDirectoryLock.synchronized {
+    applicationDirectoryCleanup.cancelPending(appId)
+    diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, fileInfo)
   }
 
   private def deleteDirectory(dir: File, threadPool: ThreadPoolExecutor): Unit = {
@@ -1345,9 +1342,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           getFileMeta(partitionType, s"hdfs", conf.shuffleChunkSize),
           hdfsFilePath,
           StorageInfo.Type.HDFS)
-        diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-          fileName,
-          hdfsFileInfo)
+        registerRemoteFile(appId, shuffleKey, fileName, hdfsFileInfo)
         return (hdfsFlusher.get, hdfsFileInfo, null)
       } else if (storageType == Type.S3 && location.getStorageInfo.S3Available()) {
         val shuffleDir =
@@ -1360,9 +1355,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           new ReduceFileMeta(conf.shuffleChunkSize),
           s3FilePath,
           StorageInfo.Type.S3)
-        diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-          fileName,
-          s3FileInfo)
+        registerRemoteFile(appId, shuffleKey, fileName, s3FileInfo)
         return (s3Flusher.get, s3FileInfo, null)
       } else if (storageType == Type.OSS && location.getStorageInfo.OSSAvailable()) {
         val shuffleDir =
@@ -1378,14 +1371,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           new ReduceFileMeta(conf.shuffleChunkSize),
           ossFilePath,
           StorageInfo.Type.OSS)
-        diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-          fileName,
-          ossFileInfo)
+        registerRemoteFile(appId, shuffleKey, fileName, ossFileInfo)
         return (ossFlusher.get, ossFileInfo, null)
       } else if (dirs.nonEmpty && location.getStorageInfo.localDiskAvailable()) {
         startApplicationFileCreation(appId)
         try {
-          val dir = dirs(getNextIndex % dirs.size)
+          val dir = availableLocalWorkingDir(appId, dirs)
           val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, mountPoints)
           val shuffleDir = new File(dir, s"$appId/$shuffleId")
           shuffleDir.mkdirs()

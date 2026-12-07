@@ -18,10 +18,10 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
-import java.io.IOException
+import java.io.{File, IOException}
 import java.nio.file.{FileAlreadyExistsException, Files}
 import java.nio.file.attribute.FileTime
-import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
@@ -36,7 +36,7 @@ import org.mockito.stubbing.{Answer, Stubber}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS}
+import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
@@ -455,12 +455,101 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  private def withDiskFile(gracefulShutdown: Boolean)(
+  test("running application cleanup allows other directories and memory writes") {
+    withDiskFile(gracefulShutdown = false, workingDirCount = 2) { (manager, _, _) =>
+      val workingDirs = manager.healthyLocalWorkingDirs()
+      assert(workingDirs.size == 2)
+      val appId = "cleanup-app"
+      // The next round-robin choice is the second working directory.
+      val first = Files.createDirectories(workingDirs.last.toPath.resolve(appId)).toFile
+      val second = Files.createDirectories(workingDirs.head.toPath.resolve(appId)).toFile
+      Seq(first, second).foreach(dir =>
+        Files.setLastModifiedTime(dir.toPath, FileTime.fromMillis(1L)))
+      val cutoff = System.currentTimeMillis()
+      val cleaner = Executors.newSingleThreadExecutor()
+      val started = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val cleanup = manager.applicationDirectoryCleanup
+      val user = new UserIdentifier("t1", "u1")
+      try {
+        cleanup.submit(List((first, cleaner)), cutoff, Set.empty) { dir =>
+          started.countDown()
+          assert(release.await(20, TimeUnit.SECONDS))
+          FileUtils.deleteDirectory(dir)
+        }
+        assert(started.await(20, TimeUnit.SECONDS))
+
+        val inline: Executor = (task: Runnable) => task.run()
+        cleanup.submit(List((second, inline)), cutoff, Set.empty)(FileUtils.deleteDirectory)
+        assert(!second.exists())
+
+        val (_, fresh, _) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          appId,
+          1,
+          "0-0-0",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        assert(fresh.getFile.getParentFile.getParentFile == second)
+        val memory = manager.createMemoryFileInfo(
+          appId,
+          2,
+          "0-0-0",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        assert(manager.getFileInfo(Utils.makeShuffleKey(appId, 2), "0-0-0") eq memory)
+
+        release.countDown()
+        cleaner.shutdown()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+        assert(!first.exists())
+        assert(fresh.getFile.exists())
+      } finally {
+        // This test only creates memory metadata, without registering a writer.
+        manager.memoryFileInfos.remove(Utils.makeShuffleKey(appId, 2))
+        release.countDown()
+        cleaner.shutdownNow()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+      }
+    }
+  }
+
+  test("a cleanup scan shares one application snapshot across its queued directories") {
+    val cleanup = new ApplicationDirectoryCleanup(new Object)
+    val tasks = mutable.ArrayBuffer.empty[Runnable]
+    val executor: Executor = (task: Runnable) => { tasks += task }
+    val root = Files.createTempDirectory("queued-app-cleanup")
+    try {
+      val candidates = List("orphan-a", "orphan-b").map { appId =>
+        val dir = Files.createDirectory(root.resolve(appId))
+        Files.setLastModifiedTime(dir, FileTime.fromMillis(1L))
+        (dir.toFile, executor)
+      }
+      var snapshots = 0
+      def activeApplications: Set[String] = {
+        snapshots += 1
+        Set.empty
+      }
+      cleanup.submit(candidates, System.currentTimeMillis(), activeApplications)(
+        FileUtils.deleteDirectory)
+      assert(tasks.size == 2)
+      tasks.foreach(_.run())
+      assert(snapshots == 1)
+      assert(candidates.forall { case (dir, _) => !dir.exists() })
+    } finally {
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  private def withDiskFile(gracefulShutdown: Boolean, workingDirCount: Int = 1)(
       run: (StorageManager, DiskFileInfo, CelebornConf) => Unit): Unit = {
     val root = Files.createTempDirectory("committed-file-info-")
     val recoveryDir = Files.createDirectory(root.resolve("recovery"))
     val conf = new CelebornConf()
-      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_DIRS, (1 to workingDirCount).map(i => root.resolve(s"data-$i").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
       // Closing the monitor would leave the shared device check pool terminated.
       .set(WORKER_DISK_MONITOR_ENABLED, false)
       .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, gracefulShutdown)
