@@ -19,7 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.IOException
-import java.nio.file.Files
+import java.nio.file.{FileAlreadyExistsException, Files}
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -34,7 +34,7 @@ import org.mockito.stubbing.{Answer, Stubber}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS}
+import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
@@ -379,12 +379,43 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("a discarded file that could not be deleted is deleted again before its path is reused") {
+    withDiskFile(gracefulShutdown = false) { (storageManager, fileInfo, _) =>
+      def createFile(): DiskFileInfo = storageManager.createDiskFile(
+        genPartitionLocation(0, Array(0L)),
+        "app-1",
+        0,
+        "0-0-0",
+        new UserIdentifier("t1", "u1"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)._2
+
+      val shuffleDir = fileInfo.getFile.getParentFile
+      assert(shuffleDir.setWritable(false))
+      try {
+        assume(!shuffleDir.canWrite, "files can still be deleted from a read-only dir")
+        intercept[IOException](
+          storageManager.discardCreatedDiskFile("app-1-0", "0-0-0", fileInfo))
+        assert(storageManager.getFileInfo("app-1-0", "0-0-0") == null)
+        // Still undeletable, so it still blocks its path.
+        intercept[FileAlreadyExistsException](createFile())
+      } finally {
+        shuffleDir.setWritable(true)
+      }
+
+      val recreated = createFile()
+      assert(recreated.getFilePath === fileInfo.getFilePath)
+    }
+  }
+
   private def withDiskFile(gracefulShutdown: Boolean)(
       run: (StorageManager, DiskFileInfo, CelebornConf) => Unit): Unit = {
     val root = Files.createTempDirectory("committed-file-info-")
     val recoveryDir = Files.createDirectory(root.resolve("recovery"))
     val conf = new CelebornConf()
       .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      // Closing the monitor would leave the shared device check pool terminated.
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
       .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, gracefulShutdown)
       .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, recoveryDir.toString)
       .set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, TimeUnit.HOURS.toMillis(1))

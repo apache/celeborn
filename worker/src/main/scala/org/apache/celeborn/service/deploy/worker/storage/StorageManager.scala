@@ -28,6 +28,7 @@ import java.util.function.{BiConsumer, IntUnaryOperator}
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import io.netty.buffer.ByteBufAllocator
@@ -50,7 +51,7 @@ import org.apache.celeborn.service.deploy.worker._
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.MemoryPressureListener
 import org.apache.celeborn.service.deploy.worker.shuffledb.{DB, DBBackend, DBProvider}
-import org.apache.celeborn.service.deploy.worker.storage.StorageManager.hadoopFs
+import org.apache.celeborn.service.deploy.worker.storage.StorageManager.{hadoopFs, UndeletedFile}
 
 final private[worker] class StorageManager(conf: CelebornConf, workerSource: AbstractSource)
   extends ShuffleRecoverHelper with DeviceObserver with Logging with MemoryPressureListener {
@@ -65,6 +66,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   // (shuffleKey->(filename->DiskFileInfo))
   private val diskFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, DiskFileInfo]]()
+
+  // (filePath->UndeletedFile) discarded files that could not be deleted. Deleted again before
+  // their path is reused, or when their shuffle expires.
+  private val undeletedDiscardedFiles =
+    JavaUtils.newConcurrentHashMap[String, UndeletedFile]()
+
   // (shuffleKey->(filename->MemoryFileInfo))
   val memoryFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, MemoryFileInfo]]()
@@ -562,6 +569,73 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       writer)
   }
 
+  /**
+   * Undoes createDiskFile and registerDiskFilePartitionWriter for a file that a memory file failed
+   * to be evicted to. The writer is still registered as a memory writer.
+   */
+  def unregisterDiskFilePartitionWriter(
+      writer: PartitionDataWriter,
+      workingDir: File,
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo): Unit = {
+    val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
+    if (shuffleDiskFileInfos != null) {
+      shuffleDiskFileInfos.remove(fileName, fileInfo)
+    }
+    if (fileInfo.isHdfs) {
+      hdfsWriters.remove(fileInfo.getFilePath, writer)
+    } else if (fileInfo.isS3) {
+      s3Writers.remove(fileInfo.getFilePath, writer)
+    } else if (fileInfo.isOSS) {
+      ossWriters.remove(fileInfo.getFilePath, writer)
+    } else {
+      // The writer still has its memory file, so it is unregistered by the path of this file.
+      deviceMonitor.unregisterFileWriter(writer, fileInfo.getFilePath)
+      val writers = workingDirWriters.get(workingDir)
+      if (writers != null) {
+        writers.remove(fileInfo.getFilePath, writer)
+      }
+    }
+  }
+
+  /** Undoes createDiskFile for a file that no writer took: forgets the file and deletes it. */
+  def discardCreatedDiskFile(shuffleKey: String, fileName: String, fileInfo: DiskFileInfo): Unit = {
+    val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
+    if (shuffleDiskFileInfos != null) {
+      shuffleDiskFileInfos.remove(fileName, fileInfo)
+    }
+    if (!StorageManager.deleteDiscardedFiles(fileInfo)) {
+      keepUndeletedDiscardedFile(shuffleKey, fileInfo)
+      throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
+    }
+  }
+
+  def keepUndeletedDiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo): Unit = {
+    logWarning(s"Failed to delete discarded file ${fileInfo.getFilePath}, will retry later.")
+    undeletedDiscardedFiles.put(fileInfo.getFilePath, UndeletedFile(shuffleKey, fileInfo))
+  }
+
+  /** Returns true if `file` was a kept discarded file and is now deleted. */
+  private def retryDeleteDiscardedFile(file: File): Boolean = {
+    val undeleted = undeletedDiscardedFiles.get(file.getAbsolutePath)
+    if (undeleted == null || !StorageManager.deleteDiscardedFiles(undeleted.fileInfo)) {
+      return false
+    }
+    undeletedDiscardedFiles.remove(file.getAbsolutePath, undeleted)
+    true
+  }
+
+  private def deleteDiscardedFilesOfShuffle(shuffleKey: String): Unit = {
+    undeletedDiscardedFiles.asScala.foreach { case (path, undeleted) =>
+      if (undeleted.shuffleKey == shuffleKey && undeletedDiscardedFiles.remove(path, undeleted)) {
+        if (!StorageManager.deleteDiscardedFiles(undeleted.fileInfo)) {
+          logWarning(s"Failed to delete discarded file $path of expired shuffle $shuffleKey.")
+        }
+      }
+    }
+  }
+
   def getFileInfo(
       shuffleKey: String,
       fileName: String): FileInfo = {
@@ -713,6 +787,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       cleanDB: Boolean = true): Unit = {
     expiredShuffleKeys.asScala.foreach { shuffleKey =>
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
+      deleteDiscardedFilesOfShuffle(shuffleKey)
       if (diskFileInfos.containsKey(shuffleKey)) {
         val removedFileInfos = diskFileInfos.remove(shuffleKey)
         val expireStorageTypes = mutable.Set[StorageInfo.Type]()
@@ -1195,10 +1270,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           if (suggestedMountPoint.isEmpty) {
             logDebug(s"Location suggestedMountPoint is not set, return all healthy working dirs.")
           } else if (diskInfo == null) {
-            logInfo(s"Disk info not found for suggestedMountPoint $suggestedMountPoint, return all healthy " +
+            // DEBUG, as an eviction retries every few milliseconds. The device monitor logs disk errors.
+            logDebug(s"Disk info not found for suggestedMountPoint $suggestedMountPoint, return all healthy " +
               s"working dirs.")
           } else {
-            logInfo(s"Disk(${diskInfo.mountPoint}) unavailable for $suggestedMountPoint, return all healthy" +
+            logDebug(s"Disk(${diskInfo.mountPoint}) unavailable for $suggestedMountPoint, return all healthy" +
               s" working dirs.")
           }
           healthyLocalWorkingDirs()
@@ -1265,7 +1341,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         shuffleDir.mkdirs()
         val file = new File(shuffleDir, fileName)
         try {
-          if (file.exists()) {
+          if (file.exists() && !retryDeleteDiscardedFile(file)) {
             throw new FileAlreadyExistsException(
               s"Shuffle data file ${file.getAbsolutePath} already exists.")
           } else {
@@ -1293,11 +1369,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             diskFileInfo,
             dir)
         } catch {
+          // StoragePolicy logs the failure, or aggregates it for an eviction.
           case fe: FileAlreadyExistsException =>
-            logError("Failed to create fileWriter because of existed file", fe)
+            logDebug("Failed to create fileWriter because of existed file", fe)
             throw fe
           case t: Throwable =>
-            logError(
+            logDebug(
               s"Create FileWriter for ${file.getAbsolutePath} of mount $mountPoint " +
                 s"failed, report to DeviceMonitor",
               t)
@@ -1347,6 +1424,27 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 }
 
-object StorageManager {
+object StorageManager extends Logging {
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
+
+  private case class UndeletedFile(shuffleKey: String, fileInfo: DiskFileInfo)
+
+  /** Returns true if the data file is gone. */
+  def deleteDiscardedFiles(fileInfo: DiskFileInfo): Boolean = {
+    try {
+      if (fileInfo.isDFS) {
+        val fs = hadoopFs.get(fileInfo.getStorageType)
+        fileInfo.deleteAllFiles(fs)
+        !fs.exists(fileInfo.getDfsPath)
+      } else {
+        // deleteAllFiles ignores whether File#delete succeeds.
+        fileInfo.deleteAllFiles(null)
+        !fileInfo.getFile.exists()
+      }
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Failed to delete discarded file ${fileInfo.getFilePath}", e)
+        false
+    }
+  }
 }
