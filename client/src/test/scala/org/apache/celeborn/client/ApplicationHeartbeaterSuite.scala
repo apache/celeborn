@@ -18,7 +18,8 @@
 package org.apache.celeborn.client
 
 import java.util.Collections
-import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList}
+import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
 
@@ -76,6 +77,30 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
     assert(heartbeats.last.clientMetrics.get("counter").value == 5L)
   }
 
+  test("stop cancels the blocked final heartbeat and preserves interrupt when interrupted") {
+    val terminalStarted = new CountDownLatch(1)
+    val terminalInterrupted = new AtomicBoolean(false)
+    @volatile var messages: List[AnyRef] = Nil
+    @volatile var interruptPreserved = false
+    val stopper = new Thread(() => {
+      messages = runStopAfterIncrement(
+        unregisterEnabled = true,
+        finalHeartbeatBlocksMs = 60000L,
+        finalHeartbeatTimeout = "1h",
+        onTerminal = () => terminalStarted.countDown(),
+        terminalInterrupted = terminalInterrupted)
+      interruptPreserved = Thread.currentThread().isInterrupted
+    })
+    stopper.start()
+    assert(terminalStarted.await(10, TimeUnit.SECONDS))
+    stopper.interrupt()
+    stopper.join(10000)
+    assert(!stopper.isAlive)
+    assert(interruptPreserved)
+    assert(terminalInterrupted.get())
+    assert(messages.last.isInstanceOf[ApplicationLost])
+  }
+
   /**
    * Starts a heartbeater, waits for the first heartbeat, bumps the counter to 5 and stops it.
    * Returns all messages sent to the master, in order.
@@ -84,7 +109,10 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
       unregisterEnabled: Boolean,
       clientMetricsEnabled: Boolean = true,
       labels: String = "env=test",
-      finalHeartbeatBlocksMs: Long = 0L): List[AnyRef] = {
+      finalHeartbeatBlocksMs: Long = 0L,
+      finalHeartbeatTimeout: String = "500ms",
+      onTerminal: () => Unit = () => (),
+      terminalInterrupted: AtomicBoolean = new AtomicBoolean(false)): List[AnyRef] = {
     val conf = new CelebornConf()
     conf.set(CelebornConf.APPLICATION_UNREGISTER_ENABLED.key, unregisterEnabled.toString)
     // Only the immediate first heartbeat fires; later increments must be flushed by stop().
@@ -92,7 +120,7 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
     conf.set(CelebornConf.METRICS_ENABLED.key, "true")
     conf.set(CelebornConf.CLIENT_METRICS_ENABLED.key, clientMetricsEnabled.toString)
     if (labels.nonEmpty) conf.set(CelebornConf.CLIENT_METRICS_APP_LABELS.key, labels)
-    conf.set(CelebornConf.CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT.key, "500ms")
+    conf.set(CelebornConf.CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT.key, finalHeartbeatTimeout)
 
     val sent = new CopyOnWriteArrayList[AnyRef]()
     val masterClient = mock(classOf[MasterClient])
@@ -102,7 +130,15 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
         sent.add(message)
         message match {
           case h: HeartbeatFromApplication =>
-            if (h.terminal && finalHeartbeatBlocksMs > 0) Thread.sleep(finalHeartbeatBlocksMs)
+            if (h.terminal) onTerminal()
+            if (h.terminal && finalHeartbeatBlocksMs > 0) {
+              try Thread.sleep(finalHeartbeatBlocksMs)
+              catch {
+                case e: InterruptedException =>
+                  terminalInterrupted.set(true)
+                  throw e
+              }
+            }
             HeartbeatFromApplicationResponse(
               StatusCode.SUCCESS,
               Collections.emptyList(),

@@ -212,7 +212,12 @@ class ApplicationHeartbeater(
         finalHeartbeat.cancel(true)
         logWarning(
           s"Final app heartbeat of $appId not acknowledged within ${finalHeartbeatTimeoutMs}ms.")
+      case _: InterruptedException =>
+        finalHeartbeat.cancel(true)
+        Thread.currentThread().interrupt()
+        logWarning(s"Interrupted while waiting for final app heartbeat of $appId.")
       case t: Throwable =>
+        finalHeartbeat.cancel(true)
         logWarning("Failed to send final app heartbeat.", t)
     }
   }
@@ -233,11 +238,16 @@ class ApplicationHeartbeater(
           appHeartbeat.cancel(true)
         }
         sendFinalHeartbeat()
-        ThreadUtils.shutdown(appHeartbeatHandlerThread)
-        if (applicationUnregisterEnabled) {
-          unregisterApplication()
+        val interrupted = Thread.interrupted()
+        try {
+          ThreadUtils.shutdown(appHeartbeatHandlerThread)
+          if (applicationUnregisterEnabled) {
+            unregisterApplication()
+          }
+          stopped = true
+        } finally {
+          if (interrupted) Thread.currentThread().interrupt()
         }
-        stopped = true
       }
     }
   }
