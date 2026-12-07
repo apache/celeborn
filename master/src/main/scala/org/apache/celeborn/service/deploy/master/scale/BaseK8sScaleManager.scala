@@ -309,7 +309,7 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
           }
         }
         if (!enabled || hasDuplicateOrdinals || !matchesPlan ||
-          (removesWorkerIndices && !safePlatformTarget(currentIndices, indices))) {
+          (removesWorkerIndices && !safePlatformTarget(cluster, currentIndices, indices))) {
           cancelPending()
         } else if (candidate.nonEmpty && checkpoint.stillLeader()) {
           submitPlatformUpdate(checkpoint, pending, operation, cluster)(cancelPending())
@@ -369,13 +369,19 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     (upEnabled || targetIndices.subsetOf(currentIndices)) &&
       (downEnabled || currentIndices.subsetOf(targetIndices))
 
-  private def safePlatformTarget(currentIndices: Set[Int], targetIndices: Set[Int]): Boolean = {
+  private def safePlatformTarget(
+      cluster: ClusterInfo,
+      currentIndices: Set[Int],
+      targetIndices: Set[Int]): Boolean = {
     val removed = currentIndices -- targetIndices
+    val liveRemoved = cluster.liveWorkerIndices.fold(removed)(removed.intersect)
     statusSystem.workersMap.synchronized {
-      statusSystem.workersMap.values().asScala.forall { worker =>
-        !removed.contains(worker.workerIndex) ||
-        (worker.getWorkerStatus.getState == PbWorkerStatus.State.Idle &&
-          !statusSystem.operatorParkedWorkers.contains(worker))
+      val registrations = statusSystem.workersMap.values().asScala.iterator
+        .filter(worker => removed.contains(worker.workerIndex)).toVector.groupBy(_.workerIndex)
+      liveRemoved.forall(index => registrations.get(index).exists(_.size == 1)) &&
+      registrations.valuesIterator.flatten.forall { worker =>
+        worker.getWorkerStatus.getState == PbWorkerStatus.State.Idle &&
+        !statusSystem.operatorParkedWorkers.contains(worker)
       }
     }
   }
@@ -424,7 +430,7 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     }
 
     val removesWorkerIndices = !currentIndices.subsetOf(expectedIndices)
-    if (removesWorkerIndices && !safePlatformTarget(currentIndices, expectedIndices)) {
+    if (removesWorkerIndices && !safePlatformTarget(clusterInfo, currentIndices, expectedIndices)) {
       if (workerEventChanged) {
         checkpoint.save(next)
       }
@@ -443,7 +449,8 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
         workerMembership(clusterInfo.expectedWorkerIndices))
     }
     if (checkpoint.save(pendingCheckpoint)) {
-      if ((!removesWorkerIndices || safePlatformTarget(currentIndices, expectedIndices)) &&
+      if ((!removesWorkerIndices ||
+          safePlatformTarget(clusterInfo, currentIndices, expectedIndices)) &&
         checkpoint.stillLeader()) {
         submitPlatformUpdate(checkpoint, pending.build(), operation, clusterInfo) {
           finishPending(checkpoint, checkpoint.current.toBuilder, clusterInfo)
@@ -527,8 +534,15 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     val removable = idle.filterNot(retainedDraining)
       .sortBy(_.workerIndex).reverse
       .take(math.max(0, decommissionCnt))
+    val currentIndices = expectedIndices.toSet
+    val registeredIndices = workers.iterator.map(_.workerIndex).toSet
+    val requiredIndices =
+      registeredIndices ++ clusterInfo.liveWorkerIndices.fold(currentIndices)(
+        currentIndices.intersect)
     val scaleDownSpecWorkerCnt =
-      math.min(oldSpecWorkerCnt, math.max(targetSpecWorkerCnt, workers.size - removable.size))
+      math.min(
+        oldSpecWorkerCnt,
+        math.max(targetSpecWorkerCnt, requiredIndices.size - removable.size))
     val currentReserved = clusterInfo.reservedWorkerIndices
       .filter(index => expectedIndices.lastOption.exists(index < _))
     val kind =
@@ -553,7 +567,11 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       case ScaleOpKind.ScaleDown =>
         val removed = (currentReserved ++ removable.map(_.workerIndex)).distinct.sorted
         val newReserved =
-          scaleDownReservedIndices(scaleDownSpecWorkerCnt, expectedIndices, removed, workers)
+          scaleDownReservedIndices(
+            scaleDownSpecWorkerCnt,
+            expectedIndices,
+            removed,
+            requiredIndices)
         (scaleDownSpecWorkerCnt, newReserved)
       case ScaleOpKind.KeepSpec =>
         (expectedIndices.size, currentReserved)
@@ -573,15 +591,14 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       currentTimeMillis)
   }
 
-  // Retain registered ordinals not selected for removal and encode lower-ordinal gaps as reserved indices.
+  // Retain required ordinals not selected for removal and encode their gaps as reserved indices.
   private def scaleDownReservedIndices(
       specWorkerCnt: Int,
       expectedIndices: Seq[Int],
       removedIndices: Seq[Int],
-      workers: Seq[WorkerInfo]): Seq[Int] = {
-    val registeredIndices = workers.map(_.workerIndex).toSet
+      requiredIndices: Set[Int]): Seq[Int] = {
     val retained = mutable.TreeSet.empty[Int] ++ expectedIndices.filter { index =>
-      registeredIndices(index) && !removedIndices.contains(index)
+      requiredIndices(index) && !removedIndices.contains(index)
     }
     expectedIndices.iterator.filterNot(removedIndices.contains)
       .takeWhile(_ => retained.size < specWorkerCnt).foreach(retained.add)

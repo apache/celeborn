@@ -28,7 +28,8 @@ case class ClusterInfo(
     isInRunningStatus: Boolean,
     workloadUid: String,
     platformVersion: String,
-    observedGeneration: Option[Long] = None) {
+    observedGeneration: Option[Long] = None,
+    liveWorkerIndices: Option[Set[Int]] = None) {
 
   require(Option(workloadUid).exists(_.nonEmpty), "A workload UID is required")
   require(platformVersion != null, "A platform version must not be null")

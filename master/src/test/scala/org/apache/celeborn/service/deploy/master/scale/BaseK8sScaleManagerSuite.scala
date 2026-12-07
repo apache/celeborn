@@ -148,7 +148,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("reconciles submitted removals while managed registrations overlap") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.tick()
       assert(f.meta.getScaleCheckpoint.getPending.getOperationId.nonEmpty)
@@ -163,7 +163,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("fences an unconfirmed removal when overlapping registrations prevent a matching plan") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
       f.manager.tick()
@@ -187,7 +187,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("waits for normal metrics before retrying a safe unconfirmed removal") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
       f.manager.tick()
@@ -211,7 +211,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
   Seq(false, true).foreach { unsafe =>
     test(s"fences an unconfirmed removal without metrics when it cannot proceed, unsafe=$unsafe") {
-      withManager(3, 2) { f =>
+      withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
         f.register(0, 1)
         f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
         f.manager.tick()
@@ -269,13 +269,43 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("retains registered high ordinals while cancelling pending capacity") {
-    withManager(10, 4) { f =>
+    withManager(10, 4, liveWorkerIndices = Some(Set(0, 1, 8, 9))) { f =>
       f.register(0, 1, 8, 9)
       f.manager.tick()
       val operation = f.manager.operations.last
       assert(operation.specWorkerCnt == 4)
       assert(operation.reservedWorkerIndices == (2 until 8))
       assert(f.meta.workerEventInfos.isEmpty)
+    }
+  }
+
+  Seq(None, Some(Set(0, 1, 2))).foreach { liveIndices =>
+    test(s"retains a live ordinal with a legacy Worker during scale-down, observed=$liveIndices") {
+      withManager(3, 2, liveWorkerIndices = liveIndices) { f =>
+        f.register(0, 1, -1)
+        f.manager.tick()
+        assert(f.manager.operations.isEmpty)
+        assert(f.meta.workerEventInfos.isEmpty)
+
+        f.manager.workerScalePlan = Some(ScaleOperation(
+          2,
+          Seq.empty,
+          Seq.empty,
+          Seq.empty,
+          PbScaleType.SCALE_DOWN,
+          f.manager.now))
+        f.manager.tick()
+        assert(f.manager.operations.isEmpty)
+        assert(f.meta.getScaleCheckpoint.getRevision == 0)
+
+        f.manager.workerScalePlan = None
+        f.registerIn(f.meta, f.workerId(-1), 2)
+        f.manager.tick()
+        assert(f.event(-1).contains(WorkerEventType.DecommissionThenIdle))
+        f.heartbeat(-1, State.Idle)
+        f.manager.tick()
+        assert(f.manager.cluster.expectedWorkerIndices == Seq(0, 1))
+      }
     }
   }
 
@@ -782,7 +812,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
   Seq(Succeeded, Terminated).foreach { outcome =>
     test(s"reconciles a versionless asynchronous platform by operation ID, outcome=$outcome") {
-      withManager(3, 2) { f =>
+      withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
         f.register(0, 1)
         f.manager.cluster = f.manager.cluster.copy(platformVersion = "")
         f.manager.applyPlatformUpdate = (_, _) => ()
@@ -888,7 +918,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("cancelling a pending removal fences the old leader before readmitting its ordinal") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       val (meta, raft) = f.startHa()
       val oldVersion = f.manager.cluster.platformVersion
@@ -914,7 +944,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("an unresolved asynchronous removal keeps admission blocked across platform changes") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       val (meta, raft) = f.startHa()
       f.manager.applyPlatformUpdate = (_, _) => ()
@@ -959,7 +989,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("keeps admission blocked when the old removal wins the race with the fence") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       val (meta, raft) = f.startHa()
       f.manager.applyPlatformUpdate = (expected, operation) =>
@@ -1048,7 +1078,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("checks fresh registrations before submitting a platform change") {
-    withManager(3, 1) { f =>
+    withManager(3, 1, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.onCalculate = () => f.register(2)
       f.manager.tick()
@@ -1259,7 +1289,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("a new leader drains a worker that registered before a pending removal") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       val (meta, raft) = f.startHa()
       f.interruptSubmission(meta)
@@ -1296,7 +1326,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
   test(
     "a removal blocks a new IP registered with the departing ordinal and admits static workers") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1, -1)
       val departing = new WorkerInfo("192.0.2.32", 1, 2, 3, 4)
       val unmanaged = new WorkerInfo("workers-2", 1, 2, 3, 4)
@@ -1317,7 +1347,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   Seq(true, false).foreach { changesTermDuringWrite =>
     test(
       s"a stale removal restricts admission until its clearing CAS commits, term changes=$changesTermDuringWrite") {
-      withManager(3, 2) { f =>
+      withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
         f.register(0, 1)
         val (meta, raft) = f.startHa()
         f.interruptSubmission(meta)
@@ -1344,7 +1374,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("losing leadership during a platform read preserves pending removal admission") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       val (meta, raft) = f.startHa()
       f.manager.beforePlatformUpdate = () => f.registerIn(meta, 2)
@@ -1360,7 +1390,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
   Seq(PbScaleType.SCALE_DOWN, PbScaleType.SCALE_UP).foreach { direction =>
     test(s"a submitted $direction removal protects its ordinal throughout leader warmup") {
-      withManager(3, 2) { f =>
+      withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
         f.register(0, 1)
         val (meta, raft) = f.startHa()
         if (direction == PbScaleType.SCALE_UP) {
@@ -1416,7 +1446,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
   Seq("completed", "terminated", "rejected", "disabled", "cancelled").foreach { outcome =>
     test(s"slot admission for a late registration after a platform removal is $outcome") {
-      withManager(3, 2) { f =>
+      withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
         f.register(0, 1)
         val meta = f.meta
         var lateWorkerWasAvailable = true
@@ -1461,7 +1491,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("a terminated removal retains its admission restriction until the workload settles") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.tick()
       f.manager.cluster = f.manager.cluster.copy(specWorkerCnt = 3, isInRunningStatus = false)
@@ -1480,7 +1510,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("disabled scaling confirms a submitted removal without readmitting its ordinal") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.tick()
       assert(f.meta.getScaleCheckpoint.getPending.getOperationId.nonEmpty)
@@ -1499,7 +1529,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("a confirmed removal blocks new addresses until a later expansion is confirmed") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1, -1)
       f.manager.tick()
       f.manager.tick()
@@ -1521,7 +1551,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("a disabled scaler refreshes confirmed membership from a settled platform change") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.tick()
       f.manager.tick()
@@ -1553,7 +1583,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
 
   Seq(true, false).foreach { running =>
     test(s"workload replacement preserves confirmed slot admission, running=$running") {
-      withManager(3, 2) { f =>
+      withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
         f.register(0, 1)
         f.manager.tick()
         f.manager.tick()
@@ -1587,7 +1617,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("an unsettled replacement preserves the intersection of confirmed and pending membership") {
-    withManager(4, 3) { f =>
+    withManager(4, 3, liveWorkerIndices = Some(Set(0, 1, 2))) { f =>
       f.register(0, 1, 2)
       f.manager.tick()
       f.manager.tick()
@@ -1616,7 +1646,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("a rejected retry clears pending after fencing the previous submission") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       f.manager.beforePlatformUpdate = () => throw new IOException("unknown patch outcome")
       f.manager.tick()
@@ -1632,7 +1662,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
   }
 
   test("a rejected retry retains admission when the earlier submission wins the race") {
-    withManager(3, 2) { f =>
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
       f.register(0, 1)
       val (meta, raft) = f.startHa()
       val observed = f.manager.cluster
@@ -1700,8 +1730,11 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  private def withManager(spec: Int, target: Int)(testBody: Fixture => Unit): Unit = {
-    val fixture = new Fixture(spec, target)
+  private def withManager(
+      spec: Int,
+      target: Int,
+      liveWorkerIndices: Option[Set[Int]] = None)(testBody: Fixture => Unit): Unit = {
+    val fixture = new Fixture(spec, target, liveWorkerIndices)
     try {
       testBody(fixture)
     } finally {
@@ -1712,7 +1745,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
-  private class Fixture(spec: Int, target: Int) {
+  private class Fixture(spec: Int, target: Int, liveWorkerIndices: Option[Set[Int]]) {
     val conf = new CelebornConf(false)
       .set(AUTO_SCALE_UP_ENABLED.key, "true")
       .set(AUTO_SCALE_DOWN_ENABLED.key, "true")
@@ -1723,7 +1756,13 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     val meta = new SingleMasterMetaManager(mock[RpcEnv], conf, resolver, metrics)
     val manager = new TestScaleManager(
       conf,
-      new TestPlatform(ClusterInfo(spec, Seq.empty, true, "workers", "0")),
+      new TestPlatform(ClusterInfo(
+        spec,
+        Seq.empty,
+        true,
+        "workers",
+        "0",
+        liveWorkerIndices = liveWorkerIndices)),
       target)
     manager.init(meta)
     manager.tick()

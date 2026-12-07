@@ -62,6 +62,13 @@ Configure one StatefulSet as the autoscaling target. Set `celeborn.worker.index`
 ordinal for Workers in that StatefulSet. Leave it at `-1` for all other Workers, including
 Workers in other StatefulSets. Pod ordinals can repeat across StatefulSets.
 
+When rolling out `celeborn.worker.index` to an existing StatefulSet, disable
+`celeborn.scale.down.enabled` in both static and dynamic configuration before restarting Workers.
+Re-enable scale-down after every live Worker in the target StatefulSet has registered with its
+Pod ordinal. During the rollout, a Worker registered with index `-1` cannot confirm that its Pod
+is safe to remove. If the platform adapter does not report live Pod ordinals, the Master treats
+every ordinal in the StatefulSet spec as potentially live.
+
 During an HA Master upgrade from a version without scale checkpoints, keep
 `celeborn.scale.up.enabled` and `celeborn.scale.down.enabled` set to `false` in both static and
 dynamic configuration until every Master supports scale checkpoint entries. After a Master
