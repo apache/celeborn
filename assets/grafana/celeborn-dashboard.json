@@ -18548,7 +18548,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of shuffles registered by clients per minute. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Shuffles registered by clients: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -18557,7 +18557,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -18598,7 +18598,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -18637,8 +18654,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientRegisteredShuffleCount_Count{instance=~\"${instance}\"} unless metrics_ClientRegisteredShuffleCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientRegisteredShuffleCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
@@ -18651,7 +18668,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of partitions revived by clients per minute, caused by push failures or partition splits. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Partitions revived by clients after push failures or partition splits: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -18660,7 +18677,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -18701,7 +18718,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -18740,8 +18774,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientReviveCount_Count{instance=~\"${instance}\"} unless metrics_ClientReviveCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientReviveCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
@@ -18754,7 +18788,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of shuffle fetch failures accepted by clients per minute. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Shuffle fetch failures accepted by clients: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -18763,7 +18797,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -18804,7 +18838,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -18843,8 +18894,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientShuffleFetchFailureCount_Count{instance=~\"${instance}\"} unless metrics_ClientShuffleFetchFailureCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientShuffleFetchFailureCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
@@ -18857,7 +18908,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of stage reruns triggered by clients per minute, from fetch failures or barrier stage failures. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Stage reruns triggered by clients after fetch failures or barrier stage failures: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -18866,7 +18917,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -18907,7 +18958,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -18946,8 +19014,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientStageRerunCount_Count{instance=~\"${instance}\"} unless metrics_ClientStageRerunCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientStageRerunCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
@@ -18960,7 +19028,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of shuffle data loss events detected by clients during commit per minute. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Shuffle data loss events detected by clients during commit: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -18969,7 +19037,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -19010,7 +19078,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -19049,8 +19134,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientShuffleDataLostCount_Count{instance=~\"${instance}\"} unless metrics_ClientShuffleDataLostCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientShuffleDataLostCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
@@ -19063,7 +19148,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of times clients failed to reserve slots on workers after all retries per minute. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Failures by clients to reserve slots on workers after all retries: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -19072,7 +19157,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -19113,7 +19198,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -19152,8 +19254,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientReserveSlotsFailureCount_Count{instance=~\"${instance}\"} unless metrics_ClientReserveSlotsFailureCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientReserveSlotsFailureCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
@@ -19166,7 +19268,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "The number of slot requests to the master that failed after retry per minute. The \"initial value of new series\" line shows the first value of a newly appearing series, which rate() cannot see.",
+          "description": "Slot requests to the master that failed after retry: per minute (left axis) and total count (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -19175,7 +19277,7 @@
               "custom": {
                 "axisCenteredZero": false,
                 "axisColorMode": "text",
-                "axisLabel": "",
+                "axisLabel": "Per minute",
                 "axisPlacement": "auto",
                 "barAlignment": 0,
                 "drawStyle": "line",
@@ -19216,7 +19318,24 @@
                 ]
               }
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byFrameRefID",
+                  "options": "B"
+                },
+                "properties": [
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.axisLabel",
+                    "value": "Cumulative count"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -19255,8 +19374,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "metrics_ClientRequestSlotsFailureCount_Count{instance=~\"${instance}\"} unless metrics_ClientRequestSlotsFailureCount_Count{instance=~\"${instance}\"} offset $__rate_interval",
-              "legendFormat": "${baseLegend} (initial value of new series)",
+              "expr": "metrics_ClientRequestSlotsFailureCount_Count{instance=~\"${instance}\"}",
+              "legendFormat": "${baseLegend} (cumulative count)",
               "range": true,
               "refId": "B"
             }
