@@ -22,6 +22,7 @@ import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import scala.collection.JavaConverters._
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.spark.{SecurityManager, SparkConf, SparkContext, SparkEnv}
 import org.apache.spark.scheduler.{JobSucceeded, ReplayListenerBus, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd}
@@ -34,6 +35,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
 
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, UNAVAILABLE}
 import org.apache.celeborn.common.protocol.message.StatusCode
 
 @RunWith(classOf[JUnit4])
@@ -98,11 +100,11 @@ class CelebornPluginSuite {
         CelebornRegisteredShuffleEvent(0, 3, 2, false, false),
         CelebornShuffleStageEvent(0, 0, 0, None),
         CelebornRegisteredShuffleEvent(1, 5, 4, false, true),
-        CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true)),
+        CelebornShuffleStageEvent(1, 6, 0, Some(7), fetchStatus = Some(PENDING)),
         CelebornShuffleStageEvent(1, 6, 0, None),
         CelebornRegisteredShuffleEvent(2, 7, 6, true, true),
-        CelebornShuffleStageEvent(2, 8, 0, None),
-        CelebornShuffleStageEvent(1, 6, 1, Some(7), Some(true)),
+        CelebornShuffleStageEvent(2, 8, 0, Some(12), fetchStatus = Some(UNAVAILABLE)),
+        CelebornShuffleStageEvent(1, 6, 1, Some(7), fetchStatus = Some(PENDING)),
         CelebornShuffleAssignmentEvent(7, 1, Map("workerA" -> 4)),
         CelebornShuffleAssignmentEvent(11, 9, Map("workerA" -> 3)))
       assertTrue(replayBus.replay(
@@ -120,7 +122,7 @@ class CelebornPluginSuite {
       assertEquals(Seq(7, 7), rerun.flatMap(_.shuffleId))
       val fallback = rows(2).head
       assertTrue(fallback.registration.exists(_.fallback))
-      assertEquals(None, fallback.shuffleId)
+      assertEquals(Some(UNAVAILABLE), fallback.fetchStatus)
       assertTrue("""<td class="">\s*Spark fallback\s*</td>""".r
         .findFirstIn(page(ui, Map("sparkShuffleId" -> "2"))).isDefined)
       val unlinked = rows(0).head
@@ -128,6 +130,15 @@ class CelebornPluginSuite {
       assertEquals(Some(0), unlinked.shuffleId)
 
       val params = Map("sparkShuffleId" -> "1", "registered.pageSize" -> "1")
+      assertEquals(Seq(PENDING, PENDING), rows(1).flatMap(_.fetchStatus))
+      assertTrue("""class="text-warning">\s*Pending\s*</td>""".r
+        .findFirstIn(page(ui, params)).isDefined)
+      assertTrue(replayBus.replay(
+        Iterator(mapper.writeValueAsString(CelebornShuffleFetchStatusEvent(1, 7, AVAILABLE))),
+        "completion-event",
+        false,
+        _ => true))
+      assertEquals(Seq(AVAILABLE, AVAILABLE), rows(1).flatMap(_.fetchStatus))
       val first = page(ui, params)
       val second = page(ui, params + ("registered.page" -> "2"))
       assertTrue(first.contains("/stages/stage/?id=6&amp;attempt=1"))
@@ -151,21 +162,19 @@ class CelebornPluginSuite {
       assertFalse(sorted.contains("/stages/stage/?id=6&amp;attempt=1"))
 
       assertTrue(replayBus.replay(
-        Iterator(mapper.writeValueAsString(CelebornShuffleInvalidatedEvent(1, 7))),
+        Iterator(mapper.writeValueAsString(CelebornShuffleFetchStatusEvent(1, 7, UNAVAILABLE))),
         "invalidation-event",
         false,
         _ => true))
-      assertEquals(
-        Seq(false, false),
-        rows(1).flatMap(_.available))
+      assertEquals(Seq(UNAVAILABLE, UNAVAILABLE), rows(1).flatMap(_.fetchStatus))
       assertTrue("""class="text-danger">\s*Unavailable\s*</td>""".r
         .findFirstIn(page(ui, params)).isDefined)
       assertFalse(page(ui, Map("sparkShuffleId" -> "9")).contains("Unavailable"))
 
       val replacementEvents = Seq(
-        CelebornShuffleStageEvent(1, 6, 1, Some(8), Some(true)),
+        CelebornShuffleStageEvent(1, 6, 1, Some(8), fetchStatus = Some(AVAILABLE)),
         CelebornShuffleAssignmentEvent(8, 1, Map("workerB" -> 6)),
-        CelebornShuffleStageEvent(1, 6, 1, Some(7), Some(true)))
+        CelebornShuffleStageEvent(1, 6, 1, Some(7), fetchStatus = Some(AVAILABLE)))
       assertTrue(replayBus.replay(
         replacementEvents.iterator.map(event => mapper.writeValueAsString(event)),
         "replacement-events",
@@ -173,8 +182,28 @@ class CelebornPluginSuite {
         _ => true))
       val sameAttempt = rows(1).filter(_.stage.exists(_.attempt == 1))
       assertEquals(Seq(8, 7), sameAttempt.flatMap(_.shuffleId))
-      assertEquals(Seq(true, false), sameAttempt.flatMap(_.available))
+      assertEquals(Seq(AVAILABLE, UNAVAILABLE), sameAttempt.flatMap(_.fetchStatus))
       assertEquals(Seq(6, 4), sameAttempt.flatMap(_.assignment.map(_.slots)))
+
+      val fetchSort = params + ("registered.sort" -> "Fetch Status")
+      val ascending = page(ui, fetchSort)
+      val descending = page(ui, fetchSort + ("registered.desc" -> "true"))
+      assertTrue("""class="text-success">\s*Available\s*</td>""".r.findFirstIn(ascending).isDefined)
+      assertTrue("""class="text-danger">\s*Unavailable\s*</td>""".r
+        .findFirstIn(descending).isDefined)
+      val legacyMapping = mapper.valueToTree[ObjectNode](
+        CelebornShuffleStageEvent(10, 10, 0, Some(13), available = Some(true)))
+      legacyMapping.remove("fetchStatus")
+      assertTrue(replayBus.replay(
+        Iterator(
+          mapper.writeValueAsString(CelebornShuffleInvalidatedEvent(9, 11)),
+          legacyMapping.toString),
+        "legacy-shuffle-events",
+        false,
+        _ => true))
+      assertEquals(Some(UNAVAILABLE), rows(9).head.fetchStatus)
+      assertTrue(page(ui, Map("sparkShuffleId" -> "9")).contains("Unavailable"))
+      assertEquals(Some(PENDING), rows(10).head.fetchStatus)
     } finally {
       sc.stop()
     }
@@ -233,7 +262,7 @@ class CelebornPluginSuite {
   }
 
   @Test
-  def shuffleAssignmentsReportedThroughSparkShuffleManager(): Unit = {
+  def shuffleAssignmentsAndFetchStatusReportedThroughSparkShuffleManager(): Unit = {
     val conf = new SparkConf()
       .setMaster("local")
       .setAppName("CelebornPluginSuite")
@@ -242,14 +271,26 @@ class CelebornPluginSuite {
       .set("spark.ui.enabled", "false")
     val sc = new SparkContext(conf)
     try {
-      val listener =
-        SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager].getShuffleAssignmentListener
-      listener.onShuffleAssigned(3, 1, Map[String, Integer]("w1" -> 2, "w2" -> 4).asJava)
-      sc.listenerBus.waitUntilEmpty()
+      val manager = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+      val assignments = manager.getShuffleAssignmentListener
+      val mappings = manager.getShuffleMappingListener
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      def statuses = {
+        sc.listenerBus.waitUntilEmpty()
+        store.registeredShuffles().map(row => row.stage.map(_.attempt) -> row.fetchStatus)
+      }
 
-      assertEquals(
-        Seq(ShuffleAssignmentUIData(3, 1, 2, 6, 2, 4)),
-        new CelebornStatusStore(sc.statusStore.store).shuffleAssignments())
+      assignments.onShuffleAssigned(3, 1, Map[String, Integer]("w1" -> 2, "w2" -> 4).asJava)
+      mappings.onShuffleMapped(1, "1-6-0", 3, PENDING)
+      mappings.onShuffleMapped(1, "1-6-1", 3, PENDING)
+      assertEquals(Seq(Some(1) -> Some(PENDING), Some(0) -> Some(PENDING)), statuses)
+      assertEquals(Seq(ShuffleAssignmentUIData(3, 1, 2, 6, 2, 4)), store.shuffleAssignments())
+
+      mappings.onShuffleMapped(1, "1-6-0", 3, AVAILABLE)
+      assertEquals(Seq(Some(1) -> Some(AVAILABLE), Some(0) -> Some(AVAILABLE)), statuses)
+
+      mappings.onShuffleMapped(1, "1-6-0", 3, UNAVAILABLE)
+      assertEquals(Seq(Some(1) -> Some(UNAVAILABLE), Some(0) -> Some(UNAVAILABLE)), statuses)
     } finally {
       sc.stop()
     }

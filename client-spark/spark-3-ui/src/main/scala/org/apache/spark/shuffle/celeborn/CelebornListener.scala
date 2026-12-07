@@ -30,6 +30,8 @@ import org.apache.spark.scheduler._
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.KVStore
 
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
+
 /**
  * Collects Celeborn shuffle metrics into the Spark KVStore for live UI and
  * HistoryServer replay.
@@ -119,8 +121,10 @@ private[celeborn] class CelebornListener(
       trimShuffles(classOf[RegisteredShuffleUIData])(_.id)
     case e: CelebornShuffleStageEvent if pluginEnabled =>
       onShuffleStage(e)
+    case e: CelebornShuffleFetchStatusEvent if pluginEnabled =>
+      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, e.status)
     case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
-      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, available = false)
+      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, FetchStatus.UNAVAILABLE)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
@@ -207,8 +211,8 @@ private[celeborn] class CelebornListener(
       row.shuffleId.foreach { shuffleId =>
         kvstore.delete(rowClass, row.copy(shuffleId = None).id)
         unreferencedShuffleStatuses.remove((row.appShuffleId, shuffleId))
-        event.available.foreach(available =>
-          updateShuffleFetchStatus(row.appShuffleId, shuffleId, available))
+        event.fetchStatus.orElse(event.available.map(ShuffleStageUIData.legacyFetchStatus))
+          .foreach(status => updateShuffleFetchStatus(row.appShuffleId, shuffleId, status))
       }
       trimShuffles(rowClass)(_.id).foreach(row =>
         row.shuffleId.foreach(shuffleId =>
@@ -225,15 +229,15 @@ private[celeborn] class CelebornListener(
   private def updateShuffleFetchStatus(
       appShuffleId: Int,
       shuffleId: Int,
-      available: Boolean): Unit = {
-    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, available)
+      status: FetchStatus): Unit = {
+    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, status)
     val previous =
       try {
         Some(kvstore.read(classOf[ShuffleFetchStatusUIData], row.id))
       } catch {
         case _: NoSuchElementException => None
       }
-    if (previous.forall(old => old.available && !available)) {
+    if (previous.forall(_.status.ordinal() < status.ordinal())) {
       kvstore.write(row)
     }
     // Status events can arrive before their stage or assignment events.

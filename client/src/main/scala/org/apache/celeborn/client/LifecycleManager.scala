@@ -40,6 +40,7 @@ import com.google.common.cache.{Cache, CacheBuilder}
 
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
 import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleMappingListener, WorkerStatusListener}
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.CelebornConf.ACTIVE_STORAGE_TYPES
 import org.apache.celeborn.common.client.{ApplicationInfoProvider, MasterClient}
@@ -1100,6 +1101,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       mapperEndCallback.foreach(_.onMapperEnd(shuffleId, mapId, attemptId, metrics))
     }
     if (mapperAttemptFinishedSuccess && allMapperFinished) {
+      reportShuffleAvailable(shuffleId)
       // last mapper finished. call mapper end
       logInfo(s"Last MapperEnd, call StageEnd with shuffleKey:" +
         s"shuffleId $shuffleId.")
@@ -1172,6 +1174,14 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       commitManager.areAllMapperAttemptsFinished(shuffleId)
     }
 
+    def reportWriterMapping(shuffleId: Int): Unit = {
+      if (shuffleMappingListener != null) {
+        val status =
+          if (areAllMapTasksEnd(shuffleId)) FetchStatus.AVAILABLE else FetchStatus.PENDING
+        reportShuffleMapping(appShuffleId, appShuffleIdentifier, shuffleId, status)
+      }
+    }
+
     shuffleIds.synchronized {
       if (integrityFailure(shuffleIds).isDefined) {
         context.reply(PbGetShuffleIdResponse.newBuilder()
@@ -1184,7 +1194,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         shuffleIds.get(appShuffleIdentifier) match {
           case Some((shuffleId, available)) =>
             if (available) {
-              reportShuffleMapping(appShuffleId, appShuffleIdentifier, shuffleId, available = true)
+              reportWriterMapping(shuffleId)
             }
             val pbGetShuffleIdResponse =
               PbGetShuffleIdResponse.newBuilder().setShuffleId(shuffleId).setSuccess(true).build()
@@ -1212,7 +1222,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
                     // unregister previous shuffle(s) which are still valid
                     val mapUpdates = shuffleIds.filter(_._2._2).map { kv =>
                       unregisterShuffle(kv._2._1)
-                      reportShuffleMapping(appShuffleId, kv._1, kv._2._1, available = false)
+                      reportShuffleMapping(appShuffleId, kv._1, kv._2._1, FetchStatus.UNAVAILABLE)
                       kv._1 -> (kv._2._1, false)
                     }
                     shuffleIds ++= mapUpdates
@@ -1225,7 +1235,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
                   shuffleIds.put(appShuffleIdentifier, (newShuffleId, true))
                   newShuffleId
                 }
-              reportShuffleMapping(appShuffleId, appShuffleIdentifier, shuffleId, available = true)
+              reportWriterMapping(shuffleId)
               val pbGetShuffleIdResponse =
                 PbGetShuffleIdResponse.newBuilder().setShuffleId(shuffleId).setSuccess(true).build()
               context.reply(pbGetShuffleIdResponse)
@@ -1283,7 +1293,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
             logInfo(s"handle fetch failure for appShuffleId $appShuffleId shuffleId $shuffleId")
             ret = invokeAppShuffleTrackerCallback(appShuffleId)
             shuffleIds.put(appShuffleIdentifier, (shuffleId, false))
-            reportShuffleMapping(appShuffleId, appShuffleIdentifier, shuffleId, available = false)
+            reportShuffleMapping(
+              appShuffleId,
+              appShuffleIdentifier,
+              shuffleId,
+              FetchStatus.UNAVAILABLE)
           } else {
             logInfo(
               s"Ignoring fetch failure from appShuffleIdentifier $appShuffleIdentifier shuffleId $shuffleId taskId $taskId")
@@ -1319,7 +1333,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
           ret = invokeAppShuffleTrackerCallback(appShuffleId)
           unregisterShuffle(shuffleId)
           shuffleIds.put(appShuffleIdentifier, (shuffleId, false))
-          reportShuffleMapping(appShuffleId, appShuffleIdentifier, shuffleId, available = false)
+          reportShuffleMapping(
+            appShuffleId,
+            appShuffleIdentifier,
+            shuffleId,
+            FetchStatus.UNAVAILABLE)
         case Some((shuffleId, false)) =>
           // older entry, already handled
           logInfo(
@@ -1468,7 +1486,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
               failedIntegrityShuffles.remove(shuffleId)
               unregisterShuffleCallback.foreach(c => c.accept(shuffleId))
               if (available) {
-                reportShuffleMapping(appShuffleId, identifier, shuffleId, available = false)
+                reportShuffleMapping(appShuffleId, identifier, shuffleId, FetchStatus.UNAVAILABLE)
               }
           })
       }
@@ -2378,15 +2396,31 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     shuffleMappingListener = listener
   }
 
+  private def reportShuffleAvailable(shuffleId: Int): Unit = {
+    if (shuffleMappingListener != null) {
+      for {
+        appShuffleId <- celebornShuffleIdToAppShuffleIdMap.asScala.get(shuffleId)
+        shuffleIds <- Option(shuffleIdMapping.get(appShuffleId))
+      } {
+        shuffleIds.synchronized {
+          shuffleIds.collectFirst {
+            case (identifier, (id, true)) if id == shuffleId => identifier
+          }.foreach(identifier =>
+            reportShuffleMapping(appShuffleId, identifier, shuffleId, FetchStatus.AVAILABLE))
+        }
+      }
+    }
+  }
+
   private def reportShuffleMapping(
       appShuffleId: Int,
       appShuffleIdentifier: String,
       shuffleId: Int,
-      available: Boolean): Unit = {
+      status: FetchStatus): Unit = {
     val listener = shuffleMappingListener
     if (listener != null) {
       try {
-        listener.onShuffleMapped(appShuffleId, appShuffleIdentifier, shuffleId, available)
+        listener.onShuffleMapped(appShuffleId, appShuffleIdentifier, shuffleId, status)
       } catch {
         case NonFatal(e) => logWarning(s"Failed to report shuffle mapping for $appShuffleId", e)
       }

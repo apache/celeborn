@@ -611,6 +611,11 @@ public class SparkShuffleManager implements ShuffleManager {
   }
 
   // for testing
+  public synchronized ShuffleMappingListener getShuffleMappingListener() {
+    return shuffleMappingListener;
+  }
+
+  // for testing
   public synchronized ShuffleAssignmentListener getShuffleAssignmentListener() {
     return shuffleAssignmentListener;
   }

@@ -19,6 +19,8 @@ package org.apache.spark.shuffle.celeborn
 
 import org.apache.spark.scheduler.SparkListenerEvent
 
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
+
 private[celeborn] case class CelebornRegisteredShuffleEvent(
     appShuffleId: Int,
     mappers: Int,
@@ -31,7 +33,13 @@ private[celeborn] case class CelebornShuffleStageEvent(
     stageId: Int,
     attempt: Int,
     shuffleId: Option[Int],
-    available: Option[Boolean] = None) extends SparkListenerEvent
+    available: Option[Boolean] = None,
+    fetchStatus: Option[FetchStatus] = None) extends SparkListenerEvent
+
+private[celeborn] case class CelebornShuffleFetchStatusEvent(
+    appShuffleId: Int,
+    shuffleId: Int,
+    status: FetchStatus) extends SparkListenerEvent
 
 private[celeborn] case class CelebornShuffleInvalidatedEvent(
     appShuffleId: Int,

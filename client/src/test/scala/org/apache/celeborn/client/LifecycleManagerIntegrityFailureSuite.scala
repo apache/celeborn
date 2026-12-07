@@ -17,6 +17,7 @@
 
 package org.apache.celeborn.client
 
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Consumer
 
@@ -27,11 +28,14 @@ import org.mockito.ArgumentMatchers.{any, anyInt}
 import org.mockito.Mockito._
 
 import org.apache.celeborn.CelebornFunSuite
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, UNAVAILABLE}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
+import org.apache.celeborn.common.network.protocol.SerdeVersion
 import org.apache.celeborn.common.protocol._
-import org.apache.celeborn.common.protocol.message.ControlMessages.ReadReducerPartitionEnd
+import org.apache.celeborn.common.protocol.message.ControlMessages.{MapperEnd, MapperEndResponse, ReadReducerPartitionEnd}
 import org.apache.celeborn.common.protocol.message.StatusCode
-import org.apache.celeborn.common.rpc.RpcCallContext
+import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEndpointRef, RpcEnv}
 import org.apache.celeborn.common.util.JavaUtils
 
 class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
@@ -164,30 +168,85 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     assert(!shuffleId(manager, 2).getSuccess)
   }
 
-  test("shuffle mapping reports the reused physical ID and its invalidation") {
-    val (manager, _, _) = fixture()
+  test("shuffle mapping reports pending, mapper completion and invalidation for a reused ID") {
+    val (manager, commit, _) = fixture()
+    val rpcEnv = mock(classOf[RpcEnv])
+    val endpoint = mock(classOf[RpcEndpointRef])
+    when(manager.rpcEnv).thenReturn(rpcEnv)
+    when(rpcEnv.endpointRef(manager)).thenReturn(endpoint)
+    setField(manager, "mapperEndCallback", None)
     setField(manager, "celebornSkewShuffleCheckCallback", None)
     manager.registerAppShuffleDeterminate(10, determinate = true)
 
-    val observations = mutable.ArrayBuffer.empty[(Int, String, Int, Boolean)]
-    manager.registerShuffleMappingListener((appId, identifier, id, available) => {
-      observations += ((appId, identifier, id, available))
+    val observations = mutable.ArrayBuffer.empty[(Int, String, Int, FetchStatus)]
+    manager.registerShuffleMappingListener((appId, identifier, id, status) => {
+      observations += ((appId, identifier, id, status))
     })
+    when(commit.areAllMapperAttemptsFinished(anyInt())).thenReturn(false)
+    when(commit.finishMapperAttempt(
+      anyInt(),
+      anyInt(),
+      anyInt(),
+      anyInt(),
+      anyInt(),
+      any(),
+      anyInt(),
+      any(),
+      any())).thenReturn((true, false), (true, true), (true, true))
+
+    def mapperEnd(id: Int, mapId: Int): Unit = {
+      val response = reply(
+        manager,
+        MapperEnd(
+          id,
+          mapId,
+          0,
+          2,
+          -1,
+          Collections.emptyMap(),
+          0,
+          Array.empty,
+          Array.empty,
+          SerdeVersion.V1)).asInstanceOf[MapperEndResponse]
+      assert(response.status == StatusCode.SUCCESS)
+    }
 
     val first = shuffleId(manager, 0).getShuffleId
     assert(shuffleId(manager, 1).getShuffleId == first)
+    mapperEnd(first, 0)
+    assert(observations.map(_._4).toList == List(PENDING, PENDING))
+    mapperEnd(first, 1)
+    when(commit.areAllMapperAttemptsFinished(first)).thenReturn(true)
+    assert(shuffleId(manager, 1).getShuffleId == first)
     assert(fetchFailure(manager, first))
+    mapperEnd(first, 1)
     fetchFailure(manager, first)
     val second = shuffleId(manager, 2).getShuffleId
     assert(first != second)
     manager.unregisterAppShuffle(10, hasMapping = true)
 
     assert(observations.toList == List(
-      (10, "10-0-0", first, true),
-      (10, "10-0-1", first, true),
-      (10, "10-0-0", first, false),
-      (10, "10-0-2", second, true),
-      (10, "10-0-2", second, false)))
+      (10, "10-0-0", first, PENDING),
+      (10, "10-0-1", first, PENDING),
+      (10, "10-0-0", first, AVAILABLE),
+      (10, "10-0-1", first, AVAILABLE),
+      (10, "10-0-0", first, UNAVAILABLE),
+      (10, "10-0-2", second, PENDING),
+      (10, "10-0-2", second, UNAVAILABLE)))
+  }
+
+  test("barrier failure reports the physical shuffle as unavailable") {
+    val (manager, _, _) = fixture()
+    val statuses = mutable.ArrayBuffer.empty[FetchStatus]
+    manager.registerShuffleMappingListener((_, _, _, status) => statuses += status)
+
+    val id = shuffleId(manager, 0).getShuffleId
+    val failure = PbReportBarrierStageAttemptFailure.newBuilder()
+      .setAppShuffleId(10).setAppShuffleIdentifier("10-0-0").build()
+    assert(reply(manager, failure).asInstanceOf[PbReportBarrierStageAttemptFailureResponse]
+      .getSuccess)
+    assert(shuffleId(manager, 0).getShuffleId == id)
+    assert(statuses.toList == List(AVAILABLE, UNAVAILABLE))
   }
 
   test("ordinary fetch failure and full-partition integrity failure retain stage rerun") {

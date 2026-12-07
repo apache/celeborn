@@ -20,5 +20,11 @@ package org.apache.celeborn.client.listener;
 @FunctionalInterface
 public interface ShuffleMappingListener {
   void onShuffleMapped(
-      int appShuffleId, String appShuffleIdentifier, int shuffleId, boolean available);
+      int appShuffleId, String appShuffleIdentifier, int shuffleId, FetchStatus status);
+
+  enum FetchStatus {
+    PENDING,
+    AVAILABLE,
+    UNAVAILABLE
+  }
 }

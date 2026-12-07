@@ -30,6 +30,8 @@ import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
 import org.apache.spark.shuffle.celeborn.ui.CelebornUITab
 
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
+
 /**
  * SparkPlugin entry point for the Celeborn UI extension.
  *
@@ -119,9 +121,11 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
     })
 
     val retainedStages = sc.conf.get(MAX_RETAINED_STAGES)
-    val mappings = mutable.LinkedHashMap.empty[(Int, Int, Int), Int]
-    manager.registerShuffleMappingListener((appId, identifier, shuffleId, available) => {
-      if (available) {
+    val mappings = mutable.LinkedHashMap.empty[(Int, Int, Int), (Int, FetchStatus)]
+    manager.registerShuffleMappingListener((appId, identifier, shuffleId, status) => {
+      if (status == FetchStatus.UNAVAILABLE) {
+        sc.listenerBus.post(CelebornShuffleFetchStatusEvent(appId, shuffleId, status))
+      } else {
         SparkCommonUtils.decodeAppShuffleIdentifier(identifier) match {
           case Array(id, stage, attempt) if id == appId.toString =>
             for {
@@ -129,23 +133,28 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
               attemptId <- Try(attempt.toInt).toOption
             } mappings.synchronized {
               val key = (appId, stageId, attemptId)
-              if (!mappings.get(key).contains(shuffleId)) {
-                sc.listenerBus.post(CelebornShuffleStageEvent(
-                  appId,
-                  stageId,
-                  attemptId,
-                  Some(shuffleId),
-                  Some(true)))
-                mappings.update(key, shuffleId)
+              val mapping = (shuffleId, status)
+              val previous = mappings.get(key)
+              if (!previous.contains(mapping)) {
+                if (previous.exists(_._1 == shuffleId)) {
+                  sc.listenerBus.post(CelebornShuffleFetchStatusEvent(appId, shuffleId, status))
+                } else {
+                  sc.listenerBus.post(CelebornShuffleStageEvent(
+                    appId,
+                    stageId,
+                    attemptId,
+                    Some(shuffleId),
+                    fetchStatus = Some(status)))
+                }
+                mappings.update(key, mapping)
                 if (mappings.size > retainedStages) {
                   mappings.remove(mappings.head._1)
                 }
               }
             }
           case _ =>
+            sc.listenerBus.post(CelebornShuffleFetchStatusEvent(appId, shuffleId, status))
         }
-      } else {
-        sc.listenerBus.post(CelebornShuffleInvalidatedEvent(appId, shuffleId))
       }
     })
   }

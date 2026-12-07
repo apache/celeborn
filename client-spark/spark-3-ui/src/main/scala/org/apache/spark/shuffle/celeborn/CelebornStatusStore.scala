@@ -23,6 +23,8 @@ import com.fasterxml.jackson.annotation.JsonIgnore
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
+
 private[celeborn] case class AggregatedTaskInfoUIData(
     shuffleWriteBytes: Long,
     shuffleWriteTimeMs: Long,
@@ -83,12 +85,16 @@ private[celeborn] case class ShuffleStageUIData(
 
 private[celeborn] object ShuffleStageUIData {
   final val PHYSICAL_SHUFFLE_ID = "physicalShuffleId"
+
+  // The legacy flag recorded the mapping without checking mapper completion.
+  def legacyFetchStatus(available: Boolean): FetchStatus =
+    if (available) FetchStatus.PENDING else FetchStatus.UNAVAILABLE
 }
 
 private[celeborn] case class ShuffleFetchStatusUIData(
     appShuffleId: Int,
     shuffleId: Int,
-    available: Boolean) {
+    status: FetchStatus) {
   @JsonIgnore
   @KVIndex
   def id: Array[Int] = Array(appShuffleId, shuffleId)
@@ -99,7 +105,7 @@ private[celeborn] case class RegisteredShuffleRow(
     registration: Option[RegisteredShuffleUIData],
     stage: Option[ShuffleStageUIData],
     assignment: Option[ShuffleAssignmentUIData],
-    available: Option[Boolean] = None) {
+    fetchStatus: Option[FetchStatus] = None) {
   def shuffleId: Option[Int] = stage.flatMap(_.shuffleId)
     .orElse(assignment.map(_.shuffleId))
     .orElse(registration.filter(r => !r.fallback && !r.stageRerun).map(_.appShuffleId))
@@ -214,12 +220,12 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
 
     val statusesById = Utils.tryWithResource(
       store.view(classOf[ShuffleFetchStatusUIData]).closeableIterator()) { iter =>
-      iter.asScala.map(s => (s.appShuffleId, s.shuffleId) -> s.available).toMap
+      iter.asScala.map(s => (s.appShuffleId, s.shuffleId) -> s.status).toMap
     }
     (stageRows ++ assignmentRows ++ registrationRows).map { row =>
-      val available = row.shuffleId.flatMap(id => statusesById.get((row.appShuffleId, id)))
-        .orElse(row.stage.flatMap(_.available))
-      row.copy(available = available)
+      val status = row.shuffleId.flatMap(id => statusesById.get((row.appShuffleId, id)))
+        .orElse(row.stage.flatMap(_.available).map(ShuffleStageUIData.legacyFetchStatus))
+      row.copy(fetchStatus = status)
     }.sortBy(row =>
       (row.appShuffleId, row.stage.map(_.stageId), row.stage.map(_.attempt), row.shuffleId)).reverse
   }

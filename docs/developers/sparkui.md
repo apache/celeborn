@@ -40,7 +40,13 @@ Once enabled, the Spark Web UI shows a **Celeborn** tab with a shuffle summary p
 
 The **Registered Shuffles** table shows mapper and partition counts for each Spark shuffle, including Spark fallback. Follow the producer Stage Attempt link to inspect the corresponding Spark stage. Where an attempt has a recorded Celeborn shuffle ID, the table also shows its available slot assignment details. Filter by Spark shuffle ID, sort by column, or use the page controls to browse retained records.
 
-With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. An invalidated ID stays **Unavailable** in **Fetch Status** for as long as its row is retained.
+With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. Attempts that reuse the same ID share its **Fetch Status**. The status also appears on an assignment row after its stage attempts are evicted.
+
+- **Pending** means Celeborn has reported the physical ID and completion of all its map tasks has yet to be recorded.
+- **Available** means all map tasks for the physical ID have finished and LifecycleManager can select it for reads.
+- **Unavailable** means the physical ID was invalidated or unregistered. This status is final while its records are retained.
+
+**Spark fallback** takes precedence over the Celeborn fetch status. The cell is blank when there is no recorded status and the shuffle did not fall back to Spark.
 
 ## Spark History Server
 
