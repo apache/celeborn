@@ -80,9 +80,7 @@ public class DfsPartitionDataReader extends PartitionDataReader {
       throws IOException {
     Utils.checkFileIntegrity(fileSize - dataInputStream.getPos(), length, filePath);
     ByteBuffer tmpBuffer = ByteBuffer.allocate(length);
-    while (tmpBuffer.hasRemaining()) {
-      dataInputStream.read(tmpBuffer);
-    }
+    DfsStreamUtils.readFully(dataInputStream, tmpBuffer, filePath);
     tmpBuffer.flip();
     buf.writeBytes(tmpBuffer);
   }
@@ -98,9 +96,7 @@ public class DfsPartitionDataReader extends PartitionDataReader {
     Utils.checkFileIntegrity(fileSize - inputStream.getPos(), length, filePath);
     buffer.clear();
     buffer.limit(length);
-    while (buffer.hasRemaining()) {
-      inputStream.read(buffer);
-    }
+    DfsStreamUtils.readFully(inputStream, buffer, filePath);
     buffer.flip();
   }
 }

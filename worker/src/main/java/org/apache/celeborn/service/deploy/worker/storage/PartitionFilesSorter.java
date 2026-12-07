@@ -546,17 +546,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
 
   protected void readStreamFully(FSDataInputStream stream, ByteBuffer buffer, String path)
       throws IOException {
-    while (buffer.hasRemaining()) {
-      if (-1 == stream.read(buffer)) {
-        throw new IOException(
-            "Unexpected EOF, file name : "
-                + path
-                + " position :"
-                + stream.getPos()
-                + " buffer size :"
-                + buffer.limit());
-      }
-    }
+    DfsStreamUtils.readFully(stream, buffer, path);
   }
 
   protected void readChannelFully(FileChannel channel, ByteBuffer buffer, String path)

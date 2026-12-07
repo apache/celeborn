@@ -340,7 +340,7 @@ org.fusesource.leveldbjni:leveldbjni-all
 
 MIT License
 ------------
-See licenses-binary/LICENSE-azure-keyvault-core.txt for details.
+See licenses/LICENSE-azure-keyvault-core.txt for details.
 com.microsoft.azure:azure-keyvault-core
 See licenses/LICENSE-ClassGraph.txt for details.
 io.github.classgraph:classgraph

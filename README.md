@@ -286,11 +286,12 @@ Shuffle ADLS Gen2 storage related configurations (requires a distribution built 
 celeborn.storage.availableTypes HDFS
 celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
 # Authentication, any `fs.azure.*` option of hadoop-azure can be passed with the `celeborn.hadoop.` prefix.
-# Shared key:
-celeborn.hadoop.fs.azure.account.key.<account>.dfs.core.windows.net <account_key>
-# Or Microsoft Entra ID (OAuth 2.0 client credentials / managed identity), for example:
-# celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
-# celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Managed identity (recommended, no secret in the configuration):
+celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or a shared key stored in a Hadoop credential provider (`hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net -provider <provider_uri>`).
+# Do not set `fs.azure.account.key.*` directly: the default Celeborn and Spark redaction rules do not mask it.
+# celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri, e.g. jceks://file/etc/celeborn/abfs.jceks>
 # Creating a file on ADLS takes a network round trip, so creating writers in parallel is recommended:
 celeborn.worker.writer.create.parallel.enabled true
 ```
@@ -390,7 +391,11 @@ Shuffle ADLS Gen2 storage related configurations:
 # (and its `azure-storage` dependency) must be on the Spark classpath.
 spark.celeborn.storage.availableTypes HDFS
 spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
-spark.celeborn.hadoop.fs.azure.account.key.<account>.dfs.core.windows.net <account_key>
+# Managed identity (recommended, no secret in the configuration):
+spark.celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or keep the shared key in a Hadoop credential provider instead of the Spark configuration:
+# spark.celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri>
 # Recommended during evaluation: fail fast instead of silently falling back to Spark's built-in shuffle.
 spark.celeborn.client.spark.shuffle.fallback.policy NEVER
 ```
