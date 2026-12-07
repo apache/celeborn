@@ -29,7 +29,6 @@ import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.KVStore
-import org.roaringbitmap.RoaringBitmap
 
 /**
  * Collects Celeborn shuffle metrics into the Spark KVStore for live UI and
@@ -71,7 +70,7 @@ private[celeborn] class CelebornListener(
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
   private val workerRevives = mutable.HashMap[String, mutable.HashMap[String, Int]]()
-  private val invalidatedPhysicalShuffleIds = new RoaringBitmap()
+  private val unreferencedShuffleStatuses = mutable.LinkedHashSet.empty[(Int, Int)]
 
   def register(sc: org.apache.spark.SparkContext): Unit = {
     sc.addSparkListener(this)
@@ -121,7 +120,7 @@ private[celeborn] class CelebornListener(
     case e: CelebornShuffleStageEvent if pluginEnabled =>
       onShuffleStage(e)
     case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
-      onShuffleInvalidated(e)
+      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, available = false)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
@@ -165,6 +164,8 @@ private[celeborn] class CelebornListener(
 
   private def onShuffleAssignment(event: CelebornShuffleAssignmentEvent): Unit = {
     val slots = event.workerSlots.values
+    val assignmentClass = classOf[ShuffleAssignmentUIData]
+    val previous = shuffleAssignment(event.shuffleId)
     kvstore.write(ShuffleAssignmentUIData(
       event.shuffleId,
       event.appShuffleId,
@@ -172,7 +173,11 @@ private[celeborn] class CelebornListener(
       slots.sum,
       if (slots.isEmpty) 0 else slots.min,
       if (slots.isEmpty) 0 else slots.max))
-    trimShuffles(classOf[ShuffleAssignmentUIData])(_.id)
+    unreferencedShuffleStatuses.remove((event.appShuffleId, event.shuffleId))
+    previous.filter(_.appShuffleId != event.appShuffleId).foreach(a =>
+      removeUnreferencedShuffleStatus(a.appShuffleId, a.shuffleId))
+    trimShuffles(assignmentClass)(_.id).foreach(a =>
+      removeUnreferencedShuffleStatus(a.appShuffleId, a.shuffleId))
 
     assignedShuffles += 1
     event.workerSlots.foreach { case (worker, numSlots) =>
@@ -195,25 +200,19 @@ private[celeborn] class CelebornListener(
   }
 
   private def onShuffleStage(event: CelebornShuffleStageEvent): Unit = {
-    val available =
-      if (event.shuffleId.exists(invalidatedPhysicalShuffleIds.contains(_))) {
-        Some(false)
-      } else {
-        event.available
-      }
-    val row = ShuffleStageUIData(
-      event.appShuffleId,
-      event.stageId,
-      event.attempt,
-      event.shuffleId,
-      available)
+    val row = ShuffleStageUIData(event.appShuffleId, event.stageId, event.attempt, event.shuffleId)
     val rowClass = classOf[ShuffleStageUIData]
     if (row.shuffleId.isDefined || !hasShuffleStage(row)) {
       kvstore.write(row)
-      if (row.shuffleId.isDefined) {
+      row.shuffleId.foreach { shuffleId =>
         kvstore.delete(rowClass, row.copy(shuffleId = None).id)
+        unreferencedShuffleStatuses.remove((row.appShuffleId, shuffleId))
+        event.available.foreach(available =>
+          updateShuffleFetchStatus(row.appShuffleId, shuffleId, available))
       }
-      trimShuffles(rowClass)(_.id)
+      trimShuffles(rowClass)(_.id).foreach(row =>
+        row.shuffleId.foreach(shuffleId =>
+          removeUnreferencedShuffleStatus(row.appShuffleId, shuffleId)))
     }
   }
 
@@ -223,26 +222,65 @@ private[celeborn] class CelebornListener(
     Utils.tryWithResource(existing.closeableIterator())(_.hasNext)
   }
 
-  private def onShuffleInvalidated(event: CelebornShuffleInvalidatedEvent): Unit = {
-    invalidatedPhysicalShuffleIds.add(event.shuffleId)
-    val matching = kvstore.view(classOf[ShuffleStageUIData])
-      .index(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
-      .first(event.shuffleId).last(event.shuffleId)
-    val rows = Utils.tryWithResource(matching.closeableIterator()) { iter =>
-      iter.asScala.filter(row =>
-        row.appShuffleId == event.appShuffleId && !row.available.contains(false)).toList
+  private def updateShuffleFetchStatus(
+      appShuffleId: Int,
+      shuffleId: Int,
+      available: Boolean): Unit = {
+    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, available)
+    val previous =
+      try {
+        Some(kvstore.read(classOf[ShuffleFetchStatusUIData], row.id))
+      } catch {
+        case _: NoSuchElementException => None
+      }
+    if (previous.forall(old => old.available && !available)) {
+      kvstore.write(row)
     }
-    rows.foreach(row => kvstore.write(row.copy(available = Some(false))))
+    // Status events can arrive before their stage or assignment events.
+    if (previous.isEmpty && !hasShuffleReference(appShuffleId, shuffleId)) {
+      unreferencedShuffleStatuses.add((appShuffleId, shuffleId))
+      if (unreferencedShuffleStatuses.size > retainedShuffles) {
+        val oldest = unreferencedShuffleStatuses.head
+        unreferencedShuffleStatuses.remove(oldest)
+        kvstore.delete(classOf[ShuffleFetchStatusUIData], Array(oldest._1, oldest._2))
+      }
+    }
   }
 
-  private def trimShuffles[T](uiDataClass: Class[T])(key: T => Any): Unit = {
-    val excess = kvstore.count(uiDataClass) - retainedShuffles
-    if (excess > 0) {
-      val dropped = Utils.tryWithResource(
-        kvstore.view(uiDataClass).max(excess).closeableIterator()) { iter =>
-        iter.asScala.map(key).toList
+  private def shuffleAssignment(shuffleId: Int): Option[ShuffleAssignmentUIData] = {
+    try {
+      Some(kvstore.read(classOf[ShuffleAssignmentUIData], shuffleId))
+    } catch {
+      case _: NoSuchElementException => None
+    }
+  }
+
+  private def hasShuffleReference(appShuffleId: Int, shuffleId: Int): Boolean = {
+    shuffleAssignment(shuffleId).exists(_.appShuffleId == appShuffleId) || {
+      val stages = kvstore.view(classOf[ShuffleStageUIData])
+        .index(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
+        .first(shuffleId).last(shuffleId)
+      Utils.tryWithResource(stages.closeableIterator()) { iter =>
+        iter.asScala.exists(_.appShuffleId == appShuffleId)
       }
-      dropped.foreach(id => kvstore.delete(uiDataClass, id))
+    }
+  }
+
+  private def removeUnreferencedShuffleStatus(appShuffleId: Int, shuffleId: Int): Unit = {
+    if (!hasShuffleReference(appShuffleId, shuffleId)) {
+      kvstore.delete(classOf[ShuffleFetchStatusUIData], Array(appShuffleId, shuffleId))
+    }
+  }
+
+  private def trimShuffles[T](uiDataClass: Class[T])(key: T => Any): List[T] = {
+    val excess = kvstore.count(uiDataClass) - retainedShuffles
+    if (excess <= 0) {
+      Nil
+    } else {
+      val dropped = Utils.tryWithResource(
+        kvstore.view(uiDataClass).max(excess).closeableIterator())(_.asScala.toList)
+      dropped.foreach(row => kvstore.delete(uiDataClass, key(row)))
+      dropped
     }
   }
 

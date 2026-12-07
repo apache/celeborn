@@ -85,11 +85,21 @@ private[celeborn] object ShuffleStageUIData {
   final val PHYSICAL_SHUFFLE_ID = "physicalShuffleId"
 }
 
+private[celeborn] case class ShuffleFetchStatusUIData(
+    appShuffleId: Int,
+    shuffleId: Int,
+    available: Boolean) {
+  @JsonIgnore
+  @KVIndex
+  def id: Array[Int] = Array(appShuffleId, shuffleId)
+}
+
 private[celeborn] case class RegisteredShuffleRow(
     appShuffleId: Int,
     registration: Option[RegisteredShuffleUIData],
     stage: Option[ShuffleStageUIData],
-    assignment: Option[ShuffleAssignmentUIData]) {
+    assignment: Option[ShuffleAssignmentUIData],
+    available: Option[Boolean] = None) {
   def shuffleId: Option[Int] = stage.flatMap(_.shuffleId)
     .orElse(assignment.map(_.shuffleId))
     .orElse(registration.filter(r => !r.fallback && !r.stageRerun).map(_.appShuffleId))
@@ -202,7 +212,15 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
       registrations.valuesIterator.filterNot(r => represented.contains(r.appShuffleId))
         .map(r => RegisteredShuffleRow(r.appShuffleId, Some(r), None, None)).toList
 
-    (stageRows ++ assignmentRows ++ registrationRows).sortBy(row =>
+    val statusesById = Utils.tryWithResource(
+      store.view(classOf[ShuffleFetchStatusUIData]).closeableIterator()) { iter =>
+      iter.asScala.map(s => (s.appShuffleId, s.shuffleId) -> s.available).toMap
+    }
+    (stageRows ++ assignmentRows ++ registrationRows).map { row =>
+      val available = row.shuffleId.flatMap(id => statusesById.get((row.appShuffleId, id)))
+        .orElse(row.stage.flatMap(_.available))
+      row.copy(available = available)
+    }.sortBy(row =>
       (row.appShuffleId, row.stage.map(_.stageId), row.stage.map(_.attempt), row.shuffleId)).reverse
   }
 

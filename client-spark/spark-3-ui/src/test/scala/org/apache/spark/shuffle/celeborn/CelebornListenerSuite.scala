@@ -353,40 +353,75 @@ class CelebornListenerSuite {
     val listener = new CelebornListener(store, new SparkConf())
 
     listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, None))
-    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), available = Some(true)))
     listener.onOtherEvent(CelebornShuffleInvalidatedEvent(1, 7))
-    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(8), Some(true)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(
+      1,
+      6,
+      0,
+      Some(8),
+      available = Some(true)))
     listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, None))
 
     assertEquals(
       Seq((Some(8), Some(true)), (Some(7), Some(false))),
-      statusStore.registeredShuffles().flatMap(_.stage).map(s => (s.shuffleId, s.available)))
+      statusStore.registeredShuffles().map(row => (row.shuffleId, row.available)))
   }
 
   @Test
-  def invalidatedPhysicalShuffleStaysUnavailableAfterLateObservations(): Unit = {
+  def fetchStatusSurvivesEvictionUntilBothReferencesAreGone(): Unit = {
     val store = new InMemoryStore()
     val statusStore = new CelebornStatusStore(store)
-    val conf = new SparkConf().set(MAX_RETAINED_STAGES, 2)
-    val listener = new CelebornListener(store, conf)
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
 
-    val original = CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true))
-    listener.onOtherEvent(original)
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), available = Some(true)))
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(7, 1, Map("w1" -> 2)))
     listener.onOtherEvent(CelebornShuffleInvalidatedEvent(1, 7))
-    listener.onOtherEvent(original)
-    assertEquals(
-      Seq(Some(false)),
-      statusStore.registeredShuffles()
-        .flatMap(_.stage).map(_.available))
+    listener.onOtherEvent(CelebornShuffleStageEvent(
+      2,
+      7,
+      0,
+      Some(8),
+      available = Some(true)))
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(8, 2, Map("w1" -> 2)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(3, 8, 0, Some(9), available = Some(true)))
 
-    listener.onOtherEvent(CelebornShuffleStageEvent(2, 7, 0, Some(9), Some(true)))
-    listener.onOtherEvent(CelebornShuffleStageEvent(3, 8, 0, Some(10), Some(true)))
-    assertFalse(statusStore.registeredShuffles().exists(_.shuffleId.contains(7)))
-    listener.onOtherEvent(CelebornShuffleStageEvent(1, 9, 0, Some(7), Some(true)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), available = Some(true)))
+    val assignmentOnly = statusStore.registeredShuffles().find(_.appShuffleId == 1).get
+    assertEquals(None, assignmentOnly.stage)
+    assertEquals(Some(7), assignmentOnly.assignment.map(_.shuffleId))
+    assertEquals(Some(false), assignmentOnly.available)
+
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(9, 3, Map("w1" -> 2)))
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(10, 4, Map("w1" -> 2)))
+    val stageOnly = statusStore.registeredShuffles().find(_.appShuffleId == 2).get
+    assertTrue(stageOnly.stage.isDefined)
+    assertEquals(None, stageOnly.assignment)
+    assertEquals(Some(true), stageOnly.available)
+    assertEquals(2L, store.count(classOf[ShuffleFetchStatusUIData]))
+
+    listener.onOtherEvent(CelebornShuffleStageEvent(4, 9, 0, Some(10)))
+    assertEquals(1L, store.count(classOf[ShuffleFetchStatusUIData]))
+  }
+
+  @Test
+  def fetchStatusBeforeReferencesHasItsOwnRetentionLimit(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
+
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(7, 1, Map("w1" -> 2)))
+    (7 to 10).foreach { id =>
+      listener.onOtherEvent(CelebornShuffleInvalidatedEvent(1, id))
+    }
+    assertEquals(3L, store.count(classOf[ShuffleFetchStatusUIData]))
+
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(8)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 1, Some(9)))
+    val byId = statusStore.registeredShuffles().map(row => row.shuffleId -> row.available).toMap
     assertEquals(
-      Seq(Some(false)),
-      statusStore.registeredShuffles()
-        .filter(_.shuffleId.contains(7)).flatMap(_.stage).map(_.available))
+      Map(Some(7) -> Some(false), Some(8) -> None, Some(9) -> Some(false)),
+      byId)
   }
 
   @Test
@@ -426,6 +461,7 @@ class CelebornListenerSuite {
     val serializer = new KVStoreScalaSerializer()
     val assignment = ShuffleAssignmentUIData(5, 1, 2, 4, 1, 3)
     val workerSlots = WorkerSlotsUIData(1, Map("w1" -> 1, "w2" -> 1), Map("w1" -> 3, "w2" -> 1))
+    val fetchStatus = ShuffleFetchStatusUIData(1, 5, available = false)
 
     assertEquals(
       assignment,
@@ -433,6 +469,9 @@ class CelebornListenerSuite {
     val restored =
       serializer.deserialize(serializer.serialize(workerSlots), classOf[WorkerSlotsUIData])
     assertEquals(workerSlots, restored)
+    assertEquals(
+      fetchStatus,
+      serializer.deserialize(serializer.serialize(fetchStatus), classOf[ShuffleFetchStatusUIData]))
     assertEquals(4, restored.workerSlots.values.sum)
   }
 

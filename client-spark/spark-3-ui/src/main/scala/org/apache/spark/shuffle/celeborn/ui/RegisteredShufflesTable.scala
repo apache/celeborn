@@ -43,7 +43,7 @@ private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpSe
     column("Reserved Slots")(_.assignment.map(_.slots)),
     column("Slots per Worker (Min / Avg / Max)")(_.assignment.map(_.maxWorkerSlots)),
     column("Fetch Status")(row =>
-      (row.registration.exists(_.fallback), row.stage.flatMap(_.available))))
+      (row.registration.exists(_.fallback), row.available)))
   private val requestedPage = intParameter(pageNumberFormField).filter(_ > 0)
   private val requestedSize = intParameter(pageSizeFormField).filter(_ > 0)
   private val pageSize = requestedSize.fold(25)(_.min(200))
@@ -144,7 +144,7 @@ private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpSe
     val slots = value.assignment.filter(_.workers > 0).map { a =>
       f"${a.minWorkerSlots} / ${a.slots.toDouble / a.workers}%.1f / ${a.maxWorkerSlots}"
     }
-    val fetchStatus = value.stage.flatMap(_.available)
+    val fetchStatus = value.available
     val statusText =
       if (value.registration.exists(_.fallback)) "Spark fallback"
       else fetchStatus.map(available => if (available) "Available" else "Unavailable").getOrElse("")

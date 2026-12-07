@@ -157,7 +157,7 @@ class CelebornPluginSuite {
         _ => true))
       assertEquals(
         Seq(false, false),
-        rows(1).flatMap(_.stage.flatMap(_.available)))
+        rows(1).flatMap(_.available))
       assertTrue("""class="text-danger">\s*Unavailable\s*</td>""".r
         .findFirstIn(page(ui, params)).isDefined)
       assertFalse(page(ui, Map("sparkShuffleId" -> "9")).contains("Unavailable"))
@@ -173,7 +173,7 @@ class CelebornPluginSuite {
         _ => true))
       val sameAttempt = rows(1).filter(_.stage.exists(_.attempt == 1))
       assertEquals(Seq(8, 7), sameAttempt.flatMap(_.shuffleId))
-      assertEquals(Seq(true, false), sameAttempt.flatMap(_.stage.flatMap(_.available)))
+      assertEquals(Seq(true, false), sameAttempt.flatMap(_.available))
       assertEquals(Seq(6, 4), sameAttempt.flatMap(_.assignment.map(_.slots)))
     } finally {
       sc.stop()
