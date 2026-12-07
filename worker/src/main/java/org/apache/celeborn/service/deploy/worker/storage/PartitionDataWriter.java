@@ -363,10 +363,10 @@ public class PartitionDataWriter implements DeviceObserver {
    * discarded eviction target, while the current file is in memory or on another disk.
    */
   private boolean isOnDeviceOf(String mountPoint) {
-    if (!(currentTierWriter.getFlusher() instanceof LocalFlusher)) {
+    String currentMountPoint = getLocalMountPoint();
+    if (currentMountPoint == null) {
       return false;
     }
-    String currentMountPoint = ((LocalFlusher) currentTierWriter.getFlusher()).mountPoint();
     if (mountPoint.equals(currentMountPoint)) {
       return true;
     }
@@ -375,6 +375,11 @@ public class PartitionDataWriter implements DeviceObserver {
     return reported != null
         && current != null
         && Objects.equals(reported.deviceInfo(), current.deviceInfo());
+  }
+
+  public String getLocalMountPoint() {
+    Flusher flusher = currentTierWriter.getFlusher();
+    return flusher instanceof LocalFlusher ? ((LocalFlusher) flusher).mountPoint() : null;
   }
 
   // These empty methods are intended to match scala 2.11 restrictions that

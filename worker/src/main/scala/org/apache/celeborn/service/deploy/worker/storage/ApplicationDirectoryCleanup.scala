@@ -18,7 +18,7 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.File
-import java.util.concurrent.{Executor, RejectedExecutionException}
+import java.util.concurrent.{Executor, RejectedExecutionException, TimeUnit}
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -36,6 +36,18 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
 
   def isDeleting(dir: File): Boolean = lock.synchronized {
     deleting.contains(dir)
+  }
+
+  def awaitAvailableDirectory(dirs: List[File], waitNanos: Long): Option[File] = lock.synchronized {
+    val deadline = System.nanoTime() + waitNanos
+    var available = dirs.find(dir => !deleting.contains(dir))
+    var remaining = deadline - System.nanoTime()
+    while (available.isEmpty && remaining > 0) {
+      TimeUnit.NANOSECONDS.timedWait(lock, remaining)
+      available = dirs.find(dir => !deleting.contains(dir))
+      remaining = deadline - System.nanoTime()
+    }
+    available
   }
 
   def submit(
@@ -71,6 +83,7 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
                       logWarning(s"Failed to clean up application directory $dir.", e)
                   } finally lock.synchronized {
                     deleting -= dir
+                    lock.notifyAll()
                   }
                 }
               }

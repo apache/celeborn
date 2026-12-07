@@ -126,6 +126,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   private val applicationDirectoryLock = new Object
   private val activeAppFileCreations = mutable.Map.empty[String, Int]
+  // Leave most of the reservation timeout for creating the file writers.
+  private val applicationDirectoryWaitNanos = TimeUnit.MILLISECONDS.toNanos(math.min(
+    1000L,
+    math.min(
+      conf.clientRpcReserveSlotsRpcTimeout.duration.toMillis,
+      conf.workerCreateWriterParallelTimeout) / 4))
   @VisibleForTesting
   private[storage] val applicationDirectoryCleanup =
     new ApplicationDirectoryCleanup(applicationDirectoryLock)
@@ -890,15 +896,15 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 
   private def availableLocalWorkingDir(appId: String, dirs: List[File]): File = {
-    def available(dir: File): Boolean =
-      !applicationDirectoryCleanup.isDeleting(new File(dir, appId))
-
     val preferred = dirs(getNextIndex % dirs.size)
-    if (available(preferred)) preferred
+    if (!applicationDirectoryCleanup.isDeleting(new File(preferred, appId))) preferred
     else {
-      dirs.find(available).orElse(healthyLocalWorkingDirs().find(available))
+      // File creation has already cancelled this application's queued cleanup tasks.
+      val candidates = (dirs ++ healthyLocalWorkingDirs()).distinct.map(dir => new File(dir, appId))
+      applicationDirectoryCleanup.awaitAvailableDirectory(candidates, applicationDirectoryWaitNanos)
+        .map(_.getParentFile)
         .getOrElse(throw new IOException(
-          s"No local working directory available for $appId during cleanup"))
+          s"Timed out waiting for a local working directory for $appId during cleanup"))
     }
   }
 
