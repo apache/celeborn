@@ -150,7 +150,7 @@ public class ShuffleBlockInfoUtils {
             blockBoundary = false;
           }
           length += (int) blockInfo.length;
-          if (length - offset > shuffleChunkSize) {
+          if (length > shuffleChunkSize) {
             // Do not retain this buffer because this buffer
             // will be released when the fileinfo is released
             targetByteBuf.addComponent(sortedByteBuf.slice(offset, length));
