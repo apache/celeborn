@@ -6276,7 +6276,7 @@ object CelebornConf extends Logging {
       .categories("client", "metrics")
       .doc("Maximum time to wait for the master to acknowledge the final application heartbeat " +
         "sent on shutdown, which flushes the remaining client metrics.")
-      .version("0.1.0")
+      .version("1.0.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("5s")
 
