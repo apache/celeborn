@@ -98,6 +98,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public final Set<WorkerInfo> workerLostEvents = ConcurrentHashMap.newKeySet();
   private volatile PbScaleCheckpoint scaleCheckpoint = PbScaleCheckpoint.getDefaultInstance();
   private Set<Integer> scaleAllowedWorkerIndices;
+  // Derived from workersMap and guarded by the same lock as slot admission.
+  private final Set<Integer> ambiguousWorkerIndices = new HashSet<>();
 
   protected RpcEnv rpcEnv;
   protected CelebornConf conf;
@@ -283,11 +285,14 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     workerLostEvents.add(worker);
     // remove worker from workers
     synchronized (workersMap) {
-      workersMap.remove(worker.toUniqueId());
+      WorkerInfo removed = workersMap.remove(worker.toUniqueId());
       workerStats.remove(worker);
       operatorParkedWorkers.remove(worker);
       lostWorkers.put(worker, System.currentTimeMillis());
       availableWorkers.remove(worker);
+      if (removed != null && removed.workerIndex() >= 0) {
+        updateWorkerIndexAvailability(removed.workerIndex());
+      }
     }
     excludedWorkers.remove(worker);
     workerLostEvents.remove(worker);
@@ -460,6 +465,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     workerInfo.updateDiskSlots(estimatedPartitionSize);
     synchronized (workersMap) {
       WorkerInfo existing = workersMap.putIfAbsent(workerInfo.toUniqueId(), workerInfo);
+      int previousIndex = existing == null ? -1 : existing.workerIndex();
       if (existing != null) {
         existing.workerIndex_$eq(workerIndex);
       }
@@ -474,7 +480,14 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
         workerEventInfos.remove(workerInfo);
       }
       decommissionWorkers.remove(workerInfo);
-      updateAvailableWorkers(workerInfo);
+      if (previousIndex >= 0 && previousIndex != workerIndex) {
+        updateWorkerIndexAvailability(previousIndex);
+      }
+      if (workerIndex >= 0) {
+        updateWorkerIndexAvailability(workerIndex);
+      } else {
+        updateAvailableWorkers(workerInfo);
+      }
     }
   }
 
@@ -565,7 +578,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
               .collect(Collectors.toList());
       scala.collection.immutable.Map<String, Node> resolveMap =
           rackResolver.resolveToMap(workerHostList);
-      workersMap.putAll(
+      Map<String, WorkerInfo> restoredWorkers =
           workerInfoSet.stream()
               .peek(
                   workerInfo -> {
@@ -575,8 +588,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                           resolveMap.get(workerInfo.host()).get().getNetworkLocation());
                     }
                   })
-              .collect(Collectors.toMap(WorkerInfo::toUniqueId, w -> w)));
-      workersMap.values().forEach(worker -> workerStats.put(worker, new AtomicReference<>()));
+              .collect(Collectors.toMap(WorkerInfo::toUniqueId, w -> w));
 
       snapshotMetaInfo
           .getLostWorkersMap()
@@ -620,12 +632,14 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
               (key, value) -> applicationInfos.put(key, PbSerDeUtils.fromPbApplicationInfo(value)));
 
       synchronized (workersMap) {
+        workersMap.putAll(restoredWorkers);
+        workersMap.values().forEach(worker -> workerStats.put(worker, new AtomicReference<>()));
         snapshotMetaInfo.getOperatorParkedWorkersList().stream()
             .map(PbSerDeUtils::fromPbWorkerInfo)
             .map(worker -> workersMap.get(worker.toUniqueId()))
             .filter(Objects::nonNull)
             .forEach(operatorParkedWorkers::add);
-        workersMap.values().forEach(this::updateAvailableWorkers);
+        refreshWorkerAvailability();
       }
     } catch (Exception e) {
       throw new IOException(e);
@@ -855,7 +869,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       }
     }
     scaleAllowedWorkerIndices = allowedIndices;
-    workersMap.values().forEach(this::updateAvailableWorkers);
+    refreshWorkerAvailability();
     scaleCheckpoint = next;
   }
 
@@ -909,6 +923,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   private boolean isWorkerAvailable(WorkerInfo workerInfo) {
+    int workerIndex = workerInfo.workerIndex();
     return (workerInfo.getWorkerStatus().getState() == PbWorkerStatus.State.Normal
             && !workerEventInfos.containsKey(workerInfo))
         && !excludedWorkers.contains(workerInfo)
@@ -916,9 +931,35 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
         && !decommissionWorkers.contains(workerInfo)
         && !operatorParkedWorkers.contains(workerInfo)
         && !manuallyExcludedWorkers.contains(workerInfo)
-        && (scaleAllowedWorkerIndices == null
-            || workerInfo.workerIndex() < 0
-            || scaleAllowedWorkerIndices.contains(workerInfo.workerIndex()));
+        && (workerIndex < 0
+            || (!ambiguousWorkerIndices.contains(workerIndex)
+                && (scaleAllowedWorkerIndices == null
+                    || scaleAllowedWorkerIndices.contains(workerIndex))));
+  }
+
+  private void updateWorkerIndexAvailability(int workerIndex) {
+    List<WorkerInfo> registrations =
+        workersMap.values().stream()
+            .filter(worker -> worker.workerIndex() == workerIndex)
+            .collect(Collectors.toList());
+    if (registrations.size() > 1) {
+      ambiguousWorkerIndices.add(workerIndex);
+    } else {
+      ambiguousWorkerIndices.remove(workerIndex);
+    }
+    registrations.forEach(this::updateAvailableWorkers);
+  }
+
+  private void refreshWorkerAvailability() {
+    ambiguousWorkerIndices.clear();
+    Set<Integer> seen = new HashSet<>();
+    for (WorkerInfo worker : workersMap.values()) {
+      int index = worker.workerIndex();
+      if (index >= 0 && !seen.add(index)) {
+        ambiguousWorkerIndices.add(index);
+      }
+    }
+    workersMap.values().forEach(this::updateAvailableWorkers);
   }
 
   private void updateAvailableWorkers(WorkerInfo worker) {

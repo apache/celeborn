@@ -49,6 +49,7 @@ import org.apache.celeborn.common.protocol.PbScaleOperationRequest;
 import org.apache.celeborn.common.protocol.PbScaleType;
 import org.apache.celeborn.common.protocol.PbScaleWorkerMembership;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
+import org.apache.celeborn.common.protocol.PbWorkerStatus;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.HAMasterMetaManager;
@@ -274,6 +275,60 @@ public class ScaleOperationSuiteJ {
                 .setConfirmedWorkerMembership(PbScaleWorkerMembership.getDefaultInstance())
                 .build()));
     assertEquals(Collections.singleton(unmanaged), metaManager.availableWorkers);
+  }
+
+  @Test
+  public void testOverlappingRegistrationsStayUnavailableUntilTheOldAddressIsLost()
+      throws Exception {
+    WorkerInfo oldWorker = registerWorker("old-pod-ip", 0);
+    PbScaleCheckpoint removed =
+        PbScaleCheckpoint.newBuilder()
+            .setConfirmedWorkerMembership(PbScaleWorkerMembership.getDefaultInstance())
+            .build();
+    assertTrue(metaManager.compareAndSetScaleCheckpoint(0, removed));
+    assertFalse(metaManager.availableWorkers.contains(oldWorker));
+    assertEquals(PbWorkerStatus.State.Normal, oldWorker.getWorkerStatus().getState());
+
+    WorkerInfo replacement = registerWorker("new-pod-ip", 0);
+    PbScaleCheckpoint expanded =
+        removed
+            .toBuilder()
+            .setConfirmedWorkerMembership(PbScaleWorkerMembership.newBuilder().addWorkerIndices(0))
+            .build();
+    assertTrue(metaManager.compareAndSetScaleCheckpoint(1, expanded));
+    assertEquals(2, metaManager.workersMap.size());
+    assertTrue(metaManager.availableWorkers.isEmpty());
+
+    Path snapshot = Files.createTempFile("overlapping-worker-registrations", ".pb");
+    try {
+      metaManager.writeMetaInfoToFile(snapshot.toFile());
+      metaManager.restoreMetaFromFile(snapshot.toFile());
+      assertEquals(2, metaManager.workersMap.size());
+      assertTrue(metaManager.availableWorkers.isEmpty());
+      metaManager.updateWorkerLostMeta(
+          oldWorker.host(),
+          oldWorker.rpcPort(),
+          oldWorker.pushPort(),
+          oldWorker.fetchPort(),
+          oldWorker.replicatePort());
+      assertEquals(Collections.singleton(replacement), metaManager.availableWorkers);
+    } finally {
+      Files.deleteIfExists(snapshot);
+    }
+  }
+
+  @Test
+  public void testChangingAWorkerIndexRefreshesBothOrdinals() {
+    WorkerInfo zero = registerWorker("worker-zero", 0);
+    WorkerInfo moving = registerWorker("worker-moving", 0);
+    WorkerInfo one = registerWorker("worker-one", 1);
+    assertEquals(Collections.singleton(one), metaManager.availableWorkers);
+
+    registerWorker(moving.host(), 1);
+    assertEquals(Collections.singleton(zero), metaManager.availableWorkers);
+
+    registerWorker(moving.host(), -1);
+    assertEquals(new HashSet<>(Arrays.asList(zero, one, moving)), metaManager.availableWorkers);
   }
 
   private WorkerInfo registerWorker(String host, int index) {
