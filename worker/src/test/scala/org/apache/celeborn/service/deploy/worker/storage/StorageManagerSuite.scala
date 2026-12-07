@@ -50,6 +50,7 @@ import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource}
+import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -581,7 +582,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("overlapping partition operations leave RPC threads free for other partitions") {
-    withDiskFile(gracefulShutdown = false) { (manager, _, conf) =>
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val disk = manager.localDisksSnapshot().head
       val appId = "app-slot-mount"
       val shuffleId = 1
@@ -689,7 +690,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("commit replies proceed while a reservation waits for writer creation") {
-    withDiskFile(gracefulShutdown = false) { (manager, _, conf) =>
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val controller = newSlotController(manager, conf)
       val appId = "app-commit-reply"
 
@@ -821,7 +822,10 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     controller
   }
 
-  private def withDiskFile(gracefulShutdown: Boolean, workingDirCount: Int = 1)(
+  private def withDiskFile(
+      gracefulShutdown: Boolean,
+      workingDirCount: Int = 1,
+      initializeMemoryManager: Boolean = false)(
       run: (StorageManager, DiskFileInfo, CelebornConf) => Unit): Unit = {
     val root = Files.createTempDirectory("committed-file-info-")
     val recoveryDir = Files.createDirectory(root.resolve("recovery"))
@@ -834,7 +838,11 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, recoveryDir.toString)
       .set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, TimeUnit.HOURS.toMillis(1))
     val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    var testMemoryManager: Option[MemoryManager] = None
     try {
+      if (initializeMemoryManager && MemoryManager.instance() == null) {
+        testMemoryManager = Some(MemoryManager.initialize(conf, storageManager, null))
+      }
       storageManager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
       val (_, fileInfo, _) = storageManager.createDiskFile(
         genPartitionLocation(0, Array(0L)),
@@ -846,10 +854,17 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         partitionSplitEnabled = false)
       run(storageManager, fileInfo, conf)
     } finally {
-      storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet(), cleanDB = false)
-      storageManager.committedFileInfos.clear()
-      storageManager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      JavaUtils.deleteRecursively(root.toFile)
+      try {
+        storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet(), cleanDB = false)
+        storageManager.committedFileInfos.clear()
+        storageManager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        JavaUtils.deleteRecursively(root.toFile)
+      } finally {
+        testMemoryManager.foreach { memoryManager =>
+          try memoryManager.close()
+          finally MemoryManager.reset()
+        }
+      }
     }
   }
 
