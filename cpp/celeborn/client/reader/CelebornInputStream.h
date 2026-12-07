@@ -19,7 +19,6 @@
 
 #include <exception>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -88,15 +87,15 @@ class CelebornInputStream {
 
   void moveToNextReader();
 
+  struct LocalReadFallback;
   std::shared_ptr<PartitionReader> createReaderWithRetry(
       const protocol::PartitionLocation& location,
-      std::shared_ptr<network::TransportClient> fallbackClient = nullptr,
-      std::optional<int64_t>* pendingStreamId = nullptr);
+      LocalReadFallback* fallback = nullptr);
 
   std::shared_ptr<PartitionReader> createReader(
       const protocol::PartitionLocation& location,
       std::shared_ptr<network::TransportClient> networkClient,
-      std::optional<int64_t>* pendingStreamId);
+      LocalReadFallback* fallback);
 
   bool isExcluded(const protocol::PartitionLocation& location);
 

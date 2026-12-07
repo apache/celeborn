@@ -18,6 +18,7 @@
 #include <folly/File.h>
 #include <folly/Synchronized.h>
 #include <folly/concurrency/UnboundedQueue.h>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
@@ -1107,6 +1108,8 @@ TEST(CelebornInputStreamRetryTest, usesRemoteFetchWhenLocalReadDoesNotApply) {
 TEST(
     CelebornInputStreamRetryTest,
     reportsCumulativeReadStatsOnLocalStreamRelease) {
+  gflags::FlagSaver restoreFlags;
+  FLAGS_v = 1;
   class ReadStatsSink : public google::LogSink {
    public:
     ReadStatsSink() {
@@ -1443,12 +1446,14 @@ class StreamCleanupClientFactory : public SequencedMockClientFactory {
       const std::string& host,
       uint16_t port,
       CleanupDeadline deadline,
-      const std::optional<folly::SocketAddress>&) override {
+      const std::optional<folly::SocketAddress>& peerAddress) override {
+    EXPECT_EQ(peerAddress, expectedCleanupPeer);
     cleanupDeadlines.wlock()->push_back(deadline);
     return folly::makeFuture(reconnectForCleanup(host, port));
   }
 
   folly::Synchronized<std::vector<CleanupDeadline>> cleanupDeadlines;
+  std::optional<folly::SocketAddress> expectedCleanupPeer;
   std::string unreachableHost;
   std::function<std::shared_ptr<TransportClient>(const std::string&, uint16_t)>
       reconnectForCleanup;
@@ -1538,7 +1543,9 @@ class ObservedCleanupFactory
   int unavailableAttempts_{0};
 };
 
-void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
+void expectLocalStreamClosedAfterDisconnect(
+    DisconnectOutcome outcome,
+    std::optional<std::string> replacementIp = "192.0.2.1") {
   const bool usePeer = outcome == DisconnectOutcome::PeerFallback;
   const bool closeWriteFails = outcome == DisconnectOutcome::CloseWriteFailure;
   const bool failLocalRead = usePeer || closeWriteFails ||
@@ -1546,10 +1553,13 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
   const bool cleanupFails =
       outcome == DisconnectOutcome::LocalEofWithUnreachableWorker;
 
+  auto location = usePeer ? makeLocationWithPeer() : makeLocalLocation();
+  location->host = utils::getCelebornLocalHostName();
+  const folly::SocketAddress originalPeer("192.0.2.1", location->fetchPort);
   auto dispatcher = std::make_unique<DisconnectableDispatcher>();
   auto* connection = dispatcher.get();
-  auto localClient =
-      std::make_shared<SequencedMockTransportClient>(std::move(dispatcher));
+  auto localClient = std::make_shared<SequencedMockTransportClient>(
+      std::move(dispatcher), originalPeer);
   TemporaryShuffleFile localFile;
   const auto first = makeChunkBuffer(0, 0, 0, "first")->readToString();
   std::ofstream output(localFile.path(), std::ios::binary);
@@ -1568,13 +1578,21 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
   handler.add_chunkoffsets(first.size() + second.size());
   localClient->setStreamHandler(handler);
 
-  auto location = usePeer ? makeLocationWithPeer() : makeLocalLocation();
-  location->host = utils::getCelebornLocalHostName();
   auto factory = std::make_shared<StreamCleanupClientFactory>(localClient);
-  auto replacement = std::make_shared<SequencedMockTransportClient>();
+  factory->expectedCleanupPeer = originalPeer;
+  std::optional<folly::SocketAddress> replacementPeer;
+  if (replacementIp) {
+    replacementPeer.emplace(
+        *replacementIp,
+        usePeer ? location->getPeer()->fetchPort : location->fetchPort);
+  }
+  auto replacement = std::make_shared<SequencedMockTransportClient>(
+      std::make_unique<MessageDispatcher>(), replacementPeer);
   replacement->addFetchSuccess(
       makeMultiBatchChunkBuffer({{0, 0, 0, "first"}, {0, 0, 1, "next"}}));
-  if (outcome == DisconnectOutcome::NetworkFallback) {
+  const bool closeBeforeOpen = outcome == DisconnectOutcome::NetworkFallback &&
+      replacementPeer == originalPeer;
+  if (closeBeforeOpen) {
     replacement->expectStreamClosedBeforeOpen(handler.streamid());
   }
   std::shared_ptr<SequencedMockTransportClient> failedCloseClient;
@@ -1583,8 +1601,9 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
      public:
       RetiresOnClose(
           std::unique_ptr<DisconnectableDispatcher> dispatcher,
-          DisconnectableDispatcher* connection)
-          : SequencedMockTransportClient(std::move(dispatcher)),
+          DisconnectableDispatcher* connection,
+          const folly::SocketAddress& peer)
+          : SequencedMockTransportClient(std::move(dispatcher), peer),
             connection_(connection) {}
 
       void sendRpcRequestWithoutResponse(
@@ -1605,7 +1624,7 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
     auto closeDispatcher = std::make_unique<DisconnectableDispatcher>();
     auto* closeConnection = closeDispatcher.get();
     failedCloseClient = std::make_shared<RetiresOnClose>(
-        std::move(closeDispatcher), closeConnection);
+        std::move(closeDispatcher), closeConnection, originalPeer);
     factory->addClient(failedCloseClient);
   }
   factory->addClient(replacement);
@@ -1688,7 +1707,7 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
     EXPECT_EQ(factory->hosts(), std::vector<std::string>{location->host});
   }
 
-  if (outcome == DisconnectOutcome::NetworkFallback) {
+  if (closeBeforeOpen) {
     ASSERT_TRUE(replacement->waitForStreamClose(handler.streamid()));
     EXPECT_EQ(
         cleanupAttemptSignal.wait_for(std::chrono::seconds(0)),
@@ -1711,6 +1730,20 @@ void expectLocalStreamClosedAfterDisconnect(DisconnectOutcome outcome) {
 
 TEST(CelebornInputStreamRetryTest, reconnectsForNetworkFallback) {
   expectLocalStreamClosedAfterDisconnect(DisconnectOutcome::NetworkFallback);
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    closesOriginalStreamWhenWorkerAddressChanges) {
+  expectLocalStreamClosedAfterDisconnect(
+      DisconnectOutcome::NetworkFallback, "192.0.2.2");
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    closesOriginalStreamWhenNewAddressIsUnknown) {
+  expectLocalStreamClosedAfterDisconnect(
+      DisconnectOutcome::NetworkFallback, std::nullopt);
 }
 
 TEST(
@@ -2032,7 +2065,7 @@ TEST(
     ASSERT_EQ(client->fetchCalls(), fallback ? 1 : 0);
     ASSERT_TRUE(client->active());
     EXPECT_TRUE(cleanupClient->closedStreamIds().empty());
-    // Complete the write only after the reader and pendingStreamId are gone.
+    // Complete the write only after the reader and fallback state are gone.
     auto submitted = client->nextWrite();
     ASSERT_TRUE(submitted);
     auto [id, completeWrite] = std::move(*submitted);

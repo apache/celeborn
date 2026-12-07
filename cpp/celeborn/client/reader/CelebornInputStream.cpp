@@ -18,6 +18,7 @@
 #include "celeborn/client/reader/CelebornInputStream.h"
 #include <folly/ScopeGuard.h>
 #include <lz4.h>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -324,6 +325,18 @@ CelebornInputStream::getNextChunk() {
   CELEBORN_FAIL("Fetch chunk failed!");
 }
 
+struct CelebornInputStream::LocalReadFallback {
+  const std::shared_ptr<network::TransportClient> originalClient;
+  std::optional<int64_t> streamId;
+
+  bool canCloseOn(const network::TransportClient& client) const {
+    const auto& peer = originalClient->peerAddress();
+    return streamId &&
+        (originalClient.get() == &client ||
+         (peer && peer == client.peerAddress()));
+  }
+};
+
 bool CelebornInputStream::tryFallbackToNetwork(const std::exception& error) {
   auto client = currReader_->getClientForNetworkFallback();
   if (!client || isExcluded(currReader_->getLocation())) {
@@ -335,19 +348,21 @@ bool CelebornInputStream::tryFallbackToNetwork(const std::exception& error) {
                << ", falling back to network reads: " << error.what();
   networkOnlyLocations_.insert(localReadLocationKey(failedLocation));
   currChunk_.reset();
-  const auto peer = client->peerAddress();
-  auto pendingStreamId = currReader_->takeStreamIdForClose();
+  LocalReadFallback fallback{
+      std::move(client), currReader_->takeStreamIdForClose()};
   currReader_.reset();
   SCOPE_EXIT {
-    if (pendingStreamId) {
+    if (fallback.streamId) {
       LocalPartitionReader::scheduleStreamEnd(
-          clientFactory_, failedLocation, *pendingStreamId, peer);
+          clientFactory_,
+          failedLocation,
+          *fallback.streamId,
+          fallback.originalClient->peerAddress());
     }
   };
   // TODO: Pass checkpoint metadata when reopening over the network to
   // avoid fetching batches already delivered by the local reader.
-  currReader_ = createReaderWithRetry(
-      failedLocation, std::move(client), &pendingStreamId);
+  currReader_ = createReaderWithRetry(failedLocation, &fallback);
   return true;
 }
 
@@ -388,10 +403,10 @@ void CelebornInputStream::moveToNextReader() {
 
 std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
     const protocol::PartitionLocation& location,
-    std::shared_ptr<network::TransportClient> fallbackClient,
-    std::optional<int64_t>* pendingStreamId) {
+    LocalReadFallback* fallback) {
   const protocol::PartitionLocation* currentLocation = &location;
   std::exception_ptr lastException;
+  auto fallbackClient = fallback ? fallback->originalClient : nullptr;
 
   while (fetchChunkRetryCnt_ < fetchChunkMaxRetry_) {
     // The local reader's connection is valid only for the original location.
@@ -410,13 +425,13 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
             "Fetch data from excluded worker! {}",
             currentLocation->hostAndFetchPort());
       }
-      const bool closeOnThisWorker = pendingStreamId &&
+      const bool originalLocation = fallback &&
           currentLocation->host == location.host &&
           currentLocation->fetchPort == location.fetchPort;
       return createReader(
           *currentLocation,
           std::move(networkClient),
-          closeOnThisWorker ? pendingStreamId : nullptr);
+          originalLocation ? fallback : nullptr);
     } catch (const std::exception& e) {
       lastException = std::current_exception();
       shuffleClient_->excludeFailedFetchLocation(
@@ -458,7 +473,7 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
 std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
     const protocol::PartitionLocation& location,
     std::shared_ptr<network::TransportClient> networkClient,
-    std::optional<int64_t>* pendingStreamId) {
+    LocalReadFallback* fallback) {
   switch (location.storageInfo->type) {
     case protocol::StorageInfo::HDD:
     case protocol::StorageInfo::SSD: {
@@ -472,11 +487,12 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
       if (!networkClient || !networkClient->active()) {
         networkClient = connect();
       }
-      if (pendingStreamId && *pendingStreamId && networkClient->active()) {
+      if (fallback && fallback->canCloseOn(*networkClient) &&
+          networkClient->active()) {
         LocalPartitionReader::sendStreamEnd(
-            *networkClient, clientFactory_, location, **pendingStreamId);
+            *networkClient, clientFactory_, location, *fallback->streamId);
         // The write-failure callback now owns any retry for this ID.
-        pendingStreamId->reset();
+        fallback->streamId.reset();
         if (!networkClient->active()) {
           networkClient = connect();
         }

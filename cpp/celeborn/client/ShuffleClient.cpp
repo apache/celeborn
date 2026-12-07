@@ -43,7 +43,7 @@ void ShuffleClient::printReadStats() {
   const auto local = localReaderCount.load(std::memory_order_relaxed);
   const auto total = local + networkReaderCount.load(std::memory_order_relaxed);
   const auto percent = total == 0 ? 0.0 : 100.0 * local / total;
-  LOG(INFO) << fmt::format(
+  VLOG(1) << fmt::format(
       "Shuffle readers opened in this process: local={}, total={}, local share={:.2f}%",
       local,
       total,
