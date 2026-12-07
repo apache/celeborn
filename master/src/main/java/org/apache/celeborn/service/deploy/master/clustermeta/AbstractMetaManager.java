@@ -686,25 +686,27 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public PbWorkerEventResponse handleWorkerEvent(
       int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
     ResourceResponse response =
-        handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, false);
+        handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, false, -1L);
     return PbWorkerEventResponse.newBuilder()
         .setSuccess(response.getSuccess())
         .setMessage(response.getMessage())
         .build();
   }
 
-  public boolean handleAutoscalerWorkerEvent(
-      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
-    ResourceResponse response =
-        handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, true);
-    return response.getSuccess() && response.getStatus() != ResourceProtos.Status.NO_OP;
+  public ResourceResponse handleAutoscalerWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      long leaderTerm) {
+    return handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, true, leaderTerm);
   }
 
   protected abstract ResourceResponse handleWorkerEvent(
       int workerEventTypeValue,
       List<WorkerInfo> workerInfoList,
       String requestId,
-      boolean autoscaler);
+      boolean autoscaler,
+      long leaderTerm);
 
   public ResourceResponse updateWorkerEventMeta(
       int workerEventTypeValue, List<WorkerInfo> workerInfoList, boolean autoscaler) {

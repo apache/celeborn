@@ -468,22 +468,24 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       int workerEventTypeValue,
       List<WorkerInfo> workerInfoList,
       String requestId,
-      boolean autoscaler) {
+      boolean autoscaler,
+      long leaderTerm) {
     try {
-      List<ResourceProtos.WorkerAddress> addrs =
-          workerInfoList.stream().map(MetaUtil::infoToAddr).collect(Collectors.toList());
+      ResourceProtos.WorkerEventRequest.Builder event =
+          ResourceProtos.WorkerEventRequest.newBuilder()
+              .setWorkerEventType(ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
+              .setAutoscaler(autoscaler)
+              .addAllWorkerAddress(
+                  workerInfoList.stream().map(MetaUtil::infoToAddr).collect(Collectors.toList()));
+      if (autoscaler) {
+        event.setLeaderTerm(leaderTerm);
+      }
       ResourceResponse response =
           ratisServer.submitRequest(
               ResourceRequest.newBuilder()
                   .setCmdType(Type.WorkerEvent)
                   .setRequestId(requestId)
-                  .setWorkerEventRequest(
-                      ResourceProtos.WorkerEventRequest.newBuilder()
-                          .setWorkerEventType(
-                              ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
-                          .setAutoscaler(autoscaler)
-                          .addAllWorkerAddress(addrs)
-                          .build())
+                  .setWorkerEventRequest(event)
                   .build());
       if (!response.getSuccess()
           && response.getStatus() != ResourceProtos.Status.STALE_SCALE_CHECKPOINT) {

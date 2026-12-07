@@ -31,6 +31,7 @@ import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.metrics.WorkerStats
 import org.apache.celeborn.common.protocol.{PbPendingScaleOperation, PbScaleCheckpoint, PbScaleOperationRequest, PbScaleType, PbScaleWorkerMembership, PbWorkerStatus, WorkerEventType}
 import org.apache.celeborn.server.common.service.config.DynamicConfigServiceFactory
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.Status
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.HAHelper
 
 case class ScaleTarget(targetSpecWorkerCnt: Int, accountedExclWorkerCnt: Int)
@@ -199,20 +200,29 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       return
     }
 
-    if (operation.scaleType == PbScaleType.SCALE_UP && upEnabled) {
-      val changed = operation.activateWorkers.nonEmpty && statusSystem.handleAutoscalerWorkerEvent(
-        WorkerEventType.Recommission_VALUE,
-        operation.activateWorkers.asJava,
-        MasterClient.genRequestId())
-      clusterMayNeedScale(operation, clusterInfo, target, checkpoint, changed)
-    } else if (operation.scaleType == PbScaleType.SCALE_DOWN && downEnabled) {
-      val changed =
-        operation.decommissionWorkers.nonEmpty && statusSystem.handleAutoscalerWorkerEvent(
-          WorkerEventType.DecommissionThenIdle_VALUE,
-          operation.decommissionWorkers.asJava,
-          MasterClient.genRequestId())
-      clusterMayNeedScale(operation, clusterInfo, target, checkpoint, changed)
-    }
+    val (eventType, eventWorkers) =
+      if (operation.scaleType == PbScaleType.SCALE_UP && upEnabled) {
+        (WorkerEventType.Recommission_VALUE, operation.activateWorkers)
+      } else if (operation.scaleType == PbScaleType.SCALE_DOWN && downEnabled) {
+        (WorkerEventType.DecommissionThenIdle_VALUE, operation.decommissionWorkers)
+      } else {
+        return
+      }
+    val workerEventChanged =
+      if (eventWorkers.nonEmpty) {
+        val response = statusSystem.handleAutoscalerWorkerEvent(
+          eventType,
+          eventWorkers.asJava,
+          MasterClient.genRequestId(),
+          checkpoint.term)
+        if (!response.getSuccess) {
+          return
+        }
+        response.getStatus != Status.NO_OP
+      } else {
+        false
+      }
+    clusterMayNeedScale(operation, clusterInfo, target, checkpoint, workerEventChanged)
   }
 
   private class Checkpoint(val term: Long, val stillLeader: () => Boolean) {

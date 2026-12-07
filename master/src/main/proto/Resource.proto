@@ -260,6 +260,7 @@ message WorkerEventRequest {
   repeated WorkerAddress workerAddress = 1;
   WorkerEventType workerEventType = 2;
   bool autoscaler = 4;
+  optional int64 leaderTerm = 5;
 }
 
 message WorkerAddress {

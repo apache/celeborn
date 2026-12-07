@@ -2486,9 +2486,14 @@ public class RatisMasterStatusSystemSuiteJ {
       assertTrue(replica.operatorParkedWorkers.contains(worker));
       assertFalse(replica.availableWorkers.contains(worker));
     }
-    assertFalse(
+    ResourceProtos.ResourceResponse recommission =
         leader.handleAutoscalerWorkerEvent(
-            WorkerEventType.Recommission_VALUE, workers, getNewReqeustId()));
+            WorkerEventType.Recommission_VALUE,
+            workers,
+            getNewReqeustId(),
+            leader.getRatisServer().getReadyLeaderTerm());
+    assertTrue(recommission.getSuccess());
+    assertEquals(ResourceProtos.Status.NO_OP, recommission.getStatus());
 
     PbScaleCheckpoint before = leader.getScaleCheckpoint();
     PbScaleCheckpoint removal =
@@ -2577,12 +2582,14 @@ public class RatisMasterStatusSystemSuiteJ {
         new WorkerStatus(PbWorkerStatus.State.Idle_VALUE, now),
         getNewReqeustId());
     leader.handleWorkerEvent(WorkerEventType.Decommission_VALUE, workers, getNewReqeustId());
-    assertFalse(
-        leader.handleAutoscalerWorkerEvent(
-            WorkerEventType.Recommission_VALUE, workers, getNewReqeustId()));
-    assertFalse(
-        leader.handleAutoscalerWorkerEvent(
-            WorkerEventType.DecommissionThenIdle_VALUE, workers, getNewReqeustId()));
+    long term = leader.getRatisServer().getReadyLeaderTerm();
+    for (WorkerEventType event :
+        Arrays.asList(WorkerEventType.Recommission, WorkerEventType.DecommissionThenIdle)) {
+      ResourceProtos.ResourceResponse response =
+          leader.handleAutoscalerWorkerEvent(event.getNumber(), workers, getNewReqeustId(), term);
+      assertTrue(response.getSuccess());
+      assertEquals(ResourceProtos.Status.NO_OP, response.getStatus());
+    }
     waitFor(
         () ->
             Arrays.asList(STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3).stream()

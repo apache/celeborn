@@ -204,7 +204,8 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       int workerEventTypeValue,
       List<WorkerInfo> workerInfoList,
       String requestId,
-      boolean autoscaler) {
+      boolean autoscaler,
+      long leaderTerm) {
     return updateWorkerEventMeta(workerEventTypeValue, workerInfoList, autoscaler);
   }
 

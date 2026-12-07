@@ -42,7 +42,7 @@ import org.apache.celeborn.common.protocol.{PbMetaRequest, PbPendingScaleOperati
 import org.apache.celeborn.common.rpc.RpcEnv
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource
 import org.apache.celeborn.service.deploy.master.clustermeta.{AbstractMetaManager, SingleMasterMetaManager}
-import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.{ResourceRequest, ResourceResponse}
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.{ResourceRequest, ResourceResponse, Status}
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAMasterMetaManager, HARaftServer, MetaHandler}
 
 class BaseK8sScaleManagerSuite extends AnyFunSuite {
@@ -520,10 +520,12 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     withManager(2, 1) { f =>
       f.register(0)
       f.heartbeat(0, State.InDecommissionThenIdle)
-      assert(!f.meta.handleAutoscalerWorkerEvent(
+      val response = f.meta.handleAutoscalerWorkerEvent(
         WorkerEventType.DecommissionThenIdle_VALUE,
         Seq(f.worker(0)).asJava,
-        MasterClient.genRequestId()))
+        MasterClient.genRequestId(),
+        -1L)
+      assert(response.getSuccess && response.getStatus == Status.NO_OP)
       assert(f.event(0).isEmpty)
     }
   }
@@ -1083,6 +1085,37 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
       f.manager.onCalculate = () => f.register(2)
       f.manager.tick()
       assert(f.event(1).contains(WorkerEventType.DecommissionThenIdle))
+      assert(f.manager.operations.isEmpty)
+    }
+  }
+
+  test("aborts the scale round when Raft applies the autoscaler event in a newer term") {
+    withManager(3, 1) { f =>
+      f.register(0, 1, 2)
+      val (meta, raft) = f.startHa()
+      f.heartbeat(2, State.Idle, meta)
+      val plannedTerm = raft.getReadyLeaderTerm
+      val handler = new MetaHandler(meta)
+      val responses = new ArrayBuffer[ResourceResponse]
+      org.mockito.Mockito.doAnswer((call: InvocationOnMock) => {
+        val resourceRequest = call.getArgument[ResourceRequest](0)
+        assert(resourceRequest.getWorkerEventRequest.hasLeaderTerm)
+        assert(resourceRequest.getWorkerEventRequest.getLeaderTerm == plannedTerm)
+        val request = PbMetaRequest.parseFrom(resourceRequest.toByteArray)
+        val response = ResourceResponse.parseFrom(
+          handler.handleWriteRequest(request, plannedTerm + 1).toByteArray)
+        responses += response
+        response
+      }).when(raft).submitRequest(ArgumentMatchers.any(classOf[ResourceRequest]))
+      val before = meta.getScaleCheckpoint
+
+      f.manager.tick()
+
+      assert(responses.size == 1)
+      assert(
+        !responses.head.getSuccess && responses.head.getStatus == Status.STALE_SCALE_CHECKPOINT)
+      assert(meta.workerEventInfos.isEmpty)
+      assert(meta.getScaleCheckpoint == before)
       assert(f.manager.operations.isEmpty)
     }
   }
@@ -1709,10 +1742,12 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         f.useCalculator(f.manager)
         f.conf.set(SCALE_WORKER_NUMBER_MIN, 1)
         f.register(0, 1, 2, 3)
-        assert(f.meta.handleAutoscalerWorkerEvent(
+        val response = f.meta.handleAutoscalerWorkerEvent(
           WorkerEventType.DecommissionThenIdle_VALUE,
           Seq(f.worker(3)).asJava,
-          MasterClient.genRequestId()))
+          MasterClient.genRequestId(),
+          -1L)
+        assert(response.getSuccess && response.getStatus == Status.OK)
         f.heartbeat(3, State.InDecommissionThenIdle)
         f.meta.excludedWorkers.remove(f.worker(3))
         f.manager.tick()
