@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
+import scala.concurrent.duration._
 
 import io.netty.util.HashedWheelTimer
 import org.apache.commons.io.FileUtils
@@ -42,10 +43,11 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.metrics.source.Role
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo, TransportModuleConstants}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, DestroyWorkerSlotsResponse, ReserveSlots, ReserveSlotsResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
-import org.apache.celeborn.common.rpc.RpcCallContext
+import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource}
 
@@ -578,21 +580,25 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  test("concurrent reservations count and release one slot on the actual local mount") {
+  test("overlapping partition operations leave RPC threads free for other partitions") {
     withDiskFile(gracefulShutdown = false) { (manager, _, conf) =>
       val disk = manager.localDisksSnapshot().head
-      val controller = newSlotController(manager, conf)
-
       val appId = "app-slot-mount"
       val shuffleId = 1
       val shuffleKey = Utils.makeShuffleKey(appId, shuffleId)
-      val primary = genPartitionLocation(0, Array(0L))
       val missingMount = new File(disk.dirs.head, "missing-mount").getAbsolutePath
-      primary.setStorageInfo(new StorageInfo(
-        missingMount,
-        StorageInfo.Type.HDD,
-        StorageInfo.LOCAL_DISK_MASK))
-      val reserve = ReserveSlots(
+
+      def newPrimary(id: Int): PartitionLocation = {
+        val location = genPartitionLocation(0, Array(0L))
+        location.setId(id)
+        location.setStorageInfo(new StorageInfo(
+          missingMount,
+          StorageInfo.Type.HDD,
+          StorageInfo.LOCAL_DISK_MASK))
+        location
+      }
+
+      def reserve(primary: PartitionLocation): ReserveSlots = ReserveSlots(
         appId,
         shuffleId,
         List(primary).asJava,
@@ -603,37 +609,82 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         false,
         new UserIdentifier("test", "test"),
         0L)
-      val reserveContext = mock[RpcCallContext]
-      val requests = Executors.newFixedThreadPool(2)
-      val ready = new CountDownLatch(2)
-      try {
-        val replies = List.fill(2)(requests.submit(new Callable[Unit] {
-          override def call(): Unit = {
-            ready.countDown()
-            assert(ready.await(20, TimeUnit.SECONDS))
-            controller.receiveAndReply(reserveContext)(reserve)
-          }
-        }))
-        replies.foreach(_.get(20, TimeUnit.SECONDS))
-      } finally {
-        requests.shutdownNow()
-        assert(requests.awaitTermination(20, TimeUnit.SECONDS))
-      }
-      Mockito.verify(reserveContext, Mockito.times(2)).reply(ReserveSlotsResponse(
-        StatusCode.SUCCESS))
-      assert(disk.activeSlots == 1)
-      assert(primary.getStorageInfo.getMountPoint == missingMount)
 
-      val destroyContext = mock[RpcCallContext]
-      controller.receiveAndReply(destroyContext)(DestroyWorkerSlots(
+      def destroy(primary: PartitionLocation): DestroyWorkerSlots = DestroyWorkerSlots(
         shuffleKey,
         List(primary.getUniqueId).asJava,
-        util.Collections.emptyList[String]()))
-      Mockito.verify(destroyContext).reply(DestroyWorkerSlotsResponse(
-        StatusCode.SUCCESS,
-        util.Collections.emptyList[String](),
-        util.Collections.emptyList[String]()))
-      assert(disk.activeSlots == 0)
+        util.Collections.emptyList[String]())
+
+      val rpcEnv = RpcEnv.create(
+        "worker-partition-operations-test",
+        TransportModuleConstants.RPC_SERVICE_MODULE,
+        "localhost",
+        0,
+        conf.clone()
+          .set(CelebornConf.RPC_DISPATCHER_THREADS, 2)
+          .set(CelebornConf.RPC_IO_THREADS, 2)
+          .set(CelebornConf.ENDPOINT_VERIFIER_SEPARATE_ENABLED, false),
+        Role.WORKER,
+        None)
+      val controller = newSlotController(manager, conf, rpcEnv)
+      val creating = new CountDownLatch(1)
+      val finishCreation = new CountDownLatch(1)
+      val creations = new AtomicInteger
+      val creators = new ThreadPoolExecutor(
+        2,
+        2,
+        0L,
+        TimeUnit.MILLISECONDS,
+        new LinkedBlockingQueue[Runnable]()) {
+        override def beforeExecute(thread: Thread, task: Runnable): Unit = {
+          if (creations.getAndIncrement() == 0) {
+            creating.countDown()
+            assert(finishCreation.await(30, TimeUnit.SECONDS))
+          }
+        }
+      }
+      val deferred = Executors.newSingleThreadExecutor()
+      controller.createWriterThreadPool = creators
+      controller.deferredPartitionOperationPool = deferred
+      try {
+        val worker = rpcEnv.setupEndpoint("partition-operations", controller)
+        val primary = newPrimary(0)
+        val other = newPrimary(1)
+        val first = worker.ask[ReserveSlotsResponse](reserve(primary))
+        assert(creating.await(10, TimeUnit.SECONDS))
+        val duplicate = worker.ask[ReserveSlotsResponse](reserve(primary))
+
+        assert(ThreadUtils.awaitResult(
+          worker.ask[ReserveSlotsResponse](reserve(other)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(!first.isCompleted && !duplicate.isCompleted)
+        assert(disk.activeSlots == 1)
+        assert(other.getStorageInfo.getMountPoint == missingMount)
+
+        val pendingDestroy = worker.ask[DestroyWorkerSlotsResponse](destroy(primary))
+        assert(ThreadUtils.awaitResult(
+          worker.ask[DestroyWorkerSlotsResponse](destroy(other)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(!pendingDestroy.isCompleted)
+        assert(disk.activeSlots == 0)
+
+        finishCreation.countDown()
+        assert(ThreadUtils.awaitResult(first, 10.seconds).status == StatusCode.SUCCESS)
+        assert(ThreadUtils.awaitResult(duplicate, 10.seconds).status == StatusCode.SUCCESS)
+        assert(ThreadUtils.awaitResult(pendingDestroy, 10.seconds).status == StatusCode.SUCCESS)
+        assert(creations.get() == 2)
+        assert(disk.activeSlots == 0)
+        assert(controller.partitionLocationInfo.emptyShuffle(shuffleKey))
+        assert(manager.getFileInfo(shuffleKey, primary.getFileName) == null)
+      } finally {
+        finishCreation.countDown()
+        rpcEnv.shutdown()
+        rpcEnv.awaitTermination()
+        Seq(creators, deferred).foreach { pool =>
+          pool.shutdown()
+          assert(pool.awaitTermination(20, TimeUnit.SECONDS))
+        }
+      }
     }
   }
 
@@ -754,8 +805,11 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  private def newSlotController(manager: StorageManager, conf: CelebornConf): Controller = {
-    val controller = new Controller(null, conf, null, new WorkerSource(conf))
+  private def newSlotController(
+      manager: StorageManager,
+      conf: CelebornConf,
+      rpcEnv: RpcEnv = null): Controller = {
+    val controller = new Controller(rpcEnv, conf, null, new WorkerSource(conf))
     controller.storageManager = manager
     controller.workerInfo = new WorkerInfo("localhost", 0, 0, 0, 0)
     manager.localDisksSnapshot().foreach(disk =>
