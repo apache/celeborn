@@ -20,10 +20,12 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.{lang, util}
 import java.io.IOException
 import java.nio.file.{FileAlreadyExistsException, Files}
-import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, TimeUnit}
+import java.nio.file.attribute.FileTime
+import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
 
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.FileSystem
@@ -405,6 +407,51 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
       val recreated = createFile()
       assert(recreated.getFilePath === fileInfo.getFilePath)
+    }
+  }
+
+  test("queued application cleanup preserves a newly registered shuffle") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val workingDir = info.getFile.getParentFile.getParentFile.getParentFile.toPath
+      val app = Files.createDirectory(workingDir.resolve("new-app"))
+      val orphan = Files.createDirectory(workingDir.resolve("orphan-app"))
+      Seq(app, orphan).foreach(Files.setLastModifiedTime(_, FileTime.fromMillis(1L)))
+      val field = classOf[StorageManager].getDeclaredField("diskOperators")
+      field.setAccessible(true)
+      val operators = field.get(manager).asInstanceOf[ConcurrentHashMap[String, ThreadPoolExecutor]]
+      val original = operators.asScala.toMap
+      val queued = mutable.ArrayBuffer.empty[Runnable]
+      val executor =
+        new ThreadPoolExecutor(
+          1,
+          1,
+          0L,
+          TimeUnit.MILLISECONDS,
+          new LinkedBlockingQueue[Runnable]()) {
+          override def execute(task: Runnable): Unit = queued.synchronized { queued += task }
+        }
+      original.keys.foreach(operators.put(_, executor))
+      try {
+        manager.cleanupExpiredAppDirs(System.currentTimeMillis())
+        val tasks = queued.synchronized(queued.toList)
+        assert(tasks.size >= 2)
+        val (_, fresh, _) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          "new-app",
+          1,
+          "0-0-0",
+          new UserIdentifier("t1", "u1"),
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        // Keep the application timestamp stale so only the registration protects it.
+        Files.setLastModifiedTime(app, FileTime.fromMillis(1L))
+        tasks.foreach(_.run())
+        assert(fresh.getFile.isFile)
+        assert(!Files.exists(orphan))
+      } finally {
+        original.foreach { case (mount, operator) => operators.put(mount, operator) }
+        executor.shutdownNow()
+      }
     }
   }
 
