@@ -719,6 +719,55 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     }
   }
 
+  test("destroying an uncommitted memory file releases its memory file storage") {
+    val memoryTierWriter = prepareMemoryWriter
+    val memoryManager = MemoryManager.instance()
+    val counterBefore = memoryManager.getMemoryFileStorageCounter
+    (1 to 4).foreach { _ =>
+      val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+      memoryTierWriter.numPendingWrites.incrementAndGet()
+      memoryTierWriter.write(buf)
+      buf.release()
+    }
+    assert(memoryManager.getMemoryFileStorageCounter === counterBefore + 4 * 1024)
+
+    memoryTierWriter.destroy(new IOException("test"))
+
+    assert(memoryManager.getMemoryFileStorageCounter === counterBefore)
+    assert(memoryTierWriter.flushBuffer.refCnt() === 0)
+  }
+
+  test("an evicted memory writer no longer owns the evicted buffer") {
+    val memoryTierWriter = prepareMemoryWriter
+    val localTierWriter = prepareLocalTierWriter(false)
+    val memoryManager = MemoryManager.instance()
+    val counterBefore = memoryManager.getMemoryFileStorageCounter
+    val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+    memoryTierWriter.numPendingWrites.incrementAndGet()
+    memoryTierWriter.write(buf)
+    buf.release()
+
+    memoryTierWriter.evict(localTierWriter)
+    // Releasing the evicted writer again must not release the evicted bytes twice.
+    memoryTierWriter.returnBuffer(true)
+
+    assert(memoryTierWriter.flushBuffer == null)
+    assert(memoryManager.getMemoryFileStorageCounter === counterBefore)
+    assert(localTierWriter.close() === 1024)
+  }
+
+  test("a memory file buffer is released only once") {
+    val memoryFileInfo =
+      new MemoryFileInfo(UserIdentifier("`aa`.`bb`"), false, new ReduceFileMeta(1024))
+    val buffer = UnpooledByteBufAllocator.DEFAULT.compositeBuffer()
+    buffer.addComponent(true, UnpooledByteBufAllocator.DEFAULT.buffer(16).writeZero(16))
+    memoryFileInfo.setBuffer(buffer)
+
+    assert(memoryFileInfo.releaseMemoryBuffers() === 16)
+    assert(memoryFileInfo.releaseMemoryBuffers() === 0)
+    assert(buffer.refCnt() === 0)
+  }
+
   test("test local tier writer with range filter on ") {
     val localTierWriter = prepareLocalTierWriter(true)
     for (i <- 1 to 10) {

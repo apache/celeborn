@@ -247,6 +247,29 @@ class StorageManagerMixedStorageSuite extends CelebornFunSuite with MockitoSugar
     }
   }
 
+  test("cleanFile releases a committed memory file that has no registered writer") {
+    withStorageManager(gracefulShutdown = false) { (storageManager, _, _) =>
+      val appId = "memory-clean-app"
+      val shuffleKey = Utils.makeShuffleKey(appId, 1)
+      val memoryInfo = storageManager.createMemoryFileInfo(
+        appId,
+        1,
+        "0-0-0",
+        new UserIdentifier("test", "test"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)
+      val buffer = Unpooled.compositeBuffer()
+      buffer.addComponent(true, Unpooled.buffer(4).writeInt(42))
+      memoryInfo.setBuffer(buffer)
+
+      storageManager.cleanFile(shuffleKey, "0-0-0")
+
+      assert(buffer.refCnt() == 0)
+      assert(memoryInfo.getBuffer == null)
+      assert(storageManager.getFileInfo(shuffleKey, "0-0-0") == null)
+    }
+  }
+
   test(
     "[CELEBORN-2485] fixture cleanup preserves the original failure and attempts remaining cleanup") {
     val originalFailure = new AssertionError("original test failure")
