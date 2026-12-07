@@ -298,8 +298,7 @@ public class PartitionDataWriter implements DeviceObserver {
     if (currentTierWriter.committed()) {
       return;
     }
-    // The error may be for a discarded eviction target, while the current file is not on disk.
-    if (!(currentTierWriter instanceof LocalTierWriter)) {
+    if (!isOnDeviceOf(mountPoint)) {
       return;
     }
     destroy(
@@ -311,6 +310,25 @@ public class PartitionDataWriter implements DeviceObserver {
                 + mountPoint
                 + " Status: "
                 + diskStatus));
+  }
+
+  /**
+   * Whether the current file is on the device of {@code mountPoint}. The error may be for a
+   * discarded eviction target, while the current file is in memory or on another disk.
+   */
+  private boolean isOnDeviceOf(String mountPoint) {
+    if (!(currentTierWriter.getFlusher() instanceof LocalFlusher)) {
+      return false;
+    }
+    String currentMountPoint = ((LocalFlusher) currentTierWriter.getFlusher()).mountPoint();
+    if (mountPoint.equals(currentMountPoint)) {
+      return true;
+    }
+    DiskInfo reported = storageManager.diskInfos().get(mountPoint);
+    DiskInfo current = storageManager.diskInfos().get(currentMountPoint);
+    return reported != null
+        && current != null
+        && Objects.equals(reported.deviceInfo(), current.deviceInfo());
   }
 
   // These empty methods are intended to match scala 2.11 restrictions that

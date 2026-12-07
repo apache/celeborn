@@ -592,20 +592,29 @@ class MemoryManagerSuite extends CelebornFunSuite {
     Mockito.verify(failureReporter, Mockito.never()).record(any(), any())
   }
 
-  test("memory file eviction rethrows a fatal error") {
-    val failing = mock[PartitionDataWriter]
-    val next = mock[PartitionDataWriter]
-    val fatal = new OutOfMemoryError("injected")
-    Mockito.doThrow(fatal).when(failing).evict(true)
-    val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
-    writers.put(memoryFile(2048), failing)
-    writers.put(memoryFile(1024), next)
+  Seq(false, true).foreach { interrupted =>
+    test(s"memory file eviction rethrows a fatal error, interrupted: $interrupted") {
+      val failing = mock[PartitionDataWriter]
+      val next = mock[PartitionDataWriter]
+      val fatal = new OutOfMemoryError("injected")
+      Mockito.doAnswer(_ => {
+        if (interrupted) Thread.currentThread().interrupt()
+        throw fatal
+      }).when(failing).evict(true)
+      val writers = new ConcurrentHashMap[MemoryFileInfo, PartitionDataWriter]()
+      writers.put(memoryFile(2048), failing)
+      writers.put(memoryFile(1024), next)
 
-    val thrown = intercept[OutOfMemoryError](
-      MemoryManager.evictMemoryWriters(writers, () => true, reporter()))
-
-    assert(thrown eq fatal)
-    Mockito.verify(next, Mockito.never()).evict(true)
+      try {
+        val thrown = intercept[OutOfMemoryError](
+          MemoryManager.evictMemoryWriters(writers, () => true, reporter()))
+        assert(thrown eq fatal)
+        assert(Thread.currentThread().isInterrupted === interrupted)
+      } finally {
+        Thread.interrupted()
+      }
+      Mockito.verify(next, Mockito.never()).evict(true)
+    }
   }
 
   class MockMemoryPressureListener(

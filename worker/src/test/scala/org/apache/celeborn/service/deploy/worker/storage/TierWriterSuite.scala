@@ -20,6 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{File, IOException, OutputStream}
 import java.net.URI
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import scala.collection.JavaConverters._
@@ -40,10 +41,10 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
+import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
-import org.apache.celeborn.common.util.{ExceptionUtils, Utils}
+import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.server.common.service.mpu.MultipartUploadHandler
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
@@ -282,6 +283,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       PartitionType.REDUCE,
       false,
       false)
+    writerContext.setDeviceMonitor(DeviceMonitor.EmptyMonitor())
 
     val flusher = new LocalFlusher(
       source,
@@ -568,6 +570,33 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     localTierWriter.close()
   }
 
+  test("a device error destroys a local file only on the same device") {
+    val conf = new CelebornConf()
+    val vda = new DeviceInfo("vda")
+    val diskInfos = new ConcurrentHashMap[String, DiskInfo]()
+    diskInfos.put("disk1", new DiskInfo("disk1", List.empty, vda, conf))
+    diskInfos.put("disk1b", new DiskInfo("disk1b", List.empty, vda, conf))
+    diskInfos.put("disk2", new DiskInfo("disk2", List.empty, new DeviceInfo("vdb"), conf))
+    // The local file is on disk1, see prepareLocalTierWriter.
+    Seq("disk1" -> true, "disk1b" -> true, "disk2" -> false).foreach {
+      case (reportedMountPoint, destroyed) =>
+        val localTierWriter = prepareLocalTierWriter(false)
+        val storageManager = Mockito.mock(classOf[StorageManager])
+        when(storageManager.diskInfos).thenReturn(diskInfos)
+        val writer = partitionDataWriterOver(
+          localTierWriter,
+          Mockito.mock(classOf[StoragePolicy]),
+          storageManager)
+
+        writer.notifyError(reportedMountPoint, DiskStatus.CRITICAL_ERROR)
+
+        assert(localTierWriter.closed === destroyed, reportedMountPoint)
+        if (!destroyed) {
+          localTierWriter.close()
+        }
+    }
+  }
+
   test("a device error does not destroy a memory file") {
     val memoryTierWriter = prepareMemoryWriter
     val writer = partitionDataWriterOver(memoryTierWriter, Mockito.mock(classOf[StoragePolicy]))
@@ -657,16 +686,21 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     new CelebornConf().set(CelebornConf.WORKER_STORAGE_EVICT_POLICY.key, "SSD,HDFS"),
     e => assert(e.getMessage.contains("No evict policy")))
 
-  test("eviction stops and keeps the interrupt status when creating the file is interrupted") {
+  Seq[(String, () => Throwable)](
     // A DFS writer wraps an InterruptedException in a RuntimeException.
-    withUnevictableMemoryFile(
-      new CelebornConf(),
-      () => new RuntimeException(new InterruptedException("injected"))) {
-      (writer, storageManager) =>
+    "is interrupted" -> (() => new RuntimeException(new InterruptedException("injected"))),
+    // An interrupted cleanup restores the interrupt status, and only suppresses the interruption.
+    "fails and its cleanup is interrupted" -> (() => {
+      Thread.currentThread().interrupt()
+      val e = new IOException("injected")
+      e.addSuppressed(new InterruptedException("injected"))
+      e
+    })).foreach { case (how, failure) =>
+    test(s"eviction stops and keeps the interrupt status when creating the file $how") {
+      withUnevictableMemoryFile(new CelebornConf(), failure) { (writer, storageManager) =>
         try {
           val e = intercept[CelebornIOException](writer.evict(true))
           assert(e.getMessage.startsWith("Interrupted"))
-          assert(ExceptionUtils.findInterruptedException(e) != null)
           assert(Thread.currentThread().isInterrupted)
         } finally {
           Thread.interrupted()
@@ -681,6 +715,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
           any[PartitionType],
           any[Boolean],
           any[StorageInfo.Type])
+      }
     }
   }
 

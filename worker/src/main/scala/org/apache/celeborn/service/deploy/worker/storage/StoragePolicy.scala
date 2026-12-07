@@ -232,9 +232,10 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
         case e: Exception =>
           val msg =
             s"create celeborn file for storage $storageInfoType failed for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}"
-          // A DFS writer wraps an InterruptedException in a RuntimeException. Do not try the next
-          // storage type, and keep the interrupt status, so that the caller stops.
-          if (ExceptionUtils.findInterruptedException(e) != null) {
+          // A DFS writer wraps an InterruptedException in a RuntimeException, and an interrupted
+          // cleanup only restores the interrupt status. Either way, do not try the next storage type.
+          if (ExceptionUtils.findInterruptedException(e) != null
+            || Thread.currentThread().isInterrupted) {
             Thread.currentThread().interrupt()
             throw new CelebornIOException(s"Interrupted, $msg", e)
           }

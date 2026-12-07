@@ -343,8 +343,7 @@ public class MemoryManager {
       try {
         writer.evict(true);
       } catch (Throwable t) {
-        // An interrupted rollback only restores the interrupt status, its cause chain has none.
-        if (isInterrupted(t) || Thread.currentThread().isInterrupted()) {
+        if (isInterrupted(t)) {
           logger.warn("Interrupted while evicting writer {}, stop evicting", writer, t);
           break;
         }
@@ -352,6 +351,11 @@ public class MemoryManager {
           // Fatal errors other than an interruption are unchecked, so they are rethrown as is.
           Throwables.throwIfUnchecked(t);
           throw new IllegalStateException(t);
+        }
+        // An interrupted rollback only restores the interrupt status, its cause chain has none.
+        if (Thread.currentThread().isInterrupted()) {
+          logger.warn("Interrupted while evicting writer {}, stop evicting", writer, t);
+          break;
         }
         failureReporter.record(writer, t);
       }
