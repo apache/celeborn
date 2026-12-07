@@ -183,12 +183,23 @@ These metrics are exposed by Celeborn master.
     - **notes:**
         - These are client-side metrics forwarded to the master via application heartbeats. They are exposed on the master's Prometheus endpoint when `celeborn.metrics.master.clientMetrics.enabled` is true and `celeborn.client.metrics.appLabels` is set on the client.
         - Gauge values are aggregated (summed) across all reporting applications that share the same label set.
+        - Counter values are totals per label set, summed across all applications that share it. Clients report cumulative values, and the master adds only the growth since each application's last report, so duplicated or late heartbeats are not counted twice and a total never decreases when an application finishes.
+        - A counter series is dropped once the last application with its label set has finished and `celeborn.metrics.master.clientMetrics.removedApp.retention` has passed. If the label set reports again later, its total starts over. After a master restart, each running application's next report is counted in full, which can show as a one-time spike.
+        - On shutdown, applications send a final heartbeat so their last counter increments are reported.
+        - Each dashboard panel shows two series per label set: the per-minute `rate()` on the left axis and the total count on the right axis. The total count also shows increments that `rate()` misses, such as those of an application that starts and finishes between two scrapes.
     
-    | Metric Name                  | Description                                                                    |
-    |------------------------------|--------------------------------------------------------------------------------|
-    | ClientActiveShuffleCount     | The number of active shuffles on the client.                                   |
-    | ClientExcludedWorkerCount    | The number of workers excluded by the client.                                  |
-    | ClientShuttingWorkerCount    | The number of workers in shutting-down state as seen by the client.            |
+    | Metric Name                      | Description                                                                                                                 |
+    |----------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+    | ClientActiveShuffleCount         | The number of active shuffles on the client.                                                                                |
+    | ClientExcludedWorkerCount        | The number of workers excluded by the client.                                                                               |
+    | ClientShuttingWorkerCount        | The number of workers in shutting-down state as seen by the client.                                                         |
+    | ClientRegisteredShuffleCount     | The count of shuffles registered by the client.                                                                             |
+    | ClientReviveCount                | The count of partitions revived by the client because of push failures or partition splits.                                 |
+    | ClientShuffleFetchFailureCount   | The count of shuffle fetch failures accepted by the client.                                                                 |
+    | ClientStageRerunCount            | The count of stage reruns triggered by the client from fetch failures or barrier stage failures.                            |
+    | ClientShuffleDataLostCount       | The count of shuffle data loss events detected by the client during commit.                                                 |
+    | ClientReserveSlotsFailureCount   | The count of times the client failed to reserve slots on workers after all retries.                                         |
+    | ClientRequestSlotsFailureCount   | The count of slot requests from the client to the master that failed after retry.                                           |
 
 #### Worker
 These metrics are exposed by Celeborn worker.

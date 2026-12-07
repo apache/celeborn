@@ -544,7 +544,8 @@ private[celeborn] class Master(
           requestId,
           shouldResponse,
           clientMetrics,
-          metricLabels) =>
+          metricLabels,
+          terminal) =>
       logDebug(s"Received heartbeat from app $appId")
       checkAuth(context, appId)
       executeWithLeaderChecker(
@@ -562,7 +563,8 @@ private[celeborn] class Master(
           requestId,
           shouldResponse,
           clientMetrics,
-          metricLabels))
+          metricLabels,
+          terminal))
 
     case pbRegisterWorker: PbRegisterWorker =>
       val requestId = pbRegisterWorker.getRequestId
@@ -1366,22 +1368,41 @@ private[celeborn] class Master(
       requestId: String,
       shouldResponse: Boolean,
       clientMetrics: util.Map[String, ClientMetric],
-      metricLabels: util.Map[String, String]): Unit = {
-    val (clientGauges, clientMetricLabels) =
+      metricLabels: util.Map[String, String],
+      terminal: Boolean): Unit = {
+    val (clientGauges, clientCounters, clientMetricLabels) =
       if (masterClientMetricsEnabled && !metricLabels.isEmpty) {
         val gauges = new util.HashMap[String, java.lang.Long]()
+        val counters = new util.HashMap[String, java.lang.Long]()
         clientMetrics.asScala.foreach { case (name, metric) =>
           metric.metricType match {
             case MetricType.Gauge => gauges.put(name, metric.value)
+            case MetricType.Counter => counters.put(name, metric.value)
           }
         }
-        (gauges, metricLabels)
+        (gauges, counters, metricLabels)
       } else {
         (
           Collections.emptyMap[String, java.lang.Long](),
+          Collections.emptyMap[String, java.lang.Long](),
           Collections.emptyMap[String, String]())
       }
-    statusSystem.handleAppHeartbeat(
+    val applyHeartbeat: (
+        String,
+        Long,
+        Long,
+        Long,
+        Long,
+        util.Map[String, java.lang.Long],
+        util.Map[String, java.lang.Long],
+        Long,
+        util.Map[String, java.lang.Long],
+        util.Map[String, java.lang.Long],
+        util.Map[String, String],
+        String) => Unit =
+      if (terminal) statusSystem.handleTerminalAppHeartbeat _
+      else statusSystem.handleAppHeartbeat _
+    applyHeartbeat(
       appId,
       totalWritten,
       fileCount,
@@ -1391,6 +1412,7 @@ private[celeborn] class Master(
       applicationFallbackCounts,
       System.currentTimeMillis(),
       clientGauges,
+      clientCounters,
       clientMetricLabels,
       requestId)
 
