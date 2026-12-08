@@ -607,8 +607,10 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
               awaitBlockedOnMyLock()
               statusManager.doTransition(WorkerEventType.Decommission)
             }
-            // Drain past the original 1s timeout, then let it finish.
-            Thread.sleep(2000)
+            // A wait on the original 1s timeout cancels the drain, and the runner returns. The
+            // shuffle key holds the drain, so a runner still alive at 2s is waiting on the 20s one.
+            runner.join(2000)
+            assert(runner.isAlive, s"the hook ended at the original timeout: ${completed.get}")
             assert(statusManager.getWorkerState() == PbWorkerStatus.State.InDecommission)
             worker.storageManager.memoryFileInfos.remove(shuffleKey)
             runner.join(30000)
