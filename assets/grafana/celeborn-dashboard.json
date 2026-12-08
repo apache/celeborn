@@ -14497,7 +14497,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "1 means the worker is in worker-level high-watermark congestion control (replying CONGESTED to clients), 0 means not.",
+          "description": "1 means worker-level congestion control is active, and 0 means it is inactive. The state is entered when either pending bytes or the total worker production rate exceeds its high watermark, and is cleared once both are below their respective low watermarks. Individual CONGESTED responses still depend on the user's production rate. This gauge is emitted only when celeborn.worker.congestionControl.enabled is enabled.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -14530,7 +14530,7 @@
                   "mode": "none"
                 },
                 "thresholdsStyle": {
-                  "mode": "off"
+                  "mode": "line"
                 }
               },
               "mappings": [],
