@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.worker.decommission
 
 import java.util.concurrent.{ScheduledExecutorService, ScheduledFuture, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 import scala.util.control.NonFatal
 
@@ -43,6 +44,8 @@ class DecommissionSignalMonitor(
 
   private val triggered = new AtomicBoolean(false)
   private val closed = new AtomicBoolean(false)
+  // A checker call checks `closed` and runs under this lock, so stop() can wait for it.
+  private val checkerLock = new ReentrantLock()
   @volatile private var scheduler: ScheduledExecutorService = _
   @volatile private var task: ScheduledFuture[_] = _
 
@@ -104,12 +107,12 @@ class DecommissionSignalMonitor(
               task.cancel(false)
             }
           }
-          // Only after the trigger, so a slow getReason() can't hold back the decommission. stop()
-          // sets `closed` before it closes the checker, so no new call starts on a closed checker.
-          if (closed.get) {
-            logInfo(s"Worker is stopping, skip the self-decommission reason from $checkerName")
-          } else {
-            logInfo(s"Self-decommission reason from $checkerName: ${reason()}")
+          // Only after the trigger, so a slow getReason() can't hold back the decommission. Read
+          // before logging, since logInfo evaluates its message lazily, outside the admission check.
+          reason() match {
+            case Some(r) => logInfo(s"Self-decommission reason from $checkerName: $r")
+            case None =>
+              logInfo(s"Worker is stopping, skip the self-decommission reason from $checkerName")
           }
         }
       }
@@ -119,9 +122,19 @@ class DecommissionSignalMonitor(
     }
   }
 
+  // Runs `call` only if the monitor is not closed. None means stop() has started.
+  private def ifOpen[T](call: => T): Option[T] = {
+    checkerLock.lock()
+    try {
+      if (closed.get) None else Some(call)
+    } finally {
+      checkerLock.unlock()
+    }
+  }
+
   private def pollChecker(): Boolean = {
     try {
-      checker.shouldDecommission()
+      ifOpen(checker.shouldDecommission()).getOrElse(false)
     } catch {
       case e: Throwable if isRecoverable(e) =>
         if (closed.get) {
@@ -133,42 +146,46 @@ class DecommissionSignalMonitor(
     }
   }
 
-  private def reason(): String = {
+  private def reason(): Option[String] = {
     try {
-      Option(checker.getReason).getOrElse("unspecified")
+      ifOpen(Option(checker.getReason).getOrElse("unspecified"))
     } catch {
       case e: Throwable if isRecoverable(e) =>
         logWarning(s"Decommission signal checker $checkerName failed to report a reason", e)
-        "unspecified"
+        Some("unspecified")
     }
   }
 
   /**
-   * Stops polling and closes the checker. Waits up to `stopTimeoutMs` for an in-flight check to
-   * return, then calls close() once and waits up to `stopTimeoutMs` for it. A stuck checker never
-   * blocks the worker's shutdown for longer than that.
+   * Stops polling and closes the checker. Waits up to `stopTimeoutMs` for an in-flight checker
+   * call to return, then calls close() once and waits up to `stopTimeoutMs` for it. A stuck checker
+   * never blocks the worker's shutdown for longer than that.
    */
   def stop(): Unit = {
     if (closed.compareAndSet(false, true)) {
-      val executor = synchronized {
+      synchronized {
         if (task != null) {
           task.cancel(false)
         }
         if (scheduler != null) {
           scheduler.shutdownNow()
         }
-        scheduler
       }
-      if (executor != null) {
+      // Once this lock is ours, no checker call is running and none can start. A call that still
+      // holds it after the wait is the only one close() can overlap.
+      val idle =
         try {
-          if (!executor.awaitTermination(stopTimeoutMs, TimeUnit.MILLISECONDS)) {
-            logWarning(s"Decommission signal checker $checkerName did not finish within " +
-              s"${stopTimeoutMs}ms, closing it anyway")
-          }
+          checkerLock.tryLock(stopTimeoutMs, TimeUnit.MILLISECONDS)
         } catch {
           case _: InterruptedException =>
             Thread.currentThread().interrupt()
+            false
         }
+      if (idle) {
+        checkerLock.unlock()
+      } else {
+        logWarning(s"Decommission signal checker $checkerName did not finish within " +
+          s"${stopTimeoutMs}ms, closing it anyway")
       }
       closeChecker()
     }

@@ -1296,13 +1296,17 @@ private[celeborn] class Worker(
     }
   }
 
-  ShutdownHookManager.get().addShutdownHook(
-    ThreadUtils.newThread(
-      new Runnable {
-        override def run(): Unit = runShutdownHook()
-      },
-      "worker-shutdown-hook-thread"),
-    WORKER_SHUTDOWN_PRIORITY)
+  private class WorkerShutdownHook extends ShutdownHookManager.PreparedShutdownHook {
+    // Claim the exit mode before the manager starts timing the hook. A decommission accepted
+    // until then has already set the decommission timeout, which the timed wait then uses.
+    override def prepare(): Unit = workerStatusManager.claimShutdownExit()
+    override def run(): Unit = runShutdownHook()
+  }
+
+  private[worker] val shutdownHook: ShutdownHookManager.PreparedShutdownHook =
+    new WorkerShutdownHook
+
+  ShutdownHookManager.get().addShutdownHook(shutdownHook, WORKER_SHUTDOWN_PRIORITY)
 
   @VisibleForTesting
   def getPushFetchServerPort: (Int, Int) = (pushPort, fetchPort)
