@@ -108,7 +108,8 @@ class DecommissionSignalMonitor(
             }
           }
           // Only after the trigger, so a slow getReason() can't hold back the decommission. Read
-          // before logging, since logInfo evaluates its message lazily, outside the admission check.
+          // before logging, since logInfo evaluates its message lazily, outside the admission
+          // check.
           reason() match {
             case Some(r) => logInfo(s"Self-decommission reason from $checkerName: $r")
             case None =>
