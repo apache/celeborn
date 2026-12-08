@@ -388,6 +388,9 @@ private[celeborn] class Worker(
       conf.workerCleanThreads)
   val asyncReplyPool: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-rpc-async-replier")
+  val deferredPartitionOperationPool: ThreadPoolExecutor = ThreadUtils.newDaemonCachedThreadPool(
+    "worker-deferred-partition-operation",
+    math.max(2, Runtime.getRuntime.availableProcessors()))
   var createWriterThreadPool: ThreadPoolExecutor = _
   val timer = new HashedWheelTimer(ThreadUtils.namedSingleThreadFactory("worker-timer"))
 
@@ -706,6 +709,7 @@ private[celeborn] class Worker(
         }
         checkFastFailTask = null
       }
+      deferredPartitionOperationPool.shutdown()
       if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
         forwardMessageScheduler.shutdown()
         replicateThreadPool.shutdown()
