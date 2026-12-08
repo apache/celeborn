@@ -3443,7 +3443,9 @@ object CelebornConf extends Logging {
       .categories("worker")
       .version("0.2.0")
       .doc("Directory list to store shuffle data. It's recommended to configure one directory " +
-        "on each disk. Storage size limit can be set for each directory. For the sake of " +
+        "on each disk. At startup the worker checks that each local directory's filesystem " +
+        "provider supports Java NIO SecureDirectoryStream. Storage size limit can be set for " +
+        "each directory. For the sake of " +
         "performance, there should be no more than 2 flush threads " +
         "on the same disk partition if you are using HDD, and should be 8 or more flush threads " +
         "on the same disk partition if you are using SSD. For example: " +

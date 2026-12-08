@@ -20,6 +20,7 @@ package org.apache.celeborn.client.read;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -48,6 +49,8 @@ import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.util.FileChannelUtils;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.InvalidStoragePathException;
+import org.apache.celeborn.common.util.SecureLocalFileOperations.UnsupportedStorageDirectoryException;
 import org.apache.celeborn.common.util.ThreadUtils;
 
 public class LocalPartitionReader implements PartitionReader {
@@ -147,10 +150,25 @@ public class LocalPartitionReader implements PartitionReader {
     ShuffleClient.incrementLocalReadCounter();
   }
 
+  static boolean shouldFetchFromWorker(Exception e) {
+    return e instanceof AccessDeniedException
+        || e instanceof InvalidStoragePathException
+        || e instanceof UnsupportedStorageDirectoryException;
+  }
+
   private void doFetchChunks(int chunkIndex, int toFetch) {
     try {
       if (shuffleChannel == null) {
-        shuffleChannel = FileChannelUtils.openReadableFileChannel(fullPath);
+        try {
+          shuffleChannel = FileChannelUtils.openReadableFileChannel(fullPath);
+        } catch (IOException e) {
+          if (shouldFetchFromWorker(e)) {
+            // No chunks have been read. Let the worker serve the file through its storage root.
+            exception.set(e);
+            return;
+          }
+          throw e;
+        }
         if (mapRangeRead) {
           shuffleChannel.position(chunkOffsets.get(chunkIndex));
         }
@@ -186,8 +204,9 @@ public class LocalPartitionReader implements PartitionReader {
       } else {
         exception.set(new CelebornIOException("Read thread encountered error", t));
       }
+    } finally {
+      pendingFetchTask.set(false);
     }
-    pendingFetchTask.compareAndSet(true, false);
   }
 
   private void fetchChunks() {

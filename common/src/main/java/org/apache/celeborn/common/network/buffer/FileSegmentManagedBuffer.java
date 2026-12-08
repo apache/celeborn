@@ -19,25 +19,43 @@ package org.apache.celeborn.common.network.buffer;
 
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
-import java.nio.file.StandardOpenOption;
+import java.nio.channels.WritableByteChannel;
+import java.nio.file.Path;
 
+import com.google.common.base.Preconditions;
 import com.google.common.io.ByteStreams;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultFileRegion;
+import io.netty.handler.stream.ChunkedInput;
 import io.netty.handler.stream.ChunkedStream;
+import io.netty.util.IllegalReferenceCountException;
 
+import org.apache.celeborn.common.network.util.AbstractFileRegion;
 import org.apache.celeborn.common.network.util.LimitedInputStream;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.util.FileChannelUtils;
 import org.apache.celeborn.common.util.JavaUtils;
 
 /** A {@link ManagedBuffer} backed by a segment in a file. */
 public final class FileSegmentManagedBuffer extends ManagedBuffer {
   private final TransportConf conf;
   private final File file;
+  private final Path storageRoot;
   private final long offset;
   private final long length;
 
   public FileSegmentManagedBuffer(TransportConf conf, File file, long offset, long length) {
+    this(conf, file, null, offset, length);
+  }
+
+  FileSegmentManagedBuffer(
+      TransportConf conf, File file, Path storageRoot, long offset, long length) {
+    this.storageRoot = storageRoot;
+    Preconditions.checkArgument(
+        offset >= 0 && length >= 0, "File segment offset and length must be nonnegative");
     this.conf = conf;
     this.file = file;
     this.offset = offset;
@@ -53,7 +71,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
   public ByteBuffer nioByteBuffer() throws IOException {
     FileChannel channel = null;
     try {
-      channel = new RandomAccessFile(file, "r").getChannel();
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot);
       // Just copy the buffer if it's sufficiently small, as memory mapping has a high overhead.
       if (length < conf.memoryMapBytes()) {
         ByteBuffer buf = ByteBuffer.allocate((int) length);
@@ -89,21 +107,18 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
   @Override
   public InputStream createInputStream() throws IOException {
-    FileInputStream is = null;
+    InputStream is = null;
     boolean shouldClose = true;
     try {
-      is = new FileInputStream(file);
+      is =
+          Channels.newInputStream(
+              FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot));
       ByteStreams.skipFully(is, offset);
       InputStream r = new LimitedInputStream(is, length);
       shouldClose = false;
       return r;
     } catch (IOException e) {
-      String errorMessage = "Error in reading " + this;
-      if (is != null) {
-        long size = file.length();
-        errorMessage = "Error in reading " + this + " (actual file length " + size + ")";
-      }
-      throw new IOException(errorMessage, e);
+      throw new IOException("Error in reading " + this, e);
     } finally {
       if (shouldClose) {
         JavaUtils.closeQuietly(is);
@@ -124,10 +139,121 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
   @Override
   public Object convertToNetty() throws IOException {
     if (conf.lazyFileDescriptor()) {
-      return new DefaultFileRegion(file, offset, length);
-    } else {
-      FileChannel fileChannel = FileChannel.open(file.toPath(), StandardOpenOption.READ);
-      return new DefaultFileRegion(fileChannel, offset, length);
+      return new LazyFileRegion();
+    }
+    return openFileRegion();
+  }
+
+  private DefaultFileRegion openFileRegion() throws IOException {
+    return new DefaultFileRegion(
+        FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot), offset, length);
+  }
+
+  /**
+   * Native transports require a DefaultFileRegion for sendfile. In lazy mode, hold the queue
+   * position until Netty completes the region write. The callback resumes the channel's writer.
+   */
+  public Object convertToNettyForNativeWrite(Runnable resumeTransfer) throws IOException {
+    if (!conf.lazyFileDescriptor()) {
+      return openFileRegion();
+    }
+    return new ChunkedInput<DefaultFileRegion>() {
+      private boolean emitted;
+      private boolean finished;
+
+      @Override
+      public DefaultFileRegion readChunk(ByteBufAllocator allocator) throws IOException {
+        if (emitted) return null;
+        DefaultFileRegion result =
+            new NativeFileRegion(
+                FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot),
+                offset,
+                length,
+                () -> {
+                  finished = true;
+                  resumeTransfer.run();
+                });
+        emitted = true;
+        return result;
+      }
+
+      @Override
+      public DefaultFileRegion readChunk(ChannelHandlerContext ctx) throws IOException {
+        return readChunk(ctx.alloc());
+      }
+
+      @Override
+      public boolean isEndOfInput() {
+        return finished;
+      }
+
+      @Override
+      public long length() {
+        return length;
+      }
+
+      @Override
+      public long progress() {
+        return finished ? length : 0;
+      }
+
+      @Override
+      public void close() {
+        // Netty owns the emitted region and closes its channel after the write.
+        emitted = true;
+      }
+    };
+  }
+
+  /** File region sent directly by the native transport with a successful-write callback. */
+  public static final class NativeFileRegion extends DefaultFileRegion {
+    private final Runnable onSuccess;
+
+    private NativeFileRegion(FileChannel channel, long offset, long length, Runnable onSuccess) {
+      super(channel, offset, length);
+      this.onSuccess = onSuccess;
+    }
+
+    public void writeSucceeded() {
+      onSuccess.run();
+    }
+  }
+
+  private final class LazyFileRegion extends AbstractFileRegion {
+    private DefaultFileRegion region;
+
+    @Override
+    public long position() {
+      return offset;
+    }
+
+    @Override
+    public long count() {
+      return length;
+    }
+
+    @Override
+    public synchronized long transferred() {
+      return region == null ? 0 : region.transferred();
+    }
+
+    @Override
+    public synchronized long transferTo(WritableByteChannel target, long position)
+        throws IOException {
+      if (refCnt() == 0) {
+        throw new IllegalReferenceCountException(0);
+      }
+      if (region == null) {
+        region = openFileRegion();
+      }
+      return region.transferTo(target, position);
+    }
+
+    @Override
+    protected synchronized void deallocate() {
+      if (region != null) {
+        region.release();
+      }
     }
   }
 

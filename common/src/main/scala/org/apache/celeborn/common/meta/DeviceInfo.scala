@@ -78,7 +78,7 @@ class DiskInfo(
 
   var flushTimeMetrics: TimeWindow = _
   var fetchTimeMetrics: TimeWindow = _
-  var status: DiskStatus = DiskStatus.HEALTHY
+  @volatile var status: DiskStatus = DiskStatus.HEALTHY
   var threadCount = 1
   var configuredUsableSpace = 0L
   var totalSpace = 0L
