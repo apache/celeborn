@@ -293,6 +293,7 @@ These metrics are exposed by Celeborn worker.
     | PotentialConsumeSpeed                  | The speed of potential consumption for congestion control.                                                      |
     | UserProduceSpeed                       | The speed of user production for congestion control.                                                            |
     | WorkerConsumeSpeed                     | The speed of worker consumption for congestion control.                                                         |
+    | WorkerCongested                        | 1 means worker-level congestion control is active, and 0 means it is inactive. The state is entered when either pending bytes or the total worker production rate exceeds its high watermark, and is cleared once both are below their respective low watermarks. Individual CONGESTED responses still depend on the user's production rate. This gauge is emitted only when celeborn.worker.congestionControl.enabled is enabled. |
     | IsDecommissioningWorker                | 1 means worker decommissioning, 0 means not decommissioning.                                                    |
     | IsHighWorkload                         | 1 means worker high workload, 0 means not high workload.                                                        | 
     | UnreleasedShuffleCount                 | Unreleased shuffle count when worker is decommissioning.                                                        |
