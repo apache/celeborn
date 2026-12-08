@@ -21,6 +21,7 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -64,6 +65,14 @@ public class FileSegmentManagedBufferSuiteJ {
           assertEquals(3, in.read());
           assertEquals(-1, in.read());
         }
+        FileSegmentManagedBuffer atEnd = new FileSegmentManagedBuffer(conf, file.toFile(), 4, 0);
+        try (InputStream in = atEnd.createInputStream()) {
+          assertEquals(-1, in.read());
+        }
+        FileSegmentManagedBuffer pastEnd = new FileSegmentManagedBuffer(conf, file.toFile(), 5, 1);
+        assertTrue(
+            assertThrows(IOException.class, pastEnd::createInputStream).getCause()
+                instanceof EOFException);
         assertRegion(lazy);
         NativeFileRegion nativeRegion =
             (NativeFileRegion) nativeWrite.readChunk(UnpooledByteBufAllocator.DEFAULT);

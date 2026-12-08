@@ -25,7 +25,6 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.file.Path;
 
 import com.google.common.base.Preconditions;
-import com.google.common.io.ByteStreams;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.DefaultFileRegion;
@@ -107,21 +106,25 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
   @Override
   public InputStream createInputStream() throws IOException {
-    InputStream is = null;
+    FileChannel channel = null;
     boolean shouldClose = true;
     try {
-      is =
-          Channels.newInputStream(
-              FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot));
-      ByteStreams.skipFully(is, offset);
-      InputStream r = new LimitedInputStream(is, length);
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), storageRoot);
+      if (offset > 0) {
+        if (offset > channel.size()) {
+          throw new EOFException("File segment starts past the end of the file");
+        }
+        // Skipping on the channel's input stream reads and discards the prefix on Java 8.
+        channel.position(offset);
+      }
+      InputStream stream = new LimitedInputStream(Channels.newInputStream(channel), length);
       shouldClose = false;
-      return r;
+      return stream;
     } catch (IOException e) {
       throw new IOException("Error in reading " + this, e);
     } finally {
       if (shouldClose) {
-        JavaUtils.closeQuietly(is);
+        JavaUtils.closeQuietly(channel);
       }
     }
   }
