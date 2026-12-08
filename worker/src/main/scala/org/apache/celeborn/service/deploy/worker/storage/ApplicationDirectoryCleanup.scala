@@ -38,17 +38,20 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
     deleting.contains(dir)
   }
 
-  def awaitAvailableDirectory(dirs: List[File], waitNanos: Long): Option[File] = lock.synchronized {
-    val deadline = System.nanoTime() + waitNanos
-    var available = dirs.find(dir => !deleting.contains(dir))
-    var remaining = deadline - System.nanoTime()
-    while (available.isEmpty && remaining > 0) {
-      TimeUnit.NANOSECONDS.timedWait(lock, remaining)
-      available = dirs.find(dir => !deleting.contains(dir))
-      remaining = deadline - System.nanoTime()
+  def awaitAvailableDirectory(dirs: => List[File], waitNanos: Long): Option[File] =
+    lock.synchronized {
+      val deadline = System.nanoTime() + waitNanos
+      var candidates = dirs
+      var available = candidates.find(dir => !deleting.contains(dir))
+      var remaining = deadline - System.nanoTime()
+      while (candidates.nonEmpty && available.isEmpty && remaining > 0) {
+        TimeUnit.NANOSECONDS.timedWait(lock, remaining)
+        candidates = dirs
+        available = candidates.find(dir => !deleting.contains(dir))
+        remaining = deadline - System.nanoTime()
+      }
+      available
     }
-    available
-  }
 
   def submit(
       candidates: List[(File, Executor)],

@@ -388,7 +388,7 @@ private[celeborn] class Worker(
       conf.workerCleanThreads)
   val asyncReplyPool: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-rpc-async-replier")
-  val deferredPartitionOperationPool: ExecutorService = ThreadUtils.newDaemonCachedThreadPool(
+  val deferredPartitionOperationPool: ThreadPoolExecutor = ThreadUtils.newDaemonCachedThreadPool(
     "worker-deferred-partition-operation",
     math.max(2, Runtime.getRuntime.availableProcessors()))
   var createWriterThreadPool: ThreadPoolExecutor = _

@@ -66,7 +66,7 @@ private[deploy] class Controller(
   var commitThreadPool: ThreadPoolExecutor = _
   var commitFinishedChecker: ScheduledExecutorService = _
   var asyncReplyPool: ScheduledExecutorService = _
-  var deferredPartitionOperationPool: ExecutorService = _
+  var deferredPartitionOperationPool: ThreadPoolExecutor = _
   var createWriterThreadPool: ThreadPoolExecutor = _
   val minPartitionSizeToEstimate = conf.minPartitionSizeToEstimate
   var shutdown: AtomicBoolean = _
@@ -78,6 +78,9 @@ private[deploy] class Controller(
   val remoteStorageDirs = conf.remoteStorageDirs
   private type PartitionKey = (String, String, PartitionLocation.Mode)
   private val partitionOperations = mutable.Map.empty[PartitionKey, CompletableFuture[Void]]
+  // Bound both the queued reservations and those waiting for a predecessor or rollback.
+  private lazy val reservationPermits =
+    new Semaphore(2 * deferredPartitionOperationPool.getMaximumPoolSize)
 
   def init(worker: Worker): Unit = {
     storageManager = worker.storageManager
@@ -127,7 +130,8 @@ private[deploy] class Controller(
         context,
         shuffleKey,
         primaryLocations.asScala.iterator.map(_.getUniqueId),
-        replicaLocations.asScala.iterator.map(_.getUniqueId)) {
+        replicaLocations.asScala.iterator.map(_.getUniqueId),
+        reserveSlots = true) { pendingWriterCreations =>
         workerSource.sample(WorkerSource.RESERVE_SLOTS_TIME, shuffleKey) {
           logDebug(s"Received ReserveSlots request, $shuffleKey, " +
             s"primary partitions: ${primaryLocations.asScala.map(_.getUniqueId).mkString(",")}; " +
@@ -145,7 +149,8 @@ private[deploy] class Controller(
             userIdentifier,
             pushDataTimeout,
             partitionSplitEnabled,
-            isSegmentGranularityVisible)
+            isSegmentGranularityVisible,
+            pendingWriterCreations)
           logDebug(s"ReserveSlots for $shuffleKey finished.")
         }
       }
@@ -181,7 +186,7 @@ private[deploy] class Controller(
         context,
         shuffleKey,
         Option(primaryLocations).iterator.flatMap(_.asScala.iterator),
-        Option(replicaLocations).iterator.flatMap(_.asScala.iterator)) {
+        Option(replicaLocations).iterator.flatMap(_.asScala.iterator)) { _ =>
         handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
       }
   }
@@ -190,9 +195,19 @@ private[deploy] class Controller(
       context: RpcCallContext,
       shuffleKey: String,
       primaryIds: Iterator[String],
-      replicaIds: Iterator[String])(operation: => Unit): Unit = {
+      replicaIds: Iterator[String],
+      reserveSlots: Boolean = false)(
+      operation: ArrayBuffer[CompletableFuture[Void]] => Unit): Unit = {
     val keys = (primaryIds.map(id => (shuffleKey, id, PartitionLocation.Mode.PRIMARY)) ++
       replicaIds.map(id => (shuffleKey, id, PartitionLocation.Mode.REPLICA))).toSet
+    if (reserveSlots && !reservationPermits.tryAcquire()) {
+      workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
+      context.reply(ReserveSlotsResponse(
+        StatusCode.RESERVE_SLOTS_FAILED,
+        "Too many pending slot reservations on this worker."))
+      return
+    }
+
     val completion = new CompletableFuture[Void]
     val predecessors = partitionOperations.synchronized {
       // Register the entire batch atomically so only operations sharing a partition must wait.
@@ -209,21 +224,23 @@ private[deploy] class Controller(
           }
         }
       }
+      if (reserveSlots) reservationPermits.release()
       completion.complete(null)
     }
 
-    if (predecessors.isEmpty) {
-      try operation
+    val pendingWriterCreations = ArrayBuffer.empty[CompletableFuture[Void]]
+    if (!reserveSlots && predecessors.isEmpty) {
+      try operation(pendingWriterCreations)
       finally release()
     } else {
-      // Resume on a separate executor without occupying an RPC dispatcher thread while waiting.
+      // Both writer creation and waiting for overlapping operations must stay off the dispatcher.
       CompletableFuture.allOf(predecessors.toSeq: _*)
         .thenRunAsync(
           () => {
             if (deferredPartitionOperationPool.isShutdown) {
               throw new RejectedExecutionException("Worker partition operations have stopped")
             }
-            operation
+            operation(pendingWriterCreations)
           },
           deferredPartitionOperationPool)
         .whenComplete { (_, failure) =>
@@ -236,7 +253,12 @@ private[deploy] class Controller(
               logWarning(s"Deferred partition operation for $shuffleKey failed.", cause)
               context.sendFailure(cause)
             }
-          } finally release()
+          } finally {
+            // A canceled creation may still be running. Keep the partition reserved until it
+            // finishes its rollback, so a retry cannot race with deletion of that writer.
+            CompletableFuture.allOf(pendingWriterCreations.toSeq: _*)
+              .whenComplete { (_, _) => release() }
+          }
         }
     }
   }
@@ -254,7 +276,8 @@ private[deploy] class Controller(
       userIdentifier: UserIdentifier,
       pushDataTimeout: Long,
       partitionSplitEnabled: Boolean,
-      isSegmentGranularityVisible: Boolean): Unit = {
+      isSegmentGranularityVisible: Boolean,
+      pendingWriterCreations: ArrayBuffer[CompletableFuture[Void]]): Unit = {
     val shuffleKey = Utils.makeShuffleKey(applicationId, shuffleId)
     if (shutdown.get()) {
       val msg = "Current worker is shutting down!"
@@ -290,12 +313,12 @@ private[deploy] class Controller(
       rangeReadFilter,
       userIdentifier,
       partitionSplitEnabled,
-      isSegmentGranularityVisible)
+      isSegmentGranularityVisible,
+      pendingWriterCreations)
     if (primaryLocs.size() < newPrimaryLocs.size()) {
       val msg = s"Not all primary partition satisfied for $shuffleKey"
       logWarning(s"[handleReserveSlots] $msg, will destroy writers.")
       workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
-      destroyWriters(primaryLocs, shuffleKey)
       context.reply(ReserveSlotsResponse(StatusCode.RESERVE_SLOTS_FAILED, msg))
       return
     }
@@ -314,13 +337,13 @@ private[deploy] class Controller(
       rangeReadFilter,
       userIdentifier,
       partitionSplitEnabled,
-      isSegmentGranularityVisible)
+      isSegmentGranularityVisible,
+      pendingWriterCreations)
     if (replicaLocs.size() < newReplicaLocs.size()) {
       val msg = s"Not all replica partition satisfied for $shuffleKey"
       logWarning(s"[handleReserveSlots] $msg, destroy writers.")
       workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
-      destroyWriters(primaryLocs, shuffleKey)
-      destroyWriters(replicaLocs, shuffleKey)
+      primaryLocs.asScala.foreach(rollbackWriter(shuffleKey, _))
       context.reply(ReserveSlotsResponse(StatusCode.RESERVE_SLOTS_FAILED, msg))
       return
     }
@@ -358,7 +381,8 @@ private[deploy] class Controller(
       rangeReadFilter: Boolean,
       userIdentifier: UserIdentifier,
       partitionSplitEnabled: Boolean,
-      isSegmentGranularityVisible: Boolean): jList[PartitionLocation] = {
+      isSegmentGranularityVisible: Boolean,
+      pendingWriterCreations: ArrayBuffer[CompletableFuture[Void]]): jList[PartitionLocation] = {
     val partitionLocations = new jArrayList[PartitionLocation]()
     try {
       def createWriter(partitionLocation: PartitionLocation): PartitionLocation = {
@@ -378,23 +402,77 @@ private[deploy] class Controller(
       if (createWriterThreadPool == null) {
         requestLocs.asScala.foreach(loc => partitionLocations.add(createWriter(loc)))
       } else {
-        // Keep successfully created writers available for rollback if any partition fails.
-        val futures = requestLocs.asScala.map { requestLoc =>
-          Utils.future {
-            try Some(createWriter(requestLoc))
-            catch { case NonFatal(_) => None }
-          }(createWriterThreadPool)
-        }.toList
-        partitionLocations.addAll(Utils.tryFuturesWithTimeout(
-          futures,
-          createWriterParallelTimeout,
-          s"Create FileWriter for $shuffleKey timeout.").flatten.asJava)
+        createWritersInParallel(
+          shuffleKey,
+          requestLocs,
+          createWriter,
+          partitionLocations,
+          pendingWriterCreations)
       }
     } catch {
       case e: Exception =>
         logError(s"Create FileWriter for $shuffleKey failed.", e)
+        partitionLocations.asScala.foreach(rollbackWriter(shuffleKey, _))
+        partitionLocations.clear()
     }
     partitionLocations
+  }
+
+  private def createWritersInParallel(
+      shuffleKey: String,
+      requestLocs: jList[PartitionLocation],
+      createWriter: PartitionLocation => PartitionLocation,
+      created: jList[PartitionLocation],
+      pendingWriterCreations: ArrayBuffer[CompletableFuture[Void]]): Unit = {
+    val creationLock = new Object
+    var aborted = false
+    val tasks = ArrayBuffer.empty[(FutureTask[Unit], CompletableFuture[Void])]
+    try {
+      requestLocs.asScala.foreach { requestLoc =>
+        val finished = new CompletableFuture[Void]
+        val task = new FutureTask[Unit](() => {
+          val location = createWriter(requestLoc)
+          val retained = creationLock.synchronized {
+            if (aborted) false else created.add(location)
+          }
+          if (!retained) {
+            // Cancellation interrupts the creator. Clear that interrupt for rollback I/O.
+            val interrupted = Thread.interrupted()
+            try rollbackWriter(shuffleKey, location)
+            finally if (interrupted) Thread.currentThread().interrupt()
+          }
+        }) {
+          private val started = new AtomicBoolean(false)
+
+          override def run(): Unit = {
+            started.set(true)
+            try super.run()
+            finally finished.complete(null)
+          }
+
+          override protected def done(): Unit = {
+            // Cancellation before run starts has no writer to roll back.
+            if (!started.get()) finished.complete(null)
+          }
+        }
+        createWriterThreadPool.execute(task)
+        tasks += ((task, finished))
+      }
+      tasks.foreach { case (task, _) =>
+        task.get(createWriterParallelTimeout, TimeUnit.MILLISECONDS)
+      }
+    } catch {
+      case e: Exception =>
+        creationLock.synchronized {
+          aborted = true
+          tasks.foreach { case (task, _) => task.cancel(true) }
+        }
+        tasks.foreach { case (task, finished) =>
+          createWriterThreadPool.remove(task)
+          if (!finished.isDone) pendingWriterCreations += finished
+        }
+        throw e
+    }
   }
 
   private def createPartitionDataWriter(
@@ -429,13 +507,15 @@ private[deploy] class Controller(
     }
   }
 
-  private def destroyWriters(
-      partitionLocations: jList[PartitionLocation],
-      shuffleKey: String): Unit = {
-    partitionLocations.asScala.foreach { partitionLocation =>
-      val fileWriter = partitionLocation.asInstanceOf[WorkingPartition].getFileWriter
-      fileWriter.destroy(new IOException(s"Destroy FileWriter  $fileWriter caused by " +
-        s"reserving slots failed for $shuffleKey."))
+  private def rollbackWriter(shuffleKey: String, location: PartitionLocation): Unit = {
+    try {
+      storageManager.rollbackPartitionWriter(
+        shuffleKey,
+        location.getFileName,
+        location.asInstanceOf[WorkingPartition].getFileWriter)
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Failed to roll back writer ${location.getFileName} for $shuffleKey.", e)
     }
   }
 

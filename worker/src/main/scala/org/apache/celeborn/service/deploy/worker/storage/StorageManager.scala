@@ -739,6 +739,16 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
+  private[worker] def rollbackPartitionWriter(
+      shuffleKey: String,
+      fileName: String,
+      writer: PartitionDataWriter): Unit = writer.synchronized {
+    // Use the writer's current tier and only clean up the file owned by this reservation.
+    if (getFileInfo(shuffleKey, fileName) eq writer.getCurrentFileInfo) {
+      cleanFile(shuffleKey, fileName)
+    }
+  }
+
   def cleanFileInternal(
       shuffleKey: String,
       fileInfo: FileInfo,
@@ -895,16 +905,27 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         activeAppFileCreations.keySet)(deleteDirectoryWithRetry)
   }
 
-  private def availableLocalWorkingDir(appId: String, dirs: List[File]): File = {
+  private def availableLocalWorkingDir(
+      appId: String,
+      suggestedMountPoint: String,
+      dirs: List[File]): File = {
     val preferred = dirs(getNextIndex % dirs.size)
     if (!applicationDirectoryCleanup.isDeleting(new File(preferred, appId))) preferred
     else {
-      // File creation has already cancelled this application's queued cleanup tasks.
-      val candidates = (dirs ++ healthyLocalWorkingDirs()).distinct.map(dir => new File(dir, appId))
+      // Refresh health on every wake-up. A disk can fail while its directory is being deleted.
+      def candidates: List[File] = {
+        val healthyDirs = healthyLocalWorkingDirs()
+        (dirs.filter(healthyDirs.contains) ++ healthyDirs).distinct.map(dir => new File(dir, appId))
+      }
       applicationDirectoryCleanup.awaitAvailableDirectory(candidates, applicationDirectoryWaitNanos)
         .map(_.getParentFile)
-        .getOrElse(throw new IOException(
-          s"Timed out waiting for a local working directory for $appId during cleanup"))
+        .getOrElse {
+          if (healthyLocalWorkingDirs().isEmpty) {
+            throw new IOException(s"No available disks! suggested mountPoint $suggestedMountPoint")
+          }
+          throw new IOException(
+            s"Timed out waiting for a local working directory for $appId during cleanup")
+        }
     }
   }
 
@@ -1382,7 +1403,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       } else if (dirs.nonEmpty && location.getStorageInfo.localDiskAvailable()) {
         startApplicationFileCreation(appId)
         try {
-          val dir = availableLocalWorkingDir(appId, dirs)
+          val dir = availableLocalWorkingDir(appId, suggestedMountPoint, dirs)
           val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, mountPoints)
           val shuffleDir = new File(dir, s"$appId/$shuffleId")
           shuffleDir.mkdirs()
