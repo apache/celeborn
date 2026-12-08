@@ -362,13 +362,13 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
       val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
       val location = genPartitionLocation(0, Array(0L))
+      location.getStorageInfo.availableStorageTypes = StorageInfo.LOCAL_DISK_MASK
       val shuffle = Files.createDirectories(root.resolve("map-app/0"))
+      val dataPath = shuffle.resolve(location.getFileName)
+      val indexPath = Paths.get(Utils.getIndexFilePath(dataPath.toString))
       val outside = Files.createTempFile("index-canary-", ".data")
       Files.write(outside, Array[Byte](3, 4, 5))
-      Files.createSymbolicLink(
-        Paths.get(Utils.getIndexFilePath(
-          shuffle.resolve(location.getFileName).toString)),
-        outside)
+      Files.createSymbolicLink(indexPath, outside)
       try {
         intercept[IOException] {
           manager.createPartitionDataWriter(
@@ -383,6 +383,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
             partitionSplitEnabled = false,
             isSegmentGranularityVisible = false)
         }
+        assert(Files.isSymbolicLink(indexPath))
+        assert(!Files.exists(dataPath))
         assert(Files.readAllBytes(outside).sameElements(Array[Byte](3, 4, 5)))
       } finally Files.deleteIfExists(outside)
     }

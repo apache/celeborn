@@ -713,26 +713,37 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 
   /** Undoes createDiskFile for a file that no writer took: forgets the file and deletes it. */
-  def discardCreatedDiskFile(shuffleKey: String, fileName: String, fileInfo: DiskFileInfo): Unit = {
+  def discardCreatedDiskFile(
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo,
+      deleteCompanionFiles: Boolean = true): Unit = {
     val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
     if (shuffleDiskFileInfos != null) {
       shuffleDiskFileInfos.remove(fileName, fileInfo)
     }
-    if (!StorageManager.deleteDiscardedFiles(fileInfo)) {
-      keepUndeletedDiscardedFile(shuffleKey, fileInfo)
+    if (!StorageManager.deleteDiscardedFiles(fileInfo, deleteCompanionFiles)) {
+      keepUndeletedDiscardedFile(shuffleKey, fileInfo, deleteCompanionFiles)
       throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
     }
   }
 
-  def keepUndeletedDiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo): Unit = {
+  def keepUndeletedDiscardedFile(
+      shuffleKey: String,
+      fileInfo: DiskFileInfo,
+      deleteCompanionFiles: Boolean = true): Unit = {
     logWarning(s"Failed to delete discarded file ${fileInfo.getFilePath}, will retry later.")
-    undeletedDiscardedFiles.put(fileInfo.getFilePath, UndeletedFile(shuffleKey, fileInfo))
+    undeletedDiscardedFiles.put(
+      fileInfo.getFilePath,
+      UndeletedFile(shuffleKey, fileInfo, deleteCompanionFiles))
   }
 
   /** Returns true if the tracked discarded file is now deleted. */
   private def retryDeleteDiscardedFile(filePath: String): Boolean = {
     val undeleted = undeletedDiscardedFiles.get(filePath)
-    if (undeleted == null || !StorageManager.deleteDiscardedFiles(undeleted.fileInfo)) {
+    if (undeleted == null || !StorageManager.deleteDiscardedFiles(
+        undeleted.fileInfo,
+        undeleted.deleteCompanionFiles)) {
       return false
     }
     undeletedDiscardedFiles.remove(filePath, undeleted)
@@ -742,7 +753,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   private def deleteDiscardedFilesOfShuffle(shuffleKey: String): Unit = {
     undeletedDiscardedFiles.asScala.foreach { case (path, undeleted) =>
       if (undeleted.shuffleKey == shuffleKey && undeletedDiscardedFiles.remove(path, undeleted)) {
-        if (!StorageManager.deleteDiscardedFiles(undeleted.fileInfo)) {
+        if (!StorageManager.deleteDiscardedFiles(
+            undeleted.fileInfo,
+            undeleted.deleteCompanionFiles)) {
           logWarning(s"Failed to delete discarded file $path of expired shuffle $shuffleKey.")
         }
       }
@@ -1644,15 +1657,26 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 object StorageManager extends Logging {
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
 
-  private case class UndeletedFile(shuffleKey: String, fileInfo: DiskFileInfo)
+  private case class UndeletedFile(
+      shuffleKey: String,
+      fileInfo: DiskFileInfo,
+      deleteCompanionFiles: Boolean)
 
   /** Returns true if the data file is gone. */
-  def deleteDiscardedFiles(fileInfo: DiskFileInfo): Boolean = {
+  def deleteDiscardedFiles(
+      fileInfo: DiskFileInfo,
+      deleteCompanionFiles: Boolean = true): Boolean = {
     try {
       if (fileInfo.isDFS) {
         val fs = hadoopFs.get(fileInfo.getStorageType)
-        fileInfo.deleteAllFiles(fs)
+        if (deleteCompanionFiles) fileInfo.deleteAllFiles(fs)
+        else fs.delete(fileInfo.getDfsPath, false)
         !fs.exists(fileInfo.getDfsPath)
+      } else if (!deleteCompanionFiles) {
+        SecureLocalFileOperations.deleteFile(
+          fileInfo.getLocalStorageRoot,
+          Paths.get(fileInfo.getFilePath))
+        true
       } else {
         // deleteAllFiles logs local deletion failures, so confirm the data file is gone.
         fileInfo.deleteAllFiles(null)
