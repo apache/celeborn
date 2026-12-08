@@ -19,11 +19,13 @@ package org.apache.celeborn.service.deploy.master
 
 import java.nio.file.Files
 import java.util
+import java.util.concurrent.{CompletableFuture, Future}
 
 import scala.collection.JavaConverters._
 
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, verify, when}
+import org.mockito.Mockito.{mock, verify, verifyNoMoreInteractions, when}
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -56,9 +58,18 @@ class MasterSuite extends AnyFunSuite
       }
   }
 
-  test("application timeout retires invalid recovered identifiers and their shuffles") {
+  test("application timeout retires recovered IDs and cleans only valid application directories") {
+    val storageDir = "hdfs://test/warehouse"
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
+      .set(CelebornConf.HDFS_DIR.key, storageDir)
+    val workingDir = new Path(storageDir, conf.workerWorkingDir)
+    val fs = mock(classOf[FileSystem])
+    when(fs.exists(workingDir)).thenReturn(true)
     val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
-    val statusSystem = new SingleMasterMetaManager(null, new CelebornConf(), null, null)
+    when(master.conf).thenReturn(conf)
+    val statusSystem =
+      new SingleMasterMetaManager(null, conf, null, mock(classOf[ApplicationMetricsSource]))
     when(master.statusSystem).thenReturn(statusSystem)
     val quota = mock(classOf[org.apache.celeborn.service.deploy.master.quota.QuotaManager])
     val executor = new java.util.concurrent.ThreadPoolExecutor(
@@ -67,7 +78,10 @@ class MasterSuite extends AnyFunSuite
       0L,
       java.util.concurrent.TimeUnit.MILLISECONDS,
       new java.util.concurrent.LinkedBlockingQueue[Runnable]()) {
-      override def execute(task: Runnable): Unit = task.run()
+      override def submit(task: Runnable): Future[_] = {
+        task.run()
+        CompletableFuture.completedFuture(null)
+      }
     }
     def field(name: String, value: AnyRef): Unit = {
       val f = classOf[Master].getDeclaredFields.find(x =>
@@ -79,8 +93,11 @@ class MasterSuite extends AnyFunSuite
     field("nonEagerHandler", executor)
     field("quotaManager", quota)
     field("workersAssignedToApp", new java.util.concurrent.ConcurrentHashMap[String, Object]())
-    field("remoteStorageDirs", None)
-    Seq("../old-app", "app-1").foreach { appId =>
+    field("remoteStorageDirs", conf.remoteStorageDirs)
+    field("hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+    val validId = "app-1"
+    val expiredIds = Seq("", "legacy:batch", "../old-app", validId)
+    expiredIds.foreach { appId =>
       statusSystem.appHeartbeatTime.put(appId, 0L)
       statusSystem.registeredAppAndShuffles.put(
         appId,
@@ -94,7 +111,10 @@ class MasterSuite extends AnyFunSuite
       assert(statusSystem.appHeartbeatTime.isEmpty)
       assert(statusSystem.registeredAppAndShuffles.isEmpty)
       timeout.invoke(master)
-      Seq("../old-app", "app-1").foreach { appId =>
+      verify(fs).exists(workingDir)
+      verify(fs).delete(new Path(workingDir, validId), true)
+      verifyNoMoreInteractions(fs)
+      expiredIds.foreach { appId =>
         verify(quota).handleAppLost(appId)
         verify(master).handleApplicationLost(
           org.mockito.ArgumentMatchers.isNull[RpcCallContext](),
