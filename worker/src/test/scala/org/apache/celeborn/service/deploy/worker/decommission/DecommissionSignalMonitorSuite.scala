@@ -217,6 +217,51 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     assert(reasonCalls.get == 0)
   }
 
+  test("no getReason call starts when stop closes the checker during the reason log") {
+    val triggerDone = new AtomicBoolean(false)
+    val atLog = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val checkerClosed = new AtomicBoolean(false)
+    val reasonAfterClose = new AtomicBoolean(false)
+    val checker = new DecommissionSignalChecker {
+      override def shouldDecommission(): Boolean = true
+      override def getReason: String = {
+        if (checkerClosed.get) {
+          reasonAfterClose.set(true)
+        }
+        "reason"
+      }
+      override def close(): Unit = checkerClosed.set(true)
+    }
+    val m =
+      new DecommissionSignalMonitor(checker, 100, () => false, () => triggerDone.set(true), 200) {
+        // Pause at the first log after the trigger, before its lazy message is evaluated.
+        override protected def logInfo(msg: => String): Unit = {
+          if (triggerDone.get && atLog.getCount > 0) {
+            atLog.countDown()
+            Uninterruptibles.awaitUninterruptibly(release)
+          }
+          super.logInfo(msg)
+        }
+      }
+    monitor = m
+    val poller = new Thread(new Runnable {
+      override def run(): Unit = m.checkOnce()
+    })
+    poller.setDaemon(true)
+    poller.start()
+    try {
+      assert(atLog.await(5, TimeUnit.SECONDS))
+      m.stop()
+      assert(checkerClosed.get)
+    } finally {
+      release.countDown()
+      poller.join(5000)
+    }
+    assert(!poller.isAlive)
+    assert(!reasonAfterClose.get)
+  }
+
   test("stop does not wait forever on a check that ignores interrupts") {
     val inCheck = new CountDownLatch(1)
     val release = new CountDownLatch(1)

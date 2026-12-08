@@ -102,22 +102,60 @@ public final class ShutdownHookManager {
   static int executeShutdown() {
     int timeouts = 0;
     for (HookEntry entry : MGR.getShutdownHooksInOrder()) {
-      Future<?> future = EXECUTOR.submit(entry.getHook());
-      try {
-        LOG.info(
-            "timeout {}",
-            Utils.msDurationToString(
-                entry.getTimeUnit().convert(entry.getTimeout(), TimeUnit.MILLISECONDS)));
-        future.get(entry.getTimeout(), entry.getTimeUnit());
-      } catch (TimeoutException ex) {
+      if (!executeHook(entry)) {
         timeouts++;
-        future.cancel(true);
-        LOG.warn("ShutdownHook '{}' timeout", entry.getHook().getClass().getSimpleName(), ex);
-      } catch (Throwable ex) {
-        LOG.warn("ShutdownHook '{}' failed", entry.getHook().getClass().getSimpleName(), ex);
       }
     }
     return timeouts;
+  }
+
+  /**
+   * Runs one hook within its timeout. This is exposed purely for testing: do not invoke it.
+   *
+   * @return false if the hook timed out.
+   */
+  static boolean executeHook(HookEntry entry) {
+    Runnable hook = entry.getHook();
+    String name = hook.getClass().getSimpleName();
+    if (hook instanceof PreparedShutdownHook) {
+      // Bounded by the registered timeout, so a stuck prepare() can't hang the JVM shutdown.
+      Future<?> prepared = EXECUTOR.submit(((PreparedShutdownHook) hook)::prepare);
+      try {
+        prepared.get(entry.getTimeout(), entry.getTimeUnit());
+      } catch (TimeoutException ex) {
+        prepared.cancel(true);
+        LOG.warn("ShutdownHook '{}' timeout while preparing", name, ex);
+        return false;
+      } catch (Throwable ex) {
+        LOG.warn("ShutdownHook '{}' failed to prepare", name, ex);
+      }
+    }
+    // Read the timeout only now, since prepare() may have changed it.
+    long timeout = entry.getTimeout();
+    TimeUnit unit = entry.getTimeUnit();
+    Future<?> future = EXECUTOR.submit(hook);
+    try {
+      LOG.info(
+          "timeout {}", Utils.msDurationToString(TimeUnit.MILLISECONDS.convert(timeout, unit)));
+      future.get(timeout, unit);
+    } catch (TimeoutException ex) {
+      future.cancel(true);
+      LOG.warn("ShutdownHook '{}' timeout", name, ex);
+      return false;
+    } catch (Throwable ex) {
+      LOG.warn("ShutdownHook '{}' failed", name, ex);
+    }
+    return true;
+  }
+
+  /**
+   * A hook whose work, and so its timeout, depends on state that can still change as shutdown
+   * starts. The manager runs {@link #prepare()} first and starts timing {@link #run()} only after
+   * it returns, with the timeout in effect at that point. {@code prepare()} should settle that
+   * state, for example by claiming an exit mode, and is bounded by the timeout registered before.
+   */
+  public interface PreparedShutdownHook extends Runnable {
+    void prepare();
   }
 
   /**
