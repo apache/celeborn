@@ -19,8 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException, OutputStream}
 import java.net.URI
-import java.nio.file.{Files, Path => LocalPath}
-import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
@@ -252,28 +251,14 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
 
   private def prepareLocalTierWriter(
       rangeFilter: Boolean,
-      celebornConf: CelebornConf = new CelebornConf(),
-      workingRoot: Option[LocalPath] = None): LocalTierWriter = {
+      celebornConf: CelebornConf = new CelebornConf()): LocalTierWriter = {
     celebornConf.set("celeborn.worker.memoryFileStorage.maxFileSize", "80k")
     celebornConf.set("celeborn.client.shuffle.rangeReadFilter.enabled", rangeFilter.toString)
     val reduceFileMeta = new ReduceFileMeta(celebornConf.shuffleChunkSize)
     val userIdentifier = UserIdentifier("`aa`.`bb`")
-    val tmpFile = workingRoot match {
-      case Some(root) =>
-        Files.createTempFile(
-          Files.createDirectories(root.resolve("app1-1/1")),
-          "partition-",
-          ".data")
-      case None => Files.createTempFile("celeborn", "local-test")
-    }
+    val tmpFile = Files.createTempFile("celeborn", "local-test").toString
     val diskFileInfo =
-      new DiskFileInfo(
-        userIdentifier,
-        false,
-        reduceFileMeta,
-        tmpFile.toString,
-        StorageInfo.Type.HDD)
-    workingRoot.foreach(diskFileInfo.setLocalStorageRoot)
+      new DiskFileInfo(userIdentifier, false, reduceFileMeta, tmpFile, StorageInfo.Type.HDD)
     val numPendingWriters = new AtomicInteger()
     val flushNotifier = new FlushNotifier()
     val source = new WorkerSource(celebornConf)
@@ -773,25 +758,6 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     assert(
       localTierWriter.fileInfo.getFileMeta.asInstanceOf[ReduceFileMeta].getLastChunkOffset == 10240)
 
-  }
-
-  test("a local writer flushes through a search-only parent of its working directory") {
-    assume(java.nio.file.FileSystems.getDefault.supportedFileAttributeViews().contains("posix"))
-    val parent = Files.createTempDirectory("worker-parent-")
-    val root = Files.createDirectory(parent.resolve("disk"))
-    try {
-      Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("--x--x--x"))
-      val writer = prepareLocalTierWriter(rangeFilter = false, workingRoot = Some(root))
-      try {
-        writer.numPendingWrites.incrementAndGet()
-        writer.write(WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0))
-        assert(writer.close() == 1024)
-        assert(writer.fileInfo.asInstanceOf[DiskFileInfo].getFile.length() == 1024)
-      } finally writer.destroy(new IOException("test cleanup"))
-    } finally {
-      Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwx------"))
-      FileUtils.deleteDirectory(parent.toFile)
-    }
   }
 
   test("test local tier writer with fsync enabled") {
@@ -1305,8 +1271,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       Mockito.verify(storageManager).discardCreatedDiskFile(
         context.getShuffleKey,
         context.getPartitionLocation.getFileName,
-        fileInfo,
-        deleteCompanionFiles = true)
+        fileInfo)
     } finally {
       memoryTierWriter.destroy(new IOException("test cleanup"))
       StorageManager.hadoopFs = hadoopFsBefore

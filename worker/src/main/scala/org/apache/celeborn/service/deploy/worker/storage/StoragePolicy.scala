@@ -179,11 +179,9 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                 partitionDataWriterContext.getPartitionType,
                 partitionDataWriterContext.isPartitionSplitEnabled,
                 overrideType)
-              var metaHandlerCreated = false
               try {
                 partitionDataWriterContext.setWorkingDir(workingDir)
                 val metaHandler = getPartitionMetaHandler(diskFileInfo)
-                metaHandlerCreated = true
                 if (flusher.isInstanceOf[LocalFlusher]
                   && location.getStorageInfo.localDiskAvailable()) {
                   new LocalTierWriter(
@@ -212,14 +210,12 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                 }
               } catch {
                 case t: Throwable =>
-                  // Metadata initialization can fail on an existing index. Until it succeeds,
-                  // rollback owns only the new data file.
+                  // No writer took the file, so undo createDiskFile.
                   try {
                     storageManager.discardCreatedDiskFile(
                       partitionDataWriterContext.getShuffleKey,
                       location.getFileName,
-                      diskFileInfo,
-                      deleteCompanionFiles = metaHandlerCreated)
+                      diskFileInfo)
                   } catch {
                     case NonFatal(e) =>
                       t.addSuppressed(e)

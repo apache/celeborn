@@ -18,8 +18,6 @@
 package org.apache.celeborn.common.meta;
 
 import java.io.File;
-import java.io.IOException;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 
@@ -32,7 +30,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.protocol.StorageInfo;
-import org.apache.celeborn.common.util.SecureLocalFileOperations;
 import org.apache.celeborn.common.util.Utils;
 
 /*
@@ -42,16 +39,6 @@ public class DiskFileInfo extends FileInfo {
   private static final Logger logger = LoggerFactory.getLogger(DiskFileInfo.class);
   private final String filePath;
   private final StorageInfo.Type storageType;
-  // Assigned from the worker configuration on creation or after validating a recovered entry.
-  private java.nio.file.Path localStorageRoot;
-
-  public java.nio.file.Path getLocalStorageRoot() {
-    return localStorageRoot;
-  }
-
-  public void setLocalStorageRoot(java.nio.file.Path root) {
-    this.localStorageRoot = root;
-  }
 
   public DiskFileInfo(
       UserIdentifier userIdentifier,
@@ -149,18 +136,10 @@ public class DiskFileInfo extends FileInfo {
             e);
       }
     } else {
-      try {
-        deleteLocalFiles();
-      } catch (IOException e) {
-        logger.warn("Unable to safely delete local shuffle files", e);
-      }
+      getFile().delete();
+      new File(getIndexPath()).delete();
+      new File(getSortedPath()).delete();
     }
-  }
-
-  public void deleteLocalFiles() throws IOException {
-    SecureLocalFileOperations.deleteFile(localStorageRoot, Paths.get(filePath));
-    SecureLocalFileOperations.deleteFile(localStorageRoot, Paths.get(getIndexPath()));
-    SecureLocalFileOperations.deleteFile(localStorageRoot, Paths.get(getSortedPath()));
   }
 
   public String getMountPoint() {

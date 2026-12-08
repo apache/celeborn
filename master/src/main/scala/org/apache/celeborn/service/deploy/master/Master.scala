@@ -789,12 +789,7 @@ private[celeborn] class Master(
       if (heartbeatTime < currentTime - appHeartbeatTimeoutMs) {
         logWarning(s"Application $appId timeout, trigger applicationLost event.")
         val requestId = MasterClient.genRequestId()
-        try {
-          handleApplicationLost(null, appId, requestId)
-        } catch {
-          case e: IllegalArgumentException =>
-            logWarning("Skipping cleanup for an invalid recovered application identifier.", e)
-        }
+        handleApplicationLost(null, appId, requestId)
       }
     }
   }

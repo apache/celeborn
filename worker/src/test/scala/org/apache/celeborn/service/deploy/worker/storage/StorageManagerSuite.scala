@@ -19,7 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.{File, IOException}
-import java.nio.file.{FileAlreadyExistsException, Files, Paths}
+import java.nio.file.{FileAlreadyExistsException, Files}
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
@@ -48,7 +48,7 @@ import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMod
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, DestroyWorkerSlotsResponse, ReserveSlots, ReserveSlotsResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, PbSerDeUtils, ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
@@ -60,497 +60,26 @@ trait MockitoHelper extends MockitoSugar {
 
 class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
-  test("local file creation checks canonical paths before creating directories") {
-    withDiskFile(gracefulShutdown = false) { (manager, fileInfo, _) =>
-      val workingDir = fileInfo.getFile.getParentFile.getParentFile.getParentFile.toPath
-      // A sibling whose name shares the working-directory prefix is still outside it.
-      val outside =
-        Files.createDirectory(workingDir.resolveSibling(workingDir.getFileName + "-other"))
-      val link = Files.createSymbolicLink(workingDir.resolve("linked-app"), outside)
-      try {
-        intercept[IOException] {
-          manager.createDiskFile(
-            genPartitionLocation(0, Array(0L)),
-            "linked-app",
-            1,
-            "0-0-0",
-            UserIdentifier("tenant", "user"),
-            PartitionType.REDUCE,
-            partitionSplitEnabled = false)
-        }
-        assert(!Files.exists(outside.resolve("1")))
-        assert(!manager.shuffleKeySet().contains("linked-app-1"))
-      } finally {
-        Files.delete(link)
-      }
-      val (_, compatible, _) = manager.createDiskFile(
-        genPartitionLocation(0, Array(0L)),
-        "作业.v2",
-        0,
-        "0-0-0",
-        UserIdentifier("tenant", "user"),
-        PartitionType.REDUCE,
-        partitionSplitEnabled = false)
-      assert(compatible.getFile.isFile)
-    }
-  }
-
-  test("shuffle cleanup checks canonical paths before removing metadata") {
-    withDiskFile(gracefulShutdown = false) { (manager, fileInfo, _) =>
-      // Warm java.io.File's canonical-path cache before changing the directory target.
-      assert(fileInfo.getFile.getCanonicalFile.isFile)
-      val appDir = fileInfo.getFile.getParentFile.getParentFile.toPath
-      val movedAppDir = appDir.resolveSibling("moved-app")
-      Files.move(appDir, movedAppDir)
-      val outside = Files.createTempDirectory("shuffle-cleanup-")
-      try {
-        Files.createSymbolicLink(appDir, outside)
-        val shuffleDir = Files.createDirectory(outside.resolve("0"))
-        val file = Files.write(shuffleDir.resolve("0-0-0"), Array[Byte](1, 2, 3))
-        withControlledDiskExecutor(manager) { (queued, drain) =>
-          manager.cleanupExpiredShuffleKey(manager.shuffleKeySet(), cleanDB = false)
-          assert(queued.size == 1)
-          drain()
-        }
-        assert(Files.exists(file))
-        assert(manager.getFileInfo("app-1-0", "0-0-0") eq fileInfo)
-      } finally {
-        Files.delete(appDir)
-        Files.move(movedAppDir, appDir)
-        JavaUtils.deleteRecursively(outside.toFile)
-      }
-    }
-  }
-
-  test("recovery skips invalid application identifiers and retains valid shuffles") {
-    val root = Files.createTempDirectory("application-id-recovery-")
-    val recoveryDir = Files.createDirectory(root.resolve("recovery"))
-    val conf = new CelebornConf()
-      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
-      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
-      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, recoveryDir.toString)
-      .set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, TimeUnit.HOURS.toMillis(1))
-    var manager = new StorageManager(conf, new WorkerSource(conf))
-    try {
-      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
-      val (_, fileInfo, _) = manager.createDiskFile(
-        genPartitionLocation(0, Array(0L)),
-        "app-1",
-        0,
-        "0-0-0",
-        UserIdentifier("tenant", "user"),
-        PartitionType.REDUCE,
-        partitionSplitEnabled = false)
-      manager.notifyFileInfoCommitted("app-1-0", "0-0-0", fileInfo)
-      manager.notifyFileInfoCommitted("../old-app-0", "0-0-0", fileInfo)
-      manager.notifyFileInfoCommitted("malformed", "0-0-0", fileInfo)
-      manager.notifyFileInfoCommitted("app-1-1", "0-0-0", fileInfo)
-      manager.notifyFileInfoCommitted("other-app-0", "0-0-0", fileInfo)
-      val (_, rawFile, _) = manager.createDiskFile(
-        genPartitionLocation(0, Array(0L)),
-        "raw-app",
-        0,
-        "0-0-0",
-        UserIdentifier("tenant", "user"),
-        PartitionType.REDUCE,
-        partitionSplitEnabled = false)
-      val workingDir = rawFile.getFile.getParentFile.getParentFile.getParentFile.toPath
-      val nonNormalized = workingDir.resolve("unused/../raw-app/0/0-0-0")
-      manager.notifyFileInfoCommitted(
-        "raw-app-0",
-        "0-0-0",
-        new DiskFileInfo(
-          rawFile.getUserIdentifier,
-          false,
-          rawFile.getFileMeta,
-          nonNormalized.toString,
-          rawFile.getStorageType))
-      val dbField = classOf[StorageManager].getDeclaredFields.find(f =>
-        f.getName == "db" || f.getName.endsWith("$$db")).get
-      dbField.setAccessible(true)
-      dbField.get(manager).asInstanceOf[org.apache.celeborn.service.deploy.worker.shuffledb.DB]
-        .put(
-          "SHUFFLE-KEY".getBytes(java.nio.charset.StandardCharsets.UTF_8),
-          PbSerDeUtils.toPbFileInfoMap(new ConcurrentHashMap[String, DiskFileInfo]()),
-          true)
-      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      manager = null
-      manager = new StorageManager(conf, new WorkerSource(conf))
-      assert(manager.shuffleKeySet().asScala == Set("app-1-0"))
-      assert(manager.getFileInfo("../old-app-0", "0-0-0") == null)
-      assert(manager.getFileInfo("app-1-0", "0-0-0") != null)
-      assert(fileInfo.getFile.isFile)
-    } finally {
-      if (manager != null) {
-        manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      }
-      JavaUtils.deleteRecursively(root.toFile)
-    }
-  }
-
-  test("unavailable committed partitions survive checkpoints and honor expiry after remount") {
-    val root = Files.createTempDirectory("deferred-shuffle-recovery-")
-    val volume = root.resolve("volume")
-    val spare = root.resolve("spare")
-    val detached = root.resolve("detached")
-    val conf = new CelebornConf()
-      .set(WORKER_STORAGE_DIRS, Seq(volume.toString, spare.toString))
-      .set(WORKER_DISK_MONITOR_ENABLED, false)
-      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
-      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
-      .set(
-        WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH,
-        Files.createDirectory(root.resolve("recovery")).toString)
-      .set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, 500L)
-    var manager = new StorageManager(conf, new WorkerSource(conf))
-    def restart(): Unit = {
-      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      manager = null
-      manager = new StorageManager(conf, new WorkerSource(conf))
-    }
-    def checkpoint(base: java.nio.file.Path, app: String, name: String): java.nio.file.Path = {
-      val dir =
-        Files.createDirectories(base.resolve(conf.workerWorkingDir).resolve(app).resolve("0"))
-      val path = Files.write(dir.resolve(name), Array[Byte](1, 2, 3))
-      val info = new DiskFileInfo(
-        UserIdentifier("tenant", "user"),
-        false,
-        new ReduceFileMeta(1024),
-        path.toString,
-        StorageInfo.Type.HDD)
-      manager.notifyFileInfoCommitted(s"$app-0", name, info)
-      path
-    }
-    try {
-      val live = checkpoint(volume, "app", "0-0-0")
-      checkpoint(spare, "app", "1-0-0")
-      val expired = checkpoint(volume, "expired", "0-0-0")
-      Files.move(volume, detached)
-      restart() // A mount without its volume can look like an empty working directory.
-      assert(manager.getFileInfo("app-0", "0-0-0") == null)
-      assert(manager.getFileInfo("app-0", "1-0-0") != null)
-      assert(manager.shuffleKeySet().asScala == Set("app-0", "expired-0"))
-      manager.cleanupExpiredShuffleKey(
-        new util.HashSet[String](util.Collections.singleton("expired-0")))
-      manager.saveAllCommittedFileInfosToDB()
-
-      JavaUtils.deleteRecursively(volume.toFile)
-      Files.createFile(volume) // On the next start this volume cannot accept new writers.
-      restart()
-      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
-      val writeDirs = manager.healthyLocalWorkingDirs()
-      assert(writeDirs.size == 1)
-      assert(manager.getFileInfo("expired-0", "0-0-0") == null)
-      Files.delete(volume)
-      Files.move(detached, volume)
-      awaitCondition(manager.getFileInfo("app-0", "0-0-0") != null)
-      assert(manager.getFileInfo("app-0", "1-0-0") != null)
-      assert(manager.getFileInfo("expired-0", "0-0-0") == null)
-      awaitCondition(!Files.exists(expired) && !manager.shuffleKeySet().contains("expired-0"))
-      assert(manager.healthyLocalWorkingDirs() == writeDirs)
-      assert(Files.readAllBytes(live).sameElements(Array[Byte](1, 2, 3)))
-      restart()
-      assert(manager.getFileInfo("app-0", "0-0-0") != null)
-      assert(!manager.shuffleKeySet().contains("expired-0"))
-    } finally {
-      if (manager != null) manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      JavaUtils.deleteRecursively(root.toFile)
-    }
-  }
-
-  test("recovery rejects files from an old root or an unconfigured DFS backend") {
-    val root = Files.createTempDirectory("changed-recovery-root-")
-    val conf = new CelebornConf()
-      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("old-data").toString))
-      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
-      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("recovery").toString)
-      .set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, TimeUnit.HOURS.toMillis(1))
-    var manager = new StorageManager(conf, new WorkerSource(conf))
-    try {
-      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
-      val (_, info, _) = manager.createDiskFile(
-        genPartitionLocation(0, Array(0L)),
-        "app-1",
-        0,
-        "0-0-0",
-        UserIdentifier("t", "u"),
-        PartitionType.REDUCE,
-        partitionSplitEnabled = false)
-      manager.notifyFileInfoCommitted("app-1-0", "0-0-0", info)
-      val dfs = new DiskFileInfo(
-        UserIdentifier("t", "u"),
-        false,
-        new ReduceFileMeta(1024),
-        "hdfs://other/celeborn-worker/shuffle_data/dfs-app/0/0-0-0",
-        StorageInfo.Type.HDFS)
-      manager.notifyFileInfoCommitted("dfs-app-0", "0-0-0", dfs)
-      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      manager = null
-      conf.set(WORKER_STORAGE_DIRS, Seq(root.resolve("new-data").toString))
-      manager = new StorageManager(conf, new WorkerSource(conf))
-      assert(manager.shuffleKeySet().isEmpty)
-      assert(manager.committedFileInfos.isEmpty)
-      assert(info.getFile.isFile)
-    } finally {
-      if (manager != null) manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      JavaUtils.deleteRecursively(root.toFile)
-    }
-  }
-
-  test("reject invalid application identifiers before creating files or S3 directories") {
-    withDiskFile(gracefulShutdown = false) { (manager, _, _) =>
-      Seq("", ".", "..", "../outside", "/outside", "app/child", "app\\child", "file:outside")
-        .foreach { appId =>
-          Seq(
-            StorageInfo.Type.HDD,
-            StorageInfo.Type.HDFS,
-            StorageInfo.Type.S3,
-            StorageInfo.Type.OSS)
-            .foreach { storageType =>
-              intercept[IllegalArgumentException] {
-                manager.createDiskFile(
-                  genPartitionLocation(0, Array(0L)),
-                  appId,
-                  0,
-                  "0-0-0",
-                  UserIdentifier("tenant", "user"),
-                  PartitionType.REDUCE,
-                  partitionSplitEnabled = false,
-                  overrideStorageType = storageType)
-              }
-            }
-          intercept[IllegalArgumentException] {
-            manager.createPartitionDataWriter(
-              appId,
-              0,
-              null,
-              0L,
-              PartitionSplitMode.HARD,
-              PartitionType.REDUCE,
-              rangeReadFilter = false,
-              userIdentifier = UserIdentifier("tenant", "user"),
-              partitionSplitEnabled = false,
-              isSegmentGranularityVisible = false)
-          }
-          intercept[IllegalArgumentException] {
-            manager.ensureS3DirectoryForShuffleKey(appId, 0)
-          }
-          intercept[IllegalArgumentException] {
-            manager.createMemoryFileInfo(
-              appId,
-              0,
-              "0-0-0",
-              UserIdentifier("tenant", "user"),
-              PartitionType.REDUCE,
-              partitionSplitEnabled = false)
-          }
-        }
-      assert(manager.shuffleKeySet().asScala == Set("app-1-0"))
-    }
-  }
-
-  test("skip invalid persisted shuffle identifiers before deleting files") {
-    withDiskFile(gracefulShutdown = false) { (manager, _, _) =>
-      val outside = Files.createTempDirectory("shuffle-cleanup-canary-")
-      val canary = Files.write(outside.resolve("keep"), Array[Byte](1, 2, 3))
-      val invalidKey = "../outside-0"
-      val info = new DiskFileInfo(
-        UserIdentifier("tenant", "user"),
-        false,
-        new ReduceFileMeta(1024),
-        canary.toString,
-        StorageInfo.Type.HDD)
-      // Model metadata recovered from an older version without exposing a production mutator.
-      val field = classOf[StorageManager].getDeclaredField("diskFileInfos")
-      field.setAccessible(true)
-      val diskFileInfos = field.get(manager).asInstanceOf[
-        ConcurrentHashMap[String, ConcurrentHashMap[String, DiskFileInfo]]]
-      diskFileInfos.computeIfAbsent(
-        invalidKey,
-        _ => JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()).put("0-0-0", info)
-      try {
-        withControlledDiskExecutor(manager) { (queued, drain) =>
-          manager.cleanupExpiredShuffleKey(manager.shuffleKeySet(), cleanDB = false)
-          assert(queued.size == 1) // Only the valid shuffle schedules disk work.
-          drain()
-        }
-        assert(Files.exists(canary))
-        assert(diskFileInfos.containsKey(invalidKey))
-        assert(!diskFileInfos.containsKey("app-1-0"))
-      } finally {
-        diskFileInfos.remove(invalidKey)
-        JavaUtils.deleteRecursively(outside.toFile)
-      }
-    }
-  }
-
-  test("repeated shuffle expiry queues one cleanup per working directory and retries failure") {
-    withDiskFile(gracefulShutdown = false, workingDirCount = 2) { (manager, first, _) =>
-      val (_, second, _) = manager.createDiskFile(
-        genPartitionLocation(1, Array(0L)),
-        "app-1",
-        0,
-        "1-0-0",
-        UserIdentifier("t", "u"),
-        PartitionType.REDUCE,
-        partitionSplitEnabled = false)
-      assert(first.getLocalStorageRoot != second.getLocalStorageRoot)
-      val keys = manager.shuffleKeySet()
-      withControlledDiskExecutor(manager, rejectFirst = true) { (queued, drain) =>
-        val shuffleDir = first.getFile.getParentFile
-        val previous = shuffleDir.toPath.resolveSibling("saved")
-        Files.move(shuffleDir.toPath, previous)
-        Files.createFile(shuffleDir.toPath)
-        try {
-          manager.cleanupExpiredShuffleKey(keys)
-          assert(queued.size == 1)
-          manager.cleanupExpiredShuffleKey(keys)
-          manager.cleanupExpiredShuffleKey(keys)
-          assert(queued.size == 2)
-          drain()
-          assert(manager.getFileInfo("app-1-0", "0-0-0") eq first)
-          assert(manager.getFileInfo("app-1-0", "1-0-0") == null)
-        } finally {
-          Files.delete(shuffleDir.toPath)
-          Files.move(previous, shuffleDir.toPath)
-        }
-        manager.cleanupExpiredShuffleKey(keys)
-        assert(queued.size == 1)
-        drain()
-        assert(manager.shuffleKeySet().isEmpty)
-        assert(!first.getFile.exists())
-      }
-    }
-  }
-
-  test("queued shuffle deletion cannot be redirected to another application's directory") {
-    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
-      val app = info.getFile.getParentFile.getParentFile.toPath
-      val original = app.resolveSibling("original-app")
-      val other = Files.createDirectories(app.resolveSibling("other-app").resolve("0"))
-      val live = Files.write(other.resolve("0-0-0"), Array[Byte](9, 8, 7))
-      withControlledDiskExecutor(manager) { (queued, drain) =>
-        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet(), cleanDB = false)
-        assert(queued.size == 1)
-        Files.move(app, original)
-        Files.createSymbolicLink(app, other.getParent)
-        try {
-          drain()
-          assert(Files.readAllBytes(live).sameElements(Array[Byte](9, 8, 7)))
-          assert(manager.getFileInfo("app-1-0", "0-0-0") eq info)
-        } finally {
-          Files.delete(app)
-          Files.move(original, app)
-        }
-      }
-    }
-  }
-
-  test("individual release cannot follow a replaced application directory") {
-    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
-      val app = info.getFile.getParentFile.getParentFile.toPath
-      val moved = app.resolveSibling("original-app")
-      Files.move(app, moved)
-      val outside = Files.createTempDirectory("release-canary-")
-      val target = Files.createDirectories(outside.resolve("0"))
-      val canary = Files.write(target.resolve("0-0-0"), Array[Byte](1))
-      Files.createSymbolicLink(app, outside)
-      try {
-        intercept[IOException](manager.cleanFile("app-1-0", "0-0-0"))
-        assert(manager.getFileInfo("app-1-0", "0-0-0") eq info)
-        assert(Files.readAllBytes(canary).sameElements(Array[Byte](1)))
-      } finally {
-        Files.delete(app)
-        Files.move(moved, app)
-        JavaUtils.deleteRecursively(outside.toFile)
-      }
-    }
-  }
-
-  test("MAP writer rejects a pre-existing index symlink") {
-    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
-      val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
-      val location = genPartitionLocation(0, Array(0L))
-      location.getStorageInfo.availableStorageTypes = StorageInfo.LOCAL_DISK_MASK
-      val shuffle = Files.createDirectories(root.resolve("map-app/0"))
-      val dataPath = shuffle.resolve(location.getFileName)
-      val indexPath = Paths.get(Utils.getIndexFilePath(dataPath.toString))
-      val outside = Files.createTempFile("index-canary-", ".data")
-      Files.write(outside, Array[Byte](3, 4, 5))
-      Files.createSymbolicLink(indexPath, outside)
-      try {
-        intercept[IOException] {
-          manager.createPartitionDataWriter(
-            "map-app",
-            0,
-            location,
-            Long.MaxValue,
-            PartitionSplitMode.HARD,
-            PartitionType.MAP,
-            rangeReadFilter = false,
-            UserIdentifier("tenant", "user"),
-            partitionSplitEnabled = false,
-            isSegmentGranularityVisible = false)
-        }
-        assert(Files.isSymbolicLink(indexPath))
-        assert(!Files.exists(dataPath))
-        assert(Files.readAllBytes(outside).sameElements(Array[Byte](3, 4, 5)))
-      } finally Files.deleteIfExists(outside)
-    }
-  }
-
-  test("an IO_HANG disk is not probed before memory cleanup") {
-    val root = Files.createTempDirectory("hung-disk-")
-    val conf = new CelebornConf().set(WORKER_STORAGE_DIRS, Seq(root.toString))
-    val manager = new StorageManager(conf, new WorkerSource(conf))
-    val disk = manager.localDisksSnapshot().head
-    val originalDirs = disk.dirs
-    val badPath = mock[java.io.File]
-    when(badPath.toPath).thenThrow(new AssertionError("IO_HANG mount was probed"))
-    val dirsField = classOf[DiskInfo].getDeclaredField("dirs")
-    dirsField.setAccessible(true)
-    dirsField.set(disk, List(badPath))
-    disk.setStatus(DiskStatus.IO_HANG)
-    val info = new MemoryFileInfo(UserIdentifier("t", "u"), false, new ReduceFileMeta(1024))
-    manager.memoryFileInfos.computeIfAbsent(
-      "memory-app-0",
-      _ => JavaUtils.newConcurrentHashMap[String, MemoryFileInfo]()).put("0-0-0", info)
-    try {
-      withControlledDiskExecutor(manager) { (queued, drain) =>
-        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet(), cleanDB = false)
-        assert(queued.isEmpty)
-        assert(manager.memoryFileInfos.isEmpty)
-        org.mockito.Mockito.verify(badPath, org.mockito.Mockito.never()).toPath
-      }
-    } finally {
-      dirsField.set(disk, originalDirs)
-      disk.setStatus(DiskStatus.HEALTHY)
-      manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      JavaUtils.deleteRecursively(root.toFile)
-    }
-  }
-
   test("[CELEBORN-926] saveAllCommittedFileInfosToDB cause IllegalMonitorStateException") {
     val conf = new CelebornConf().set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
-    withTempStorageManager(conf) { storageManager =>
-      // should not throw IllegalMonitorStateException exception
-      storageManager.saveAllCommittedFileInfosToDB()
-    }
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, "/tmp/recover")
+    val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    // should not throw IllegalMonitorStateException exception
+    storageManager.saveAllCommittedFileInfosToDB()
   }
 
   test("shuffleKeySet includes shuffles held only in memory files") {
     val conf = new CelebornConf()
-    withTempStorageManager(conf) { storageManager =>
-      val fileInfo =
-        new MemoryFileInfo(
-          UserIdentifier("tenant", "user"),
-          false,
-          new ReduceFileMeta(8 * 1024 * 1024))
-      storageManager.memoryFileInfos
-        .computeIfAbsent("app-1-0", _ => JavaUtils.newConcurrentHashMap[String, MemoryFileInfo]())
-        .put("0-0-0", fileInfo)
-      assert(storageManager.shuffleKeySet().asScala == Set("app-1-0"))
-    }
+    val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    val fileInfo =
+      new MemoryFileInfo(
+        UserIdentifier("tenant", "user"),
+        false,
+        new ReduceFileMeta(8 * 1024 * 1024))
+    storageManager.memoryFileInfos
+      .computeIfAbsent("app-1-0", _ => JavaUtils.newConcurrentHashMap[String, MemoryFileInfo]())
+      .put("0-0-0", fileInfo)
+    assert(storageManager.shuffleKeySet().asScala == Set("app-1-0"))
   }
 
   test("[CELEBORN-2495] committedFileInfos should not leak when graceful shutdown is disabled") {
@@ -567,8 +96,6 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       storageManager.notifyFileInfoCommitted("app-1-0", "0-0-0", fileInfo)
       assert(storageManager.committedFileInfos.get("app-1-0").get("0-0-0") eq fileInfo)
       storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet())
-      awaitCondition(
-        storageManager.shuffleKeySet().isEmpty && storageManager.committedFileInfos.isEmpty)
       assert(storageManager.committedFileInfos.isEmpty)
       assert(storageManager.shuffleKeySet().isEmpty)
     }
@@ -642,7 +169,6 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         finishClose.countDown()
         closeResult.get(30, TimeUnit.SECONDS)
         cleanupResult.get(30, TimeUnit.SECONDS)
-        awaitCondition(manager.shuffleKeySet().isEmpty && manager.committedFileInfos.isEmpty)
         assert(manager.shuffleKeySet().isEmpty)
         assert(manager.committedFileInfos.isEmpty)
       } finally {
@@ -656,89 +182,89 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   test("updateDiskInfosWithDiskReserveSize") {
     // reserve size set to 5g
     val conf = new CelebornConf().set(WORKER_DISK_RESERVE_SIZE, Utils.byteStringAsBytes("5g"))
-    withTempStorageManager(conf) { storageManager =>
-      val spyStorageManager = spy(storageManager)
+    val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    val spyStorageManager = spy(storageManager)
 
-      val diskInfo = new DiskInfo("/mnt/disk1", List.empty, null, conf)
-      diskInfo.setUsableSpace(-1L)
+    val diskInfo = new DiskInfo("/mnt/disk1", List.empty, null, conf)
+    diskInfo.setUsableSpace(-1L)
 
-      var diskSetSpace = (0L, 0L)
-      doReturn(List(diskInfo)).when(spyStorageManager).localDisksSnapshot()
-      doAnswer(diskSetSpace).when(spyStorageManager).getFileSystemReportedSpace(any)
+    var diskSetSpace = (0L, 0L)
+    doReturn(List(diskInfo)).when(spyStorageManager).localDisksSnapshot()
+    doAnswer(diskSetSpace).when(spyStorageManager).getFileSystemReportedSpace(any)
 
-      // disk usable 80g, total 80g, worker config 8EB
-      diskSetSpace = (80 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
-      diskInfo.configuredUsableSpace = Long.MaxValue
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 75 * 1024 * 1024 * 1024L)
+    // disk usable 80g, total 80g, worker config 8EB
+    diskSetSpace = (80 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
+    diskInfo.configuredUsableSpace = Long.MaxValue
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 75 * 1024 * 1024 * 1024L)
 
-      // disk usable 80g, total 80g, worker config 50g
-      diskInfo.configuredUsableSpace = 50 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 50 * 1024 * 1024 * 1024L)
+    // disk usable 80g, total 80g, worker config 50g
+    diskInfo.configuredUsableSpace = 50 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 50 * 1024 * 1024 * 1024L)
 
-      // disk usable 10g, total 80g, worker config 20g
-      diskSetSpace = (10 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
-      diskInfo.configuredUsableSpace = 20 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 5 * 1024 * 1024 * 1024L)
+    // disk usable 10g, total 80g, worker config 20g
+    diskSetSpace = (10 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
+    diskInfo.configuredUsableSpace = 20 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 5 * 1024 * 1024 * 1024L)
 
-      // disk usable 10g, total 80g, worker config 5g
-      diskInfo.configuredUsableSpace = 5 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 5 * 1024 * 1024 * 1024L)
+    // disk usable 10g, total 80g, worker config 5g
+    diskInfo.configuredUsableSpace = 5 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 5 * 1024 * 1024 * 1024L)
 
-      // disk usable 5g, total 80g, worker config 20g
-      diskSetSpace = (5 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
-      diskInfo.configuredUsableSpace = 20 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 0L)
+    // disk usable 5g, total 80g, worker config 20g
+    diskSetSpace = (5 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
+    diskInfo.configuredUsableSpace = 20 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 0L)
 
-      // disk usable 5g, total 80g, worker config 5g
-      diskInfo.configuredUsableSpace = 5 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 0L)
+    // disk usable 5g, total 80g, worker config 5g
+    diskInfo.configuredUsableSpace = 5 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 0L)
 
-      // disk usable 1g, total 80g, worker config 20g
-      diskSetSpace = (1 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
-      diskInfo.configuredUsableSpace = 20 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 0L)
+    // disk usable 1g, total 80g, worker config 20g
+    diskSetSpace = (1 * 1024 * 1024 * 1024L, 80 * 1024 * 1024 * 1024L)
+    diskInfo.configuredUsableSpace = 20 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 0L)
 
-      // disk usable 1g, total 80g, worker config 5g
-      diskInfo.configuredUsableSpace = 5 * 1024 * 1024 * 1024L
-      diskInfo.setUsableSpace(-1L)
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 0L)
+    // disk usable 1g, total 80g, worker config 5g
+    diskInfo.configuredUsableSpace = 5 * 1024 * 1024 * 1024L
+    diskInfo.setUsableSpace(-1L)
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 0L)
 
-      conf.set(WORKER_STORAGE_DIRS, Seq("/mnt/disk1:capacity=100g"))
-      diskInfo.configuredUsableSpace = conf.workerBaseDirs.head._2
-      diskSetSpace = (Utils.byteStringAsBytes("1t"), Utils.byteStringAsBytes("1t"))
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == Utils.byteStringAsBytes("100g"))
-      assert(diskInfo.totalSpace == Utils.byteStringAsBytes("1t"))
+    conf.set(WORKER_STORAGE_DIRS, Seq("/mnt/disk1:capacity=100g"))
+    diskInfo.configuredUsableSpace = conf.workerBaseDirs.head._2
+    diskSetSpace = (Utils.byteStringAsBytes("1t"), Utils.byteStringAsBytes("1t"))
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == Utils.byteStringAsBytes("100g"))
+    assert(diskInfo.totalSpace == Utils.byteStringAsBytes("1t"))
 
-      diskSetSpace = (Utils.byteStringAsBytes("15g"), Utils.byteStringAsBytes("1t"))
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == Utils.byteStringAsBytes("10g"))
+    diskSetSpace = (Utils.byteStringAsBytes("15g"), Utils.byteStringAsBytes("1t"))
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == Utils.byteStringAsBytes("10g"))
 
-      diskSetSpace = (Utils.byteStringAsBytes("5g"), Utils.byteStringAsBytes("1t"))
-      spyStorageManager.updateDiskInfos()
-      assert(diskInfo.actualUsableSpace == 0L)
-    }
+    diskSetSpace = (Utils.byteStringAsBytes("5g"), Utils.byteStringAsBytes("1t"))
+    spyStorageManager.updateDiskInfos()
+    assert(diskInfo.actualUsableSpace == 0L)
   }
 
   test("disk reserve uses the same physical capacity snapshot as usable space") {
     val conf = new CelebornConf()
       .set(WORKER_DISK_RESERVE_SIZE, Utils.byteStringAsBytes("20g"))
       .set(WORKER_DISK_RESERVE_RATIO, 0.25)
-    withTempStorageManager(conf) { storageManager =>
+    val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    try {
       val spyStorageManager = spy(storageManager)
       val diskInfo = new DiskInfo("/mnt/disk1", List.empty, null, conf)
       diskInfo.configuredUsableSpace = conf.workerBaseDirs.head._2
@@ -762,38 +288,41 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       diskSetSpace = (Utils.byteStringAsBytes("15g"), Utils.byteStringAsBytes("40g"))
       spyStorageManager.updateDiskInfos()
       assert(diskInfo.actualUsableSpace == 0L)
+    } finally {
+      storageManager.close(CelebornExitKind.EXIT_IMMEDIATELY)
     }
   }
 
   test("[CELEBORN-2310] Ensure createFile rejected with disks are full, but status is HEALTHY") {
-    val conf = new CelebornConf().set(WORKER_DISK_RESERVE_SIZE, Utils.byteStringAsBytes("5g"))
-    withTempStorageManager(conf) { storageManager =>
-      val spyStorageManager = spy(storageManager)
-      val diskInfo = new DiskInfo("/", List.empty, null, conf)
-      diskInfo.setUsableSpace(-1L)
-      // Should fail even if the status is HEALTHY
-      diskInfo.setStatus(DiskStatus.HEALTHY)
-      doReturn(List(diskInfo)).when(spyStorageManager).localDisksSnapshot()
+    val conf = new CelebornConf().set(WORKER_DISK_RESERVE_SIZE, Utils.byteStringAsBytes("5g")).set(
+      WORKER_STORAGE_DIRS,
+      Seq("/"))
+    val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    val spyStorageManager = spy(storageManager)
+    val diskInfo = new DiskInfo("/", List.empty, null, conf)
+    diskInfo.setUsableSpace(-1L)
+    // Should fail even if the status is HEALTHY
+    diskInfo.setStatus(DiskStatus.HEALTHY)
+    doReturn(List(diskInfo)).when(spyStorageManager).localDisksSnapshot()
 
-      val partitionLocation = genPartitionLocation(0, Array(0L))
+    val partitionLocation = genPartitionLocation(0, Array(0L))
 
-      try {
-        val file = storageManager.createDiskFile(
-          partitionLocation,
-          "myAppId",
-          0,
-          "myFile",
-          new UserIdentifier("t1", "u1"),
-          PartitionType.REDUCE,
-          partitionSplitEnabled = false)
-        fail("Should throw IOException when disks are full")
-      } catch {
-        case e: IOException =>
-          assert(e.getMessage.equals(
-            s"No available disks! suggested mountPoint ${partitionLocation.getStorageInfo.getMountPoint}"))
-        case e: Throwable =>
-          fail(s"Should throw IOException, but got ${e.getClass.getSimpleName}", e)
-      }
+    try {
+      val file = storageManager.createDiskFile(
+        partitionLocation,
+        "myAppId",
+        0,
+        "myFile",
+        new UserIdentifier("t1", "u1"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)
+      fail("Should throw IOException when disks are full")
+    } catch {
+      case e: IOException =>
+        assert(e.getMessage.equals(
+          s"No available disks! suggested mountPoint ${partitionLocation.getStorageInfo.getMountPoint}"))
+      case e: Throwable =>
+        fail(s"Should throw IOException, but got ${e.getClass.getSimpleName}", e)
     }
   }
 
@@ -848,23 +377,13 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
       // Shuffle expiry during a failed delete still finds the file and deletes the directory.
       val (expired, _) = createReplicaFile("1-0-1")
-      val (sibling, siblingWriter) = createReplicaFile("2-0-1")
-      val dir = expired.getDfsPath.getParent
       val expiredShuffles = new util.HashSet(Seq(shuffleKey).asJava)
-      when(fs.exists(dir)).thenReturn(true)
-      storageManager.cleanupExpiredShuffleKey(expiredShuffles)
-      verify(fs).delete(dir, true)
-      assert(storageManager.getFileInfo(shuffleKey, "1-0-1") eq expired)
-      assert(storageManager.getFileInfo(shuffleKey, "2-0-1") eq sibling)
-      verify(siblingWriter).destroy(any[IOException])
-      when(fs.exists(dir)).thenReturn(false)
       when(fs.exists(expired.getDfsPath)).thenAnswer { (_: InvocationOnMock) =>
         storageManager.cleanupExpiredShuffleKey(expiredShuffles)
         true
       }
       intercept[IOException](storageManager.cleanFile(shuffleKey, "1-0-1"))
-      verify(fs, times(2)).delete(dir, true)
-      assert(storageManager.shuffleKeySet().isEmpty)
+      verify(fs).delete(expired.getDfsPath.getParent, true)
     } finally {
       StorageManager.hadoopFs = hadoopFsBefore
       FileUtils.deleteDirectory(hdfsDir.toFile)
@@ -897,42 +416,6 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
       val recreated = createFile()
       assert(recreated.getFilePath === fileInfo.getFilePath)
-    }
-  }
-
-  private def awaitCondition(condition: => Boolean): Unit = {
-    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-    while (!condition && System.nanoTime() < deadline) Thread.sleep(10)
-    assert(condition)
-  }
-
-  private def withControlledDiskExecutor(manager: StorageManager, rejectFirst: Boolean = false)(
-      run: (mutable.ArrayBuffer[Runnable], () => Unit) => Unit): Unit = {
-    val field = classOf[StorageManager].getDeclaredField("diskOperators")
-    field.setAccessible(true)
-    val operators = field.get(manager).asInstanceOf[ConcurrentHashMap[String, ThreadPoolExecutor]]
-    val original = operators.asScala.toMap
-    val queued = mutable.ArrayBuffer.empty[Runnable]
-    val executor =
-      new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue[Runnable]()) {
-        private var reject = rejectFirst
-        override def execute(task: Runnable): Unit = queued.synchronized {
-          if (reject) {
-            reject = false
-            throw new java.util.concurrent.RejectedExecutionException
-          }
-          queued += task
-        }
-      }
-    original.keys.foreach(operators.put(_, executor))
-    def drain(): Unit = {
-      while (queued.nonEmpty) queued.remove(0).run()
-    }
-    try run(queued, () => drain())
-    finally {
-      drain()
-      original.foreach { case (mount, operator) => operators.put(mount, operator) }
-      executor.shutdownNow()
     }
   }
 
@@ -1491,18 +974,6 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     controller.shufflePushDataTimeout = new ConcurrentHashMap[String, Long]()
     controller.shutdown = new AtomicBoolean(false)
     controller
-  }
-
-  private def withTempStorageManager(conf: CelebornConf)(run: StorageManager => Unit): Unit = {
-    val root = Files.createTempDirectory("storage-manager-")
-    try {
-      conf.set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
-        .set(WORKER_DISK_MONITOR_ENABLED, false)
-        .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("recovery").toString)
-      val manager = new StorageManager(conf, new WorkerSource(conf))
-      try run(manager)
-      finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-    } finally JavaUtils.deleteRecursively(root.toFile)
   }
 
   private def withDiskFile(

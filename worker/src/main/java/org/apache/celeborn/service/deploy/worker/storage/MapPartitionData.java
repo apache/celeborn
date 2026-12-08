@@ -104,27 +104,13 @@ public class MapPartitionData implements MemoryManager.ReadBufferTargetChangeLis
           StorageManager.hadoopFs()
               .get(diskFileInfo.getStorageType())
               .open(new Path(diskFileInfo.getFilePath()));
-      try {
-        this.indexInputStream =
-            StorageManager.hadoopFs()
-                .get(diskFileInfo.getStorageType())
-                .open(new Path(diskFileInfo.getIndexPath()));
-      } catch (IOException | RuntimeException e) {
-        IOUtils.closeQuietly(dataInputStream);
-        throw e;
-      }
+      this.indexInputStream =
+          StorageManager.hadoopFs()
+              .get(diskFileInfo.getStorageType())
+              .open(new Path(diskFileInfo.getIndexPath()));
     } else {
-      this.dataChannel =
-          FileChannelUtils.openReadableFileChannel(
-              diskFileInfo.getFilePath(), diskFileInfo.getLocalStorageRoot());
-      try {
-        this.indexChannel =
-            FileChannelUtils.openReadableFileChannel(
-                diskFileInfo.getIndexPath(), diskFileInfo.getLocalStorageRoot());
-      } catch (IOException | RuntimeException e) {
-        IOUtils.closeQuietly(dataChannel);
-        throw e;
-      }
+      this.dataChannel = FileChannelUtils.openReadableFileChannel(diskFileInfo.getFilePath());
+      this.indexChannel = FileChannelUtils.openReadableFileChannel(diskFileInfo.getIndexPath());
     }
     MemoryManager.instance().addReadBufferTargetChangeListener(this);
   }

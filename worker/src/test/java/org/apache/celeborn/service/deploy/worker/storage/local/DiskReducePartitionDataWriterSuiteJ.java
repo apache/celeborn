@@ -139,14 +139,14 @@ public class DiskReducePartitionDataWriterSuiteJ {
     return new TransportConf(module, new CelebornConf());
   }
 
-  private void setupChunkServer(StorageManager manager, DiskFileInfo info) throws IOException {
+  public void setupChunkServer(DiskFileInfo info) throws IOException {
     TransportConf transConf = createModuleTransportConf("shuffle");
 
     FetchHandler handler =
         new FetchHandler(transConf.getCelebornConf(), transConf, mock(WorkerSource.class)) {
           @Override
           public StorageManager storageManager() {
-            return manager;
+            return new StorageManager(CONF, source);
           }
 
           @Override
@@ -460,12 +460,14 @@ public class DiskReducePartitionDataWriterSuiteJ {
             PartitionType.REDUCE,
             false,
             false);
-    StorageManager manager =
-        PartitionDataWriterSuiteUtils.prepareDiskFileTestEnvironment(
-            tempDir, userIdentifier, localFlusher, true, CONF, storagePolicy, context);
     PartitionDataWriter partitionDataWriter =
         new PartitionDataWriter(
-            manager, source, CONF, DeviceMonitor$.MODULE$.EmptyMonitor(), context);
+            PartitionDataWriterSuiteUtils.prepareDiskFileTestEnvironment(
+                tempDir, userIdentifier, localFlusher, true, CONF, storagePolicy, context),
+            source,
+            CONF,
+            DeviceMonitor$.MODULE$.EmptyMonitor(),
+            context);
 
     List<Future<?>> futures = new ArrayList<>();
     ExecutorService es = ThreadUtils.newDaemonFixedThreadPool(threadsNum, "FileWriter-UT-2");
@@ -494,7 +496,7 @@ public class DiskReducePartitionDataWriterSuiteJ {
     long bytesWritten = partitionDataWriter.close();
     assertEquals(length.get(), bytesWritten);
 
-    setupChunkServer(manager, partitionDataWriter.getDiskFileInfo());
+    setupChunkServer(partitionDataWriter.getDiskFileInfo());
 
     TransportClient client =
         clientFactory.createClient(InetAddress.getLocalHost().getHostAddress(), server.getPort());

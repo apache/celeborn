@@ -173,7 +173,7 @@ public class MemoryReducePartitionDataWriterSuiteJ {
         new FetchHandler(transConf.getCelebornConf(), transConf, mock(WorkerSource.class)) {
           @Override
           public StorageManager storageManager() {
-            return MemoryReducePartitionDataWriterSuiteJ.storageManager;
+            return new StorageManager(CONF, source);
           }
 
           @Override

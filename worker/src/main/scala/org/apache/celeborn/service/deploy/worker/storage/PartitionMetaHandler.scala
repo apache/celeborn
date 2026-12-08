@@ -192,9 +192,7 @@ class MapPartitionMetaHandler(
 
   private def createIndexFile(): FileChannel = {
     if (!diskFileInfo.isDFS) {
-      FileChannelUtils.createWritableFileChannel(
-        diskFileInfo.getIndexPath,
-        diskFileInfo.getLocalStorageRoot)
+      FileChannelUtils.createWritableFileChannel(diskFileInfo.getIndexPath)
     } else {
       try {
         val hdfsPath = diskFileInfo.getDfsIndexPath

@@ -18,25 +18,17 @@
 package org.apache.celeborn.common.network.protocol;
 
 import java.util.List;
-import java.util.concurrent.RejectedExecutionException;
 
 import io.netty.buffer.ByteBuf;
-import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelOutboundHandlerAdapter;
-import io.netty.channel.ChannelPromise;
 import io.netty.channel.FileRegion;
-import io.netty.channel.unix.UnixChannel;
 import io.netty.handler.codec.MessageToMessageEncoder;
-import io.netty.handler.stream.ChunkedInput;
-import io.netty.handler.stream.ChunkedWriteHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer;
-import org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer.NativeFileRegion;
 
 /**
  * Encoder used by the server side to encode server-to-client responses. This encoder is stateless
@@ -48,24 +40,10 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
   private static final Logger logger = LoggerFactory.getLogger(MessageEncoder.class);
 
   public static final MessageEncoder INSTANCE = new MessageEncoder();
-  private static final NativeFileRegionWriter NATIVE_FILE_REGION_WRITER =
-      new NativeFileRegionWriter();
 
   public AbstractSource source;
 
   private MessageEncoder() {}
-
-  @Override
-  public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
-      throws Exception {
-    if (msg instanceof Message && ((Message) msg).body() instanceof FileSegmentManagedBuffer) {
-      // A deferred file read can fail after the header has reached the peer. Close the incomplete
-      // frame's connection so outstanding fetches can retry immediately.
-      promise = promise.unvoid();
-      promise.addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
-    }
-    super.write(ctx, msg, promise);
-  }
 
   /**
    * * Encodes a Message by invoking its encode() method. For non-data messages, we will add one
@@ -82,22 +60,7 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
     if (in.body() != null) {
       try {
         bodyLength = (int) in.body().size();
-        if (in.body() instanceof FileSegmentManagedBuffer && ctx.channel() instanceof UnixChannel) {
-          body =
-              ((FileSegmentManagedBuffer) in.body())
-                  .convertToNettyForNativeWrite(() -> resumeFileTransfers(ctx));
-          if (body instanceof ChunkedInput
-              && ctx.pipeline().context(NativeFileRegionWriter.class) == null) {
-            ChannelHandlerContext writer = ctx.pipeline().context(ChunkedWriteHandler.class);
-            if (writer == null) {
-              ctx.pipeline().addBefore(ctx.name(), "chunkedWriter", new ChunkedWriteHandler());
-              writer = ctx.pipeline().context(ChunkedWriteHandler.class);
-            }
-            ctx.pipeline().addBefore(writer.name(), "nativeFileWriter", NATIVE_FILE_REGION_WRITER);
-          }
-        } else {
-          body = in.body().convertToNetty();
-        }
+        body = in.body().convertToNetty();
       } catch (Exception e) {
         in.body().release();
         if (in instanceof ResponseMessage) {
@@ -126,8 +89,7 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
     assert header.writableBytes() == 0;
 
     if (body != null) {
-      if ((body instanceof FileRegion || body instanceof ChunkedInput)
-          && in.body() instanceof FileSegmentManagedBuffer) {
+      if (body instanceof FileRegion && in.body() instanceof FileSegmentManagedBuffer) {
         // Emit header and FileRegion as separate objects so that native transports
         // (EPOLL, KQUEUE) can apply zero-copy sendfile/splice on the FileRegion directly.
         // When wrapped in MessageWithHeader, native transports fall into a generic
@@ -146,41 +108,6 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
       }
     } else {
       out.add(header);
-    }
-  }
-
-  private void resumeFileTransfers(ChannelHandlerContext ctx) {
-    if (ctx.channel().isActive()) {
-      try {
-        // The region may finish synchronously inside a flush. Resume without nesting flushes.
-        ctx.executor()
-            .execute(
-                () -> {
-                  if (ctx.channel().isActive()) {
-                    ChunkedWriteHandler writer = ctx.pipeline().get(ChunkedWriteHandler.class);
-                    if (writer != null) writer.resumeTransfer();
-                  }
-                });
-      } catch (RejectedExecutionException ignored) {
-        // The event loop is shutting down and the region has already been released.
-      }
-    }
-  }
-
-  @ChannelHandler.Sharable
-  private static final class NativeFileRegionWriter extends ChannelOutboundHandlerAdapter {
-    @Override
-    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-      if (msg instanceof NativeFileRegion) {
-        NativeFileRegion region = (NativeFileRegion) msg;
-        promise = promise.unvoid();
-        promise.addListener(
-            (ChannelFutureListener)
-                future -> {
-                  if (future.isSuccess()) region.writeSucceeded();
-                });
-      }
-      ctx.write(msg, promise);
     }
   }
 
