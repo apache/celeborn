@@ -325,6 +325,11 @@ public class PartitionDataWriter implements DeviceObserver {
                 + diskStatus));
   }
 
+  public String getLocalMountPoint() {
+    Flusher flusher = currentTierWriter.getFlusher();
+    return flusher instanceof LocalFlusher ? ((LocalFlusher) flusher).mountPoint() : null;
+  }
+
   // These empty methods are intended to match scala 2.11 restrictions that
   // trait can not be used as an interface with default implementation.
   @Override

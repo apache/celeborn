@@ -73,6 +73,10 @@ class StoragePolicyMemoryFallbackSuite extends CelebornFunSuite {
     }
     setField("conf", conf)
     setField("diskFileInfos", files)
+    val cleanupLock = new Object
+    setField("applicationDirectoryLock", cleanupLock)
+    Mockito.when(manager.applicationDirectoryCleanup)
+      .thenReturn(new ApplicationDirectoryCleanup(cleanupLock))
     setField(
       "diskFileInfoMapFunc",
       new Function[String, ConcurrentHashMap[String, DiskFileInfo]] {
