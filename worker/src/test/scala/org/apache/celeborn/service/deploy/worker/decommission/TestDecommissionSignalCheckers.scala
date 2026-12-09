@@ -17,20 +17,27 @@
 
 package org.apache.celeborn.service.deploy.worker.decommission
 
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 
 class AlwaysDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {
+  val closeCount = new AtomicInteger(0)
+
   override def shouldDecommission(): Boolean = true
 
-  override def getReason: String = "test reason"
-
-  override def close(): Unit = AlwaysDecommissionSignalChecker.closeCount.incrementAndGet()
+  override def close(): Unit = closeCount.incrementAndGet()
 }
 
-object AlwaysDecommissionSignalChecker {
-  val closeCount = new AtomicInteger(0)
+class PolledDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {
+  val polled = new CountDownLatch(1)
+
+  override def shouldDecommission(): Boolean = {
+    polled.countDown()
+    false
+  }
 }
 
 class CountingDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {

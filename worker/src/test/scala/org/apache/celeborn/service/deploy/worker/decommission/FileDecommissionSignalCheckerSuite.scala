@@ -42,7 +42,6 @@ class FileDecommissionSignalCheckerSuite extends AnyFunSuite {
       Files.delete(signalFile)
       Files.createFile(signalFile)
       assert(checker.shouldDecommission())
-      assert(checker.getReason.contains(signalFile.toString))
     } finally {
       JavaUtils.deleteRecursively(dir.toFile)
     }

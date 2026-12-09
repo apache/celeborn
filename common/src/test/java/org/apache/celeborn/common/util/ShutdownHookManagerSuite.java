@@ -17,6 +17,7 @@
 
 package org.apache.celeborn.common.util;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -26,19 +27,18 @@ import org.junit.Test;
 public class ShutdownHookManagerSuite {
 
   @Test
-  public void testPreparedHookRunsWithTheTimeoutSetByPrepare() throws Exception {
+  public void testTimeoutRaisedWhileTheHookRunsExtendsTheWait() {
     AtomicBoolean finished = new AtomicBoolean(false);
-    ShutdownHookManager.PreparedShutdownHook hook =
-        new ShutdownHookManager.PreparedShutdownHook() {
-          @Override
-          public void prepare() {
-            ShutdownHookTestUtils.setTimeout(this, 10000);
-          }
-
+    CountDownLatch never = new CountDownLatch(1);
+    Runnable hook =
+        new Runnable() {
           @Override
           public void run() {
+            ShutdownHookTestUtils.setTimeout(this, 30000);
             try {
-              Thread.sleep(1500);
+              // Outlives the original 500ms timeout. A wait that ignored the raise would cancel
+              // this hook and interrupt it here.
+              never.await(1500, TimeUnit.MILLISECONDS);
               finished.set(true);
             } catch (InterruptedException e) {
               Thread.currentThread().interrupt();
@@ -55,30 +55,21 @@ public class ShutdownHookManagerSuite {
   }
 
   @Test
-  public void testStuckPrepareIsBoundedByTheRegisteredTimeout() {
-    AtomicBoolean ran = new AtomicBoolean(false);
-    ShutdownHookManager.PreparedShutdownHook hook =
-        new ShutdownHookManager.PreparedShutdownHook() {
-          @Override
-          public void prepare() {
-            try {
-              Thread.sleep(60000);
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt();
-            }
-          }
-
-          @Override
-          public void run() {
-            ran.set(true);
+  public void testHookIsCancelledAtItsTimeout() throws InterruptedException {
+    CountDownLatch interrupted = new CountDownLatch(1);
+    CountDownLatch never = new CountDownLatch(1);
+    Runnable hook =
+        () -> {
+          try {
+            never.await();
+          } catch (InterruptedException e) {
+            interrupted.countDown();
           }
         };
     ShutdownHookManager.get().addShutdownHook(hook, 0, 500, TimeUnit.MILLISECONDS);
     try {
-      long start = System.nanoTime();
       Assert.assertFalse(ShutdownHookTestUtils.runRegisteredHook(hook));
-      Assert.assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 10000);
-      Assert.assertFalse(ran.get());
+      Assert.assertTrue(interrupted.await(30, TimeUnit.SECONDS));
     } finally {
       ShutdownHookManager.get().removeShutdownHook(hook);
     }

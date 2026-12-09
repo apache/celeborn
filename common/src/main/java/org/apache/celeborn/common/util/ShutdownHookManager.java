@@ -115,47 +115,31 @@ public final class ShutdownHookManager {
    * @return false if the hook timed out.
    */
   static boolean executeHook(HookEntry entry) {
-    Runnable hook = entry.getHook();
-    String name = hook.getClass().getSimpleName();
-    if (hook instanceof PreparedShutdownHook) {
-      // Bounded by the registered timeout, so a stuck prepare() can't hang the JVM shutdown.
-      Future<?> prepared = EXECUTOR.submit(((PreparedShutdownHook) hook)::prepare);
-      try {
-        prepared.get(entry.getTimeout(), entry.getTimeUnit());
-      } catch (TimeoutException ex) {
-        prepared.cancel(true);
-        LOG.warn("ShutdownHook '{}' timeout while preparing", name, ex);
-        return false;
-      } catch (Throwable ex) {
-        LOG.warn("ShutdownHook '{}' failed to prepare", name, ex);
-      }
-    }
-    // Read the timeout only now, since prepare() may have changed it.
-    long timeout = entry.getTimeout();
-    TimeUnit unit = entry.getTimeUnit();
-    Future<?> future = EXECUTOR.submit(hook);
+    String name = entry.getHook().getClass().getSimpleName();
+    long start = System.nanoTime();
+    Future<?> future = EXECUTOR.submit(entry.getHook());
+    LOG.info("timeout {}", Utils.msDurationToString(entry.getTimeoutMs()));
     try {
-      LOG.info(
-          "timeout {}", Utils.msDurationToString(TimeUnit.MILLISECONDS.convert(timeout, unit)));
-      future.get(timeout, unit);
-    } catch (TimeoutException ex) {
-      future.cancel(true);
-      LOG.warn("ShutdownHook '{}' timeout", name, ex);
-      return false;
+      // The timeout can be raised while the hook runs, for example by a worker decommission that
+      // starts as the JVM shuts down, so the wait re-reads it each time it runs out.
+      while (true) {
+        long remainingNs =
+            TimeUnit.MILLISECONDS.toNanos(entry.getTimeoutMs()) - (System.nanoTime() - start);
+        try {
+          future.get(Math.max(remainingNs, 0), TimeUnit.NANOSECONDS);
+          return true;
+        } catch (TimeoutException ex) {
+          if (TimeUnit.MILLISECONDS.toNanos(entry.getTimeoutMs()) <= System.nanoTime() - start) {
+            future.cancel(true);
+            LOG.warn("ShutdownHook '{}' timeout", name, ex);
+            return false;
+          }
+        }
+      }
     } catch (Throwable ex) {
       LOG.warn("ShutdownHook '{}' failed", name, ex);
+      return true;
     }
-    return true;
-  }
-
-  /**
-   * A hook whose work, and so its timeout, depends on state that can still change as shutdown
-   * starts. The manager runs {@link #prepare()} first and starts timing {@link #run()} only after
-   * it returns, with the timeout in effect at that point. {@code prepare()} should settle that
-   * state, for example by claiming an exit mode, and is bounded by the timeout registered before.
-   */
-  public interface PreparedShutdownHook extends Runnable {
-    void prepare();
   }
 
   /**
@@ -233,17 +217,13 @@ public final class ShutdownHookManager {
       return priority;
     }
 
-    long getTimeout() {
-      return timeout;
-    }
-
-    public void setTimeout(long timeout, TimeUnit unit) {
+    public synchronized void setTimeout(long timeout, TimeUnit unit) {
       this.timeout = timeout;
       this.unit = unit;
     }
 
-    TimeUnit getTimeUnit() {
-      return unit;
+    synchronized long getTimeoutMs() {
+      return unit.toMillis(timeout);
     }
   }
 
