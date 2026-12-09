@@ -50,7 +50,10 @@ import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.metrics.WorkerStats;
 import org.apache.celeborn.common.network.CelebornRackResolver;
+import org.apache.celeborn.common.protocol.PbScaleCheckpoint;
+import org.apache.celeborn.common.protocol.PbScaleOperationRequest;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
+import org.apache.celeborn.common.protocol.PbWorkerEventResponse;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
@@ -59,6 +62,10 @@ import org.apache.celeborn.common.util.PbSerDeUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.common.util.WorkerStatusUtils;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceResponse;
+import org.apache.celeborn.service.deploy.master.scale.ClusterInfo$;
+import org.apache.celeborn.service.deploy.master.scale.ScaleOperation;
+import org.apache.celeborn.service.deploy.master.scale.ScaleOperation$;
 
 /**
  * Note: Do not update the worker collections directly from outside the metadata manager, especially
@@ -87,7 +94,12 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public final Set<WorkerInfo> manuallyExcludedWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> shutdownWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> decommissionWorkers = ConcurrentHashMap.newKeySet();
+  public final Set<WorkerInfo> operatorParkedWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> workerLostEvents = ConcurrentHashMap.newKeySet();
+  private volatile PbScaleCheckpoint scaleCheckpoint = PbScaleCheckpoint.getDefaultInstance();
+  private Set<Integer> scaleAllowedWorkerIndices;
+  // Derived from workersMap and guarded by the same lock as slot admission.
+  private final Set<Integer> ambiguousWorkerIndices = new HashSet<>();
 
   protected RpcEnv rpcEnv;
   protected CelebornConf conf;
@@ -275,10 +287,14 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     workerLostEvents.add(worker);
     // remove worker from workers
     synchronized (workersMap) {
-      workersMap.remove(worker.toUniqueId());
+      WorkerInfo removed = workersMap.remove(worker.toUniqueId());
       workerStats.remove(worker);
+      operatorParkedWorkers.remove(worker);
       lostWorkers.put(worker, System.currentTimeMillis());
       availableWorkers.remove(worker);
+      if (removed != null && removed.workerIndex() >= 0) {
+        updateWorkerIndexAvailability(removed.workerIndex());
+      }
     }
     excludedWorkers.remove(worker);
     workerLostEvents.remove(worker);
@@ -291,6 +307,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           lostWorkers.remove(workerInfo);
           shutdownWorkers.remove(workerInfo);
           workerEventInfos.remove(workerInfo);
+          operatorParkedWorkers.remove(workerInfo);
           decommissionWorkers.remove(workerInfo);
           updateAvailableWorkers(workerInfo);
         }
@@ -358,6 +375,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       workerEventInfos.remove(worker);
       if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
         shutdownWorkers.remove(worker);
+        decommissionWorkers.remove(worker);
       }
     }
 
@@ -411,6 +429,28 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       int internalPort,
       String networkLocation,
       Map<String, DiskInfo> disks) {
+    updateRegisterWorkerMeta(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        internalPort,
+        networkLocation,
+        disks,
+        -1);
+  }
+
+  public void updateRegisterWorkerMeta(
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      int internalPort,
+      String networkLocation,
+      Map<String, DiskInfo> disks,
+      int workerIndex) {
     WorkerInfo workerInfo =
         new WorkerInfo(
             host,
@@ -421,6 +461,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
             internalPort,
             disks,
             new HashMap<>());
+    workerInfo.workerIndex_$eq(workerIndex);
     workerInfo.lastHeartbeat_$eq(System.currentTimeMillis());
     if (networkLocation != null
         && !networkLocation.isEmpty()
@@ -431,14 +472,30 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
     workerInfo.updateDiskSlots(estimatedPartitionSize);
     synchronized (workersMap) {
-      workersMap.putIfAbsent(workerInfo.toUniqueId(), workerInfo);
+      WorkerInfo existing = workersMap.putIfAbsent(workerInfo.toUniqueId(), workerInfo);
+      int previousIndex = existing == null ? -1 : existing.workerIndex();
+      if (existing != null) {
+        existing.workerIndex_$eq(workerIndex);
+      }
       workerStats.put(workerInfo, new AtomicReference<>());
       shutdownWorkers.remove(workerInfo);
       lostWorkers.remove(workerInfo);
       excludedWorkers.remove(workerInfo);
-      workerEventInfos.remove(workerInfo);
+      if (existing == null) {
+        operatorParkedWorkers.remove(workerInfo);
+      }
+      if (!operatorParkedWorkers.contains(workerInfo)) {
+        workerEventInfos.remove(workerInfo);
+      }
       decommissionWorkers.remove(workerInfo);
-      updateAvailableWorkers(workerInfo);
+      if (previousIndex >= 0 && previousIndex != workerIndex) {
+        updateWorkerIndexAvailability(previousIndex);
+      }
+      if (workerIndex >= 0) {
+        updateWorkerIndexAvailability(workerIndex);
+      } else {
+        updateAvailableWorkers(workerInfo);
+      }
     }
   }
 
@@ -470,7 +527,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 workerEventInfos,
                 applicationMetas,
                 applicationInfos,
-                decommissionWorkers)
+                decommissionWorkers,
+                scaleCheckpoint,
+                operatorParkedWorkers)
             .toByteArray();
     Files.write(file.toPath(), snapshotBytes);
   }
@@ -484,7 +543,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public void restoreMetaFromFile(File file) throws IOException {
     try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(file))) {
       PbSnapshotMetaInfo snapshotMetaInfo = PbSnapshotMetaInfo.parseFrom(in);
-      cleanUpState();
+      cleanUpState(snapshotMetaInfo.getScaleCheckpoint());
 
       estimatedPartitionSize = snapshotMetaInfo.getEstimatedPartitionSize();
 
@@ -527,7 +586,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
               .collect(Collectors.toList());
       scala.collection.immutable.Map<String, Node> resolveMap =
           rackResolver.resolveToMap(workerHostList);
-      workersMap.putAll(
+      Map<String, WorkerInfo> restoredWorkers =
           workerInfoSet.stream()
               .peek(
                   workerInfo -> {
@@ -537,8 +596,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                           resolveMap.get(workerInfo.host()).get().getNetworkLocation());
                     }
                   })
-              .collect(Collectors.toMap(WorkerInfo::toUniqueId, w -> w)));
-      workersMap.values().forEach(worker -> workerStats.put(worker, new AtomicReference<>()));
+              .collect(Collectors.toMap(WorkerInfo::toUniqueId, w -> w));
 
       snapshotMetaInfo
           .getLostWorkersMap()
@@ -581,10 +639,16 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           .forEach(
               (key, value) -> applicationInfos.put(key, PbSerDeUtils.fromPbApplicationInfo(value)));
 
-      availableWorkers.addAll(
-          workersMap.values().stream()
-              .filter(worker -> isWorkerAvailable(worker))
-              .collect(Collectors.toSet()));
+      synchronized (workersMap) {
+        workersMap.putAll(restoredWorkers);
+        workersMap.values().forEach(worker -> workerStats.put(worker, new AtomicReference<>()));
+        snapshotMetaInfo.getOperatorParkedWorkersList().stream()
+            .map(PbSerDeUtils::fromPbWorkerInfo)
+            .map(worker -> workersMap.get(worker.toUniqueId()))
+            .filter(Objects::nonNull)
+            .forEach(operatorParkedWorkers::add);
+        refreshWorkerAvailability();
+      }
     } catch (Exception e) {
       throw new IOException(e);
     }
@@ -600,12 +664,16 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
         (appId, shuffleId) -> LOG.info("RegisteredShuffle {}-{}", appId, shuffleId));
   }
 
-  private void cleanUpState() {
+  private void cleanUpState(PbScaleCheckpoint restoredCheckpoint) {
     registeredAppAndShuffles.clear();
     hostnameSet.clear();
-    workersMap.clear();
-    workerStats.clear();
-    availableWorkers.clear();
+    synchronized (workersMap) {
+      workersMap.clear();
+      workerStats.clear();
+      availableWorkers.clear();
+      operatorParkedWorkers.clear();
+      updateScaleCheckpoint(restoredCheckpoint);
+    }
     lostWorkers.clear();
     appHeartbeatTime.clear();
     excludedWorkers.clear();
@@ -636,25 +704,190 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
-  public void updateWorkerEventMeta(int workerEventTypeValue, List<WorkerInfo> workerInfoList) {
+  @Override
+  public PbWorkerEventResponse handleWorkerEvent(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
+    ResourceResponse response =
+        handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, false, -1L);
+    return PbWorkerEventResponse.newBuilder()
+        .setSuccess(response.getSuccess())
+        .setMessage(response.getMessage())
+        .build();
+  }
+
+  public ResourceResponse handleAutoscalerWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      long leaderTerm) {
+    return handleWorkerEvent(workerEventTypeValue, workerInfoList, requestId, true, leaderTerm);
+  }
+
+  protected abstract ResourceResponse handleWorkerEvent(
+      int workerEventTypeValue,
+      List<WorkerInfo> workerInfoList,
+      String requestId,
+      boolean autoscaler,
+      long leaderTerm);
+
+  public ResourceResponse updateWorkerEventMeta(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, boolean autoscaler) {
     long eventTime = System.currentTimeMillis();
     ResourceProtos.WorkerEventType eventType =
         ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue);
-    synchronized (this.workersMap) {
-      for (WorkerInfo workerInfo : workerInfoList) {
-        WorkerEventInfo workerEventInfo = workerEventInfos.get(workerInfo);
-        LOG.info("Received worker event: {} for worker: {}", eventType, workerInfo.toUniqueId());
-        if (workerEventInfo == null || !workerEventInfo.isSameEvent(eventType.getNumber())) {
-          if (eventType == ResourceProtos.WorkerEventType.None) {
-            workerEventInfos.remove(workerInfo);
-            updateAvailableWorkers(workerInfo);
-          } else {
-            workerEventInfos.put(workerInfo, new WorkerEventInfo(eventType.getNumber(), eventTime));
-            availableWorkers.remove(workerInfo);
+    ResourceResponse.Builder response =
+        ResourceResponse.newBuilder().setCmdType(ResourceProtos.Type.WorkerEvent);
+    boolean changed = false;
+    synchronized (workersMap) {
+      if (!autoscaler
+          && eventType == ResourceProtos.WorkerEventType.DecommissionThenIdle
+          && scaleAllowedWorkerIndices != null) {
+        for (WorkerInfo workerInfo : workerInfoList) {
+          WorkerInfo registered = workersMap.get(workerInfo.toUniqueId());
+          if (registered != null
+              && registered.workerIndex() >= 0
+              && !scaleAllowedWorkerIndices.contains(registered.workerIndex())) {
+            return response
+                .setSuccess(false)
+                .setStatus(ResourceProtos.Status.STALE_SCALE_CHECKPOINT)
+                .setMessage(
+                    "Cannot park worker "
+                        + registered.toUniqueId()
+                        + " because scaling excludes ordinal "
+                        + registered.workerIndex())
+                .build();
           }
         }
       }
+      for (WorkerInfo workerInfo : workerInfoList) {
+        WorkerInfo registered = workersMap.get(workerInfo.toUniqueId());
+        WorkerEventInfo workerEventInfo = workerEventInfos.get(workerInfo);
+        LOG.info("Received worker event: {} for worker: {}", eventType, workerInfo.toUniqueId());
+        boolean parkingChanged = false;
+        if (autoscaler) {
+          if (registered == null
+              || !canApplyAutoscalerEvent(registered, workerEventInfo, eventType)) {
+            continue;
+          }
+        } else if (eventType == ResourceProtos.WorkerEventType.DecommissionThenIdle) {
+          if (registered != null) {
+            parkingChanged = operatorParkedWorkers.add(registered);
+            availableWorkers.remove(registered);
+          }
+        } else {
+          parkingChanged = operatorParkedWorkers.remove(workerInfo);
+        }
+
+        if (eventType == ResourceProtos.WorkerEventType.None) {
+          if (workerEventInfos.remove(workerInfo) != null || parkingChanged) {
+            updateAvailableWorkers(workerInfo);
+            changed = true;
+          }
+        } else if (workerEventInfo == null || !workerEventInfo.isSameEvent(eventType.getNumber())) {
+          workerEventInfos.put(workerInfo, new WorkerEventInfo(eventType.getNumber(), eventTime));
+          availableWorkers.remove(workerInfo);
+          changed = true;
+        } else if (parkingChanged) {
+          changed = true;
+        }
+      }
     }
+    return response
+        .setSuccess(true)
+        .setStatus(changed ? ResourceProtos.Status.OK : ResourceProtos.Status.NO_OP)
+        .build();
+  }
+
+  private boolean canApplyAutoscalerEvent(
+      WorkerInfo worker, WorkerEventInfo pending, ResourceProtos.WorkerEventType eventType) {
+    if (operatorParkedWorkers.contains(worker) || shutdownWorkers.contains(worker)) {
+      return false;
+    }
+    if (eventType == ResourceProtos.WorkerEventType.DecommissionThenIdle) {
+      return pending == null
+          && !decommissionWorkers.contains(worker)
+          && worker.getWorkerStatus().getState() == PbWorkerStatus.State.Normal;
+    }
+    if (eventType == ResourceProtos.WorkerEventType.Recommission) {
+      PbWorkerStatus.State state = worker.getWorkerStatus().getState();
+      boolean temporarilyDrained =
+          state == PbWorkerStatus.State.InDecommissionThenIdle
+              || state == PbWorkerStatus.State.Idle;
+      if (decommissionWorkers.contains(worker) && !temporarilyDrained) {
+        return false;
+      }
+      return pending == null
+          ? temporarilyDrained
+          : pending.isSameEvent(ResourceProtos.WorkerEventType.DecommissionThenIdle_VALUE);
+    }
+    return false;
+  }
+
+  public PbScaleCheckpoint getScaleCheckpoint() {
+    return scaleCheckpoint;
+  }
+
+  public boolean compareAndSetScaleCheckpoint(long expectedRevision, PbScaleCheckpoint next) {
+    synchronized (workersMap) {
+      if (scaleCheckpoint.getRevision() != expectedRevision) {
+        return false;
+      }
+      if (!operatorParkedWorkers.isEmpty()
+          && next.hasPending()
+          && next.getPending().getRemovesWorkerIndices()) {
+        if (!scaleCheckpoint.hasPending()
+            || !scaleCheckpoint.getPending().getRemovesWorkerIndices()
+            || !scaleCheckpoint
+                .getPending()
+                .getOperation()
+                .equals(next.getPending().getOperation())) {
+          Set<Integer> currentIndices =
+              next.hasConfirmedWorkerMembership()
+                  ? new HashSet<>(next.getConfirmedWorkerMembership().getWorkerIndicesList())
+                  : scaleAllowedWorkerIndices;
+          if (currentIndices != null) {
+            Set<Integer> targetIndices =
+                ClusterInfo$.MODULE$.expectedWorkerIndices(next.getPending().getOperation());
+            for (WorkerInfo worker : operatorParkedWorkers) {
+              int index = worker.workerIndex();
+              if (index >= 0 && currentIndices.contains(index) && !targetIndices.contains(index)) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      updateScaleCheckpoint(next.toBuilder().setRevision(expectedRevision + 1).build());
+      return true;
+    }
+  }
+
+  private void updateScaleCheckpoint(PbScaleCheckpoint next) {
+    Set<Integer> allowedIndices =
+        next.hasConfirmedWorkerMembership()
+            ? new HashSet<>(next.getConfirmedWorkerMembership().getWorkerIndicesList())
+            : null;
+    if (next.hasPending() && next.getPending().getRemovesWorkerIndices()) {
+      Set<Integer> pendingIndices =
+          ClusterInfo$.MODULE$.expectedWorkerIndices(next.getPending().getOperation());
+      if (allowedIndices == null) {
+        allowedIndices = pendingIndices;
+      } else {
+        allowedIndices.retainAll(pendingIndices);
+      }
+    }
+    scaleAllowedWorkerIndices = allowedIndices;
+    refreshWorkerAvailability();
+    scaleCheckpoint = next;
+  }
+
+  public Pair<String, ScaleOperation> lastScaleOperation() {
+    PbScaleCheckpoint checkpoint = scaleCheckpoint;
+    if (!checkpoint.hasLastOperation()) {
+      return null;
+    }
+    PbScaleOperationRequest last = checkpoint.getLastOperation();
+    return Pair.of(last.getOperationId(), ScaleOperation$.MODULE$.fromPb(last.getScaleOperation()));
   }
 
   public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers) {
@@ -698,11 +931,43 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   private boolean isWorkerAvailable(WorkerInfo workerInfo) {
+    int workerIndex = workerInfo.workerIndex();
     return (workerInfo.getWorkerStatus().getState() == PbWorkerStatus.State.Normal
             && !workerEventInfos.containsKey(workerInfo))
         && !excludedWorkers.contains(workerInfo)
         && !shutdownWorkers.contains(workerInfo)
-        && !manuallyExcludedWorkers.contains(workerInfo);
+        && !decommissionWorkers.contains(workerInfo)
+        && !operatorParkedWorkers.contains(workerInfo)
+        && !manuallyExcludedWorkers.contains(workerInfo)
+        && (workerIndex < 0
+            || (!ambiguousWorkerIndices.contains(workerIndex)
+                && (scaleAllowedWorkerIndices == null
+                    || scaleAllowedWorkerIndices.contains(workerIndex))));
+  }
+
+  private void updateWorkerIndexAvailability(int workerIndex) {
+    List<WorkerInfo> registrations =
+        workersMap.values().stream()
+            .filter(worker -> worker.workerIndex() == workerIndex)
+            .collect(Collectors.toList());
+    if (registrations.size() > 1) {
+      ambiguousWorkerIndices.add(workerIndex);
+    } else {
+      ambiguousWorkerIndices.remove(workerIndex);
+    }
+    registrations.forEach(this::updateAvailableWorkers);
+  }
+
+  private void refreshWorkerAvailability() {
+    ambiguousWorkerIndices.clear();
+    Set<Integer> seen = new HashSet<>();
+    for (WorkerInfo worker : workersMap.values()) {
+      int index = worker.workerIndex();
+      if (index >= 0 && !seen.add(index)) {
+        ambiguousWorkerIndices.add(index);
+      }
+    }
+    workersMap.values().forEach(this::updateAvailableWorkers);
   }
 
   private void updateAvailableWorkers(WorkerInfo worker) {
