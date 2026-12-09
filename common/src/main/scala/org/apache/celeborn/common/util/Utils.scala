@@ -696,11 +696,18 @@ object Utils extends Logging {
   /** Application identifiers are used as directory names on local and remote filesystems. */
   def validateApplicationId(applicationId: String): Unit = {
     require(
-      applicationId != null && applicationId.nonEmpty &&
-        applicationId != "." && applicationId != ".." &&
-        !applicationId.exists(c => c == '/' || c == '\\' || c == ':' || Character.isISOControl(c)),
-      "Application identifier must be non-empty, must not be . or .., and must not contain " +
+      isValidApplicationId(applicationId),
+      "Application identifier must be well-formed Unicode and non-empty, must not be . or .., and must not contain " +
         "slashes (/ or \\), colons (:), or control characters")
+  }
+
+  private def isValidApplicationId(applicationId: String): Boolean = {
+    applicationId != null && applicationId.nonEmpty && applicationId != "." && applicationId != ".." &&
+    applicationId.codePoints().noneMatch { c =>
+      // codePoints combines a valid surrogate pair and leaves an unpaired surrogate as is.
+      c == '/' || c == '\\' || c == ':' || Character.isISOControl(c) ||
+      (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)
+    }
   }
 
   def makeShuffleKey(applicationId: String, shuffleId: Int): String = {
@@ -713,6 +720,13 @@ object Utils extends Logging {
     // so locate the last '-' once instead of regex-splitting and rejoining.
     val idx = shuffleKey.lastIndexOf('-')
     (shuffleKey.substring(0, idx), shuffleKey.substring(idx + 1).toInt)
+  }
+
+  /** Only a canonical shuffle key with a valid application ID can identify a cleanup target. */
+  def parseShuffleKeyForCleanup(shuffleKey: String): Option[(String, Int)] = {
+    Try(splitShuffleKey(shuffleKey)).toOption.filter { case (appId, shuffleId) =>
+      isValidApplicationId(appId) && makeShuffleKey(appId, shuffleId) == shuffleKey
+    }
   }
 
   def splitPartitionLocationUniqueId(uniqueId: String): (Int, Int) = {

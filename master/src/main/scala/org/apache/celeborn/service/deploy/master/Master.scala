@@ -826,8 +826,11 @@ private[celeborn] class Master(
     }
 
     val expiredShuffleKeys = new util.HashSet[String]
-    activeShuffleKeys.asScala.foreach { shuffleKey =>
-      val (appId, shuffleId) = Utils.splitShuffleKey(shuffleKey)
+    // Older workers use these keys to build deletion paths without validating the application ID.
+    for {
+      shuffleKey <- activeShuffleKeys.asScala
+      (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
+    } {
       val shuffleIds = statusSystem.registeredAppAndShuffles.get(appId)
       if (shuffleIds == null || !shuffleIds.contains(shuffleId)) {
         expiredShuffleKeys.add(shuffleKey)

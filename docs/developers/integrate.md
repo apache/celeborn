@@ -55,7 +55,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf)
   (application id, shuffle id). The id must be a non-empty single directory component: `.` and `..`,
   slash (`/`), backslash (`\`), colon (`:`), and control characters are rejected. Colons are rejected
   on every platform because the id is also used in remote filesystem paths. Dots within names and
-  Unicode characters are supported, for example `myApp.v2` and `作业-1`. Invalid ids fail before the
+  well-formed Unicode characters, including supplementary characters, are supported. Examples are
+  `myApp.v2` and `作业-1`. Unpaired UTF-16 surrogates and other invalid ids fail before the
   LifecycleManager starts its RPC service.
 - `conf` is an object of `CelebornConf`. The only required configuration is the address of Celeborn `Master`. For
   the thorough description of configs, refer to [Configuration](../../configuration)

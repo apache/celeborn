@@ -34,7 +34,7 @@ import org.apache.celeborn.common.identity.{DefaultIdentityProvider, UserIdentif
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.metrics.{ClientMetric, MetricType}
 import org.apache.celeborn.common.network.protocol.SerdeVersion
-import org.apache.celeborn.common.protocol.{PartitionLocation, PbRequestWorkers, PbRequestWorkersResponse, PbReviseLostShuffles, PbReviseLostShufflesResponse, StorageInfo, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PbRegisterApplicationRequest, PbRequestWorkers, PbRequestWorkersResponse, PbReviseLostShuffles, PbReviseLostShufflesResponse, StorageInfo, TransportModuleConstants}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFilesResponse, GetReducerFileGroupResponse, HeartbeatFromApplication, MapperEnd, MapperMetrics, ReviseLostShuffles, ReviseLostShufflesResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 
@@ -82,6 +82,18 @@ class UtilsSuite extends CelebornFunSuite {
       intercept[IllegalArgumentException] {
         Utils.validateApplicationId(appId)
       }
+    }
+  }
+
+  test("application identifiers retain their Unicode characters in registration messages") {
+    val pair = Character.toChars(0x1F642)
+    val id = "app-" + new String(pair)
+    Utils.validateApplicationId(id)
+    val request = PbRegisterApplicationRequest.newBuilder().setId(id).build()
+    assert(PbRegisterApplicationRequest.parseFrom(request.toByteArray).getId == id)
+
+    Seq("app-" + pair(0), "app-" + pair(1), "a" + pair(0) + "b").foreach { malformed =>
+      intercept[IllegalArgumentException](Utils.validateApplicationId(malformed))
     }
   }
 

@@ -23,11 +23,12 @@ license: |
 
 # Upgrading from 0.7 to 1.0
 
-- During a rolling upgrade, the new Master rejects heartbeats from older clients using an invalid
-  application ID such as `team:batch`. Once the last accepted heartbeat is older than
-  `celeborn.master.heartbeat.application.timeout`, the Master can expire the application and Workers
-  may delete its shuffle data. Before upgrading the Master, let affected applications finish or
-  resubmit them with valid IDs. See the
+- Before upgrading the first Master or Worker, let applications with an invalid ID such as
+  `team:batch` finish, or stop and resubmit them with a valid ID. An upgraded Worker rejects
+  slot reservations and file commits for these IDs even while the old Master accepts heartbeats.
+  An upgraded Master rejects those heartbeats and retires the application metadata after
+  `celeborn.master.heartbeat.application.timeout`. Targeted cleanup skips invalid IDs, so old
+  shuffle files can remain in storage. See the
   [application ID requirements](./developers/integrate.md#step-two-create-lifecyclemanager).
 
 - Since 1.0.0, `celeborn.master.slot.assign.policy` supports custom strategy names registered through
