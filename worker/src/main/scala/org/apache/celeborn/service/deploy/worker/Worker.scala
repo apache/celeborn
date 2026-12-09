@@ -32,6 +32,7 @@ import io.netty.util.HashedWheelTimer
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf._
 import org.apache.celeborn.common.client.MasterClient
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
@@ -619,11 +620,22 @@ private[celeborn] class Worker(
   private[worker] def createDecommissionSignalMonitor(): Unit = {
     // Validate the interval first, so a bad value can't leave a constructed checker unclosed.
     val intervalMs = conf.workerDecommissionSignalCheckInterval
-    decommissionSignalMonitor = new DecommissionSignalMonitor(
-      DecommissionSignalMonitor.createChecker(conf),
+    decommissionSignalMonitor =
+      newDecommissionSignalMonitor(DecommissionSignalMonitor.createChecker(conf), intervalMs)
+  }
+
+  private[worker] def newDecommissionSignalMonitor(
+      checker: DecommissionSignalChecker,
+      intervalMs: Long): DecommissionSignalMonitor = {
+    // Same path as the REST DECOMMISSION request. The status manager ignores it once the worker
+    // is exiting, so the signal counts as triggered only if this call set Decommission.
+    new DecommissionSignalMonitor(
+      checker,
       intervalMs,
-      () => workerStatusManager.inExitStatus(),
-      () => exit("DECOMMISSION"))
+      () => {
+        exit("DECOMMISSION")
+        workerStatusManager.exitEventType == WorkerEventType.Decommission
+      })
   }
 
   override def initialize(): Unit = {
@@ -1288,7 +1300,7 @@ private[celeborn] class Worker(
       }
     } finally {
       // ShutdownHookManager interrupts a hook that times out, which can end the drain early and
-      // skip stop(). The checker still gets its close() attempt. The monitor stops only once.
+      // skip stop(). The checker still gets closed. The monitor stops only once.
       val monitor = decommissionSignalMonitor
       if (monitor != null) {
         monitor.stop()
@@ -1296,15 +1308,11 @@ private[celeborn] class Worker(
     }
   }
 
-  private class WorkerShutdownHook extends ShutdownHookManager.PreparedShutdownHook {
-    // Claim the exit mode before the manager starts timing the hook. A decommission accepted
-    // until then has already set the decommission timeout, which the timed wait then uses.
-    override def prepare(): Unit = workerStatusManager.claimShutdownExit()
-    override def run(): Unit = runShutdownHook()
-  }
-
-  private[worker] val shutdownHook: ShutdownHookManager.PreparedShutdownHook =
-    new WorkerShutdownHook
+  private[worker] val shutdownHook: Runnable = ThreadUtils.newThread(
+    new Runnable {
+      override def run(): Unit = runShutdownHook()
+    },
+    "worker-shutdown-hook-thread")
 
   ShutdownHookManager.get().addShutdownHook(shutdownHook, WORKER_SHUTDOWN_PRIORITY)
 

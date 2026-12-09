@@ -42,7 +42,7 @@ public final class ShutdownHookTestUtils {
         ShutdownHookManager.get().getShutdownHooksInOrder();
     Map<ShutdownHookManager.HookEntry, Long> saved = new HashMap<>();
     for (ShutdownHookManager.HookEntry e : entries) {
-      saved.put(e, e.getTimeUnit().toMillis(e.getTimeout()));
+      saved.put(e, e.getTimeoutMs());
     }
     return () -> saved.forEach((e, ms) -> e.setTimeout(ms, TimeUnit.MILLISECONDS));
   }

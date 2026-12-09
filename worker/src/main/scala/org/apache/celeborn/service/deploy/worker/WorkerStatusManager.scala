@@ -201,7 +201,7 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     currentWorkerStatus.getState
   }
 
-  private[worker] def inExitStatus(): Boolean = {
+  private def inExitStatus(): Boolean = {
     exitStatus.contains(currentWorkerStatus.getState)
   }
 }

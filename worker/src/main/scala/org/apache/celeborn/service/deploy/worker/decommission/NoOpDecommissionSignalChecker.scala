@@ -18,6 +18,7 @@
 package org.apache.celeborn.service.deploy.worker.decommission
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 
 /** The default checker: never signals, and the worker starts no polling thread for it. */
 class NoOpDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {

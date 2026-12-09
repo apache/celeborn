@@ -31,6 +31,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECKER
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.WorkerInfo
@@ -84,21 +85,21 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     monitor = new DecommissionSignalMonitor(
       checker,
       intervalMs,
-      () => statusManager.inExitStatus(),
       () => {
         triggerCount.incrementAndGet()
         statusManager.doTransition(WorkerEventType.Decommission)
+        statusManager.exitEventType == WorkerEventType.Decommission
       },
       stopTimeoutMs)
     monitor
   }
 
-  test("polling thread decommissions the worker once the checker signals") {
-    newMonitor(new AlwaysDecommissionSignalChecker(conf)).start()
-    eventually(timeout(5.seconds), interval(50.milliseconds)) {
-      assert(statusManager.getWorkerState() == State.InDecommission)
-    }
-    assert(monitor.isTriggered)
+  test("polling thread decommissions the worker once the checker signals, then stops polling") {
+    val m = newMonitor(new AlwaysDecommissionSignalChecker(conf), intervalMs = 10)
+    m.start()
+    assert(m.scheduler.awaitTermination(30, TimeUnit.SECONDS))
+    assert(statusManager.getWorkerState() == State.InDecommission)
+    assert(m.isTriggered)
     assert(triggerCount.get == 1)
   }
 
@@ -108,13 +109,6 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
       assert(statusManager.getWorkerState() == State.InDecommission)
     }
     assert(triggerCount.get == 1)
-  }
-
-  test("decommission is triggered at most once") {
-    val m = newMonitor(new AlwaysDecommissionSignalChecker(conf))
-    (1 to 5).foreach(_ => m.checkOnce())
-    assert(triggerCount.get == 1)
-    assert(statusManager.getWorkerState() == State.InDecommission)
   }
 
   test("checker exceptions are treated as no signal") {
@@ -136,130 +130,6 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     assert(triggerCount.get == 0)
     m.checkOnce()
     assert(triggerCount.get == 1)
-  }
-
-  test("a failing getReason does not lose the trigger") {
-    val m = newMonitor(new DecommissionSignalChecker {
-      override def shouldDecommission(): Boolean = true
-      override def getReason: String = throw new NoClassDefFoundError("missing")
-    })
-    m.checkOnce()
-    assert(m.isTriggered)
-    assert(triggerCount.get == 1)
-    assert(statusManager.getWorkerState() == State.InDecommission)
-  }
-
-  test("a blocked getReason does not hold back the trigger") {
-    val inReason = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    val m = newMonitor(new DecommissionSignalChecker {
-      override def shouldDecommission(): Boolean = true
-      override def getReason: String = {
-        inReason.countDown()
-        Uninterruptibles.awaitUninterruptibly(release)
-        "late reason"
-      }
-    })
-    val poller = new Thread(new Runnable {
-      override def run(): Unit = m.checkOnce()
-    })
-    poller.setDaemon(true)
-    poller.start()
-    try {
-      assert(inReason.await(5, TimeUnit.SECONDS))
-      assert(triggerCount.get == 1)
-      assert(statusManager.getWorkerState() == State.InDecommission)
-    } finally {
-      release.countDown()
-      poller.join(5000)
-    }
-  }
-
-  test("no getReason call starts once stop has closed the checker") {
-    val inTrigger = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    val checkerClosed = new AtomicBoolean(false)
-    val reasonCalls = new AtomicInteger(0)
-    val checker = new DecommissionSignalChecker {
-      override def shouldDecommission(): Boolean = true
-      override def getReason: String = {
-        reasonCalls.incrementAndGet()
-        "reason"
-      }
-      override def close(): Unit = checkerClosed.set(true)
-    }
-    // The trigger outlives stop's wait, so stop closes the checker while the poll is still running.
-    val m = new DecommissionSignalMonitor(
-      checker,
-      100,
-      () => false,
-      () => {
-        inTrigger.countDown()
-        Uninterruptibles.awaitUninterruptibly(release)
-      },
-      200)
-    monitor = m
-    val poller = new Thread(new Runnable {
-      override def run(): Unit = m.checkOnce()
-    })
-    poller.setDaemon(true)
-    poller.start()
-    try {
-      assert(inTrigger.await(5, TimeUnit.SECONDS))
-      m.stop()
-      assert(checkerClosed.get)
-    } finally {
-      release.countDown()
-      poller.join(5000)
-    }
-    assert(!poller.isAlive)
-    assert(m.isTriggered)
-    assert(reasonCalls.get == 0)
-  }
-
-  test("no getReason call starts when stop closes the checker during the reason log") {
-    val triggerDone = new AtomicBoolean(false)
-    val atLog = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    val checkerClosed = new AtomicBoolean(false)
-    val reasonAfterClose = new AtomicBoolean(false)
-    val checker = new DecommissionSignalChecker {
-      override def shouldDecommission(): Boolean = true
-      override def getReason: String = {
-        if (checkerClosed.get) {
-          reasonAfterClose.set(true)
-        }
-        "reason"
-      }
-      override def close(): Unit = checkerClosed.set(true)
-    }
-    val m =
-      new DecommissionSignalMonitor(checker, 100, () => false, () => triggerDone.set(true), 200) {
-        // Pause at the first log after the trigger, before its lazy message is evaluated.
-        override protected def logInfo(msg: => String): Unit = {
-          if (triggerDone.get && atLog.getCount > 0) {
-            atLog.countDown()
-            Uninterruptibles.awaitUninterruptibly(release)
-          }
-          super.logInfo(msg)
-        }
-      }
-    monitor = m
-    val poller = new Thread(new Runnable {
-      override def run(): Unit = m.checkOnce()
-    })
-    poller.setDaemon(true)
-    poller.start()
-    try {
-      assert(atLog.await(5, TimeUnit.SECONDS))
-      m.stop()
-      assert(checkerClosed.get)
-    } finally {
-      release.countDown()
-      poller.join(5000)
-    }
-    assert(!poller.isAlive)
-    assert(!reasonAfterClose.get)
   }
 
   test("stop does not wait forever on a check that ignores interrupts") {
@@ -292,34 +162,6 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     }
   }
 
-  test("stop does not wait forever on a blocked close") {
-    val inClose = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    val m = newMonitor(
-      new DecommissionSignalChecker {
-        override def shouldDecommission(): Boolean = false
-        override def close(): Unit = {
-          inClose.countDown()
-          Uninterruptibles.awaitUninterruptibly(release)
-        }
-      },
-      intervalMs = 60000,
-      stopTimeoutMs = 200)
-    m.start()
-    val stopper = new Thread(new Runnable {
-      override def run(): Unit = m.stop()
-    })
-    stopper.setDaemon(true)
-    stopper.start()
-    try {
-      stopper.join(3000)
-      assert(inClose.getCount == 0)
-      assert(!stopper.isAlive)
-    } finally {
-      release.countDown()
-    }
-  }
-
   test("stop waits for an in-flight check before closing the checker") {
     val inCheck = new CountDownLatch(1)
     val checkDone = new AtomicBoolean(false)
@@ -345,65 +187,92 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     assert(checkDoneAtClose.get == java.lang.Boolean.TRUE)
   }
 
-  test("no trigger when stopped while a poll is in flight") {
-    lazy val m: DecommissionSignalMonitor = newMonitor(new DecommissionSignalChecker {
-      override def shouldDecommission(): Boolean = {
+  test("an interrupted stop still waits for an in-flight check before closing the checker") {
+    val inFlight = new AtomicBoolean(false)
+    val checkStarted = new CountDownLatch(1)
+    val releaseCheck = new CountDownLatch(1)
+    val closeCalled = new CountDownLatch(1)
+    val closedDuringCheck = new AtomicReference[java.lang.Boolean]()
+    val m = newMonitor(
+      new DecommissionSignalChecker {
+        override def shouldDecommission(): Boolean = {
+          inFlight.set(true)
+          checkStarted.countDown()
+          Uninterruptibles.awaitUninterruptibly(releaseCheck)
+          inFlight.set(false)
+          false
+        }
+        override def close(): Unit = {
+          closedDuringCheck.set(inFlight.get)
+          closeCalled.countDown()
+        }
+      },
+      intervalMs = 10,
+      stopTimeoutMs = 60000)
+    m.start()
+    assert(checkStarted.await(30, TimeUnit.SECONDS))
+    // ShutdownHookManager interrupts the hook thread when the hook times out.
+    val stopper = new Thread(new Runnable {
+      override def run(): Unit = {
+        Thread.currentThread().interrupt()
         m.stop()
-        true
       }
     })
-    m.checkOnce()
-    assert(!m.isTriggered)
-    assert(triggerCount.get == 0)
+    stopper.setDaemon(true)
+    stopper.start()
+    val closedEarly = closeCalled.await(2, TimeUnit.SECONDS)
+    releaseCheck.countDown()
+    stopper.join(30000)
+    assert(!closedEarly, "stop closed the checker while a check was still running")
+    assert(closedDuringCheck.get == java.lang.Boolean.FALSE)
   }
 
   test("a failing trigger is not retried") {
     val calls = new AtomicInteger(0)
     val m = new DecommissionSignalMonitor(
       new AlwaysDecommissionSignalChecker(conf),
-      100,
-      () => false,
+      10,
       () => {
         calls.incrementAndGet()
         throw new IllegalStateException("trigger failed")
       })
-    try {
-      m.checkOnce()
-      m.checkOnce()
-      assert(m.isTriggered)
-      assert(calls.get == 1)
-    } finally {
-      m.stop()
-    }
+    monitor = m
+    m.start()
+    assert(m.scheduler.awaitTermination(30, TimeUnit.SECONDS))
+    assert(!m.isTriggered)
+    assert(calls.get == 1)
   }
 
-  test("skip while the worker is exiting, escalate from DecommissionThenIdle") {
+  test("a signal while the worker is exiting is ignored and not reported as triggered") {
     val m = newMonitor(new AlwaysDecommissionSignalChecker(conf))
     statusManager.doTransition(WorkerEventType.Graceful)
     assert(statusManager.getWorkerState() == State.InGraceFul)
     m.checkOnce()
-    assert(triggerCount.get == 0)
+    assert(triggerCount.get == 1)
     assert(!m.isTriggered)
+    assert(statusManager.getWorkerState() == State.InGraceFul)
+  }
 
-    beforeEach()
-    val escalating = newMonitor(new AlwaysDecommissionSignalChecker(conf))
+  test("a signal escalates a DecommissionThenIdle to Decommission") {
+    val m = newMonitor(new AlwaysDecommissionSignalChecker(conf))
     statusManager.doTransition(WorkerEventType.DecommissionThenIdle)
     assert(statusManager.getWorkerState() == State.InDecommissionThenIdle)
-    escalating.checkOnce()
-    assert(triggerCount.get == 1)
+    m.checkOnce()
+    assert(m.isTriggered)
     assert(statusManager.getWorkerState() == State.InDecommission)
   }
 
-  test("stop closes the checker once and disables further checks") {
-    AlwaysDecommissionSignalChecker.closeCount.set(0)
-    val m = newMonitor(new AlwaysDecommissionSignalChecker(conf), intervalMs = 60000)
+  test("stop closes the checker once and a later start does not poll") {
+    val checker = new AlwaysDecommissionSignalChecker(conf)
+    val m = newMonitor(checker, intervalMs = 60000)
     m.start()
     m.stop()
     m.stop()
-    assert(AlwaysDecommissionSignalChecker.closeCount.get == 1)
-    m.checkOnce()
-    assert(triggerCount.get == 0)
-    assert(statusManager.getWorkerState() == State.Normal)
+    assert(checker.closeCount.get == 1)
+    assert(m.scheduler.isTerminated)
+    val stoppedScheduler = m.scheduler
+    m.start()
+    assert(m.scheduler eq stoppedScheduler)
   }
 
   test("createChecker instantiates the configured class") {

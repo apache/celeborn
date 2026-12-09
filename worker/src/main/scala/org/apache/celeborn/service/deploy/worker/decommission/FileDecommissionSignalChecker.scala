@@ -22,6 +22,7 @@ import java.nio.file.attribute.BasicFileAttributes
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DECOMMISSION_SIGNAL_FILE_PATH
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 
 /**
  * Signals decommission once a regular file exists at
@@ -44,6 +45,4 @@ class FileDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSign
       case _: NoSuchFileException => false
     }
   }
-
-  override def getReason: String = s"signal file $path exists"
 }
