@@ -1509,6 +1509,10 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
             assert(meta.lastScaleOperation.getRight.isFinished)
           case "rejected" =>
             assert(f.manager.cluster.specWorkerCnt == 3)
+            assert(!meta.getScaleCheckpoint.hasPending)
+            assert(!meta.availableWorkers.contains(f.workerId(2)))
+            f.manager.target = 3
+            f.manager.tick()
           case "disabled" =>
             f.conf.set(AUTO_SCALE_DOWN_ENABLED, false).set(AUTO_SCALE_UP_ENABLED, false)
             f.manager.tick()
@@ -1520,6 +1524,27 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         val removed = outcome == "completed" || outcome == "terminated"
         assert(meta.availableWorkers.contains(f.workerId(2)) == !removed)
       }
+    }
+  }
+
+  test("a rejected removal keeps the late Worker unavailable after an external resize") {
+    withManager(3, 2, liveWorkerIndices = Some(Set(0, 1))) { f =>
+      f.register(0, 1)
+      f.manager.beforePlatformUpdate = () => {
+        f.manager.cluster = f.manager.cluster.copy(specWorkerCnt = 2, platformVersion = "external")
+        f.register(2)
+      }
+
+      f.manager.tick()
+      assert(f.manager.platform.conflicts == 1)
+      assert(!f.meta.getScaleCheckpoint.hasPending)
+      assert(!f.meta.getScaleCheckpoint.hasLastOperation)
+      assert(!f.meta.availableWorkers.contains(f.workerId(2)))
+      assert(f.meta.availableWorkers.contains(f.workerId(0)))
+      assert(f.meta.availableWorkers.contains(f.workerId(1)))
+
+      f.manager.tick()
+      assert(!f.meta.availableWorkers.contains(f.workerId(2)))
     }
   }
 

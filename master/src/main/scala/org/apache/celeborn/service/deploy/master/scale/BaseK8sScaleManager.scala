@@ -342,7 +342,15 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
       cluster: ClusterInfo): Unit = {
     if (cluster.isInRunningStatus) {
       next.setConfirmedWorkerMembership(workerMembership(cluster.expectedWorkerIndices))
-    } else if (state.getPending.getRemovesWorkerIndices) {
+    } else {
+      retainPendingRemovalMembership(next, state)
+    }
+  }
+
+  private def retainPendingRemovalMembership(
+      next: PbScaleCheckpoint.Builder,
+      state: PbScaleCheckpoint): Unit = {
+    if (state.getPending.getRemovesWorkerIndices) {
       val pendingIndices = targetIndices(ScaleOperation.fromPb(state.getPending.getOperation))
       val allowedIndices =
         if (state.hasConfirmedWorkerMembership) {
@@ -459,7 +467,9 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
           safePlatformTarget(clusterInfo, currentIndices, expectedIndices)) &&
         checkpoint.stillLeader()) {
         submitPlatformUpdate(checkpoint, pending.build(), operation, clusterInfo) {
-          finishPending(checkpoint, checkpoint.current.toBuilder, clusterInfo)
+          val rejected = checkpoint.current.toBuilder.clearPending()
+          retainPendingRemovalMembership(rejected, checkpoint.current)
+          checkpoint.save(rejected)
         }
       } else {
         checkpoint.save(checkpoint.current.toBuilder.clearPending())
