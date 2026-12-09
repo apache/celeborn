@@ -38,6 +38,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.network.buffer.NioManagedBuffer;
 import org.apache.celeborn.common.network.protocol.OneWayMessage;
+import org.apache.celeborn.common.network.protocol.OutboundPush;
 import org.apache.celeborn.common.network.protocol.PushData;
 import org.apache.celeborn.common.network.protocol.PushMergedData;
 import org.apache.celeborn.common.network.protocol.RpcRequest;
@@ -224,7 +225,8 @@ public class TransportClient implements Closeable {
     handler.addPushRequest(requestId, info);
     pushData.requestId = requestId;
     PushChannelListener listener = new PushChannelListener(requestId, rpcSendoutCallback);
-    ChannelFuture channelFuture = channel.writeAndFlush(pushData).addListener(listener);
+    ChannelFuture channelFuture =
+        channel.writeAndFlush(new OutboundPush(pushData)).addListener(listener);
     info.setChannelFuture(channelFuture);
     return channelFuture;
   }
@@ -242,7 +244,8 @@ public class TransportClient implements Closeable {
     pushMergedData.requestId = requestId;
 
     PushChannelListener listener = new PushChannelListener(requestId);
-    ChannelFuture channelFuture = channel.writeAndFlush(pushMergedData).addListener(listener);
+    ChannelFuture channelFuture =
+        channel.writeAndFlush(new OutboundPush(pushMergedData)).addListener(listener);
     info.setChannelFuture(channelFuture);
     return channelFuture;
   }
