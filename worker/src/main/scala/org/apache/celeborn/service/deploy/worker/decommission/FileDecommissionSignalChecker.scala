@@ -26,8 +26,8 @@ import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 
 /**
  * Signals decommission once a regular file exists at
- * `celeborn.worker.decommission.signal.file.path`, for example after a Kubernetes preStop hook or a
- * spot-notice agent touches it.
+ * `celeborn.worker.decommission.signal.file.path`, for example after a spot-notice agent touches
+ * it.
  */
 class FileDecommissionSignalChecker(conf: CelebornConf) extends DecommissionSignalChecker {
   private val path: Path = Paths.get(
