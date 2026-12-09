@@ -41,7 +41,7 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
   protected lazy val configService =
     Option(DynamicConfigServiceFactory.getConfigService(conf))
 
-  private var currentLeaderVersion = 0L
+  private var currentLeaderTerm = Long.MinValue
   @volatile private var stopping = false
 
   protected def calculateScaleTarget(
@@ -98,30 +98,26 @@ abstract class BaseK8sScaleManager(conf: CelebornConf) extends AbstractScaleMana
     if (stopping || raft.exists(!_.isLeader)) {
       return
     }
-    val leaderVersion = raft.map(_.getLeaderVersion).getOrElse(-1L)
-    if (currentLeaderVersion != leaderVersion) {
-      currentLeaderVersion = leaderVersion
-      statusSystem.invalidateWorkerStats()
-      return
-    }
-    val now = currentTimeMillis
-    if (HAHelper.getWorkerTimeoutDeadline(statusSystem) > now) {
-      return
-    }
     val leaderTerm = raft.map(_.getReadyLeaderTerm)
-    def stillLeader(): Boolean =
-      !stopping && raft.forall { server =>
-        server.getLeaderVersion == leaderVersion && server.isLeader &&
-        leaderTerm.contains(server.getReadyLeaderTerm)
-      }
     if (leaderTerm.contains(-1L)) {
       return
     }
+    val term = leaderTerm.getOrElse(-1L)
+    if (currentLeaderTerm != term) {
+      currentLeaderTerm = term
+      statusSystem.invalidateWorkerStats()
+      return
+    }
+    if (HAHelper.getWorkerTimeoutDeadline(statusSystem) > currentTimeMillis) {
+      return
+    }
+    def stillLeader(): Boolean =
+      !stopping && raft.forall(server => server.isLeader && server.getReadyLeaderTerm == term)
 
     val registeredWorkers = statusSystem.workersMap.synchronized {
       statusSystem.workersMap.values().asScala.toVector
     }
-    val checkpoint = new Checkpoint(leaderTerm.getOrElse(-1L), () => stillLeader())
+    val checkpoint = new Checkpoint(term, () => stillLeader())
     val clusterInfo = getCurrentClusterInfo()
     val expectedIndices = clusterInfo.expectedWorkerIndices
     val expectedIndexSet = expectedIndices.toSet

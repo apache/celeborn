@@ -1820,6 +1820,26 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
+  test("a new ready term requires fresh samples even when the cached role stays leader") {
+    withManager(3, 4) { f =>
+      f.register(0, 1, 2)
+      val (meta, raft) = f.startHa()
+      val stale = meta.prepareWorkerStatsUpdate(f.worker(2))
+      val sample = stale.get()
+      when(raft.getReadyLeaderTerm).thenReturn(2L)
+      when(raft.getWorkerTimeoutDeadline).thenReturn(f.manager.now + 100)
+      f.manager.tick()
+      stale.set(sample)
+      assert(meta.workerStats.values().asScala.forall(_.get() == null))
+      f.manager.now += 100
+      f.manager.tick()
+      assert(f.manager.operations.isEmpty)
+      f.publishMetrics(meta)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(4))
+    }
+  }
+
   test("a heartbeat acknowledges only the event whose final state it observed") {
     withManager(1, 1) { f =>
       f.register(0)
