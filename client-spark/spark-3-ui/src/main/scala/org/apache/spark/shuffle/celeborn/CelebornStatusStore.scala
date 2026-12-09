@@ -17,6 +17,7 @@
 
 package org.apache.spark.shuffle.celeborn
 
+import scala.annotation.meta.getter
 import scala.collection.JavaConverters._
 
 import com.fasterxml.jackson.annotation.JsonIgnore
@@ -69,7 +70,7 @@ private[celeborn] case class RegisteredShuffleUIData(
 }
 
 private[celeborn] case class ShuffleStageUIData(
-    appShuffleId: Int,
+    @(KVIndex @getter)("appShuffleId") appShuffleId: Int,
     stageId: Int,
     attempt: Int,
     shuffleId: Option[Int],
@@ -119,7 +120,7 @@ private[celeborn] case class RegisteredShuffleRow(
 
 private[celeborn] case class ShuffleAssignmentUIData(
     shuffleId: Int,
-    appShuffleId: Int,
+    @(KVIndex @getter)("appShuffleId") appShuffleId: Int,
     workers: Int,
     slots: Int,
     minWorkerSlots: Int,

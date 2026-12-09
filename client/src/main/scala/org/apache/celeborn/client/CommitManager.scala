@@ -278,6 +278,10 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
     getCommitHandler(shuffleId).isStageEnd(shuffleId)
   }
 
+  def isStageDataLost(shuffleId: Int): Boolean = {
+    getCommitHandler(shuffleId).isStageDataLost(shuffleId)
+  }
+
   def isStageEndOrInProcess(shuffleId: Int): Boolean = {
     getCommitHandler(shuffleId).isStageEndOrInProcess(shuffleId)
   }

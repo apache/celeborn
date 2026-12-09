@@ -50,6 +50,7 @@ class CelebornPlugin extends SparkPlugin {
 private class CelebornDriverPlugin extends DriverPlugin with Logging {
 
   private var sc: SparkContext = _
+  private var listener: CelebornListener = _
 
   override def init(
       sc: SparkContext,
@@ -57,7 +58,7 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
     logInfo("Initializing CelebornDriverPlugin...")
     this.sc = sc
     val kvStore = sc.statusStore.store
-    val listener = new CelebornListener(kvStore, sc.conf)
+    listener = new CelebornListener(kvStore, sc.conf)
     listener.register(sc)
     // The event is recorded in the event log and the listener persists it into
     // the KVStore, for the live UI and History Server replay alike.
@@ -100,25 +101,33 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
   override def shutdown(): Unit = {}
 
   private def registerShuffleDetails(manager: SparkShuffleManager): Unit = {
-    manager.registerShuffleRegistrationListener((id, mappers, partitions, fallback, stageRerun) =>
+    manager.registerShuffleRegistrationListener((id, mappers, partitions, fallback, stageRerun) => {
       sc.listenerBus.post(CelebornRegisteredShuffleEvent(
         id,
         mappers,
         partitions,
         fallback,
-        stageRerun)))
-    sc.addSparkListener(new SparkListener {
-      override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
-        val stage = event.stageInfo
-        stage.shuffleDepId.foreach { shuffleId =>
-          sc.listenerBus.post(CelebornShuffleStageEvent(
-            shuffleId,
-            stage.stageId,
-            stage.attemptNumber(),
-            None))
-        }
+        stageRerun))
+      if (!fallback && !stageRerun) {
+        val status = if (mappers == 0) FetchStatus.AVAILABLE else FetchStatus.PENDING
+        sc.listenerBus.post(CelebornShuffleFetchStatusEvent(id, id, status))
       }
     })
+
+    def stageListener(record: CelebornShuffleStageEvent => Unit): SparkListener =
+      new SparkListener {
+        override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
+          val stage = event.stageInfo
+          stage.shuffleDepId.foreach { shuffleId =>
+            record(CelebornShuffleStageEvent(shuffleId, stage.stageId, stage.attemptNumber(), None))
+          }
+        }
+      }
+    sc.addSparkListener(stageListener(listener.onOtherEvent))
+    // LiveListenerBus rejects new posts during shutdown. Record the association on the
+    // event logger's own queue as it drains the original stage submission.
+    sc.eventLogger.foreach(logger =>
+      sc.listenerBus.addToEventLogQueue(stageListener(logger.onOtherEvent)))
 
     val retainedStages = sc.conf.get(MAX_RETAINED_STAGES)
     val mappings = mutable.LinkedHashMap.empty[(Int, Int, Int), (Int, FetchStatus)]

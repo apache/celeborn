@@ -404,6 +404,8 @@ class CelebornListenerSuite {
     val statusStore = new CelebornStatusStore(store)
     val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
 
+    val registration = RegisteredShuffleUIData(1, 3, 4, fallback = false, stageRerun = true)
+    listener.onOtherEvent(CelebornRegisteredShuffleEvent(1, 3, 4, false, true))
     listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), fetchStatus = Some(PENDING)))
     listener.onOtherEvent(CelebornShuffleAssignmentEvent(7, 1, Map("w1" -> 2)))
     listener.onOtherEvent(CelebornShuffleFetchStatusEvent(1, 7, UNAVAILABLE))
@@ -419,11 +421,13 @@ class CelebornListenerSuite {
     listener.onOtherEvent(CelebornShuffleFetchStatusEvent(1, 7, AVAILABLE))
     val assignmentOnly = statusStore.registeredShuffles().find(_.appShuffleId == 1).get
     assertEquals(None, assignmentOnly.stage)
+    assertEquals(Some(registration), assignmentOnly.registration)
     assertEquals(Some(7), assignmentOnly.assignment.map(_.shuffleId))
     assertEquals(Some(UNAVAILABLE), assignmentOnly.fetchStatus)
 
     listener.onOtherEvent(CelebornShuffleAssignmentEvent(9, 3, Map("w1" -> 2)))
     listener.onOtherEvent(CelebornShuffleAssignmentEvent(10, 4, Map("w1" -> 2)))
+    assertFalse(statusStore.registeredShuffles().exists(_.appShuffleId == 1))
     val stageOnly = statusStore.registeredShuffles().find(_.appShuffleId == 2).get
     assertTrue(stageOnly.stage.isDefined)
     assertEquals(None, stageOnly.assignment)
@@ -432,6 +436,24 @@ class CelebornListenerSuite {
 
     listener.onOtherEvent(CelebornShuffleStageEvent(4, 9, 0, Some(10)))
     assertEquals(1L, store.count(classOf[ShuffleFetchStatusUIData]))
+  }
+
+  @Test
+  def fallbackRegistrationSurvivesWhileItsProducerStageIsRetained(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
+    val registration = CelebornRegisteredShuffleEvent(1, 3, 4, fallback = true, stageRerun = false)
+    listener.onOtherEvent(registration)
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, None))
+    (2 to 4).foreach(id => listener.onOtherEvent(registration.copy(appShuffleId = id)))
+    val expected = RegisteredShuffleUIData(1, 3, 4, fallback = true, stageRerun = false)
+    def row = statusStore.registeredShuffles().find(_.appShuffleId == 1)
+    assertEquals(Some(expected), row.flatMap(_.registration))
+    assertEquals(3L, store.count(classOf[RegisteredShuffleUIData]))
+
+    (2 to 3).foreach(id => listener.onOtherEvent(CelebornShuffleStageEvent(id, id, 0, None)))
+    assertEquals(None, row)
   }
 
   @Test
