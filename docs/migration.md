@@ -31,6 +31,12 @@ license: |
   shuffle files can remain in storage. See the
   [application ID requirements](./developers/integrate.md#step-two-create-lifecyclemanager).
 
+  If you use `DECOMMISSION` to retire 0.7 Workers after upgrading the Master, query
+  `GET /api/v1/shuffles` on each of those Workers before upgrading the first Master.
+  Wait until the affected applications' shuffle keys disappear from the `shuffleIds` list.
+  The upgraded Master omits those keys from cleanup replies. If any remain, a 0.7 Worker can
+  spend up to `celeborn.worker.decommission.forceExitTimeout` (6 hours by default) waiting to exit.
+
 - Since 1.0.0, `celeborn.master.slot.assign.policy` supports custom strategy names registered through
   the `SlotsAssignStrategyProvider` SPI and can be updated through system-level dynamic
   configuration. Existing `ROUNDROBIN` and `LOADAWARE` values remain supported and require no
