@@ -439,10 +439,15 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
         if (key.startsWith(SHUFFLE_KEY_PREFIX)) {
           String shuffleKey = parseDbShuffleKey(key);
           try {
-            Set<String> sortedFiles = PbSerDeUtils.fromPbSortedShuffleFileSet(entry.getValue());
-            logger.debug("Reload DB: {} -> {}", shuffleKey, sortedFiles);
-            sortedShuffleFiles.put(shuffleKey, sortedFiles);
-            sortedFilesDb.delete(entry.getKey());
+            if (Utils.parseShuffleKeyForCleanup(shuffleKey).isDefined()) {
+              Set<String> sortedFiles = PbSerDeUtils.fromPbSortedShuffleFileSet(entry.getValue());
+              logger.debug("Reload DB: {} -> {}", shuffleKey, sortedFiles);
+              sortedShuffleFiles.put(shuffleKey, sortedFiles);
+            } else {
+              logger.warn(
+                  "Skipping a sorted shuffle checkpoint with an invalid storage identifier.");
+            }
+            db.delete(entry.getKey());
           } catch (Exception exception) {
             logger.error("Reload DB: {} failed.", shuffleKey, exception);
           }

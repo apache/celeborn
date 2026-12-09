@@ -536,10 +536,12 @@ message PbHeartbeatFromApplication {
   PbHeartbeatInfo heartbeatInfo = 11;
   map<string, PbClientMetric> clientMetrics = 12;
   map<string, string> metricLabels = 13;
+  bool terminal = 14;
 }
 
 enum PbMetricType {
   GAUGE = 0;
+  COUNTER = 1;
 }
 
 message PbClientMetric {
@@ -1090,6 +1092,7 @@ message PbMetaAppHeartbeatRequest {
   map<string, int64> applicationFallbackCounts = 9;
   map<string, int64> clientGauges = 10;
   map<string, string> clientMetricLabels = 11;
+  map<string, int64> clientCounters = 12;
 }
 
 message PbMetaWorkerExcludeRequest {
