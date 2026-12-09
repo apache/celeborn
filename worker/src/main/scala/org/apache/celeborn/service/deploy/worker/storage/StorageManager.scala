@@ -371,10 +371,15 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         if (key.startsWith(SHUFFLE_KEY_PREFIX)) {
           val shuffleKey = parseDbShuffleKey(key)
           try {
-            val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
-            logDebug(s"Reload DB: $shuffleKey -> $files")
-            diskFileInfos.put(shuffleKey, files)
-            committedFileInfos.put(shuffleKey, files)
+            if (Utils.parseShuffleKeyForCleanup(shuffleKey).isDefined) {
+              val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
+              logDebug(s"Reload DB: $shuffleKey -> $files")
+              diskFileInfos.put(shuffleKey, files)
+              committedFileInfos.put(shuffleKey, files)
+            } else {
+              // Retire only the checkpoint. A legacy key cannot identify files to serve or delete.
+              logWarning("Skipping a recovered shuffle with an invalid storage identifier.")
+            }
             db.delete(entry.getKey)
           } catch {
             case exception: Exception =>
@@ -807,7 +812,10 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   def cleanupExpiredShuffleKey(
       expiredShuffleKeys: util.HashSet[String],
       cleanDB: Boolean = true): Unit = {
-    expiredShuffleKeys.asScala.foreach { shuffleKey =>
+    for {
+      shuffleKey <- expiredShuffleKeys.asScala
+      (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
+    } {
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
       deleteDiscardedFilesOfShuffle(shuffleKey)
       if (diskFileInfos.containsKey(shuffleKey)) {
@@ -821,7 +829,6 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               }
           }
         }
-        val (appId, shuffleId) = Utils.splitShuffleKey(shuffleKey)
         localDisksSnapshot().filter(diskInfo =>
           diskInfo.status == DiskStatus.HEALTHY
             || diskInfo.status == DiskStatus.HIGH_DISK_USAGE).foreach { diskInfo =>
