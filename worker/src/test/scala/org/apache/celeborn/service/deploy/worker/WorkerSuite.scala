@@ -30,18 +30,20 @@ import org.mockito.MockedConstruction.MockInitializer
 import org.mockito.Mockito.mockConstruction
 import org.mockito.MockitoSugar._
 import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.protocol._
-import org.apache.celeborn.common.protocol.message.ControlMessages.CommitFilesResponse
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils}
+import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
 
@@ -60,6 +62,79 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       worker.rpcEnv.shutdown()
       worker.stop(CelebornExitKind.EXIT_IMMEDIATELY)
       worker = null
+    }
+  }
+
+  test("application timeout sends only safe cleanup targets across rolling upgrades") {
+    val (master, workers) = setupMiniClusterWithRandomPorts(
+      workerConf = Map(CelebornConf.WORKER_HEARTBEAT_TIMEOUT.key -> "1h"),
+      workerNum = 1)
+    try {
+      val currentWorker = workers.head
+      val storage = currentWorker.storageManager
+      val user = UserIdentifier("tenant", "user")
+      val waitForCleanup = Eventually.timeout(Span(15, Seconds))
+      val location =
+        new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)
+      def existingFile(appId: String, shuffleId: Int): java.nio.file.Path = {
+        val (_, fileInfo, _) = storage.createDiskFile(
+          location,
+          appId,
+          shuffleId,
+          location.getFileName,
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        fileInfo.getFile.toPath
+      }
+
+      val legacyId = "legacy:batch"
+      val validId = "valid-app"
+      val legacyKey = Utils.makeShuffleKey(legacyId, 1)
+      val validKey = Utils.makeShuffleKey(validId, 1)
+      val legacyFile = existingFile(legacyId, 1)
+      val validFile = existingFile(validId, 1)
+      Seq(legacyId, validId).foreach { id =>
+        master.statusSystem.registeredAppAndShuffles.put(
+          id,
+          new JHashSet[Integer](util.Collections.singleton(Int.box(1))))
+        master.statusSystem.appHeartbeatTime.put(id, System.currentTimeMillis())
+      }
+      val info = currentWorker.workerInfo
+      val heartbeat = HeartbeatFromWorker(
+        info.host,
+        info.rpcPort,
+        info.pushPort,
+        info.fetchPort,
+        info.replicatePort,
+        Seq.empty,
+        util.Collections.emptyMap[UserIdentifier, ResourceConsumption](),
+        Set(legacyKey, validKey).asJava,
+        highWorkload = false,
+        workerStatus = currentWorker.workerStatusManager.currentWorkerStatus)
+      assert(master.self.askSync[HeartbeatFromWorkerResponse](heartbeat).expiredShuffleKeys.isEmpty)
+      Seq(legacyId, validId).foreach(id => master.statusSystem.appHeartbeatTime.put(id, 0L))
+      master.self.send(CheckForApplicationTimeOut)
+      Eventually.eventually(waitForCleanup) {
+        assert(!master.statusSystem.registeredAppAndShuffles.containsKey(legacyId))
+        assert(!master.statusSystem.registeredAppAndShuffles.containsKey(validId))
+      }
+      val reply = master.self.askSync[HeartbeatFromWorkerResponse](heartbeat)
+      assert(reply.expiredShuffleKeys.asScala == Set(validKey))
+      currentWorker.handleHeartbeatResponse(reply)
+      Eventually.eventually(waitForCleanup) { assert(!Files.exists(validFile)) }
+      assert(Files.exists(legacyFile))
+
+      // An older Master can include both identifiers in the same reply.
+      val nextFile = existingFile(validId, 2)
+      val mixed = new JHashSet[String](Set(legacyKey, Utils.makeShuffleKey(validId, 2)).asJava)
+      currentWorker.handleHeartbeatResponse(HeartbeatFromWorkerResponse(mixed, registered = true))
+      Eventually.eventually(waitForCleanup) { assert(!Files.exists(nextFile)) }
+      // Local shutdown can also call storage cleanup without a Master reply.
+      storage.cleanupExpiredShuffleKey(mixed, cleanDB = false)
+      assert(Files.exists(legacyFile))
+    } finally {
+      shutdownMiniCluster()
     }
   }
 

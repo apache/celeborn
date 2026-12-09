@@ -19,26 +19,104 @@ package org.apache.celeborn.service.deploy.master
 
 import java.nio.file.Files
 import java.util
+import java.util.concurrent.{CompletableFuture, Future}
 
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, verify, when}
+import org.mockito.Mockito.{mock, verify, verifyNoMoreInteractions, when}
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
-import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRegisterWorker}
+import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRegisterWorker, StorageInfo}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
 import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RemoteNettyRpcCallContext}
 import org.apache.celeborn.common.util.{CelebornExitKind, ThreadUtils}
+import org.apache.celeborn.service.deploy.master.clustermeta.SingleMasterMetaManager
 
 class MasterSuite extends AnyFunSuite
   with BeforeAndAfterAll
   with BeforeAndAfterEach
   with MasterClusterFeature {
+
+  test("reject invalid application identifiers before scheduling application cleanup") {
+    val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
+    Seq(null, "", ".", "..", "../outside", "/outside", "app/child", "app\\child", "file:outside")
+      .foreach { appId =>
+        intercept[IllegalArgumentException] {
+          master.handleApplicationLost(contextForClient(null), appId, "request")
+        }
+      }
+  }
+
+  test("application timeout retires recovered IDs and cleans only valid application directories") {
+    val storageDir = "hdfs://test/warehouse"
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
+      .set(CelebornConf.HDFS_DIR.key, storageDir)
+    val workingDir = new Path(storageDir, conf.workerWorkingDir)
+    val fs = mock(classOf[FileSystem])
+    when(fs.exists(workingDir)).thenReturn(true)
+    val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
+    when(master.conf).thenReturn(conf)
+    val statusSystem = new SingleMasterMetaManager(null, conf, null)
+    when(master.statusSystem).thenReturn(statusSystem)
+    val quota = mock(classOf[org.apache.celeborn.service.deploy.master.quota.QuotaManager])
+    val executor = new java.util.concurrent.ThreadPoolExecutor(
+      1,
+      1,
+      0L,
+      java.util.concurrent.TimeUnit.MILLISECONDS,
+      new java.util.concurrent.LinkedBlockingQueue[Runnable]()) {
+      override def submit(task: Runnable): Future[_] = {
+        task.run()
+        CompletableFuture.completedFuture(null)
+      }
+    }
+    def field(name: String, value: AnyRef): Unit = {
+      val f = classOf[Master].getDeclaredFields.find(x =>
+        x.getName == name ||
+          x.getName.endsWith("$$" + name)).get
+      f.setAccessible(true)
+      f.set(master, value)
+    }
+    field("nonEagerHandler", executor)
+    field("quotaManager", quota)
+    field("workersAssignedToApp", new java.util.concurrent.ConcurrentHashMap[String, Object]())
+    field("remoteStorageDirs", conf.remoteStorageDirs)
+    field("hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+    val validId = "app-1"
+    val expiredIds = Seq("", "legacy:batch", "../old-app", validId)
+    expiredIds.foreach { appId =>
+      statusSystem.appHeartbeatTime.put(appId, 0L)
+      statusSystem.registeredAppAndShuffles.put(
+        appId,
+        new java.util.HashSet[Integer](java.util.Arrays.asList(Int.box(1))))
+    }
+    val timeout = classOf[Master].getDeclaredMethods
+      .find(_.getName.endsWith("timeoutDeadApplications")).get
+    timeout.setAccessible(true)
+    try {
+      timeout.invoke(master)
+      assert(statusSystem.appHeartbeatTime.isEmpty)
+      assert(statusSystem.registeredAppAndShuffles.isEmpty)
+      timeout.invoke(master)
+      verify(fs).exists(workingDir)
+      verify(fs).delete(new Path(workingDir, validId), true)
+      verifyNoMoreInteractions(fs)
+      expiredIds.foreach { appId =>
+        verify(quota).handleAppLost(appId)
+        verify(master).handleApplicationLost(
+          org.mockito.ArgumentMatchers.isNull[RpcCallContext](),
+          org.mockito.ArgumentMatchers.eq(appId),
+          org.mockito.ArgumentMatchers.anyString())
+      }
+    } finally executor.shutdownNow()
+  }
 
   // Builds a remote call context whose connection is authenticated as `clientId`;
   // null models a connection when authentication is disabled or an internal worker connection.

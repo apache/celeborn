@@ -32,11 +32,68 @@ import org.apache.celeborn.common.client.{MasterEndpointResolver, StaticMasterEn
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.DefaultIdentityProvider
 import org.apache.celeborn.common.network.protocol.SerdeVersion
-import org.apache.celeborn.common.protocol.{PartitionLocation, PbReviseLostShuffles, PbReviseLostShufflesResponse, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PbRegisterApplicationRequest, PbReviseLostShuffles, PbReviseLostShufflesResponse, TransportModuleConstants}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFilesResponse, GetReducerFileGroupResponse, MapperEnd, ReviseLostShuffles, ReviseLostShufflesResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 
 class UtilsSuite extends CelebornFunSuite {
+
+  test("RPC application identifiers are checked even when authentication is disabled") {
+    val endpoint = new org.apache.celeborn.common.rpc.RpcEndpoint {
+      override val rpcEnv: org.apache.celeborn.common.rpc.RpcEnv = null
+    }
+    val client =
+      org.mockito.Mockito.mock(classOf[org.apache.celeborn.common.network.client.TransportClient])
+    org.mockito.Mockito.when(client.getClientId).thenReturn(null)
+    val context = new org.apache.celeborn.common.rpc.netty.RemoteNettyRpcCallContext(
+      org.mockito.Mockito.mock(classOf[org.apache.celeborn.common.rpc.netty.NettyRpcEnv]),
+      org.mockito.Mockito.mock(
+        classOf[org.apache.celeborn.common.network.client.RpcResponseCallback]),
+      org.apache.celeborn.common.rpc.RpcAddress("localhost", 1234),
+      client)
+    endpoint.checkAuth(context, "application_123_0001")
+    Seq("", "..", "../outside", "file:outside").foreach { appId =>
+      intercept[IllegalArgumentException] {
+        endpoint.checkAuth(context, appId)
+      }
+    }
+  }
+
+  test("application identifiers must be single directory names") {
+    Seq("application_123_0001", "app-1", "app.v2", "app..v2", "作业-1").foreach {
+      Utils.validateApplicationId
+    }
+    Seq(
+      null,
+      "",
+      ".",
+      "..",
+      "../outside",
+      "/absolute",
+      "app/child",
+      "app\\child",
+      "file:outside",
+      "app\u0000id",
+      "app\nid",
+      "app\n",
+      "app\r\n").foreach { appId =>
+      intercept[IllegalArgumentException] {
+        Utils.validateApplicationId(appId)
+      }
+    }
+  }
+
+  test("application identifiers retain their Unicode characters in registration messages") {
+    val pair = Character.toChars(0x1F642)
+    val id = "app-" + new String(pair)
+    Utils.validateApplicationId(id)
+    val request = PbRegisterApplicationRequest.newBuilder().setId(id).build()
+    assert(PbRegisterApplicationRequest.parseFrom(request.toByteArray).getId == id)
+
+    Seq("app-" + pair(0), "app-" + pair(1), "a" + pair(0) + "b").foreach { malformed =>
+      intercept[IllegalArgumentException](Utils.validateApplicationId(malformed))
+    }
+  }
 
   test("stringToSeq") {
     val seq1 = Seq("asd", "bcd", "def")

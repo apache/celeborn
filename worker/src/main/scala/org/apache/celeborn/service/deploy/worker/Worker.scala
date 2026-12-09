@@ -542,8 +542,19 @@ private[celeborn] class Worker(
         highWorkload,
         workerStatusManager.currentWorkerStatus),
       classOf[HeartbeatFromWorkerResponse])
-    response.expiredShuffleKeys.asScala.foreach(shuffleKey => workerInfo.releaseSlots(shuffleKey))
-    cleanTaskQueue.put(response.expiredShuffleKeys)
+    handleHeartbeatResponse(response)
+  }
+
+  private[worker] def handleHeartbeatResponse(response: HeartbeatFromWorkerResponse): Unit = {
+    if (!response.expiredShuffleKeys.isEmpty) {
+      // A Master being upgraded may still report legacy identifiers as expired.
+      val expired = new JHashSet[String](response.expiredShuffleKeys)
+      expired.removeIf(key => Utils.parseShuffleKeyForCleanup(key).isEmpty)
+      if (!expired.isEmpty) {
+        expired.asScala.foreach(workerInfo.releaseSlots)
+        cleanTaskQueue.put(expired)
+      }
+    }
 
     val workerEvent = response.workerEvent
     workerStatusManager.doTransition(workerEvent)

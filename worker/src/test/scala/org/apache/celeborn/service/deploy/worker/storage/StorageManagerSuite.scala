@@ -68,6 +68,45 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     storageManager.saveAllCommittedFileInfosToDB()
   }
 
+  test("restoring a legacy application retires its checkpoint without deleting its files") {
+    val root = Files.createTempDirectory("legacy-application-recovery")
+    val recoveryDir = Files.createDirectory(root.resolve("recovery"))
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, recoveryDir.toString)
+    try {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      val legacyFile = Files.createTempFile(root, "legacy-", ".data")
+      try {
+        val user = UserIdentifier("tenant", "user")
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        val (_, valid, _) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          "app",
+          1,
+          "0-0-0",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        manager.notifyFileInfoCommitted("app-1", "0-0-0", valid)
+        manager.notifyFileInfoCommitted(
+          "legacy:batch-1",
+          "0-0-0",
+          new DiskFileInfo(legacyFile.toFile, user, conf))
+      } finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      val restarted = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(restarted.shuffleKeySet().asScala == Set("app-1"))
+        assert(restarted.getFileInfo("app-1", "0-0-0") != null)
+        assert(Files.exists(legacyFile))
+      } finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
   test("[CELEBORN-2495] committedFileInfos should not leak when graceful shutdown is disabled") {
     withDiskFile(gracefulShutdown = false) { (storageManager, fileInfo, _) =>
       storageManager.notifyFileInfoCommitted("app-1-0", "0-0-0", fileInfo)
