@@ -17,30 +17,35 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.{IOException, OutputStream}
+import java.io.{File, IOException, OutputStream}
 import java.net.URI
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import scala.collection.JavaConverters._
+import scala.reflect.ClassTag
 
 import io.netty.buffer.{AbstractByteBufAllocator, ByteBuf, CompositeByteBuf, DuplicatedByteBuf, UnpooledByteBufAllocator}
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.util.Progressable
+import org.mockito.ArgumentMatchersSugar.{any, eqTo}
 import org.mockito.Mockito
+import org.mockito.MockitoSugar
 import org.mockito.MockitoSugar.when
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.exception.AlreadyClosedException
+import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
+import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
 import org.apache.celeborn.common.util.Utils
+import org.apache.celeborn.server.common.service.mpu.MultipartUploadHandler
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
@@ -278,6 +283,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       PartitionType.REDUCE,
       false,
       false)
+    writerContext.setDeviceMonitor(DeviceMonitor.EmptyMonitor())
 
     val flusher = new LocalFlusher(
       source,
@@ -344,6 +350,157 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       localTierWriter.fileInfo.getFileMeta.asInstanceOf[ReduceFileMeta].getLastChunkOffset == 82944)
   }
 
+  /**
+   * Evicts a memory file holding 81 KB to a new file on the only disk. `failFirstEviction` makes the
+   * first attempt fail, and `afterFailure` checks what it left behind. The retry must then create
+   * the same file again and complete.
+   */
+  private def testEvictionRetry[T <: Throwable: ClassTag](name: String)(
+      failFirstEviction: (LocalFlusher, File) => Unit,
+      afterFailure: (MemoryTierWriter, LocalTierWriter, StorageManager, T) => Unit =
+        (_: MemoryTierWriter, target: LocalTierWriter, storageManager: StorageManager, _: T) => {
+          assert(!target.fileInfo.asInstanceOf[DiskFileInfo].getFile.exists())
+          Mockito.verify(storageManager).unregisterDiskFilePartitionWriter(
+            any[PartitionDataWriter],
+            any[File],
+            any[String],
+            any[String],
+            eqTo(target.fileInfo.asInstanceOf[DiskFileInfo]))
+        }): Unit = test(name) {
+    val memoryTierWriter = prepareMemoryWriter
+    val memoryManager = MemoryManager.instance()
+    val memoryCounterBefore = memoryManager.getMemoryFileStorageCounter
+    val diskCounterBefore = memoryManager.getDiskBufferCounter.get()
+    for (_ <- 1 to 81) {
+      memoryTierWriter.numPendingWrites.incrementAndGet()
+      memoryTierWriter.write(WriterUtils.generateSparkFormatData(
+        UnpooledByteBufAllocator.DEFAULT,
+        0))
+    }
+    val conf = new CelebornConf()
+    val flusher = MockitoSugar.spy(new LocalFlusher(
+      new WorkerSource(conf),
+      DeviceMonitor.EmptyMonitor(),
+      1,
+      NettyUtils.getByteBufAllocator(new TransportConf("test", conf), null, true),
+      256,
+      "disk1",
+      StorageInfo.Type.HDD,
+      null,
+      conf.workerFlusherBufferSize))
+    val storageManager = Mockito.mock(classOf[StorageManager])
+    val userIdentifier = UserIdentifier("`aa`.`bb`")
+    val writerContext = new PartitionDataWriterContext(
+      1024 * 1024 * 1024,
+      PartitionSplitMode.SOFT,
+      false,
+      new PartitionLocation(1, 0, "host", 1111, 1112, 1113, 1114, PartitionLocation.Mode.PRIMARY),
+      "app1-1",
+      1,
+      userIdentifier,
+      PartitionType.REDUCE,
+      false,
+      false)
+    val dir = Files.createTempDirectory("celeborn-evict")
+    val filePath = dir.resolve("1-0-0").toString
+
+    // Like StoragePolicy, creates the file to evict to on the only disk, and shares the notifier
+    // and the pending writes of the memory file, like PartitionDataWriter.
+    def createEvictionTarget(): LocalTierWriter = {
+      // StorageManager.createDiskFile fails when the file already exists.
+      assert(new File(filePath).createNewFile())
+      val fileInfo = new DiskFileInfo(
+        userIdentifier,
+        false,
+        new ReduceFileMeta(conf.shuffleChunkSize),
+        filePath,
+        StorageInfo.Type.HDD)
+      new LocalTierWriter(
+        conf,
+        new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled, fileInfo),
+        memoryTierWriter.numPendingWrites,
+        memoryTierWriter.notifier,
+        flusher,
+        new WorkerSource(conf),
+        fileInfo,
+        StorageInfo.Type.HDD,
+        writerContext,
+        storageManager)
+    }
+
+    try {
+      val failedTarget = createEvictionTarget()
+      failFirstEviction(flusher, dir.toFile)
+      val failure = intercept[T](memoryTierWriter.evict(failedTarget))
+      // Clear an interrupt status restored by the eviction.
+      Thread.interrupted()
+
+      // The memory file keeps its data, and its notifier is not failed.
+      assert(memoryTierWriter.fileInfo.getFileLength === 81 * 1024)
+      assert(memoryTierWriter.flushBuffer.readableBytes() === 81 * 1024)
+      assert(memoryTierWriter.notifier.numPendingFlushes.get() === 0)
+      assert(!memoryTierWriter.notifier.hasException)
+      assert(failedTarget.closed)
+      assert(failedTarget.flushBuffer == null)
+      afterFailure(memoryTierWriter, failedTarget, storageManager, failure)
+
+      val target = createEvictionTarget()
+      memoryTierWriter.evict(target)
+      assert(target.close() === 81 * 1024)
+      assert(new File(filePath).length() === 81 * 1024)
+    } finally {
+      Thread.interrupted()
+      dir.toFile.setWritable(true)
+      restoreCounters(memoryCounterBefore, diskCounterBefore)
+      FileUtils.deleteDirectory(dir.toFile)
+    }
+  }
+
+  testEvictionRetry[InterruptedException](
+    "a failed eviction can be retried when its flush is not queued")((flusher, _) =>
+    Mockito.doAnswer(_ => throw new InterruptedException("injected"))
+      .doCallRealMethod()
+      .when(flusher).addTask(any[FlushTask], any[Long], any[Int]))
+
+  testEvictionRetry[IOException](
+    "a failed eviction can be retried when queueing its flush times out")((flusher, _) =>
+    Mockito.doReturn(false, Nil: _*)
+      .doCallRealMethod()
+      .when(flusher).addTask(any[FlushTask], any[Long], any[Int]))
+
+  testEvictionRetry[OutOfMemoryError](
+    "a failed eviction can be retried when the buffer for the next writes can not be taken")(
+    (flusher, _) =>
+      Mockito.doAnswer(_ => throw new OutOfMemoryError("injected"))
+        .doCallRealMethod()
+        .when(flusher).takeBuffer())
+
+  testEvictionRetry[InterruptedException](
+    "a failed eviction can be retried when returning the buffer of the target is interrupted")(
+    // Swapping in the flush buffer of the memory file returns the buffer of the target to the
+    // flusher, whose queue throws when the thread is interrupted.
+    (_, _) => Thread.currentThread().interrupt())
+
+  testEvictionRetry[InterruptedException](
+    "a failed eviction hands the target that could not be deleted to the storage manager")(
+    (flusher, dir) => {
+      Mockito.doAnswer(_ => throw new InterruptedException("injected"))
+        .doCallRealMethod()
+        .when(flusher).addTask(any[FlushTask], any[Long], any[Int])
+      assert(dir.setWritable(false))
+      assume(!dir.canWrite, "files can still be deleted from a read-only dir")
+    },
+    (_, target, storageManager, failure) => {
+      val fileInfo = target.fileInfo.asInstanceOf[DiskFileInfo]
+      assert(fileInfo.getFile.exists())
+      assert(failure.getSuppressed.exists(_.getMessage.startsWith("Failed to delete")))
+      // StorageManagerSuite covers the retried deletion.
+      Mockito.verify(storageManager).keepUndeletedDiscardedFile(target.shuffleKey, fileInfo)
+
+      fileInfo.getFile.getParentFile.setWritable(true)
+      assert(fileInfo.getFile.delete())
+    })
+
   test("memory tier eviction keeps map ids written before the eviction") {
     val memoryTierWriter = prepareMemoryWriter(rangeFilter = true)
     val localTierWriter = prepareLocalTierWriter(true)
@@ -362,6 +519,204 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     val bitmap = localTierWriter.metaHandler.getMapIdBitmap().get
     assert(bitmap.getCardinality === 6)
     assert((0 until 6).forall(bitmap.contains))
+  }
+
+  private def partitionDataWriterOver(
+      tierWriter: TierWriterBase,
+      policy: StoragePolicy,
+      storageManager: StorageManager = Mockito.mock(classOf[StorageManager]))
+      : PartitionDataWriter = {
+    val conf = new CelebornConf()
+    when(storageManager.storagePolicy).thenReturn(policy)
+    // doReturn, so that stubbing a spy does not call the real method.
+    MockitoSugar.doReturn(tierWriter).when(policy).createFileWriter(
+      any[PartitionDataWriterContext],
+      any[AtomicInteger],
+      any[FlushNotifier])
+    val userIdentifier = UserIdentifier("`aa`.`bb`")
+    val context = new PartitionDataWriterContext(
+      1024 * 1024 * 1024,
+      PartitionSplitMode.SOFT,
+      false,
+      new PartitionLocation(1, 0, "host", 1111, 1112, 1113, 1114, PartitionLocation.Mode.PRIMARY),
+      "app1-1",
+      1,
+      userIdentifier,
+      PartitionType.REDUCE,
+      false,
+      false)
+    new PartitionDataWriter(
+      storageManager,
+      new WorkerSource(conf),
+      conf,
+      DeviceMonitor.EmptyMonitor(),
+      context)
+  }
+
+  test("evicting a file that is no longer in memory is a no-op") {
+    val localTierWriter = prepareLocalTierWriter(false)
+    val policy = Mockito.mock(classOf[StoragePolicy])
+    val writer = partitionDataWriterOver(localTierWriter, policy)
+
+    writer.evict(true)
+    writer.evict(false)
+
+    Mockito.verify(policy, Mockito.never()).getEvictedFileWriter(
+      any[TierWriterBase],
+      any[PartitionDataWriterContext],
+      any[AtomicInteger],
+      any[FlushNotifier])
+    assert(writer.getCurrentFileInfo eq localTierWriter.fileInfo)
+    localTierWriter.close()
+  }
+
+  test("a device error destroys a local file only on the same device") {
+    val conf = new CelebornConf()
+    val vda = new DeviceInfo("vda")
+    val diskInfos = new ConcurrentHashMap[String, DiskInfo]()
+    diskInfos.put("disk1", new DiskInfo("disk1", List.empty, vda, conf))
+    diskInfos.put("disk1b", new DiskInfo("disk1b", List.empty, vda, conf))
+    diskInfos.put("disk2", new DiskInfo("disk2", List.empty, new DeviceInfo("vdb"), conf))
+    // The local file is on disk1, see prepareLocalTierWriter.
+    Seq("disk1" -> true, "disk1b" -> true, "disk2" -> false).foreach {
+      case (reportedMountPoint, destroyed) =>
+        val localTierWriter = prepareLocalTierWriter(false)
+        val storageManager = Mockito.mock(classOf[StorageManager])
+        when(storageManager.diskInfos).thenReturn(diskInfos)
+        val writer = partitionDataWriterOver(
+          localTierWriter,
+          Mockito.mock(classOf[StoragePolicy]),
+          storageManager)
+
+        writer.notifyError(reportedMountPoint, DiskStatus.CRITICAL_ERROR)
+
+        assert(localTierWriter.closed === destroyed, reportedMountPoint)
+        if (!destroyed) {
+          localTierWriter.close()
+        }
+    }
+  }
+
+  test("a device error does not destroy a memory file") {
+    val memoryTierWriter = prepareMemoryWriter
+    val writer = partitionDataWriterOver(memoryTierWriter, Mockito.mock(classOf[StoragePolicy]))
+    try {
+      // E.g. an in-flight error for an eviction target that was rolled back.
+      writer.notifyError("disk1", DiskStatus.CRITICAL_ERROR)
+      assert(!memoryTierWriter.closed)
+      assert(writer.getException == null)
+    } finally {
+      memoryTierWriter.destroy(new IOException("test cleanup"))
+    }
+  }
+
+  /**
+   * Runs `body` on a partition data writer over a memory file holding 81 KB, more than its max
+   * size, with a real storage policy whose evict destinations can not be created, because
+   * creating a disk file fails with `createDiskFileFailure`.
+   */
+  private def withUnevictableMemoryFile(
+      conf: CelebornConf,
+      createDiskFileFailure: () => Throwable = () => new IOException("No available disks"))(
+      body: (PartitionDataWriter, StorageManager) => Unit): Unit = {
+    val memoryTierWriter = prepareMemoryWriter
+    for (_ <- 1 to 81) {
+      memoryTierWriter.numPendingWrites.incrementAndGet()
+      memoryTierWriter.write(WriterUtils.generateSparkFormatData(
+        UnpooledByteBufAllocator.DEFAULT,
+        0))
+    }
+    assert(memoryTierWriter.needEvict())
+    val storageManager = Mockito.mock(classOf[StorageManager])
+    when(storageManager.localOrDfsStorageAvailable).thenReturn(true)
+    Mockito.doAnswer(_ => throw createDiskFileFailure())
+      .when(storageManager).createDiskFile(
+        any[PartitionLocation],
+        any[String],
+        any[Int],
+        any[String],
+        any[UserIdentifier],
+        any[PartitionType],
+        any[Boolean],
+        any[StorageInfo.Type])
+    val policy = MockitoSugar.spy(new StoragePolicy(conf, storageManager, new WorkerSource(conf)))
+    val writer = partitionDataWriterOver(memoryTierWriter, policy, storageManager)
+    try {
+      body(writer, storageManager)
+      assert(writer.getCurrentFileInfo eq memoryTierWriter.fileInfo)
+      assert(memoryTierWriter.fileInfo.getFileLength === 81 * 1024)
+      assert(!memoryTierWriter.closed)
+    } finally {
+      memoryTierWriter.destroy(new IOException("test cleanup"))
+    }
+  }
+
+  private def testEvictionWithNoStorage(
+      reason: String,
+      conf: CelebornConf,
+      checkFailure: CelebornIOException => Unit): Unit = {
+    test(s"eviction fails and keeps the memory file when $reason") {
+      withUnevictableMemoryFile(conf) { (writer, _) =>
+        // The memory manager evicts under memory pressure.
+        checkFailure(intercept[CelebornIOException](writer.evict(true)))
+        // A write evicts when the memory file exceeds its max size.
+        val data = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+        try {
+          checkFailure(intercept[CelebornIOException](writer.write(data)))
+        } finally {
+          data.release()
+        }
+      }
+    }
+  }
+
+  // The default evict policy evicts memory files to SSD, HDD, HDFS, S3 or OSS.
+  testEvictionWithNoStorage(
+    "no storage in the evict policy is available",
+    new CelebornConf(),
+    e => {
+      assert(e.getMessage.contains("Create file failed"))
+      // The first failure is the cause, and the failures of the other 4 storage types are kept.
+      assert(e.getCause.getMessage === "No available disks")
+      assert(e.getSuppressed.length === 4)
+    })
+
+  testEvictionWithNoStorage(
+    "there is no evict policy for memory files",
+    new CelebornConf().set(CelebornConf.WORKER_STORAGE_EVICT_POLICY.key, "SSD,HDFS"),
+    e => assert(e.getMessage.contains("No evict policy")))
+
+  Seq[(String, () => Throwable)](
+    // A DFS writer wraps an InterruptedException in a RuntimeException.
+    "is interrupted" -> (() => new RuntimeException(new InterruptedException("injected"))),
+    // An interrupted cleanup restores the interrupt status, and only suppresses the interruption.
+    "fails and its cleanup is interrupted" -> (() => {
+      Thread.currentThread().interrupt()
+      val e = new IOException("injected")
+      e.addSuppressed(new InterruptedException("injected"))
+      e
+    })).foreach { case (how, failure) =>
+    test(s"eviction stops and keeps the interrupt status when creating the file $how") {
+      withUnevictableMemoryFile(new CelebornConf(), failure) { (writer, storageManager) =>
+        try {
+          val e = intercept[CelebornIOException](writer.evict(true))
+          assert(e.getMessage.startsWith("Interrupted"))
+          assert(Thread.currentThread().isInterrupted)
+        } finally {
+          Thread.interrupted()
+        }
+        // The next storage type in the evict policy is not tried.
+        Mockito.verify(storageManager).createDiskFile(
+          any[PartitionLocation],
+          any[String],
+          any[Int],
+          any[String],
+          any[UserIdentifier],
+          any[PartitionType],
+          any[Boolean],
+          any[StorageInfo.Type])
+      }
+    }
   }
 
   test("test local tier writer with range filter on ") {
@@ -648,12 +1003,20 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     super.afterAll()
   }
 
-  /** Runs `body` on a DFS writer holding 1024 bytes; creating a file ending in `failOn` fails. */
-  private def withDfsTierWriter(failOn: String = null, failAppendClose: Boolean = false)(
+  /**
+   * Runs `body` on a DFS writer holding 1024 bytes. Creating a file ending in `failOn` fails, and
+   * so do the first `failedDataFileCreates` creates of the data file.
+   */
+  private def withDfsTierWriter(
+      failOn: String = null,
+      failAppendClose: Boolean = false,
+      failedDataFileCreates: Int = 0,
+      setReplicationCalls: AtomicInteger = new AtomicInteger())(
       body: (DfsTierWriter, DiskFileInfo, FileSystem) => Unit): Unit = {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES.key, "0")
       .set(CelebornConf.WORKER_REUSE_HDFS_OUTPUT_STREAM_ENABLED.key, "false")
+    val dataFileCreatesToFail = new AtomicInteger(failedDataFileCreates)
     val fs = new RawLocalFileSystem() {
       override def create(
           f: Path,
@@ -663,7 +1026,17 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
           blockSize: Long,
           progress: Progressable): FSDataOutputStream = {
         if (failOn != null && f.getName.endsWith(failOn)) throw new IOException("injected")
-        super.create(f, overwrite, bufferSize, replication, blockSize, progress)
+        val out = super.create(f, overwrite, bufferSize, replication, blockSize, progress)
+        if (f.getName == "1-0-0" && dataFileCreatesToFail.getAndDecrement() > 0) {
+          out.close()
+          throw new IOException("injected data file create failure")
+        }
+        out
+      }
+
+      override def setReplication(src: Path, replication: Short): Boolean = {
+        setReplicationCalls.incrementAndGet()
+        super.setReplication(src, replication)
       }
 
       // Drops the appended bytes and fails on close, like an append that never persisted.
@@ -736,6 +1109,17 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     }
   }
 
+  test("dfs tier writer persists its data and is initialized when creating its file is retried") {
+    val setReplicationCalls = new AtomicInteger()
+    withDfsTierWriter(failedDataFileCreates = 1, setReplicationCalls = setReplicationCalls) {
+      (dfsTierWriter, fileInfo, fs) =>
+        assert(setReplicationCalls.get() === 1)
+        assert(dfsTierWriter.close() === 1024)
+        // The data was persisted, not written to a closed stream.
+        assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+    }
+  }
+
   test("dfs tier writer fails close when its index cannot be written") {
     withDfsTierWriter(failOn = Utils.INDEX_SUFFIX) { (dfsTierWriter, fileInfo, fs) =>
       intercept[IOException](dfsTierWriter.close())
@@ -762,6 +1146,137 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     withDfsTierWriter(failOn = Utils.SUFFIX_HDFS_WRITE_SUCCESS) { (dfsTierWriter, fileInfo, fs) =>
       assert(dfsTierWriter.close() === 1024)
       assert(fs.exists(fileInfo.getDfsIndexPath))
+    }
+  }
+
+  test("discarding a dfs tier writer deletes its file without failing the notifier") {
+    withDfsTierWriter() { (dfsTierWriter, fileInfo, fs) =>
+      assert(fs.exists(fileInfo.getDfsPath))
+
+      dfsTierWriter.discard()
+
+      assert(dfsTierWriter.closed)
+      assert(dfsTierWriter.flushBuffer == null)
+      assert(!fs.exists(fileInfo.getDfsPath))
+      assert(!dfsTierWriter.notifier.hasException)
+      Mockito.verify(dfsTierWriter.storageManager).unregisterDiskFilePartitionWriter(
+        any[PartitionDataWriter],
+        any[File],
+        any[String],
+        any[String],
+        eqTo(fileInfo))
+    }
+  }
+
+  test("discarding a dfs tier writer finishes its cleanup when aborting its upload fails") {
+    withDfsTierWriter() { (dfsTierWriter, fileInfo, fs) =>
+      val uploadHandler = Mockito.mock(classOf[MultipartUploadHandler])
+      Mockito.doThrow(new RuntimeException("abort failed")).when(uploadHandler).abort()
+      val handlerField = classOf[DfsTierWriter].getDeclaredFields
+        .find(_.getName.endsWith("s3MultipartUploadHandler"))
+        .get
+      handlerField.setAccessible(true)
+      handlerField.set(dfsTierWriter, uploadHandler)
+
+      val e = intercept[RuntimeException](dfsTierWriter.discard())
+
+      assert(e.getMessage === "abort failed")
+      Mockito.verify(uploadHandler).close()
+      assert(!fs.exists(fileInfo.getDfsPath))
+      Mockito.verify(dfsTierWriter.storageManager).unregisterDiskFilePartitionWriter(
+        any[PartitionDataWriter],
+        any[File],
+        any[String],
+        any[String],
+        eqTo(fileInfo))
+    }
+  }
+
+  test("an interrupted dfs writer creation closes its stream and undoes the file creation") {
+    val conf = new CelebornConf()
+      .set(CelebornConf.WORKER_REUSE_HDFS_OUTPUT_STREAM_ENABLED.key, "true")
+    var streamClosed = false
+    val fs = new RawLocalFileSystem() {
+      override def create(
+          f: Path,
+          overwrite: Boolean,
+          bufferSize: Int,
+          replication: Short,
+          blockSize: Long,
+          progress: Progressable): FSDataOutputStream = {
+        val out = super.create(f, overwrite, bufferSize, replication, blockSize, progress)
+        new FSDataOutputStream(out, null) {
+          override def close(): Unit = {
+            streamClosed = true
+            super.close()
+          }
+        }
+      }
+
+      // The writer retries after a short sleep, which the interrupt status cuts short.
+      override def setReplication(src: Path, replication: Short): Boolean = {
+        Thread.currentThread().interrupt()
+        throw new IOException("injected")
+      }
+    }
+    fs.initialize(URI.create("file:///"), new Configuration())
+    val hadoopFsBefore = StorageManager.hadoopFs
+    StorageManager.hadoopFs = Map[StorageInfo.Type, FileSystem](StorageInfo.Type.HDFS -> fs).asJava
+    val dir = Files.createTempDirectory("celeborn-dfs")
+    val memoryTierWriter = prepareMemoryWriter
+    try {
+      val userIdentifier = UserIdentifier("`aa`.`bb`")
+      val fileInfo = new DiskFileInfo(
+        userIdentifier,
+        false,
+        new ReduceFileMeta(conf.shuffleChunkSize),
+        dir.resolve("1-0-0").toUri.toString,
+        StorageInfo.Type.HDFS)
+      val storageManager = Mockito.mock(classOf[StorageManager])
+      when(storageManager.localOrDfsStorageAvailable).thenReturn(true)
+      when(storageManager.createDiskFile(
+        any[PartitionLocation],
+        any[String],
+        any[Int],
+        any[String],
+        any[UserIdentifier],
+        any[PartitionType],
+        any[Boolean],
+        any[StorageInfo.Type])).thenReturn((dfsFlusher, fileInfo, null))
+      val context = new PartitionDataWriterContext(
+        1024 * 1024 * 1024,
+        PartitionSplitMode.SOFT,
+        false,
+        new PartitionLocation(1, 0, "host", 1111, 1112, 1113, 1114, PartitionLocation.Mode.PRIMARY),
+        "app1-1",
+        1,
+        userIdentifier,
+        PartitionType.REDUCE,
+        false,
+        false)
+      val policy = new StoragePolicy(conf, storageManager, new WorkerSource(conf))
+
+      try {
+        val e = intercept[CelebornIOException](policy.getEvictedFileWriter(
+          memoryTierWriter,
+          context,
+          new AtomicInteger(),
+          new FlushNotifier()))
+        assert(e.getMessage.startsWith("Interrupted"))
+        assert(Thread.currentThread().isInterrupted)
+      } finally {
+        Thread.interrupted()
+      }
+      assert(streamClosed)
+      Mockito.verify(storageManager).discardCreatedDiskFile(
+        context.getShuffleKey,
+        context.getPartitionLocation.getFileName,
+        fileInfo)
+    } finally {
+      memoryTierWriter.destroy(new IOException("test cleanup"))
+      StorageManager.hadoopFs = hadoopFsBefore
+      fs.close()
+      FileUtils.deleteDirectory(dir.toFile)
     }
   }
 

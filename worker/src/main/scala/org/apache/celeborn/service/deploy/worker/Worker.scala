@@ -388,6 +388,9 @@ private[celeborn] class Worker(
       conf.workerCleanThreads)
   val asyncReplyPool: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-rpc-async-replier")
+  val deferredPartitionOperationPool: ThreadPoolExecutor = ThreadUtils.newDaemonCachedThreadPool(
+    "worker-deferred-partition-operation",
+    math.max(2, Runtime.getRuntime.availableProcessors()))
   var createWriterThreadPool: ThreadPoolExecutor = _
   val timer = new HashedWheelTimer(ThreadUtils.namedSingleThreadFactory("worker-timer"))
 
@@ -593,8 +596,15 @@ private[celeborn] class Worker(
   }
 
   private[worker] def handleHeartbeatResponse(response: HeartbeatFromWorkerResponse): Unit = {
-    response.expiredShuffleKeys.asScala.foreach(shuffleKey => workerInfo.releaseSlots(shuffleKey))
-    cleanTaskQueue.put(response.expiredShuffleKeys)
+    if (!response.expiredShuffleKeys.isEmpty) {
+      // A Master being upgraded may still report legacy identifiers as expired.
+      val expired = new JHashSet[String](response.expiredShuffleKeys)
+      expired.removeIf(key => Utils.parseShuffleKeyForCleanup(key).isEmpty)
+      if (!expired.isEmpty) {
+        expired.asScala.foreach(workerInfo.releaseSlots)
+        cleanTaskQueue.put(expired)
+      }
+    }
 
     val workerEvent = response.workerEvent
     workerStatusManager.doTransition(workerEvent)
@@ -706,6 +716,7 @@ private[celeborn] class Worker(
         }
         checkFastFailTask = null
       }
+      deferredPartitionOperationPool.shutdown()
       if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
         forwardMessageScheduler.shutdown()
         replicateThreadPool.shutdown()

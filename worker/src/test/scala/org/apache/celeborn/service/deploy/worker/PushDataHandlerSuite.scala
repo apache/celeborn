@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.worker
 
 import java.nio.ByteBuffer
 import java.util
+import java.util.concurrent.ThreadPoolExecutor
 
 import io.netty.buffer.{ByteBuf, Unpooled}
 import org.mockito.ArgumentCaptor
@@ -28,12 +29,13 @@ import org.mockito.MockitoSugar._
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, MemoryFileInfo, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.meta.DiskStatus
-import org.apache.celeborn.common.network.buffer.NettyManagedBuffer
-import org.apache.celeborn.common.network.client.RpcResponseCallback
-import org.apache.celeborn.common.network.protocol.{PushData, PushMergedData, TransportMessage}
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PbPushMergedDataSplitPartitionInfo}
+import org.apache.celeborn.common.network.buffer.{NettyManagedBuffer, NioManagedBuffer}
+import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient, TransportClientFactory}
+import org.apache.celeborn.common.network.protocol.{PushData, PushMergedData, RpcRequest, TransportMessage}
+import org.apache.celeborn.common.protocol.{MessageType, PartitionLocation, PartitionSplitMode, PbPushMergedDataSplitPartitionInfo, PbRegionStart}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.service.deploy.worker.storage.{LocalFlusher, PartitionDataWriter}
 
@@ -51,6 +53,20 @@ import org.apache.celeborn.service.deploy.worker.storage.{LocalFlusher, Partitio
  */
 class PushDataHandlerSuite extends AnyFunSuite {
 
+  test("a truncated region start preserves the transport decoding error") {
+    val payload = PbRegionStart.newBuilder().setShuffleKey("app-1").build().toByteArray
+    val buffer = new TransportMessage(MessageType.REGION_START, payload).toByteBuffer
+    buffer.limit(buffer.limit() - 1)
+    val handler = new PushDataHandler(mock[WorkerSource])
+    val error = intercept[CelebornIOException] {
+      handler.receive(
+        mock[TransportClient],
+        new RpcRequest(1L, new NioManagedBuffer(buffer)),
+        mock[RpcResponseCallback])
+    }
+    assert(error.getMessage.contains("Invalid payload length"))
+  }
+
   // ── helpers ──────────────────────────────────────────────────────────────
 
   private val splitMinimumSize: Long = 1024L * 1024L // 1 MB
@@ -66,8 +82,8 @@ class PushDataHandlerSuite extends AnyFunSuite {
       partitionSplitEnabled: Boolean,
       diskStatus: DiskStatus = DiskStatus.HEALTHY,
       actualUsableSpace: Long = Long.MaxValue,
-      partitionLocationInfo: WorkerPartitionLocationInfo = mock[WorkerPartitionLocationInfo])
-      : PushDataHandler = {
+      partitionLocationInfo: WorkerPartitionLocationInfo = mock[WorkerPartitionLocationInfo],
+      configureWorker: Worker => Unit = _ => ()): PushDataHandler = {
     val conf = new CelebornConf()
     conf.set(CelebornConf.WORKER_PARTITION_SPLIT_ENABLED.key, partitionSplitEnabled.toString)
     conf.set(CelebornConf.WORKER_PARTITION_SPLIT_MIN_SIZE.key, splitMinimumSize.toString)
@@ -111,6 +127,7 @@ class PushDataHandlerSuite extends AnyFunSuite {
     when(mockWorker.shutdown).thenReturn(new java.util.concurrent.atomic.AtomicBoolean(false))
     when(mockWorker.registered).thenReturn(new java.util.concurrent.atomic.AtomicBoolean(true))
 
+    configureWorker(mockWorker)
     handler.init(mockWorker)
     handler
   }
@@ -376,6 +393,74 @@ class PushDataHandlerSuite extends AnyFunSuite {
         verify(accepted, never).decrementPendingWrites()
       } finally {
         body.release()
+      }
+    }
+  }
+
+  test("incomplete replica split headers fail the originating merged push") {
+    val pool = mock[ThreadPoolExecutor]
+    val factory = mock[TransportClientFactory]
+    val replica = mock[TransportClient]
+    when(factory.createClient("localhost", 4, 0)).thenReturn(replica)
+    val locations = mock[WorkerPartitionLocationInfo]
+    val handler = buildHandler(
+      partitionSplitEnabled = false,
+      partitionLocationInfo = locations,
+      configureWorker = worker => {
+        worker.conf.set(CelebornConf.WORKER_REPLICATE_RANDOM_CONNECTION_ENABLED, false)
+        worker.shufflePushDataTimeout.put("app-1", 1000L)
+        when(worker.replicateThreadPool).thenReturn(pool)
+        when(worker.replicateClientFactory).thenReturn(factory)
+      })
+    val writer = buildFileWriter(0)
+    when(writer.tryIncrementPendingWrites()).thenReturn(true)
+    val primary =
+      new PartitionLocation(0, 0, "localhost", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY)
+    primary.setPeer(new PartitionLocation(
+      0,
+      0,
+      "localhost",
+      1,
+      2,
+      3,
+      4,
+      PartitionLocation.Mode.REPLICA))
+    val location = new WorkingPartition(primary, writer)
+    val ids = Array(location.getUniqueId)
+    when(locations.getPrimaryLocations("app-1", ids)).thenReturn(Array(
+      ids.head -> (location: PartitionLocation)))
+    for (header <- Seq(
+        Array[Byte](0),
+        ByteBuffer.allocate(4).putInt(
+          MessageType.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO.getNumber).array())) {
+      val body = Unpooled.buffer(16).writeZero(16)
+      val callback = mock[RpcResponseCallback]
+      try {
+        handler.handlePushMergedData(
+          new PushMergedData(
+            PartitionLocation.Mode.PRIMARY.mode(),
+            "app-1",
+            ids,
+            Array(0),
+            new NettyManagedBuffer(body)),
+          callback)
+        val work = ArgumentCaptor.forClass(classOf[Runnable])
+        verify(pool).submit(work.capture())
+        work.getValue.run()
+        val request = ArgumentCaptor.forClass(classOf[PushMergedData])
+        val response = ArgumentCaptor.forClass(classOf[RpcResponseCallback])
+        verify(replica).pushMergedData(
+          request.capture(),
+          org.mockito.ArgumentMatchers.eq(1000L),
+          response.capture())
+        request.getValue.body().release()
+        response.getValue.onSuccess(
+          ByteBuffer.wrap(Array(StatusCode.HARD_SPLIT.getValue) ++ header))
+        verify(callback).onFailure(any(classOf[CelebornIOException]))
+        verify(callback, never).onSuccess(any(classOf[ByteBuffer]))
+      } finally {
+        if (body.refCnt() > 0) body.release(body.refCnt())
+        Mockito.clearInvocations(pool, replica)
       }
     }
   }
