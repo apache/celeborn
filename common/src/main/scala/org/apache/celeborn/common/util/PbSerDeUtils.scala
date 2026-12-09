@@ -305,6 +305,10 @@ object PbSerDeUtils {
       pbWorkerInfo.getInternalPort,
       disks,
       userResourceConsumption)
+    workerInfo.registrationId = pbWorkerInfo.getRegistrationId
+    if (pbWorkerInfo.hasWorkerStatus) {
+      workerInfo.setWorkerStatus(fromPbWorkerStatus(pbWorkerInfo.getWorkerStatus))
+    }
     workerInfo.workerIndex = if (pbWorkerInfo.hasWorkerIndex) pbWorkerInfo.getWorkerIndex else -1
     if (masterPersistWorkerNetworkLocation) {
       workerInfo.networkLocation = pbWorkerInfo.getNetworkLocation
@@ -492,7 +496,11 @@ object PbSerDeUtils {
         .map(toPbWorkerInfo(_, true, false)).asJava)
       .addAllWorkerLostEvents(workerLostEvent.asScala.map(toPbWorkerInfo(_, true, false)).asJava)
       .putAllAppHeartbeatTime(appHeartbeatTime)
-      .addAllWorkers(workers.asScala.map(toPbWorkerInfo(_, true, false)).asJava)
+      .addAllWorkers(workers.asScala.map { worker =>
+        toPbWorkerInfo(worker, true, false).toBuilder
+          .setWorkerStatus(toPbWorkerStatus(worker.getWorkerStatus))
+          .setRegistrationId(worker.registrationId).build()
+      }.asJava)
       .setPartitionTotalWritten(partitionTotalWritten)
       .setPartitionTotalFileCount(partitionTotalFileCount)
       .setShuffleTotalCount(shuffleTotalCount)

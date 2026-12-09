@@ -408,6 +408,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         .askSync(argCaptor.capture(), ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
       val registrationMessage = argCaptor.getValue;
 
+      assert(registrationMessage.getRegistrationId.nonEmpty)
       assert(registrationMessage.hasWorkerIndex)
       assert(registrationMessage.getWorkerIndex == 0)
       Assert.assertEquals(2, registrationMessage.getDisksCount)

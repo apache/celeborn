@@ -160,11 +160,21 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId) {
     updateWorkerHeartbeatMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, disks, time, workerStatus, highWorkload);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        time,
+        workerStatus,
+        highWorkload,
+        registrationId);
     updateWorkerResourceConsumptions(
-        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption, registrationId);
   }
 
   @Override
@@ -179,6 +189,7 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
       int workerIndex,
+      String registrationId,
       String requestId) {
     updateRegisterWorkerMeta(
         host,
@@ -189,9 +200,10 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
         internalPort,
         networkLocation,
         disks,
-        workerIndex);
+        workerIndex,
+        registrationId);
     updateWorkerResourceConsumptions(
-        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption, registrationId);
   }
 
   @Override

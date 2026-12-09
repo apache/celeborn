@@ -214,6 +214,7 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message WorkerStatus {
@@ -242,6 +243,7 @@ message RegisterWorkerRequest {
   int32 internalPort = 8;
   optional string networkLocation = 9;
   optional int32 workerIndex = 10;
+  string registrationId = 11;
 }
 
 message ReportWorkerUnavailableRequest {

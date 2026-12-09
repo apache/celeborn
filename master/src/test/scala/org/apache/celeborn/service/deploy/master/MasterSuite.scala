@@ -234,9 +234,8 @@ class MasterSuite extends AnyFunSuite
     master.rpcEnv.shutdown()
   }
 
-  Seq(false, true).foreach { removeAll =>
-    test(
-      s"handleRequestSlots rechecks Worker admission after its snapshot (removeAll=$removeAll)") {
+  Seq("exclude one", "exclude all", "replace registration").foreach { change =>
+    test(s"handleRequestSlots rechecks Worker admission after its snapshot ($change)") {
       val conf = new CelebornConf()
       conf.set(CelebornConf.HA_ENABLED.key, "false")
       conf.set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
@@ -249,17 +248,31 @@ class MasterSuite extends AnyFunSuite
             excluded: Set[WorkerInfo]): util.List[WorkerInfo] = {
           val snapshot = super.workersAvailable(excluded)
           assert(snapshot.size() === 4)
-          val target = PbScaleOperation.newBuilder()
-            .setExpectedWorkerReplicaNumber(if (removeAll) 0 else 3)
-          if (!removeAll) {
-            target.addReserveWorkerNumbers(1)
+          if (change == "replace registration") {
+            statusSystem.updateRegisterWorkerMeta(
+              "worker-1",
+              1,
+              2,
+              3,
+              4,
+              5,
+              "/rack",
+              util.Collections.emptyMap[String, DiskInfo](),
+              1,
+              "replacement")
+          } else {
+            val target = PbScaleOperation.newBuilder()
+              .setExpectedWorkerReplicaNumber(if (change == "exclude all") 0 else 3)
+            if (change == "exclude one") {
+              target.addReserveWorkerNumbers(1)
+            }
+            val pending = PbPendingScaleOperation.newBuilder()
+              .setOperation(target)
+              .setRemovesWorkerIndices(true)
+            assert(statusSystem.compareAndSetScaleCheckpoint(
+              0,
+              PbScaleCheckpoint.newBuilder().setPending(pending).build()))
           }
-          val pending = PbPendingScaleOperation.newBuilder()
-            .setOperation(target)
-            .setRemovesWorkerIndices(true)
-          assert(statusSystem.compareAndSetScaleCheckpoint(
-            0,
-            PbScaleCheckpoint.newBuilder().setPending(pending).build()))
           snapshot
         }
       }
@@ -293,7 +306,7 @@ class MasterSuite extends AnyFunSuite
         master.handleRequestSlots(context, request)
         verify(context).reply(captor.capture())
         val response = captor.getValue.asInstanceOf[RequestSlotsResponse]
-        if (removeAll) {
+        if (change == "exclude all") {
           assert(response.status === StatusCode.WORKER_EXCLUDED)
           assert(response.workerResource.isEmpty)
         } else {

@@ -68,6 +68,33 @@ public interface IMetadataHandler {
 
   void handleRemoveWorkersUnavailableInfo(List<WorkerInfo> unavailableWorkers, String requestId);
 
+  default void handleWorkerHeartbeat(
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      Map<String, DiskInfo> disks,
+      Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
+      long time,
+      boolean highWorkload,
+      WorkerStatus workerStatus,
+      String requestId) {
+    handleWorkerHeartbeat(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        userResourceConsumption,
+        time,
+        highWorkload,
+        workerStatus,
+        "",
+        requestId);
+  }
+
   void handleWorkerHeartbeat(
       String host,
       int rpcPort,
@@ -79,6 +106,7 @@ public interface IMetadataHandler {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId);
 
   default void handleRegisterWorker(
@@ -106,6 +134,33 @@ public interface IMetadataHandler {
         requestId);
   }
 
+  default void handleRegisterWorker(
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      int internalPort,
+      String networkLocation,
+      Map<String, DiskInfo> disks,
+      Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
+      int workerIndex,
+      String requestId) {
+    handleRegisterWorker(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        internalPort,
+        networkLocation,
+        disks,
+        userResourceConsumption,
+        workerIndex,
+        "",
+        requestId);
+  }
+
   void handleRegisterWorker(
       String host,
       int rpcPort,
@@ -117,6 +172,7 @@ public interface IMetadataHandler {
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
       int workerIndex,
+      String registrationId,
       String requestId);
 
   void handleReportWorkerUnavailable(List<WorkerInfo> failedNodes, String requestId);

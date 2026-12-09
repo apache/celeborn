@@ -596,6 +596,7 @@ private[celeborn] class Master(
           disks,
           userResourceConsumption,
           workerIndex,
+          pbRegisterWorker.getRegistrationId,
           requestId))
 
     case requestSlots @ RequestSlots(applicationId, _, _, _, _, _, _, _, _, _, _, _, _) =>
@@ -646,10 +647,12 @@ private[celeborn] class Master(
           highWorkload,
           workerStatus,
           workerStats,
-          requestId) =>
+          requestId,
+          registrationId) =>
       logDebug(s"Received heartbeat from" +
         s" worker $host:$rpcPort:$pushPort:$fetchPort:$replicatePort with $disks.")
       val targetWorker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort)
+      targetWorker.registrationId = registrationId
       val statsRef = Option(statusSystem.prepareWorkerStatsUpdate(targetWorker))
       executeWithLeaderChecker(
         context,
@@ -805,7 +808,8 @@ private[celeborn] class Master(
       workerStatus: WorkerStatus,
       workerStats: Option[WorkerStats],
       requestId: String): Unit = {
-    val registered = statusSystem.workersMap.containsKey(targetWorker.toUniqueId)
+    val registered = Option(statusSystem.workersMap.get(targetWorker.toUniqueId))
+      .exists(_.registrationId == targetWorker.registrationId)
     if (!registered) {
       logWarning(s"Received heartbeat from unknown worker ${targetWorker.toUniqueId}.")
     } else {
@@ -820,6 +824,7 @@ private[celeborn] class Master(
         System.currentTimeMillis(),
         highWorkload,
         workerStatus,
+        targetWorker.registrationId,
         requestId)
       // Later admissions, membership changes and leadership changes detach this reference.
       statsRef.foreach(_.set(workerStats.orNull))
@@ -838,17 +843,18 @@ private[celeborn] class Master(
       "EXPIRE",
       Seq(s"worker=${targetWorker.toUniqueId}"))
 
-    val workerEventInfo = statusSystem.workerEventInfos.get(targetWorker)
-    if (workerEventInfo == null) {
-      context.reply(HeartbeatFromWorkerResponse(
+    val response = statusSystem.workersMap.synchronized {
+      val current = Option(statusSystem.workersMap.get(targetWorker.toUniqueId))
+        .exists(_.registrationId == targetWorker.registrationId)
+      val event =
+        if (current && registered) Option(statusSystem.workerEventInfos.get(targetWorker))
+        else None
+      HeartbeatFromWorkerResponse(
         expiredShuffleKeys,
-        registered))
-    } else {
-      context.reply(HeartbeatFromWorkerResponse(
-        expiredShuffleKeys,
-        registered,
-        workerEventInfo.getEventType))
+        current && registered,
+        event.fold(WorkerEventType.None)(_.getEventType))
     }
+    context.reply(response)
   }
 
   private def handleReviseLostShuffle(
@@ -925,6 +931,7 @@ private[celeborn] class Master(
       disks: util.Map[String, DiskInfo],
       userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption],
       workerIndex: Int,
+      registrationId: String,
       requestId: String): Unit = {
     val workerToRegister =
       new WorkerInfo(
@@ -947,55 +954,29 @@ private[celeborn] class Master(
       return
     }
 
-    if (statusSystem.workersMap.containsKey(workerToRegister.toUniqueId)) {
-      logWarning(s"Receive RegisterWorker while worker" +
-        s" ${workerToRegister.toString()} already exists, re-register.")
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        workerIndex,
-        requestId)
-      context.reply(RegisterWorkerResponse(true, "Worker in snapshot, re-register."))
-    } else if (statusSystem.workerLostEvents.contains(workerToRegister)) {
-      logWarning(s"Receive RegisterWorker while worker $workerToRegister " +
-        s"in workerLostEvents.")
-      statusSystem.workerLostEvents.remove(workerToRegister)
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        workerIndex,
-        requestId)
-      context.reply(RegisterWorkerResponse(true, "Worker in workerLostEvents, re-register."))
-    } else {
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        workerIndex,
-        requestId)
-      logInfo(s"Registered worker $workerToRegister.")
-      context.reply(RegisterWorkerResponse(true, ""))
-    }
+    val message =
+      if (statusSystem.workersMap.containsKey(workerToRegister.toUniqueId)) {
+        "Worker in snapshot, re-register."
+      } else if (statusSystem.workerLostEvents.contains(workerToRegister)) {
+        "Worker in workerLostEvents, re-register."
+      } else {
+        ""
+      }
+    statusSystem.handleRegisterWorker(
+      host,
+      rpcPort,
+      pushPort,
+      fetchPort,
+      replicatePort,
+      internalPort,
+      networkLocation,
+      disks,
+      userResourceConsumption,
+      workerIndex,
+      registrationId,
+      requestId)
+    logInfo(s"Registered worker $workerToRegister. $message")
+    context.reply(RegisterWorkerResponse(true, message))
   }
 
   @VisibleForTesting
@@ -1033,7 +1014,9 @@ private[celeborn] class Master(
         masterSource.sample(MasterSource.OFFER_SLOTS_TIME, s"offerSlots-${Random.nextInt()}") {
           statusSystem.workersMap.synchronized {
             val currentAvailable = new util.ArrayList[WorkerInfo](availableWorkers)
-            currentAvailable.retainAll(statusSystem.availableWorkers)
+            currentAvailable.removeIf(worker =>
+              (statusSystem.workersMap.get(worker.toUniqueId) ne worker) ||
+                !statusSystem.availableWorkers.contains(worker))
             if (currentAvailable.isEmpty) {
               None
             } else {

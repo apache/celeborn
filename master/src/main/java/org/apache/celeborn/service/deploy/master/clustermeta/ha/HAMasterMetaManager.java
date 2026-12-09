@@ -359,9 +359,11 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId) {
     ResourceProtos.WorkerHeartbeatRequest workerHeartbeatRequest =
         ResourceProtos.WorkerHeartbeatRequest.newBuilder()
+            .setRegistrationId(registrationId)
             .setHost(host)
             .setRpcPort(rpcPort)
             .setPushPort(pushPort)
@@ -375,7 +377,13 @@ public class HAMasterMetaManager extends AbstractMetaManager {
     if (heartbeatAggregator != null) {
       heartbeatAggregator.offerWorkerHeartbeat(workerHeartbeatRequest);
       updateWorkerResourceConsumptions(
-          host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          userResourceConsumption,
+          registrationId);
       return;
     }
     try {
@@ -386,7 +394,13 @@ public class HAMasterMetaManager extends AbstractMetaManager {
               .setWorkerHeartbeatRequest(workerHeartbeatRequest)
               .build());
       updateWorkerResourceConsumptions(
-          host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          userResourceConsumption,
+          registrationId);
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle worker heartbeat for {} failed!", host, e);
       throw e;
@@ -405,10 +419,12 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
       int workerIndex,
+      String registrationId,
       String requestId) {
     try {
       ResourceProtos.RegisterWorkerRequest.Builder register =
           ResourceProtos.RegisterWorkerRequest.newBuilder()
+              .setRegistrationId(registrationId)
               .setHost(host)
               .setRpcPort(rpcPort)
               .setPushPort(pushPort)
@@ -436,7 +452,13 @@ public class HAMasterMetaManager extends AbstractMetaManager {
         ratisServer.submitRequest(request);
       }
       updateWorkerResourceConsumptions(
-          host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          userResourceConsumption,
+          registrationId);
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle worker register for {} failed!", host, e);
       throw e;

@@ -69,6 +69,10 @@ Pod ordinal. During the rollout, a Worker registered with index `-1` cannot conf
 is safe to remove. If the platform adapter does not report live Pod ordinals, the Master treats
 every ordinal in the StatefulSet spec as potentially live.
 
+Upgraded Workers include a registration ID in heartbeats. When a Pod
+restarts at the same address, the Master requires an Idle heartbeat from the new registration
+before removing that ordinal. Older Workers identify themselves by address alone.
+
 During an HA Master upgrade from a version without scale checkpoints, keep
 `celeborn.scale.up.enabled` and `celeborn.scale.down.enabled` set to `false` in both static and
 dynamic configuration until every Master supports scale checkpoint entries. After a Master

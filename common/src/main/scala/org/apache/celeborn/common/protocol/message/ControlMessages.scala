@@ -95,11 +95,13 @@ object ControlMessages extends Logging {
         disks: Map[String, DiskInfo],
         userResourceConsumption: Map[UserIdentifier, ResourceConsumption],
         requestId: String,
-        workerIndex: Int = -1): PbRegisterWorker = {
+        workerIndex: Int = -1,
+        registrationId: String = ""): PbRegisterWorker = {
       val pbDisks = disks.values.map(PbSerDeUtils.toPbDiskInfo).asJava
       val pbUserResourceConsumption =
         PbSerDeUtils.toPbUserResourceConsumption(userResourceConsumption.asJava)
       val builder = PbRegisterWorker.newBuilder()
+        .setRegistrationId(registrationId)
         .setHost(host)
         .setRpcPort(rpcPort)
         .setPushPort(pushPort)
@@ -129,7 +131,8 @@ object ControlMessages extends Logging {
       highWorkload: Boolean,
       workerStatus: WorkerStatus,
       workerStats: Option[WorkerStats] = None,
-      override var requestId: String = ZERO_UUID) extends MasterRequestMessage
+      override var requestId: String = ZERO_UUID,
+      registrationId: String = "") extends MasterRequestMessage
 
   case class HeartbeatFromWorkerResponse(
       expiredShuffleKeys: util.HashSet[String],
@@ -619,11 +622,13 @@ object ControlMessages extends Logging {
           highWorkload,
           workerStatus,
           workerStats,
-          requestId) =>
+          requestId,
+          registrationId) =>
       val pbDisks = disks.map(PbSerDeUtils.toPbDiskInfo).asJava
       val pbUserResourceConsumption =
         PbSerDeUtils.toPbUserResourceConsumption(userResourceConsumption)
       val payload = PbHeartbeatFromWorker.newBuilder()
+        .setRegistrationId(registrationId)
         .setHost(host)
         .setRpcPort(rpcPort)
         .setPushPort(pushPort)
@@ -1147,7 +1152,8 @@ object ControlMessages extends Logging {
           pbHeartbeatFromWorker.getHighWorkload,
           workerStatus,
           workerStats,
-          pbHeartbeatFromWorker.getRequestId)
+          pbHeartbeatFromWorker.getRequestId,
+          pbHeartbeatFromWorker.getRegistrationId)
 
       case HEARTBEAT_FROM_WORKER_RESPONSE_VALUE =>
         val pbHeartbeatFromWorkerResponse =

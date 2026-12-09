@@ -245,7 +245,8 @@ public class MetaHandler {
               internalPort,
               networkLocation,
               diskInfos,
-              register.hasWorkerIndex() ? register.getWorkerIndex() : -1);
+              register.hasWorkerIndex() ? register.getWorkerIndex() : -1,
+              register.getRegistrationId());
           break;
 
         case ReportWorkerUnavailable:
@@ -378,7 +379,8 @@ public class MetaHandler {
         diskInfos,
         workerHeartbeat.getTime(),
         workerStatus,
-        highWorkload);
+        highWorkload,
+        workerHeartbeat.getRegistrationId());
   }
 
   private void handleAppHeartbeat(PbMetaAppHeartbeatRequest appHeartbeat) {

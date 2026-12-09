@@ -588,7 +588,8 @@ private[celeborn] class Worker(
         activeShuffleKeys,
         highWorkload,
         workerStatusManager.currentWorkerStatus,
-        workerStats),
+        workerStats,
+        registrationId = workerInfo.registrationId),
       classOf[HeartbeatFromWorkerResponse])
     handleHeartbeatResponse(response)
   }
@@ -753,6 +754,7 @@ private[celeborn] class Worker(
   }
 
   private def registerWithMaster(): Unit = {
+    val newRegistrationId = UUID.randomUUID().toString
     var registerTimeout = conf.registerWorkerTimeout
     val interval = 2000
     var exception: Throwable = null
@@ -773,7 +775,8 @@ private[celeborn] class Worker(
               workerInfo.diskInfos.asScala.toMap,
               handleResourceConsumption().asScala.toMap,
               MasterClient.genRequestId(),
-              workerInfo.workerIndex),
+              workerInfo.workerIndex,
+              newRegistrationId),
             classOf[PbRegisterWorkerResponse])
         } catch {
           case throwable: Throwable =>
@@ -786,6 +789,7 @@ private[celeborn] class Worker(
         }
       // Register successfully
       if (null != resp && resp.getSuccess) {
+        workerInfo.registrationId = newRegistrationId
         registered.set(true)
         registeredInMasterView.set(true)
         logInfo("Register worker successfully.")

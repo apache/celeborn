@@ -192,6 +192,8 @@ message PbWorkerInfo {
   string networkLocation = 9;
   int64 nextInterruptionNotice = 10; // Unix timestamp when disruption is expected to be initiated
   optional int32 workerIndex = 11;
+  PbWorkerStatus workerStatus = 12;
+  string registrationId = 13;
 }
 
 message PbFileGroup {
@@ -211,6 +213,7 @@ message PbRegisterWorker {
   int32 internalPort = 10;
   string networkLocation = 11;
   optional int32 workerIndex = 12;
+  string registrationId = 13;
 }
 
 message PbMetaRegisterWorkerRequest {
@@ -224,6 +227,7 @@ message PbMetaRegisterWorkerRequest {
   int32 internalPort = 8;
   string networkLocation = 9;
   optional int32 workerIndex = 10;
+  string registrationId = 11;
 }
 
 message PbHeartbeatFromWorker {
@@ -239,6 +243,7 @@ message PbHeartbeatFromWorker {
   map<string, int64> estimatedAppDiskUsage = 10;
   bool highWorkload = 11;
   PbWorkerStatus workerStatus = 12;
+  string registrationId = 13;
 }
 
 message PbMetaWorkerHeartbeatRequest {
@@ -253,6 +258,7 @@ message PbMetaWorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   PbWorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message PbWorkerStatus {

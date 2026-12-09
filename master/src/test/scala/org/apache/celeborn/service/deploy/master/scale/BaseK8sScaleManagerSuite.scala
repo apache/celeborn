@@ -18,7 +18,7 @@
 package org.apache.celeborn.service.deploy.master.scale
 
 import java.io.IOException
-import java.nio.file.AccessDeniedException
+import java.nio.file.{AccessDeniedException, Files}
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 
@@ -1761,6 +1761,61 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         f.manager.tick()
         val expected = if (exclusion == "none") Seq.empty else Seq(5)
         assert(f.manager.operations.map(_.specWorkerCnt).toSeq == expected)
+      }
+    }
+  }
+
+  test("a same-address restart requires an Idle heartbeat from the new registration") {
+    withManager(3, 2) { f =>
+      f.register(0, 1)
+      val w = f.workerId(2)
+      def register(id: String): Unit =
+        f.meta.updateRegisterWorkerMeta(
+          w.host,
+          1,
+          2,
+          3,
+          4,
+          5,
+          "/rack",
+          Collections.emptyMap[String, DiskInfo](),
+          2,
+          id)
+      def idle(id: String): Unit =
+        f.meta.updateWorkerHeartbeatMeta(
+          w.host,
+          1,
+          2,
+          3,
+          4,
+          Collections.emptyMap[String, DiskInfo](),
+          f.manager.now,
+          new WorkerStatus(State.Idle_VALUE, f.manager.now),
+          false,
+          id)
+
+      register("old")
+      idle("old")
+      register("new")
+      idle("old")
+      assert(f.worker(2).getWorkerStatus.getState == State.Normal)
+      assert(f.meta.prepareWorkerStatsUpdate(w) == null)
+      f.manager.tick()
+      assert(f.manager.operations.isEmpty)
+      idle("new")
+      assert(f.worker(2).getWorkerStatus.getState == State.Idle)
+      f.manager.tick()
+      assert(f.manager.operations.map(_.specWorkerCnt).toSeq == Seq(2))
+
+      val path = Files.createTempFile("scale-registration", ".pb")
+      try {
+        f.meta.writeMetaInfoToFile(path.toFile)
+        f.meta.restoreMetaFromFile(path.toFile)
+        assert(f.worker(2).registrationId == "new")
+        assert(f.worker(2).getWorkerStatus.getState == State.Idle)
+        assert(f.meta.workersMap.containsKey(w.toUniqueId))
+      } finally {
+        Files.deleteIfExists(path)
       }
     }
   }
