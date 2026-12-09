@@ -58,7 +58,8 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     setField(
       manager,
       "celebornShuffleIdToAppShuffleIdMap",
-      JavaUtils.newConcurrentHashMap[Int, Int]())
+      JavaUtils.newConcurrentHashMap[Int, Integer]())
+    setField(manager, "unregisterShuffleTime", JavaUtils.newConcurrentHashMap[Int, Long]())
     setField(manager, "unregisterShuffleCallback", None)
     setField(manager, "validateCelebornShuffleIdForClean", None)
     manager.registerReportTaskShuffleFetchFailurePreCheck(new java.util.function.Function[
@@ -70,7 +71,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     setField(manager, "commitManager", commit)
     setField(manager, "shufflePartitionType", JavaUtils.newConcurrentHashMap[Int, PartitionType]())
     when(manager.getPartitionType(anyInt())).thenReturn(PartitionType.REDUCE)
-    doNothing().when(manager).unregisterShuffle(anyInt())
+    when(commit.isStageEnd(anyInt())).thenReturn(true)
     when(commit.finishPartition(anyInt(), anyInt(), anyInt(), anyInt(), any[CommitMetadata]))
       .thenReturn((true, ""))
     when(commit.areAllMapperAttemptsFinished(anyInt())).thenReturn(true)
@@ -100,13 +101,16 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
   private def shuffleId(
       manager: LifecycleManager,
       attempt: Int,
-      appId: Int = 10): PbGetShuffleIdResponse = {
+      appId: Int = 10,
+      isWriter: Boolean = true,
+      isBarrierStage: Boolean = false): PbGetShuffleIdResponse = {
     reply(
       manager,
       PbGetShuffleId.newBuilder()
         .setAppShuffleId(appId)
         .setAppShuffleIdentifier(s"$appId-0-$attempt")
-        .setIsShuffleWriter(true)
+        .setIsShuffleWriter(isWriter)
+        .setIsBarrierStage(isBarrierStage)
         .build()).asInstanceOf[PbGetShuffleIdResponse]
   }
 
@@ -126,10 +130,45 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
       .asInstanceOf[PbReadReducerPartitionEndResponse]
   }
 
+  private def stubStageEndSend(manager: LifecycleManager): Unit = {
+    val rpcEnv = mock(classOf[RpcEnv])
+    val endpoint = mock(classOf[RpcEndpointRef])
+    when(manager.rpcEnv).thenReturn(rpcEnv)
+    when(rpcEnv.endpointRef(manager)).thenReturn(endpoint)
+    setField(manager, "mapperEndCallback", None)
+  }
+
+  private def mapperEnd(manager: LifecycleManager, id: Int, mapId: Int): Unit = {
+    val response = reply(
+      manager,
+      MapperEnd(
+        id,
+        mapId,
+        0,
+        2,
+        -1,
+        Collections.emptyMap(),
+        0,
+        Array.empty,
+        Array.empty,
+        SerdeVersion.V1)).asInstanceOf[MapperEndResponse]
+    assert(response.status == StatusCode.SUCCESS)
+  }
+
+  private def observeFetchStatus(manager: LifecycleManager)
+      : mutable.ArrayBuffer[(Int, Int, FetchStatus)] = {
+    val observations = mutable.ArrayBuffer.empty[(Int, Int, FetchStatus)]
+    manager.registerShuffleMappingListener((appId, _, id, status) => {
+      observations += ((appId, id, status))
+    })
+    observations
+  }
+
   Seq(1, 0).foreach { end =>
     test(
       s"partial integrity failure cannot trigger stage rerun or accept corrected reports, end=$end") {
       val (manager, commit, callbacks) = fixture()
+      val observations = observeFetchStatus(manager)
       val id = shuffleId(manager, 0).getShuffleId
       when(commit.finishPartition(anyInt(), anyInt(), anyInt(), anyInt(), any[CommitMetadata]))
         .thenReturn((false, validationError))
@@ -143,6 +182,8 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
       when(commit.finishPartition(anyInt(), anyInt(), anyInt(), anyInt(), any[CommitMetadata]))
         .thenReturn((true, ""))
       assert(finish(manager, id, end).getErrorMsg == validationError)
+      assert(!shuffleId(manager, 1, isWriter = false).getSuccess)
+      assert(observations.toList == List((10, id, AVAILABLE), (10, id, UNAVAILABLE)))
       verify(commit, times(1)).finishPartition(
         anyInt(),
         anyInt(),
@@ -170,11 +211,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
 
   test("shuffle mapping reports pending, mapper completion and invalidation for a reused ID") {
     val (manager, commit, _) = fixture()
-    val rpcEnv = mock(classOf[RpcEnv])
-    val endpoint = mock(classOf[RpcEndpointRef])
-    when(manager.rpcEnv).thenReturn(rpcEnv)
-    when(rpcEnv.endpointRef(manager)).thenReturn(endpoint)
-    setField(manager, "mapperEndCallback", None)
+    stubStageEndSend(manager)
     setField(manager, "celebornSkewShuffleCheckCallback", None)
     manager.registerAppShuffleDeterminate(10, determinate = true)
 
@@ -194,32 +231,15 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
       any(),
       any())).thenReturn((true, false), (true, true), (true, true))
 
-    def mapperEnd(id: Int, mapId: Int): Unit = {
-      val response = reply(
-        manager,
-        MapperEnd(
-          id,
-          mapId,
-          0,
-          2,
-          -1,
-          Collections.emptyMap(),
-          0,
-          Array.empty,
-          Array.empty,
-          SerdeVersion.V1)).asInstanceOf[MapperEndResponse]
-      assert(response.status == StatusCode.SUCCESS)
-    }
-
     val first = shuffleId(manager, 0).getShuffleId
     assert(shuffleId(manager, 1).getShuffleId == first)
-    mapperEnd(first, 0)
+    mapperEnd(manager, first, 0)
     assert(observations.map(_._4).toList == List(PENDING, PENDING))
-    mapperEnd(first, 1)
+    mapperEnd(manager, first, 1)
     when(commit.areAllMapperAttemptsFinished(first)).thenReturn(true)
     assert(shuffleId(manager, 1).getShuffleId == first)
     assert(fetchFailure(manager, first))
-    mapperEnd(first, 1)
+    mapperEnd(manager, first, 1)
     fetchFailure(manager, first)
     val second = shuffleId(manager, 2).getShuffleId
     assert(first != second)
@@ -232,10 +252,10 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
       (10, "10-0-1", first, AVAILABLE),
       (10, "10-0-0", first, UNAVAILABLE),
       (10, "10-0-2", second, PENDING),
-      (10, "10-0-2", second, UNAVAILABLE)))
+      (10, "", second, UNAVAILABLE)))
   }
 
-  test("barrier failure reports the physical shuffle as unavailable") {
+  test("barrier failure and rerun each report the unregistered shuffle once") {
     val (manager, _, _) = fixture()
     val statuses = mutable.ArrayBuffer.empty[FetchStatus]
     manager.registerShuffleMappingListener((_, _, _, status) => statuses += status)
@@ -247,6 +267,63 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
       .getSuccess)
     assert(shuffleId(manager, 0).getShuffleId == id)
     assert(statuses.toList == List(AVAILABLE, UNAVAILABLE))
+    val second = shuffleId(manager, 1, isBarrierStage = true).getShuffleId
+    val third = shuffleId(manager, 2, isBarrierStage = true).getShuffleId
+    assert(Set(id, second, third).size == 3)
+    assert(statuses.toList == List(AVAILABLE, UNAVAILABLE, AVAILABLE, UNAVAILABLE, AVAILABLE))
+  }
+
+  test("physical unregister reports only a mapped shuffle once") {
+    val (manager, _, _) = fixture()
+    val observations = observeFetchStatus(manager)
+    manager.registerAppShuffleDeterminate(0, determinate = false)
+    val first = shuffleId(manager, 0, appId = 0).getShuffleId
+    val replacement = shuffleId(manager, 1, appId = 0).getShuffleId
+    assert(first != replacement)
+
+    manager.unregisterShuffle(first)
+    manager.unregisterShuffle(first)
+    manager.unregisterShuffle(Int.MaxValue)
+
+    assert(manager.getUnregisterShuffleTime().containsKey(first))
+    assert(manager.getUnregisterShuffleTime().containsKey(Int.MaxValue))
+    assert(observations.toList ==
+      List((0, first, AVAILABLE), (0, replacement, AVAILABLE), (0, first, UNAVAILABLE)))
+  }
+
+  test("terminal integrity failure reports every physical ID once and blocks late availability") {
+    val (manager, commit, _) = fixture()
+    stubStageEndSend(manager)
+    setField(manager, "celebornSkewShuffleCheckCallback", None)
+    val observations = observeFetchStatus(manager)
+    val first = shuffleId(manager, 0).getShuffleId
+    val second = shuffleId(manager, 1).getShuffleId
+    assert(first != second)
+    manager.registerAppShuffleDeterminate(10, determinate = true)
+    assert(shuffleId(manager, 2).getShuffleId == second)
+    manager.getShuffleIdMapping.get(10).put("10-0-2", (second, true))
+    manager.unregisterShuffle(first)
+    observations.clear()
+
+    when(commit.finishPartition(anyInt(), anyInt(), anyInt(), anyInt(), any[CommitMetadata]))
+      .thenReturn((false, validationError))
+    assert(finish(manager, first, 1).getErrorMsg == validationError)
+    assert(finish(manager, second, 1).getErrorMsg == validationError)
+    assert(finish(manager, first, 1).getErrorMsg == validationError)
+    assert(!shuffleId(manager, 3, isWriter = false).getSuccess)
+
+    when(commit.finishMapperAttempt(
+      anyInt(),
+      anyInt(),
+      anyInt(),
+      anyInt(),
+      anyInt(),
+      any(),
+      anyInt(),
+      any(),
+      any())).thenReturn((true, true))
+    mapperEnd(manager, second, 1)
+    assert(observations.toList == List((10, first, UNAVAILABLE), (10, second, UNAVAILABLE)))
   }
 
   test("ordinary fetch failure and full-partition integrity failure retain stage rerun") {
