@@ -30,9 +30,14 @@ CELEBORN_WORKER_OFFHEAP_MEMORY=4g
 ```
 3. Modify configurations in `$CELEBORN_HOME/conf/celeborn-defaults.conf`.
 
-For local shuffle storage, the Java filesystem provider must support `SecureDirectoryStream`
-(the default Linux provider does). The configured working directory can be a mount or symbolic
-link. Application and shuffle directories below it must be real directories.
+The configured local shuffle working directory can be a mount or symbolic link. A configured
+symbolic link can also point to a working directory created with a different filename encoding.
+Application and shuffle directories below the working directory must be real directories.
+On x86-64 and AArch64 Linux with `/proc/self/fd` available, the Worker creates directories
+relative to their opened parent,
+preserving the parent's permission inheritance and requiring only traversal permission to open
+an existing directory. When the native operations are unavailable, the Worker uses the Java
+filesystem provider's `SecureDirectoryStream` and requires read access to those directories.
 
 EXAMPLE: single master cluster
 ```properties

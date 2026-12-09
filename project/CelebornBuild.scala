@@ -112,6 +112,7 @@ object Dependencies {
   val commonsIo = "commons-io" % "commons-io" % commonsIoVersion
   val commonsLang3 = "org.apache.commons" % "commons-lang3" % commonsLang3Version
   val commonsLogging = "commons-logging" % "commons-logging" % commonsLoggingVersion
+  val jna = "net.java.dev.jna" % "jna" % "5.19.1"
   val jdkTools = "com.github.olivergondza" % "maven-jdk-tools-wrapper" % jdkToolsVersion
   val findbugsJsr305 = "com.google.code.findbugs" % "jsr305" % findbugsVersion
   val guava = "com.google.guava" % "guava" % guavaVersion excludeAll(
@@ -896,6 +897,7 @@ object CelebornWorker {
         Dependencies.log4jSlf4jImpl,
         Dependencies.disruptor,
         Dependencies.leveldbJniAll,
+        Dependencies.jna,
         Dependencies.roaringBitmap,
         Dependencies.rocksdbJni,
         Dependencies.scalatestMockito % "test",

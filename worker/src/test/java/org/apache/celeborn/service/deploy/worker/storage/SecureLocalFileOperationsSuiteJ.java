@@ -15,9 +15,11 @@
  * limitations under the License.
  */
 
-package org.apache.celeborn.common.util;
+package org.apache.celeborn.service.deploy.worker.storage;
 
 import static org.junit.Assert.*;
+import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeTrue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -26,6 +28,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -90,6 +93,53 @@ public class SecureLocalFileOperationsSuiteJ {
       }
     } finally {
       writers.shutdownNow();
+    }
+  }
+
+  @Test
+  public void shuffleDirectoryInheritsSetgidFromItsApplication() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    assumeTrue(LinuxLocalDirectory.isSupported(root));
+    Files.setAttribute(root, "unix:mode", 0700);
+    Path app = Files.createDirectory(root.resolve("app"));
+    Files.setAttribute(app, "unix:mode", 02750);
+
+    Path data = app.resolve("0/data");
+    SecureLocalFileOperations.createDataFile(root, data);
+
+    Path shuffle = data.getParent();
+    int mode = (int) Files.getAttribute(shuffle, "unix:mode");
+    assertEquals(02000, mode & 02000);
+    assertEquals(
+        Files.getAttribute(app, "posix:group"), Files.getAttribute(shuffle, "posix:group"));
+  }
+
+  @Test
+  public void createReopenAndDeleteWithoutDirectoryReadPermission() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    assumeTrue(LinuxLocalDirectory.isSupported(root));
+    Path app = Files.createDirectory(root.resolve("app"));
+    Path shuffle = app.resolve("0");
+    Path data = shuffle.resolve("data");
+    Path index = shuffle.resolve("data.index");
+    try {
+      Files.setPosixFilePermissions(app, PosixFilePermissions.fromString("-wx------"));
+      assumeFalse("current user can still read the directory", Files.isReadable(app));
+      SecureLocalFileOperations.createDataFile(root, data);
+      Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("-wx------"));
+      try (FileChannel channel = SecureLocalFileOperations.openDataFile(root, data);
+          FileChannel indexChannel = SecureLocalFileOperations.createIndexFile(root, index)) {
+        channel.write(ByteBuffer.wrap(new byte[] {5}));
+        indexChannel.write(ByteBuffer.wrap(new byte[] {6}));
+      }
+      SecureLocalFileOperations.deleteFile(root, data);
+      assertFalse(Files.exists(data));
+      assertArrayEquals(new byte[] {6}, Files.readAllBytes(index));
+    } finally {
+      Files.setPosixFilePermissions(app, PosixFilePermissions.fromString("rwx------"));
+      if (Files.exists(shuffle)) {
+        Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("rwx------"));
+      }
     }
   }
 

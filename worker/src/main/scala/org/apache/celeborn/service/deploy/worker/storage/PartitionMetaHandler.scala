@@ -33,7 +33,6 @@ import org.slf4j.{Logger, LoggerFactory}
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MapFileMeta, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PbPushDataHandShake, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo}
 import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.SecureLocalFileOperations
 
 /**
  * It's the specific logic for reduce partition writer, map partition writer and map segment partition writer

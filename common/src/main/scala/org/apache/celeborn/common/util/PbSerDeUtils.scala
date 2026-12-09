@@ -187,6 +187,14 @@ object PbSerDeUtils {
       data: Array[Byte],
       cache: ConcurrentHashMap[String, UserIdentifier],
       mountPoints: util.HashSet[String]): ConcurrentHashMap[String, DiskFileInfo] = {
+    fromPbFileInfoMap(data, cache, (path: String) => DeviceInfo.getMountPoint(path, mountPoints))
+  }
+
+  @throws[InvalidProtocolBufferException]
+  def fromPbFileInfoMap(
+      data: Array[Byte],
+      cache: ConcurrentHashMap[String, UserIdentifier],
+      mountPointForPath: String => String): ConcurrentHashMap[String, DiskFileInfo] = {
     val pbFileInfoMap = PbFileInfoMap.parseFrom(data)
     val fileInfoMap = JavaUtils.newConcurrentHashMap[String, DiskFileInfo]
     pbFileInfoMap.getValuesMap.entrySet().asScala.foreach { entry =>
@@ -197,14 +205,14 @@ object PbSerDeUtils {
       if (!cache.containsKey(userIdentifierKey)) {
         val fileInfo = fromPbFileInfo(pbFileInfo)
         if (fileInfo.getFileMeta.isInstanceOf[MapFileMeta]) {
-          fileInfo.setMountPoint(DeviceInfo.getMountPoint(fileInfo.getFilePath, mountPoints))
+          fileInfo.setMountPoint(mountPointForPath(fileInfo.getFilePath))
         }
         cache.put(userIdentifierKey, fileInfo.getUserIdentifier)
         fileInfoMap.put(fileName, fileInfo)
       } else {
         val fileInfo = fromPbFileInfo(pbFileInfo, cache.get(userIdentifierKey))
         if (fileInfo.getFileMeta.isInstanceOf[MapFileMeta]) {
-          fileInfo.setMountPoint(DeviceInfo.getMountPoint(fileInfo.getFilePath, mountPoints))
+          fileInfo.setMountPoint(mountPointForPath(fileInfo.getFilePath))
         }
         fileInfoMap.put(fileName, fileInfo)
       }

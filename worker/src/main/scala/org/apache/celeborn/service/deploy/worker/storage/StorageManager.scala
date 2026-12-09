@@ -45,7 +45,7 @@ import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
 import org.apache.celeborn.common.protocol.StorageInfo.Type
 import org.apache.celeborn.common.quota.ResourceConsumption
-import org.apache.celeborn.common.util.{CelebornExitKind, CelebornHadoopUtils, CollectionUtils, DiskUtils, JavaUtils, PbSerDeUtils, SecureLocalFileOperations, ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{CelebornExitKind, CelebornHadoopUtils, CollectionUtils, DiskUtils, JavaUtils, PbSerDeUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker._
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.MemoryPressureListener
@@ -100,7 +100,6 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
     DeviceInfo.getDeviceAndDiskInfos(workingDirInfos, conf)
   }
-  val mountPoints = new util.HashSet[String](diskInfos.keySet())
 
   val remoteDiskInfos: Option[Set[DiskInfo]] = remoteStorageDirs.flatMap { dirs =>
     val diskInfoSet = dirs.map { case (storageInfoType, _) =>
@@ -371,7 +370,10 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           val shuffleKey = parseDbShuffleKey(key)
           try {
             if (Utils.parseShuffleKeyForCleanup(shuffleKey).isDefined) {
-              val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
+              val files = PbSerDeUtils.fromPbFileInfoMap(
+                entry.getValue,
+                cache,
+                (path: String) => DeviceInfo.getMountPoint(path, diskInfos))
               logDebug(s"Reload DB: $shuffleKey -> $files")
               diskFileInfos.put(shuffleKey, files)
               committedFileInfos.put(shuffleKey, files)
@@ -1427,7 +1429,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         startApplicationFileCreation(appId)
         try {
           val dir = availableLocalWorkingDir(appId, suggestedMountPoint, dirs)
-          val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, mountPoints)
+          val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, diskInfos)
           val file = new File(new File(dir, s"$appId/$shuffleId"), fileName)
           val filePath = file.getAbsolutePath
           try {
