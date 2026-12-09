@@ -1820,6 +1820,52 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     }
   }
 
+  test("a heartbeat acknowledges only the event whose final state it observed") {
+    withManager(1, 1) { f =>
+      f.register(0)
+      val workers = Seq(f.worker(0)).asJava
+      def enqueue(event: WorkerEventType): Unit = {
+        assert(f.meta.handleAutoscalerWorkerEvent(
+          event.getNumber,
+          workers,
+          MasterClient.genRequestId(),
+          -1L).getStatus == Status.OK)
+      }
+
+      enqueue(WorkerEventType.DecommissionThenIdle)
+      f.heartbeatWithEventUpdate(0, State.Idle) {
+        enqueue(WorkerEventType.Recommission)
+      }
+      assert(f.event(0).contains(WorkerEventType.Recommission))
+      f.heartbeat(0, State.Normal)
+      assert(f.event(0).isEmpty)
+    }
+  }
+
+  test("a superseded Normal acknowledgement preserves decommission tracking") {
+    withManager(1, 1) { f =>
+      f.register(0)
+      val worker = f.worker(0)
+      val workers = Seq(worker).asJava
+      f.meta.handleReportWorkerDecommission(workers, MasterClient.genRequestId())
+      f.heartbeat(0, State.Idle)
+      assert(f.meta.handleAutoscalerWorkerEvent(
+        WorkerEventType.Recommission_VALUE,
+        workers,
+        MasterClient.genRequestId(),
+        -1L).getStatus == Status.OK)
+
+      f.heartbeatWithEventUpdate(0, State.Normal) {
+        assert(f.meta.handleWorkerEvent(
+          WorkerEventType.Decommission_VALUE,
+          workers,
+          MasterClient.genRequestId()).getSuccess)
+      }
+      assert(f.meta.decommissionWorkers.contains(worker))
+      assert(f.event(0).contains(WorkerEventType.Decommission))
+    }
+  }
+
   private def withManager(
       spec: Int,
       target: Int,
@@ -1971,7 +2017,29 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
     def event(index: Int): Option[WorkerEventType] =
       Option(meta.workerEventInfos.get(worker(index))).map(_.getEventType)
 
-    def heartbeat(index: Int, state: State, metaManager: AbstractMetaManager = meta): Unit = {
+    def heartbeatWithEventUpdate(index: Int, state: State)(updateEvent: => Unit): Unit = {
+      val status = new WorkerStatus(state.getNumber, manager.now) {
+        private var firstRead = true
+
+        override def getState: State = {
+          if (firstRead) {
+            firstRead = false
+            assert(Thread.holdsLock(meta.workersMap))
+            updateEvent
+          }
+          super.getState
+        }
+      }
+      heartbeat(index, status, meta)
+    }
+
+    def heartbeat(index: Int, state: State, metaManager: AbstractMetaManager = meta): Unit =
+      heartbeat(index, new WorkerStatus(state.getNumber, manager.now), metaManager)
+
+    private def heartbeat(
+        index: Int,
+        status: WorkerStatus,
+        metaManager: AbstractMetaManager): Unit = {
       val w = workerId(index)
       metaManager.updateWorkerHeartbeatMeta(
         w.host,
@@ -1981,7 +2049,7 @@ class BaseK8sScaleManagerSuite extends AnyFunSuite {
         w.replicatePort,
         Collections.emptyMap[String, DiskInfo](),
         manager.now,
-        new WorkerStatus(state.getNumber, manager.now),
+        status,
         false)
     }
   }

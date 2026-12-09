@@ -394,12 +394,12 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       registered.setWorkLoad(highWorkload);
 
       WorkerEventInfo event = workerEventInfos.get(worker);
-      if (event != null && WorkerStatusUtils.meetFinalState(event, workerStatus)) {
-        workerEventInfos.remove(worker);
-        if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-          shutdownWorkers.remove(worker);
-          decommissionWorkers.remove(worker);
-        }
+      if (event != null
+          && WorkerStatusUtils.meetFinalState(event, workerStatus)
+          && workerEventInfos.remove(worker, event)
+          && workerStatus.getState() == PbWorkerStatus.State.Normal) {
+        shutdownWorkers.remove(worker);
+        decommissionWorkers.remove(worker);
       }
 
       // If using HDFSONLY mode, workers with empty disks should not be put into excluded worker
