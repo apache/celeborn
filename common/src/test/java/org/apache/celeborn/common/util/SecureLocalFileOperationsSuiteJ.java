@@ -1,0 +1,113 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.celeborn.common.util;
+
+import static org.junit.Assert.*;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+public class SecureLocalFileOperationsSuiteJ {
+  @Rule public final TemporaryFolder temp = new TemporaryFolder();
+
+  @Test
+  public void createAndReopenBelowConfiguredRoot() throws IOException {
+    Path root = temp.getRoot().toPath().resolve("working");
+    Path data = root.resolve("app-1/0/data");
+    SecureLocalFileOperations.createDataFile(root, data);
+    try (FileChannel channel = SecureLocalFileOperations.openDataFile(root, data)) {
+      channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+    }
+    assertThrows(
+        FileAlreadyExistsException.class,
+        () -> SecureLocalFileOperations.createDataFile(root, data));
+    assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(data));
+    Path index = data.resolveSibling("data.index");
+    try (FileChannel channel = SecureLocalFileOperations.createIndexFile(root, index)) {
+      channel.write(ByteBuffer.wrap(new byte[] {4}));
+    }
+    assertThrows(
+        FileAlreadyExistsException.class,
+        () -> SecureLocalFileOperations.createIndexFile(root, index));
+    SecureLocalFileOperations.deleteFile(root, data);
+    SecureLocalFileOperations.deleteFile(root, data);
+    assertThrows(
+        NoSuchFileException.class, () -> SecureLocalFileOperations.openDataFile(root, data));
+    assertArrayEquals(new byte[] {4}, Files.readAllBytes(index));
+  }
+
+  @Test
+  public void parallelWritersCanCreatePartitionsInANewShuffle() throws Exception {
+    Path root = temp.newFolder("disk").toPath();
+    ExecutorService writers = Executors.newFixedThreadPool(4);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<Path>> files = new ArrayList<>();
+    try {
+      for (int i = 0; i < 4; i++) {
+        Path file = root.resolve("app/0/part-" + i);
+        files.add(
+            writers.submit(
+                () -> {
+                  start.await();
+                  SecureLocalFileOperations.createDataFile(root, file);
+                  return file;
+                }));
+      }
+      start.countDown();
+      for (Future<Path> file : files) {
+        assertTrue(Files.isRegularFile(file.get(30, TimeUnit.SECONDS)));
+      }
+    } finally {
+      writers.shutdownNow();
+    }
+  }
+
+  @Test
+  public void configuredRootAliasIsAllowedAndChildAliasesAreRejected() throws IOException {
+    Path real = temp.newFolder("disk").toPath();
+    Path root = Files.createSymbolicLink(temp.getRoot().toPath().resolve("working"), real);
+    Path data = root.resolve("app/0/data");
+    SecureLocalFileOperations.createDataFile(root, data);
+    Path alias = Files.createSymbolicLink(root.resolve("alias"), root.resolve("app"));
+    Path indirect = alias.resolve("0/data");
+    assertThrows(IOException.class, () -> SecureLocalFileOperations.openDataFile(root, indirect));
+    assertThrows(
+        IOException.class,
+        () -> SecureLocalFileOperations.createDataFile(root, alias.resolve("1/data")));
+    assertThrows(IOException.class, () -> SecureLocalFileOperations.deleteFile(root, indirect));
+    Path fileAlias = Files.createSymbolicLink(data.resolveSibling("alias"), data);
+    assertThrows(IOException.class, () -> SecureLocalFileOperations.openDataFile(root, fileAlias));
+    assertTrue(Files.isRegularFile(data));
+  }
+}

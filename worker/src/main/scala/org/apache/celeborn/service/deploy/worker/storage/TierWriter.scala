@@ -37,7 +37,7 @@ import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MemoryFileInfo}
 import org.apache.celeborn.common.metrics.source.AbstractSource
 import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.FileChannelUtils
+import org.apache.celeborn.common.util.SecureLocalFileOperations
 import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.server.common.service.mpu.MultipartUploadHandler
 import org.apache.celeborn.service.deploy.worker.WorkerSource
@@ -368,13 +368,20 @@ abstract class TierWriterBase(
     discardFiles(cleanup)
     cleanup.attempt {
       val diskFileInfo = fileInfo.asInstanceOf[DiskFileInfo]
-      if (!StorageManager.deleteDiscardedFiles(diskFileInfo)) {
-        storageManager.keepUndeletedDiscardedFile(shuffleKey, diskFileInfo)
+      val discarded = StorageManager.DiscardedFile(
+        shuffleKey,
+        diskFileInfo,
+        localWorkingDir,
+        metaHandler.isInstanceOf[MapPartitionMetaHandler])
+      if (!discarded.delete()) {
+        storageManager.keepUndeletedDiscardedFile(discarded)
         throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
       }
     }
     cleanup.throwIfFailed()
   }
+
+  protected def localWorkingDir: File = null
 
   // Only a disk or DFS file can be a file to evict to.
   protected def discardFiles(cleanup: CleanupSteps): Unit = {
@@ -548,14 +555,14 @@ class LocalTierWriter(
   assert(storageType == StorageInfo.Type.HDD || storageType == StorageInfo.Type.SSD)
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
-  private val workingDir: File = partitionDataWriterContext.getWorkingDir
+  override protected val localWorkingDir: File = partitionDataWriterContext.getWorkingDir
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
-    workingDir,
+    localWorkingDir,
     fileInfo.asInstanceOf[DiskFileInfo])
 
   private lazy val channel: FileChannel =
-    FileChannelUtils.createWritableFileChannel(diskFileInfo.getFilePath)
+    SecureLocalFileOperations.openDataFile(localWorkingDir.toPath, diskFileInfo.getFile.toPath)
 
   val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
   val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
@@ -631,7 +638,7 @@ class LocalTierWriter(
     cleanup.attempt(closeResource())
     cleanup.attempt(storageManager.unregisterDiskFilePartitionWriter(
       partitionDataWriterContext.getPartitionDataWriter,
-      workingDir,
+      localWorkingDir,
       shuffleKey,
       filename,
       diskFileInfo))

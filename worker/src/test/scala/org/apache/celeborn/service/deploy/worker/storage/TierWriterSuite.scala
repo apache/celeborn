@@ -283,6 +283,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       PartitionType.REDUCE,
       false,
       false)
+    writerContext.setWorkingDir(diskFileInfo.getFile.getParentFile)
     writerContext.setDeviceMonitor(DeviceMonitor.EmptyMonitor())
 
     val flusher = new LocalFlusher(
@@ -402,6 +403,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       false,
       false)
     val dir = Files.createTempDirectory("celeborn-evict")
+    writerContext.setWorkingDir(dir.toFile)
     val filePath = dir.resolve("1-0-0").toString
 
     // Like StoragePolicy, creates the file to evict to on the only disk, and shares the notifier
@@ -495,7 +497,11 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       assert(fileInfo.getFile.exists())
       assert(failure.getSuppressed.exists(_.getMessage.startsWith("Failed to delete")))
       // StorageManagerSuite covers the retried deletion.
-      Mockito.verify(storageManager).keepUndeletedDiscardedFile(target.shuffleKey, fileInfo)
+      Mockito.verify(storageManager).keepUndeletedDiscardedFile(StorageManager.DiscardedFile(
+        target.shuffleKey,
+        fileInfo,
+        fileInfo.getFile.getParentFile,
+        createdIndex = false))
 
       fileInfo.getFile.getParentFile.setWritable(true)
       assert(fileInfo.getFile.delete())
@@ -1271,7 +1277,9 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       Mockito.verify(storageManager).discardCreatedDiskFile(
         context.getShuffleKey,
         context.getPartitionLocation.getFileName,
-        fileInfo)
+        fileInfo,
+        null,
+        createdIndex = false)
     } finally {
       memoryTierWriter.destroy(new IOException("test cleanup"))
       StorageManager.hadoopFs = hadoopFsBefore

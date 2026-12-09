@@ -58,6 +58,7 @@ public class PartitionDataWriterSuiteUtils {
       PartitionDataWriterContext context)
       throws IOException {
     File file = getTemporaryFile(tempDir);
+    context.setWorkingDir(tempDir);
     DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, conf);
 
     AtomicInteger numPendingWriters = new AtomicInteger();
@@ -65,7 +66,7 @@ public class PartitionDataWriterSuiteUtils {
     PartitionMetaHandler metaHandler = null;
     if (!reduceMeta) {
       fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
-      metaHandler = new MapPartitionMetaHandler(fileInfo, flushNotifier);
+      metaHandler = new MapPartitionMetaHandler(fileInfo, flushNotifier, tempDir);
     } else {
       metaHandler = new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled(), fileInfo);
     }
@@ -74,7 +75,7 @@ public class PartitionDataWriterSuiteUtils {
     Mockito.doAnswer(
             invocation ->
                 new Tuple4<MemoryFileInfo, Flusher, DiskFileInfo, File>(
-                    null, flusher, fileInfo, file))
+                    null, flusher, fileInfo, tempDir))
         .when(storageManager)
         .createFile(Mockito.any(), Mockito.anyBoolean());
     Mockito.doAnswer(invocation -> storagePolicy).when(storageManager).storagePolicy();
@@ -172,6 +173,7 @@ public class PartitionDataWriterSuiteUtils {
     File tempDir = Files.createTempDirectory(null).toFile();
     tempDir.deleteOnExit();
     File file = getTemporaryFile(tempDir);
+    writerContext.setWorkingDir(tempDir);
     DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, celebornConf);
     if (!reduceMeta) {
       fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
@@ -204,7 +206,7 @@ public class PartitionDataWriterSuiteUtils {
                     memoryFileInfo, null, null, null);
               } else {
                 return new Tuple4<MemoryFileInfo, Flusher, DiskFileInfo, File>(
-                    null, flusher, fileInfo, file);
+                    null, flusher, fileInfo, tempDir);
               }
             })
         .when(storageManager)

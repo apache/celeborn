@@ -17,9 +17,10 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.IOException
+import java.io.{File, IOException}
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.FileChannel
+import java.nio.file.Paths
 import java.util
 
 import com.google.common.annotations.VisibleForTesting
@@ -32,7 +33,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MapFileMeta, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PbPushDataHandShake, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo}
 import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.FileChannelUtils
+import org.apache.celeborn.common.util.SecureLocalFileOperations
 
 /**
  * It's the specific logic for reduce partition writer, map partition writer and map segment partition writer
@@ -100,7 +101,8 @@ trait PartitionMetaHandler {
 
 class MapPartitionMetaHandler(
     diskFileInfo: DiskFileInfo,
-    notifier: FlushNotifier) extends PartitionMetaHandler {
+    notifier: FlushNotifier,
+    workingDir: File) extends PartitionMetaHandler {
   lazy val hadoopFs: FileSystem = StorageManager.hadoopFs.get(diskFileInfo.getStorageType)
   val logger: Logger = LoggerFactory.getLogger(classOf[MapPartitionMetaHandler])
   val fileMeta: MapFileMeta = diskFileInfo.getFileMeta.asInstanceOf[MapFileMeta]
@@ -192,7 +194,9 @@ class MapPartitionMetaHandler(
 
   private def createIndexFile(): FileChannel = {
     if (!diskFileInfo.isDFS) {
-      FileChannelUtils.createWritableFileChannel(diskFileInfo.getIndexPath)
+      SecureLocalFileOperations.createIndexFile(
+        workingDir.toPath,
+        Paths.get(diskFileInfo.getIndexPath))
     } else {
       try {
         val hdfsPath = diskFileInfo.getDfsIndexPath
@@ -397,8 +401,11 @@ class ReducePartitionMetaHandler(val rangeReadFilter: Boolean, val fileInfo: Fil
   }
 }
 
-class SegmentMapPartitionMetaHandler(diskFileInfo: DiskFileInfo, notifier: FlushNotifier)
-  extends MapPartitionMetaHandler(diskFileInfo, notifier) {
+class SegmentMapPartitionMetaHandler(
+    diskFileInfo: DiskFileInfo,
+    notifier: FlushNotifier,
+    workingDir: File)
+  extends MapPartitionMetaHandler(diskFileInfo, notifier, workingDir) {
 
   @VisibleForTesting
   private val subPartitionHasStartSegment: util.Map[Integer, Boolean] =

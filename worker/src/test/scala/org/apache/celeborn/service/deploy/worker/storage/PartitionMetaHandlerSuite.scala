@@ -45,7 +45,8 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
       tmpFilePath.toString,
       StorageInfo.Type.HDD)
 
-    val mapMetaHandler = new MapPartitionMetaHandler(diskFileInfo, notifier)
+    val mapMetaHandler =
+      new MapPartitionMetaHandler(diskFileInfo, notifier, tmpFilePath.getParent.toFile)
     val pbPushDataHandShake =
       PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build()
     mapMetaHandler.handleEvent(pbPushDataHandShake)
@@ -155,7 +156,8 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
       tmpFilePath.toString,
       StorageInfo.Type.HDD)
 
-    val mapMetaHandler = new SegmentMapPartitionMetaHandler(diskFileInfo, notifier)
+    val mapMetaHandler =
+      new SegmentMapPartitionMetaHandler(diskFileInfo, notifier, tmpFilePath.getParent.toFile)
     val pbPushDataHandShake =
       PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build()
     mapMetaHandler.handleEvent(pbPushDataHandShake)

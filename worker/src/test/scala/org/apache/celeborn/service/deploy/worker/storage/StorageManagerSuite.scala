@@ -429,6 +429,66 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("disk writer destinations require one component per application and file name") {
+    withDiskFile(gracefulShutdown = false) { (manager, _, _) =>
+      val location = genPartitionLocation(0, Array(0L))
+      for {
+        storage <- Seq(
+          StorageInfo.Type.HDD,
+          StorageInfo.Type.HDFS,
+          StorageInfo.Type.S3,
+          StorageInfo.Type.OSS)
+        (app, file) <- Seq(("app/child", "part"), ("app", "part/child"), ("app", "scheme:part"))
+      } {
+        intercept[IllegalArgumentException] {
+          manager.createDiskFile(
+            location,
+            app,
+            1,
+            file,
+            UserIdentifier("tenant", "user"),
+            PartitionType.REDUCE,
+            partitionSplitEnabled = false,
+            overrideStorageType = storage)
+        }
+      }
+      intercept[IllegalArgumentException](manager.ensureS3DirectoryForShuffleKey("app/child", 1))
+    }
+  }
+
+  test("an existing MAP index survives writer initialization failure") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, info, _) =>
+      val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
+      val location = genPartitionLocation(0, Array(0L))
+      location.getStorageInfo.availableStorageTypes = StorageInfo.LOCAL_DISK_MASK
+      for (segment <- Seq(false, true)) {
+        val app = s"map-$segment"
+        val shuffleDir = Files.createDirectories(root.resolve(app).resolve("1"))
+        val data = shuffleDir.resolve(location.getFileName)
+        val index = shuffleDir.resolve(Utils.getIndexFilePath(location.getFileName))
+        val original = Array[Byte](3, 4, 5)
+        Files.write(index, original)
+        val error = intercept[IOException] {
+          manager.createPartitionDataWriter(
+            app,
+            1,
+            location,
+            Long.MaxValue,
+            PartitionSplitMode.HARD,
+            PartitionType.MAP,
+            rangeReadFilter = false,
+            UserIdentifier("tenant", "user"),
+            partitionSplitEnabled = false,
+            isSegmentGranularityVisible = segment)
+        }
+        assert(error.getCause.isInstanceOf[FileAlreadyExistsException])
+        assert(!Files.exists(data))
+        assert(Files.readAllBytes(index).sameElements(original))
+        assert(manager.getFileInfo(Utils.makeShuffleKey(app, 1), location.getFileName) == null)
+      }
+    }
+  }
+
   test("a discarded file that could not be deleted is deleted again before its path is reused") {
     withDiskFile(gracefulShutdown = false) { (storageManager, fileInfo, _) =>
       def createFile(): DiskFileInfo = storageManager.createDiskFile(
@@ -441,11 +501,19 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         partitionSplitEnabled = false)._2
 
       val shuffleDir = fileInfo.getFile.getParentFile
+      val index = new File(fileInfo.getIndexPath).toPath
+      val original = Array[Byte](1, 2, 3)
+      Files.write(index, original)
       assert(shuffleDir.setWritable(false))
       try {
         assume(!shuffleDir.canWrite, "files can still be deleted from a read-only dir")
         intercept[IOException](
-          storageManager.discardCreatedDiskFile("app-1-0", "0-0-0", fileInfo))
+          storageManager.discardCreatedDiskFile(
+            "app-1-0",
+            "0-0-0",
+            fileInfo,
+            shuffleDir.getParentFile.getParentFile,
+            createdIndex = false))
         assert(storageManager.getFileInfo("app-1-0", "0-0-0") == null)
         // Still undeletable, so it still blocks its path.
         intercept[FileAlreadyExistsException](createFile())
@@ -455,6 +523,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
       val recreated = createFile()
       assert(recreated.getFilePath === fileInfo.getFilePath)
+      assert(Files.readAllBytes(index).sameElements(original))
     }
   }
 
