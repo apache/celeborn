@@ -435,6 +435,39 @@ class CelebornListenerSuite {
   }
 
   @Test
+  def lateRetryKeepsItsStageAndPendingStatusBeforeAssignment(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
+
+    listener.onOtherEvent(CelebornShuffleStageEvent(
+      1,
+      7,
+      0,
+      Some(7),
+      fetchStatus = Some(AVAILABLE)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(
+      2,
+      8,
+      0,
+      Some(8),
+      fetchStatus = Some(AVAILABLE)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 1, Some(9), fetchStatus = Some(PENDING)))
+
+    val rows = statusStore.registeredShuffles()
+    assertEquals(Seq((8, 0), (6, 1)), rows.flatMap(_.stage.map(s => (s.stageId, s.attempt))))
+    val retry = rows.find(_.shuffleId.contains(9)).get
+    assertEquals(Some(PENDING), retry.fetchStatus)
+    assertEquals(None, retry.assignment)
+
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(9, 1, Map("w1" -> 2)))
+    val assigned = statusStore.registeredShuffles().find(_.shuffleId.contains(9)).get
+    assertEquals(retry.stage, assigned.stage)
+    assertEquals(retry.fetchStatus, assigned.fetchStatus)
+    assertEquals(Some(2), assigned.assignment.map(_.slots))
+  }
+
+  @Test
   def fetchStatusBeforeReferencesHasItsOwnRetentionLimit(): Unit = {
     val store = new InMemoryStore()
     val statusStore = new CelebornStatusStore(store)

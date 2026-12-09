@@ -73,7 +73,8 @@ private[celeborn] case class ShuffleStageUIData(
     stageId: Int,
     attempt: Int,
     shuffleId: Option[Int],
-    available: Option[Boolean] = None) {
+    available: Option[Boolean] = None,
+    observedOrder: Long = 0L) {
   @JsonIgnore
   @KVIndex
   def id: Array[Int] = Array(stageId, attempt, appShuffleId, physicalShuffleId)
@@ -81,10 +82,15 @@ private[celeborn] case class ShuffleStageUIData(
   @JsonIgnore
   @KVIndex(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
   def physicalShuffleId: Int = shuffleId.getOrElse(-1)
+
+  @JsonIgnore
+  @KVIndex(ShuffleStageUIData.OBSERVED_ORDER)
+  def observedOrderIndex: Long = observedOrder
 }
 
 private[celeborn] object ShuffleStageUIData {
   final val PHYSICAL_SHUFFLE_ID = "physicalShuffleId"
+  final val OBSERVED_ORDER = "observedOrder"
 
   // The legacy flag recorded the mapping without checking mapper completion.
   def legacyFetchStatus(available: Boolean): FetchStatus =

@@ -28,7 +28,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
 import org.apache.spark.util.Utils
-import org.apache.spark.util.kvstore.KVStore
+import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 
@@ -68,6 +68,7 @@ private[celeborn] class CelebornListener(
   private val retainedShuffles = conf.get(MAX_RETAINED_STAGES)
   // Only accessed from the listener bus thread.
   private var assignedShuffles = 0L
+  private var lastObservedStageOrder = 0L
   private val workerShuffles = mutable.HashMap[String, Int]()
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
@@ -207,14 +208,15 @@ private[celeborn] class CelebornListener(
     val row = ShuffleStageUIData(event.appShuffleId, event.stageId, event.attempt, event.shuffleId)
     val rowClass = classOf[ShuffleStageUIData]
     if (row.shuffleId.isDefined || !hasShuffleStage(row)) {
-      kvstore.write(row)
+      lastObservedStageOrder += 1L
+      kvstore.write(row.copy(observedOrder = lastObservedStageOrder))
       row.shuffleId.foreach { shuffleId =>
         kvstore.delete(rowClass, row.copy(shuffleId = None).id)
         unreferencedShuffleStatuses.remove((row.appShuffleId, shuffleId))
         event.fetchStatus.orElse(event.available.map(ShuffleStageUIData.legacyFetchStatus))
           .foreach(status => updateShuffleFetchStatus(row.appShuffleId, shuffleId, status))
       }
-      trimShuffles(rowClass)(_.id).foreach(row =>
+      trimShuffles(rowClass, ShuffleStageUIData.OBSERVED_ORDER)(_.id).foreach(row =>
         row.shuffleId.foreach(shuffleId =>
           removeUnreferencedShuffleStatus(row.appShuffleId, shuffleId)))
     }
@@ -276,13 +278,15 @@ private[celeborn] class CelebornListener(
     }
   }
 
-  private def trimShuffles[T](uiDataClass: Class[T])(key: T => Any): List[T] = {
+  private def trimShuffles[T](
+      uiDataClass: Class[T],
+      index: String = KVIndex.NATURAL_INDEX_NAME)(key: T => Any): List[T] = {
     val excess = kvstore.count(uiDataClass) - retainedShuffles
     if (excess <= 0) {
       Nil
     } else {
       val dropped = Utils.tryWithResource(
-        kvstore.view(uiDataClass).max(excess).closeableIterator())(_.asScala.toList)
+        kvstore.view(uiDataClass).index(index).max(excess).closeableIterator())(_.asScala.toList)
       dropped.foreach(row => kvstore.delete(uiDataClass, key(row)))
       dropped
     }
