@@ -698,6 +698,9 @@ object CelebornCommon {
         Dependencies.commonsLang3,
         Dependencies.hadoopClientApi,
         Dependencies.hadoopClientRuntime,
+        // Compile-only, for AzureWorkloadIdentityTokenProvider: deployments that use ADLS
+        // provide hadoop-azure themselves (the azure server build, or the engine's classpath).
+        Dependencies.hadoopAzure % "provided" intransitive(),
         Dependencies.leveldbJniAll,
         Dependencies.roaringBitmap,
         Dependencies.scalaReflect,
