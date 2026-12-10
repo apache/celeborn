@@ -138,6 +138,13 @@ holds the pod while the worker drains. The file checker is for agents that can't
 worker's HTTP API, such as a spot-notice daemon on the node or a sidecar that shares only a volume
 with the worker.
 
+By default `worker.drain` only decommissions on a StatefulSet scale-in. A node drain or a rollout
+takes the graceful-shutdown path, and if the worker's storage doesn't outlive the pod, its
+in-flight shuffle data is lost. Set `worker.drain.alwaysDecommission=true` to decommission on
+every termination. Also raise `worker.terminationGracePeriodSeconds` (30s by default) above
+`celeborn.worker.decommission.forceExitTimeout` (6h by default), or Kubernetes kills the worker
+mid-drain. The chart's `README.md` covers both settings.
+
 A `preStop` hook that only touches the file isn't enough. Kubernetes sends SIGTERM as soon as the
 hook returns, usually before the next check, and the worker then shuts down without
 decommissioning.
