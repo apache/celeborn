@@ -58,6 +58,91 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*[^#\\s][^=\\n]*\\s+=.*"
 
+  - it: Should not pin worker ports or the recover path by default
+    asserts:
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.(rpc|push|fetch|replicate)\\.port="
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath="
+
+  - it: Should pin worker ports and keep the recover path on a worker volume when `worker.recovery` is enabled
+    set:
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.rpc\\.port=9091$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.fetch\\.port=9092$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.push\\.port=9093$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.replicate\\.port=9094$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/disk1/recover$"
+
+  - it: Should use `worker.recovery.recoverPath` when it is set
+    set:
+      worker:
+        recovery:
+          enabled: true
+          recoverPath: /data/recover
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should keep worker ports and the recover path set under `celeborn`
+    set:
+      celeborn:
+        celeborn.worker.fetch.port: 9100
+        celeborn.worker.graceful.shutdown.recoverPath: /data/db
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.fetch\\.port=9100$"
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.fetch\\.port=9092$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/db$"
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/disk1/recover$"
+
+  - it: Should fail when `worker.recovery` has no volume for the recover path
+    set:
+      worker:
+        volumeMounts: []
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery needs worker.recovery.recoverPath, or a worker.volumeMounts entry to keep the recovery database on
+
+  - it: Should fail when `worker.recovery` is given a dynamic port
+    set:
+      worker:
+        recovery:
+          enabled: true
+          ports:
+            fetch: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery needs a fixed celeborn.worker.fetch.port, got 0
+
   - it: Should not ship the worker drain script as default
     asserts:
       - notExists:
