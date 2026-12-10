@@ -218,8 +218,10 @@ com.google.code.findbugs:jsr305
 com.google.guava:failureaccess
 com.google.guava:guava
 com.lmax:disruptor
+com.microsoft.azure:azure-storage
 com.thoughtworks.paranamer:paranamer
 commons-cli:commons-cli
+commons-codec:commons-codec
 commons-io:commons-io
 commons-logging:commons-logging
 com.zaxxer:HikariCP
@@ -267,11 +269,15 @@ me.bechberger:ap-loader-all
 org.apache.commons:commons-crypto
 org.apache.commons:commons-lang3
 org.apache.hadoop:hadoop-aws
+org.apache.hadoop:hadoop-azure
 org.apache.hadoop:hadoop-client-api
 org.apache.hadoop:hadoop-client-runtime
+org.apache.hadoop.thirdparty:hadoop-shaded-guava
 org.apache.httpcomponents.client5:httpclient5
 org.apache.httpcomponents.core5:httpcore5
 org.apache.httpcomponents.core5:httpcore5-h2
+org.apache.httpcomponents:httpclient
+org.apache.httpcomponents:httpcore
 org.apache.ibatis:mybatis
 org.apache.logging.log4j:log4j-1.2-api
 org.apache.logging.log4j:log4j-api
@@ -314,6 +320,7 @@ org.scala-lang:scala-library
 org.scala-lang:scala-reflect
 org.slf4j:jcl-over-slf4j
 org.webjars:swagger-ui
+org.wildfly.openssl:wildfly-openssl
 org.xerial.snappy:snappy-java
 org.yaml:snakeyaml
 
@@ -333,6 +340,8 @@ org.fusesource.leveldbjni:leveldbjni-all
 
 MIT License
 ------------
+See licenses/LICENSE-azure-keyvault-core.txt for details.
+com.microsoft.azure:azure-keyvault-core
 See licenses/LICENSE-ClassGraph.txt for details.
 io.github.classgraph:classgraph
 See licenses/LICENSE-jdktools.txt for details.

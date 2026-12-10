@@ -319,6 +319,17 @@ class UtilsSuite extends CelebornFunSuite {
     assert(true == Utils.isHdfsPath(sortedJuicePath))
     assert(true == Utils.isHdfsPath(indexJuicePath))
 
+    val abfssPath = "abfss://container@account.dfs.core.windows.net/celeborn/xx-xx/x-x-x"
+    val sortedAbfssPath = abfssPath + ".sorted"
+    val indexAbfssPath = abfssPath + ".index"
+    val abfsPath = "abfs://container@account.dfs.core.windows.net/celeborn/x-x-x"
+    assert(true == Utils.isHdfsPath(abfssPath))
+    assert(true == Utils.isHdfsPath(sortedAbfssPath))
+    assert(true == Utils.isHdfsPath(indexAbfssPath))
+    assert(true == Utils.isHdfsPath(abfsPath))
+    assert(false == Utils.isS3Path(abfssPath))
+    assert(false == Utils.isOssPath(abfssPath))
+
     val ossPath = "oss://xxxx/xx-xx/x-x-x"
     val sortedOssPath = "oss://xxxx/xx-xx/x-x-x.sorted"
     val indexOssPath = "oss://xxxx/xx-xx/x-x-x.index"

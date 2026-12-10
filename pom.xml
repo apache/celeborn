@@ -1529,6 +1529,23 @@
         <aliyun-deps>true</aliyun-deps>
       </properties>
     </profile>
+    <profile>
+      <id>azure</id>
+      <properties>
+        <azure-deps>true</azure-deps>
+      </properties>
+      <dependencyManagement>
+        <dependencies>
+          <!-- Align hadoop-azure's jetty-util-ajax with the server jetty version; scoped to
+               the azure profile so default builds keep their current dependency lists. -->
+          <dependency>
+            <groupId>org.eclipse.jetty</groupId>
+            <artifactId>jetty-util-ajax</artifactId>
+            <version>${jetty.version}</version>
+          </dependency>
+        </dependencies>
+      </dependencyManagement>
+    </profile>
 
     <profile>
       <id>spark-3.0</id>
