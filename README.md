@@ -289,6 +289,10 @@ celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<pa
 # Managed identity (recommended, no secret in the configuration):
 celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
 celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or Azure Workload Identity on AKS, which gives the Celeborn pods their own identity instead of the node's
+# (see the notes below):
+# celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net Custom
+# celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.celeborn.common.azure.AzureWorkloadIdentityTokenProvider
 # Or a shared key stored in a Hadoop credential provider (`hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net -provider <provider_uri>`).
 # Do not set `fs.azure.account.key.*` directly: the default Celeborn and Spark redaction rules do not mask it.
 # celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri, e.g. jceks://file/etc/celeborn/abfs.jceks>
@@ -297,6 +301,16 @@ celeborn.worker.writer.create.parallel.enabled true
 ```
 
 Notes for ADLS Gen2:
+- `AzureWorkloadIdentityTokenProvider` exchanges the service account token that the AKS workload identity webhook
+  projects into the pod for a Microsoft Entra ID access token. Label the master and worker pods with
+  `azure.workload.identity/use: "true"` and run them with a service account annotated with
+  `azure.workload.identity/client-id`, federated with a managed identity or app registration that has the
+  `Storage Blob Data Contributor` role on the storage account. The provider reads `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+  `AZURE_FEDERATED_TOKEN_FILE` and `AZURE_AUTHORITY_HOST`, which the webhook injects; each can be overridden with
+  `fs.azure.account.oauth2.client.id`, `fs.azure.account.oauth2.msi.tenant`, `fs.azure.account.oauth2.token.file` and
+  `fs.azure.account.oauth2.msi.authority` (optionally suffixed with `.<account>.dfs.core.windows.net`). hadoop-azure has
+  its own `org.apache.hadoop.fs.azurebfs.oauth2.WorkloadIdentityTokenProvider` since Hadoop 3.4.1 (HADOOP-18610), with
+  the same keys; Celeborn's provider brings it to Hadoop 3.3.x.
 - Only `abfs://` / `abfss://` are supported. `wasb://` / `wasbs://` paths are accepted by the configuration, but the
   legacy WASB connector does not support `append` unless `fs.azure.enable.append.support` is set, so flushes fail.
 - hadoop-azure buffers writes on local disk by default (`fs.azure.data.blocks.buffer=disk`, directory set by
@@ -394,6 +408,9 @@ spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.n
 # Managed identity (recommended, no secret in the configuration):
 spark.celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
 spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or Azure Workload Identity, for Spark pods on AKS set up for workload identity (the provider ships in the Celeborn client jar):
+# spark.celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net Custom
+# spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.celeborn.common.azure.AzureWorkloadIdentityTokenProvider
 # Or keep the shared key in a Hadoop credential provider instead of the Spark configuration:
 # spark.celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri>
 # Recommended during evaluation: fail fast instead of silently falling back to Spark's built-in shuffle.
