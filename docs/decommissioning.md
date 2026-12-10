@@ -151,13 +151,15 @@ a `CelebornConf`. The worker calls the checker like this:
    overlap.
 2. The first time it returns `true`, the worker triggers the decommission and stops polling.
 3. When the worker stops, it interrupts the polling thread, waits up to 5s for an in-flight check,
-   and then calls `close` once.
+   and then calls `close` once, waiting up to another 5s for it. A check that returns `true` after
+   the worker began stopping is ignored.
 
 Implementations must follow these rules:
 
 - `shouldDecommission` and `close` must both return quickly and put their own timeouts on any
-  I/O, such as an HTTP call to a metadata endpoint. The worker doesn't time them out, and a check
-  that blocks forever means the signal is never acted on.
+  I/O, such as an HTTP call to a metadata endpoint. The worker doesn't time out a check, and one
+  that blocks forever means the signal is never acted on. A `close` still running after 5s is
+  left behind on a daemon thread, and an exception from it is only logged.
 - `close` can run while a `shouldDecommission` call is still in flight, if that call ignored the
   interrupt and outlived the 5s wait. No new call starts once the worker begins stopping. So
   `close` must be thread-safe against that call and must not wait for it.
