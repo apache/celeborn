@@ -26,7 +26,6 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
@@ -117,25 +116,38 @@ public final class ShutdownHookManager {
   static boolean executeHook(HookEntry entry) {
     String name = entry.getHook().getClass().getSimpleName();
     long start = System.nanoTime();
-    Future<?> future = EXECUTOR.submit(entry.getHook());
+    AtomicBoolean finished = new AtomicBoolean(false);
+    Future<?> future =
+        EXECUTOR.submit(
+            () -> {
+              try {
+                entry.getHook().run();
+              } finally {
+                // Under the entry's lock, so the wait below can't miss it.
+                synchronized (entry) {
+                  finished.set(true);
+                  entry.notifyAll();
+                }
+              }
+            });
     LOG.info("timeout {}", Utils.msDurationToString(entry.getTimeoutMs()));
     try {
-      // The timeout can be raised while the hook runs, for example by a worker decommission that
-      // starts as the JVM shuts down, so the wait re-reads it each time it runs out.
-      while (true) {
-        long remainingNs =
-            TimeUnit.MILLISECONDS.toNanos(entry.getTimeoutMs()) - (System.nanoTime() - start);
-        try {
-          future.get(Math.max(remainingNs, 0), TimeUnit.NANOSECONDS);
-          return true;
-        } catch (TimeoutException ex) {
-          if (TimeUnit.MILLISECONDS.toNanos(entry.getTimeoutMs()) <= System.nanoTime() - start) {
+      // A worker decommission that starts as the JVM shuts down can raise or lower the timeout
+      // while the hook runs. setTimeout wakes this wait so it uses the new one.
+      synchronized (entry) {
+        while (!finished.get()) {
+          long remainingNs =
+              TimeUnit.MILLISECONDS.toNanos(entry.getTimeoutMs()) - (System.nanoTime() - start);
+          if (remainingNs <= 0) {
             future.cancel(true);
-            LOG.warn("ShutdownHook '{}' timeout", name, ex);
+            LOG.warn("ShutdownHook '{}' timeout", name);
             return false;
           }
+          TimeUnit.NANOSECONDS.timedWait(entry, remainingNs);
         }
       }
+      future.get();
+      return true;
     } catch (Throwable ex) {
       LOG.warn("ShutdownHook '{}' failed", name, ex);
       return true;
@@ -220,6 +232,7 @@ public final class ShutdownHookManager {
     public synchronized void setTimeout(long timeout, TimeUnit unit) {
       this.timeout = timeout;
       this.unit = unit;
+      notifyAll();
     }
 
     synchronized long getTimeoutMs() {
