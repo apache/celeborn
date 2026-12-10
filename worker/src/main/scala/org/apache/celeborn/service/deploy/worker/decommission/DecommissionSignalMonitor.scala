@@ -44,7 +44,7 @@ class DecommissionSignalMonitor(
 
   @volatile private[decommission] var scheduler: ScheduledExecutorService = _
   @volatile private var triggered = false
-  private var stopped = false
+  @volatile private var stopped = false
 
   private val checkerName = checker.getClass.getName
 
@@ -79,7 +79,11 @@ class DecommissionSignalMonitor(
           logWarning(s"Decommission signal checker $checkerName failed; treating as no signal", e)
           false
       }
-    if (signaled) {
+    if (signaled && stopped) {
+      // stop() returns after a bounded wait, so a check that ignored the interrupt can still get
+      // here. Triggering now could start an exit while the worker is tearing itself down.
+      logInfo(s"Decommission signal from $checkerName arrived after the monitor stopped, ignored")
+    } else if (signaled) {
       try {
         if (triggerDecommission()) {
           triggered = true
@@ -101,10 +105,12 @@ class DecommissionSignalMonitor(
 
   /**
    * Stops polling, waits up to `stopTimeoutMs` for an in-flight check, then closes the checker
-   * once. A check that ignores the interrupt can't block the worker's stop for longer than that.
+   * once, waiting up to `stopTimeoutMs` again. A check or a close that ignores the interrupt can't
+   * block the worker's stop for longer than that.
    */
   def stop(): Unit = synchronized {
     if (!stopped) {
+      // Set first, so a check that returns from here on is dropped instead of triggering.
       stopped = true
       if (scheduler != null) {
         scheduler.shutdownNow()
@@ -117,7 +123,29 @@ class DecommissionSignalMonitor(
             s"${stopTimeoutMs}ms, closing it anyway")
         }
       }
-      Utils.tryLogNonFatalError(checker.close())
+      closeChecker()
+    }
+  }
+
+  // close() is plugin code, so it runs on its own thread: a close() that blocks or throws a
+  // LinkageError can't hold up or skip the rest of the worker's stop.
+  private def closeChecker(): Unit = {
+    val closer = ThreadUtils.newDaemonThread(
+      new Runnable {
+        override def run(): Unit =
+          try {
+            checker.close()
+          } catch {
+            case e: Throwable if isRecoverable(e) =>
+              logWarning(s"Failed to close decommission signal checker $checkerName", e)
+          }
+      },
+      "worker-decommission-signal-checker-close")
+    closer.start()
+    Uninterruptibles.joinUninterruptibly(closer, stopTimeoutMs, TimeUnit.MILLISECONDS)
+    if (closer.isAlive) {
+      logWarning(s"Decommission signal checker $checkerName did not close within " +
+        s"${stopTimeoutMs}ms, moving on")
     }
   }
 }

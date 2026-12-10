@@ -29,15 +29,16 @@ package org.apache.celeborn.common.decommission;
  * worker runs the same decommission as {@code POST /api/v1/workers/exit} with type {@code
  * Decommission} and stops polling. The decommission is one-way: a later {@code false} does not
  * recommission the worker. When the worker stops, it interrupts the polling thread, waits briefly
- * for an in-flight check, and then calls {@link #close()} once.
+ * for an in-flight check, and then calls {@link #close()} once. A check that returns {@code true}
+ * after the worker began stopping is ignored.
  *
  * <p>Contract for implementations:
  *
  * <ul>
  *   <li>{@link #shouldDecommission()} and {@link #close()} must return quickly and put their own
- *       timeouts on any I/O. The worker does not time them out. A check that blocks forever means
- *       the signal is never acted on, and a {@link #close()} that blocks holds up the worker's
- *       stop.
+ *       timeouts on any I/O. The worker does not time out a check, so one that blocks forever means
+ *       the signal is never acted on. It waits a few seconds for {@link #close()} and then moves
+ *       on, and only logs an exception from it.
  *   <li>An exception from {@link #shouldDecommission()} is logged and treated as "no signal".
  *   <li>{@link #close()} can run while a {@link #shouldDecommission()} call is still in flight, if
  *       that call ignored the interrupt and outlived the worker's wait. So {@link #close()} must be

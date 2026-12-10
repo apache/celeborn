@@ -132,7 +132,7 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     assert(triggerCount.get == 1)
   }
 
-  test("stop does not wait forever on a check that ignores interrupts") {
+  test("stop does not wait forever on a check that ignores interrupts, and drops its signal") {
     val inCheck = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val checkRunning = new AtomicBoolean(false)
@@ -144,7 +144,7 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
           inCheck.countDown()
           Uninterruptibles.awaitUninterruptibly(release)
           checkRunning.set(false)
-          false
+          true
         }
         override def close(): Unit = closedDuringCheck.set(checkRunning.get)
       },
@@ -160,6 +160,48 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     } finally {
       release.countDown()
     }
+    // The check now returns true after stop() returned and the checker closed.
+    assert(m.scheduler.awaitTermination(30, TimeUnit.SECONDS))
+    assert(triggerCount.get == 0)
+    assert(!m.isTriggered)
+    assert(statusManager.getWorkerState() == State.Normal)
+  }
+
+  test("stop does not wait forever on a checker close that blocks") {
+    val inClose = new CountDownLatch(1)
+    val releaseClose = new CountDownLatch(1)
+    val m = newMonitor(
+      new DecommissionSignalChecker {
+        override def shouldDecommission(): Boolean = false
+        override def close(): Unit = {
+          inClose.countDown()
+          Uninterruptibles.awaitUninterruptibly(releaseClose)
+        }
+      },
+      stopTimeoutMs = 200)
+    val stopped = new CountDownLatch(1)
+    val stopper = new Thread(new Runnable {
+      override def run(): Unit = {
+        m.stop()
+        stopped.countDown()
+      }
+    })
+    stopper.setDaemon(true)
+    stopper.start()
+    try {
+      assert(inClose.await(30, TimeUnit.SECONDS))
+      assert(stopped.await(30, TimeUnit.SECONDS), "stop() is still blocked in checker.close()")
+    } finally {
+      releaseClose.countDown()
+    }
+  }
+
+  test("a LinkageError from checker close does not escape stop") {
+    val m = newMonitor(new DecommissionSignalChecker {
+      override def shouldDecommission(): Boolean = false
+      override def close(): Unit = throw new NoClassDefFoundError("missing")
+    })
+    m.stop()
   }
 
   test("stop waits for an in-flight check before closing the checker") {
