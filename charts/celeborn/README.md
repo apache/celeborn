@@ -54,6 +54,20 @@ More details in [Helm Install](https://helm.sh/docs/helm/helm_install/).
 The chart can be customized using the following [celeborn configurations](https://celeborn.apache.org/docs/latest/configuration/#important-configurations).
 Specify parameters using `--set key=value[,key=value]` argument to `helm install`.
 
+## Environment variables
+
+`master.env` and `worker.env` are lists, so Helm replaces them as a whole: an override must
+restate every entry it wants to keep from the defaults, such as `CELEBORN_WORKER_MEMORY`.
+
+The one entry the chart does not leave to them is `CELEBORN_NO_DAEMONIZE`. The container
+starts Celeborn under `tini`, and without that variable the start script forks the process
+into the background and returns, so the container exits and the pod crash-loops. The chart
+therefore sets `CELEBORN_NO_DAEMONIZE=true` itself unless the list sets it.
+
+The defaults set no JVM options. GC logging flags differ between JDK 8 and JDK 9+, so add the
+ones that match your image to `CELEBORN_MASTER_JAVA_OPTS` or `CELEBORN_WORKER_JAVA_OPTS`, for
+example `-Xlog:gc*:file=gc-worker.out` on JDK 9+. `TZ` defaults to `UTC`.
+
 ## Zone-aware worker replication
 
 By default the chart deploys all workers in a single statefulset, and which zone a worker

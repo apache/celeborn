@@ -128,6 +128,65 @@ tests:
             name: CELEBORN_WORKER_JAVA_OPTS
           any: true
 
+  - it: Should run the worker in the foreground by default
+    template: worker/statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "true"
+
+  - it: Should keep CELEBORN_NO_DAEMONIZE when `worker.env` is overridden
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        env:
+          - name: TZ
+            value: Europe/Berlin
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TZ
+            value: Europe/Berlin
+
+  - it: Should not duplicate CELEBORN_NO_DAEMONIZE when `worker.env` sets it
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        env:
+          - name: CELEBORN_NO_DAEMONIZE
+            value: "false"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "false"
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "true"
+
+  - it: Should render an env list when `worker.env` is empty
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        env: []
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: CELEBORN_NO_DAEMONIZE
+              value: "true"
+
   - it: Should add environment variables if `worker.env` is set
     template: worker/statefulset.yaml
     set:

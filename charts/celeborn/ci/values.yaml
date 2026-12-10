@@ -40,8 +40,6 @@ master:
   env:
   - name: CELEBORN_MASTER_MEMORY
     value: 100m
-  - name: CELEBORN_NO_DAEMONIZE
-    value: "true"
   - name: TZ
     value: UTC
 
@@ -81,8 +79,6 @@ worker:
     value: 100m
   - name: CELEBORN_WORKER_OFFHEAP_MEMORY
     value: 100m
-  - name: CELEBORN_NO_DAEMONIZE
-    value: "true"
   - name: TZ
     value: UTC
 
