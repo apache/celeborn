@@ -528,6 +528,7 @@ private[deploy] class Controller(
       committedStorageInfos: ConcurrentHashMap[String, StorageInfo],
       committedMapIdBitMap: ConcurrentHashMap[String, RoaringBitmap],
       partitionSizeList: LinkedBlockingQueue[Long],
+      executor: Executor,
       isPrimary: Boolean = true)
       : (CompletableFuture[Void], ArrayBuffer[CompletableFuture[Void]]) = {
     val tasks = ArrayBuffer[CompletableFuture[Void]]()
@@ -585,7 +586,7 @@ private[deploy] class Controller(
               }
             }
           },
-          commitThreadPool)
+          executor)
         tasks.append(task)
       }
     }
@@ -692,6 +693,12 @@ private[deploy] class Controller(
     shuffleMapperAttempts.putIfAbsent(shuffleKey, new AtomicIntegerArray(mapAttempts))
     updateShuffleMapperAttempts(mapAttempts, shuffleMapperAttempts.get(shuffleKey))
 
+    // Keep the queued Runnables: cancelling their futures does not remove them from the pool.
+    val submittedTasks = ArrayBuffer.empty[Runnable]
+    val commitExecutor: Executor = (task: Runnable) => {
+      submittedTasks += task
+      commitThreadPool.execute(task)
+    }
     val (primaryFuture, primaryTasks) =
       commitFiles(
         shuffleKey,
@@ -701,7 +708,8 @@ private[deploy] class Controller(
         progress.failedPrimaryIds,
         progress.committedPrimaryStorageInfos,
         progress.committedMapIdBitMap,
-        progress.partitionSizeList)
+        progress.partitionSizeList,
+        commitExecutor)
     val (replicaFuture, replicaTasks) = commitFiles(
       shuffleKey,
       replicaIds,
@@ -711,6 +719,7 @@ private[deploy] class Controller(
       progress.committedReplicaStorageInfos,
       progress.committedMapIdBitMap,
       progress.partitionSizeList,
+      commitExecutor,
       false)
 
     val future =
@@ -780,9 +789,6 @@ private[deploy] class Controller(
         new TimerTask {
           override def run(timeout: Timeout): Unit = {
             future.cancel(true)
-            tasks.foreach { task =>
-              task.cancel(true)
-            }
             logWarning(s"After waiting $shuffleCommitTimeout ms, cancel all commit file jobs.")
           }
         },
@@ -794,6 +800,8 @@ private[deploy] class Controller(
           override def apply(v: Void, t: Throwable): Unit = {
             timeout.cancel()
             if (null != t) {
+              tasks.foreach(_.cancel(true))
+              submittedTasks.foreach(commitThreadPool.remove)
               val errMsg = s"Exception while handling commitFiles for shuffleId: $shuffleKey"
               t match {
                 case _: CancellationException =>

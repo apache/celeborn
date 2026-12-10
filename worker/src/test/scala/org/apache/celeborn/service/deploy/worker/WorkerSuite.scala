@@ -622,6 +622,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       // The single commit thread has committed 0/2 and closed 1 empty before blocking on 3;
       // partition 4 remains queued. No wall-clock race is needed to trigger either timeout.
       assert(closing.await(5, TimeUnit.SECONDS))
+      assert(controller.commitThreadPool.getQueue.size() == 1)
       val waitingContext = mock[RpcCallContext]
       controller.receiveAndReply(waitingContext)(request)
       controller.shuffleCommitTime.get(shuffleKey).put(
@@ -655,6 +656,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         ArgumentMatchers.eq(TimeUnit.MILLISECONDS))
       timerTask.getValue.run(commitTimeout)
       verify(context, timeout(5000)).reply(response)
+      assert(controller.commitThreadPool.getQueue.isEmpty)
       verify(commitTimeout).cancel()
       assert(controller.partitionLocationInfo.isEmpty)
       assert(worker.workerInfo.usedSlots() == 0)
