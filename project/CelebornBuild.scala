@@ -675,11 +675,23 @@ object CeleborMPU {
 object CelebornCommon {
 
 
+  // Hidden configuration for dependencies needed only to compile and test celeborn-common.
+  val CompileOnly = config("compileonly").hide
+
+  lazy val compileOnlyJars = Def.task {
+    update.value.select(configurationFilter(CompileOnly.name)).map(Attributed.blank)
+  }
+
   lazy val common = Project("celeborn-common", file("common"))
     .dependsOn(CelebornSpi.spi)
     .settings (
       commonSettings,
       protoSettings,
+      // Like Maven's provided/optional, but also kept out of sbt's managedClasspath, which
+      // includes the provided configuration and is what dev/dependencies.sh checks.
+      ivyConfigurations += CompileOnly,
+      Compile / unmanagedClasspath ++= compileOnlyJars.value,
+      Test / unmanagedClasspath ++= compileOnlyJars.value,
       libraryDependencies ++= Seq(
         Dependencies.protobufJava,
         Dependencies.findbugsJsr305,
@@ -700,7 +712,7 @@ object CelebornCommon {
         Dependencies.hadoopClientRuntime,
         // Compile-only, for AzureWorkloadIdentityTokenProvider: deployments that use ADLS
         // provide hadoop-azure themselves (the azure server build, or the engine's classpath).
-        Dependencies.hadoopAzure % "provided" intransitive(),
+        Dependencies.hadoopAzure % CompileOnly intransitive(),
         Dependencies.leveldbJniAll,
         Dependencies.roaringBitmap,
         Dependencies.scalaReflect,
