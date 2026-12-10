@@ -527,6 +527,50 @@ keep DNS and endpoints behaving as they did before readiness was gated, so that 
 recovering from deregistration stays addressable. It also sets it when `worker.drain` is enabled -
 see [Draining a worker before it is removed](#draining-a-worker-before-it-is-removed).
 
+## ADLS Gen2 storage
+
+The `adls` values make Azure Data Lake Storage Gen2 a storage tier of the cluster. ADLS Gen2 goes
+through the Hadoop ABFS connector, so Celeborn treats it as the `HDFS` storage type with an
+`abfss://` directory. The image needs hadoop-azure: the release image has it, and a custom image
+needs a distribution built with `-Pazure`.
+
+```yaml
+adls:
+  enabled: true
+  dir: abfss://<container>@<account>.dfs.core.windows.net/celeborn
+  auth:
+    type: managedIdentity
+    managedIdentity:
+      clientId: <client ID of a user-assigned identity, or empty for the system-assigned one>
+```
+
+The chart sets `celeborn.storage.hdfs.dir`, adds `HDFS` to `celeborn.storage.availableTypes`
+(keeping the types already configured, `HDD` by default), and renders the authentication settings
+for the account in `adls.dir`. It fails to render when `adls.dir` is not an ADLS Gen2 `dfs`
+endpoint. The storage account must have hierarchical namespace enabled, and the identity needs the
+`Storage Blob Data Contributor` role on the container.
+
+Two authentication types are supported, and neither puts a secret in the ConfigMap:
+
+- `managedIdentity` uses hadoop-azure's `MsiTokenProvider`, which gets tokens from the instance
+  metadata endpoint, so the identity must be assigned to the nodes the pods run on. Kubernetes
+  workload identity needs hadoop-azure's `WorkloadIdentityTokenProvider`, which is not in the
+  Hadoop version Celeborn ships.
+- `credentialProvider` sets `hadoop.security.credential.provider.path`. Store the account key in
+  a Hadoop credential store
+  (`hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net -provider <path>`),
+  and mount it into masters and workers with `master.volumes`/`master.volumeMounts` and
+  `worker.volumes`/`worker.volumeMounts`.
+
+The chart refuses `celeborn.hadoop.fs.azure.account.key.*` in `celeborn` while `adls` is enabled,
+because the default redaction rules do not mask it.
+
+Spark jobs read shuffle files from ADLS directly, so the Spark application also needs hadoop-azure
+and matching `spark.celeborn.hadoop.fs.azure.*` settings, and opts in with
+`spark.celeborn.storage.availableTypes`. Each append to ADLS is a network round trip, so raise
+`celeborn.worker.flusher.hdfs.threads` and `celeborn.worker.flusher.hdfs.buffer.size` in
+`celeborn` well above their defaults; see the main README for details.
+
 ## Documentation
 
 For additional details on deploying the Celeborn Kubernetes Helm chart, please refer to the [Celeborn on Kubernetes](https://celeborn.apache.org/docs/latest/deploy_on_k8s/) documentation.
