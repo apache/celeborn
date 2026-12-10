@@ -18,8 +18,12 @@
 package org.apache.celeborn.common.util;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -71,6 +75,52 @@ public class ShutdownHookManagerSuite {
       Assert.assertFalse(ShutdownHookTestUtils.runRegisteredHook(hook));
       Assert.assertTrue(interrupted.await(30, TimeUnit.SECONDS));
     } finally {
+      ShutdownHookManager.get().removeShutdownHook(hook);
+    }
+  }
+
+  @Test
+  public void testTimeoutShortenedWhileTheHookRunsEndsTheWait() throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch interrupted = new CountDownLatch(1);
+    CountDownLatch never = new CountDownLatch(1);
+    Runnable hook =
+        () -> {
+          started.countDown();
+          try {
+            never.await();
+          } catch (InterruptedException e) {
+            interrupted.countDown();
+          }
+        };
+    ShutdownHookManager.get().addShutdownHook(hook, 0, 60, TimeUnit.SECONDS);
+    AtomicReference<Thread> waiterThread = new AtomicReference<>();
+    ExecutorService waiter =
+        Executors.newSingleThreadExecutor(
+            r -> {
+              Thread t = new Thread(r);
+              t.setDaemon(true);
+              waiterThread.set(t);
+              return t;
+            });
+    try {
+      Future<Boolean> result = waiter.submit(() -> ShutdownHookTestUtils.runRegisteredHook(hook));
+      Assert.assertTrue(started.await(30, TimeUnit.SECONDS));
+      // Shorten only once the waiter has read the 60s timeout and parked on it.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (waiterThread.get().getState() != Thread.State.TIMED_WAITING
+          && System.nanoTime() < deadline) {
+        Thread.yield();
+      }
+      Assert.assertEquals(Thread.State.TIMED_WAITING, waiterThread.get().getState());
+      // Like a decommission that picks a shorter timeout after the hook started waiting.
+      ShutdownHookTestUtils.setTimeout(hook, 100);
+      // Well under the original 60s, so a wait that only re-reads the timeout at its original
+      // deadline fails here.
+      Assert.assertFalse(result.get(30, TimeUnit.SECONDS));
+      Assert.assertTrue(interrupted.await(30, TimeUnit.SECONDS));
+    } finally {
+      waiter.shutdownNow();
       ShutdownHookManager.get().removeShutdownHook(hook);
     }
   }
