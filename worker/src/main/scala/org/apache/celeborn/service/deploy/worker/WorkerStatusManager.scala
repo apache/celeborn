@@ -80,26 +80,44 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
 
   def doTransition(
       eventType: WorkerEventType,
-      decommissionTimeoutMs: Option[Long]): Unit = this.synchronized {
+      decommissionTimeoutMs: Option[Long]): Unit = {
+    // The report to the master runs outside the lock, so a slow master can't block the shutdown
+    // hook, which takes the lock to pick its exit mode.
+    if (transition(eventType, decommissionTimeoutMs)) {
+      worker.sendWorkerDecommissionToMaster()
+      checkIfNeedTransitionStatus()
+    }
+  }
+
+  // Returns whether the worker entered DecommissionThenIdle and still has to tell the master.
+  private def transition(
+      eventType: WorkerEventType,
+      decommissionTimeoutMs: Option[Long]): Boolean = this.synchronized {
     if (inExitStatus()) {
       logDebug(s"Worker receive event: $eventType, but in exit State: ${getWorkerState()} ")
+      false
     } else {
       logDebug(s"Worker receive event: $eventType, currentState: ${getWorkerState()} ")
       checkIfNeedTransitionStatus()
       val currentState = getWorkerState()
       eventType match {
         case WorkerEventType.DecommissionThenIdle if currentState == State.Normal =>
-          decommissionWorkerThenIdle()
+          shutdown.set(true)
+          transitionState(State.InDecommissionThenIdle)
+          true
         case WorkerEventType.Recommission
             if currentState == State.InDecommissionThenIdle || currentState == State.Idle =>
           recommissionWorker()
+          false
         case WorkerEventType.Graceful | WorkerEventType.Immediately | WorkerEventType.Decommission =>
           if (eventType == WorkerEventType.Decommission) {
             worker.configureDecommissionTimeout(decommissionTimeoutMs)
           }
           exit(eventType)
+          false
         case _ =>
           logDebug(s"Worker receive event: $eventType, and has nothing to do ")
+          false
       }
     }
   }
@@ -184,13 +202,6 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
   private def recommissionWorker(): Unit = this.synchronized {
     shutdown.set(false)
     transitionState(State.Normal)
-  }
-
-  private def decommissionWorkerThenIdle(): Unit = this.synchronized {
-    shutdown.set(true)
-    transitionState(State.InDecommissionThenIdle)
-    worker.sendWorkerDecommissionToMaster()
-    checkIfNeedTransitionStatus()
   }
 
   private def decommissionThenIdleFinished(): Boolean = this.synchronized {

@@ -764,7 +764,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     }
   }
 
-  test("the shutdown hook still closes the checker after timing out on the status manager lock") {
+  test("the shutdown hook closes the checker while a decommission report is still blocked") {
     val reportStarted = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val savedTimeouts = ShutdownHookTestUtils.saveTimeouts()
@@ -782,8 +782,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
               60000,
               () => false)
             val statusManager = worker.workerStatusManager
-            // A master-driven DecommissionThenIdle holds the status manager's lock across the
-            // blocking ReportWorkerDecommission.
+            // A master-driven DecommissionThenIdle whose ReportWorkerDecommission never returns
+            // during this shutdown.
             val heartbeatEvent = new Thread(new Runnable {
               override def run(): Unit =
                 statusManager.doTransition(WorkerEventType.DecommissionThenIdle)
@@ -792,23 +792,15 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
             heartbeatEvent.start()
             assert(reportStarted.await(30, TimeUnit.SECONDS))
 
-            // SIGTERM now: the hook waits for that lock past its timeout.
-            ShutdownHookTestUtils.setTimeout(hook, 300)
+            // SIGTERM now. A hook stuck on the status manager's lock times out and never reaches
+            // its finally, so the checker stays open.
+            ShutdownHookTestUtils.setTimeout(hook, 30000)
             val hookCompleted = ShutdownHookTestUtils.runRegisteredHook(hook)
-            release.countDown()
-            heartbeatEvent.join(30000)
-            // The hook executor is single-threaded, so this runs once the timed-out hook returns.
-            val barrier = new Runnable { override def run(): Unit = () }
-            ShutdownHookManager.get().addShutdownHook(barrier, 0, 30000, TimeUnit.MILLISECONDS)
-            try {
-              assert(ShutdownHookTestUtils.runRegisteredHook(barrier))
-            } finally {
-              ShutdownHookManager.get().removeShutdownHook(barrier)
-            }
             val evidence = s"hookCompleted=$hookCompleted, " +
               s"state=${statusManager.getWorkerState()}, reports=$reports, closes=${closes.get}"
-            assert(!hookCompleted, evidence)
+            assert(hookCompleted, evidence)
             assert(closes.get == 1, evidence)
+            assert(reportStarted.getCount == 0 && heartbeatEvent.isAlive, evidence)
           } finally {
             release.countDown()
             ShutdownHookManager.get().removeShutdownHook(hook)
