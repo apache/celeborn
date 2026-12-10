@@ -131,6 +131,26 @@ its identity, so:
 
 Treat it as a maintenance-window change rather than a rolling update.
 
+## Pod disruption budgets
+
+Upgrading a node pool drains its nodes, and without a PodDisruptionBudget Kubernetes may evict
+several workers at once - or two of three masters, which loses the Raft quorum and stops the
+cluster until they come back. `master.podDisruptionBudget.enabled` and
+`worker.podDisruptionBudget.enabled` add a `policy/v1` PodDisruptionBudget for the master
+statefulset and for each worker statefulset, so an eviction that would take more pods down than
+the budget allows waits until the evicted pod is back.
+
+Each budget takes `minAvailable` or `maxUnavailable`. `minAvailable` wins when it is set;
+otherwise the budget uses `maxUnavailable`, which defaults to 1. With zone-aware replication
+every zone's worker statefulset gets its own budget, so one worker per zone can be evicted at a
+time rather than one across the whole cluster.
+
+A budget only applies to evictions. Deleting a pod, a rolling update and a scale-in from
+`worker.autoscaling` do not go through it. It also holds a node drain for as long as the evicted
+worker takes to come back: with `worker.drain.alwaysDecommission` that is the whole drain, so a
+node upgrade can wait up to `celeborn.worker.decommission.forceExitTimeout` per worker, and
+upgrade tooling with a shorter drain timeout may give up or force the eviction.
+
 ## Draining a worker before it is removed
 
 Deleting a worker pod - by scaling in, rolling out, or draining its node - reaches Celeborn as

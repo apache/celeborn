@@ -1,0 +1,89 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+suite: Test Celeborn master pod disruption budget
+
+templates:
+  - master/poddisruptionbudget.yaml
+
+release:
+  name: celeborn
+  namespace: celeborn
+
+tests:
+  - it: Should not create a master pod disruption budget by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should create a master pod disruption budget with maxUnavailable 1 when enabled
+    set:
+      master:
+        podDisruptionBudget:
+          enabled: true
+    asserts:
+      - containsDocument:
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          name: celeborn-master-pdb
+          namespace: celeborn
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - notExists:
+          path: spec.minAvailable
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: celeborn
+            app.kubernetes.io/instance: celeborn
+            app.kubernetes.io/role: master
+
+  - it: Should use maxUnavailable when it is set
+    set:
+      master:
+        podDisruptionBudget:
+          enabled: true
+          maxUnavailable: 2
+    asserts:
+      - equal:
+          path: spec.maxUnavailable
+          value: 2
+
+  - it: Should prefer minAvailable over maxUnavailable
+    set:
+      master:
+        podDisruptionBudget:
+          enabled: true
+          minAvailable: 2
+    asserts:
+      - equal:
+          path: spec.minAvailable
+          value: 2
+      - notExists:
+          path: spec.maxUnavailable
+
+  - it: Should accept a percentage
+    set:
+      master:
+        podDisruptionBudget:
+          enabled: true
+          minAvailable: 51%
+    asserts:
+      - equal:
+          path: spec.minAvailable
+          value: 51%

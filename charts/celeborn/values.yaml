@@ -224,6 +224,18 @@ master:
   #   operator: Exists
   #   effect: NoSchedule
 
+  # Pod disruption budget for the Celeborn master statefulset. It limits voluntary disruptions,
+  # such as node drains during a cluster upgrade, not pod deletions or rollouts. See README.md.
+  podDisruptionBudget:
+    # -- Whether to create a PodDisruptionBudget for the Celeborn masters.
+    enabled: false
+    # -- Minimum number of masters that must stay available. Takes precedence over
+    # `maxUnavailable` when set.
+    minAvailable:
+    # -- Maximum number of masters that may be unavailable. The default of 1 keeps a Raft quorum
+    # with 3 masters.
+    maxUnavailable: 1
+
   # Priority class for Celeborn master pods.
   priorityClass:
     # -- Specifies whether a new priority class for Celeborn master pods should be created.
@@ -515,6 +527,18 @@ worker:
   # - key: key2
   #   operator: Exists
   #   effect: NoSchedule
+
+  # Pod disruption budget for the Celeborn worker statefulsets, one per statefulset (so one per
+  # zone with `worker.zoneAwareReplication`). It limits voluntary disruptions, such as node drains
+  # during a cluster upgrade, not pod deletions, rollouts or scale-in. See README.md.
+  podDisruptionBudget:
+    # -- Whether to create a PodDisruptionBudget for each Celeborn worker statefulset.
+    enabled: false
+    # -- Minimum number of workers per statefulset that must stay available. Takes precedence
+    # over `maxUnavailable` when set.
+    minAvailable:
+    # -- Maximum number of workers per statefulset that may be unavailable.
+    maxUnavailable: 1
 
   # Priority class for Celeborn worker pods.
   priorityClass:
