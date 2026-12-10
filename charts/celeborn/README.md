@@ -269,6 +269,60 @@ storage has to outlive the pod: a `hostPath` on the NVMe mount for both `storage
 `recoverPath` survives a pod restart on the same node, though nothing survives the node being
 replaced, and a `hostPath` gives the scheduler no reason to put the pod back where its data is.
 
+## Keeping a worker's identity across a restart
+
+Graceful shutdown (`celeborn.worker.graceful.shutdown.enabled`) lets a worker restart without
+losing the shuffle data it holds: it persists the metadata of its committed files to
+`celeborn.worker.graceful.shutdown.recoverPath` on the way down, recovers it on the way back up,
+and clients retry their fetches against the restarted worker. That only works if the worker
+comes back as the *same* worker. Celeborn identifies a worker by its host together with its
+rpc, push, fetch and replicate ports, and clients address the shuffle data they read by that
+host and fetch port.
+
+On Kubernetes two parts of that do not hold by default:
+
+- `celeborn.worker.rpc.port`, `celeborn.worker.push.port`, `celeborn.worker.fetch.port` and
+  `celeborn.worker.replicate.port` all default to `0`, a random free port. A restarted worker
+  registers with four new ports, its recovered state is orphaned, and clients keep
+  reconnecting to the old fetch port until they give up.
+- `celeborn.worker.graceful.shutdown.recoverPath` defaults to `<tmp>/recover`, under
+  `java.io.tmpdir` in the container, which is gone after the restart it was written for.
+
+`worker.recovery.enabled: true` fixes both. It sets the four ports to `worker.recovery.ports`,
+declares them as named container ports on every worker statefulset and as ports on the worker
+service, and sets `recoverPath` to `worker.recovery.recoverPath`, or to `recover` under the
+first `worker.volumeMounts` entry when that is empty. A port or `recoverPath` already set under
+`celeborn` is kept and takes precedence. It is off by default, so existing releases keep their
+current behaviour.
+
+```yaml
+celeborn:
+  celeborn.worker.graceful.shutdown.enabled: true
+worker:
+  # Above celeborn.worker.graceful.shutdown.timeout (600s by default), or kubelet kills the
+  # worker part-way through its graceful shutdown.
+  terminationGracePeriodSeconds: 720
+  recovery:
+    enabled: true
+```
+
+Things to keep in mind:
+
+- The recovery database is only as durable as the volume it is on. On a `hostPath` it survives
+  a pod restart on the same node, on a persistent volume from `worker.volumeClaimTemplates` it
+  follows the pod, and on an `emptyDir` it is lost with the pod - see
+  [When the worker's storage does not outlive the pod](#when-the-workers-storage-does-not-outlive-the-pod).
+- Fixed ports are per pod, so with `worker.hostNetwork: true` two workers cannot share a node.
+  The default `worker.affinity` already keeps them apart.
+- The host is the other half of a worker's identity. With the default
+  `celeborn.network.bind.preferIpAddress: true` a worker registers by its pod IP, which changes
+  when the pod is recreated; see the
+  [Celeborn on Kubernetes](https://celeborn.apache.org/docs/latest/deploy_on_k8s/) documentation
+  for registering by host name instead.
+- Clients retry fetches while a worker restarts. Raise
+  `celeborn.client.fetch.maxRetriesForEachReplica` and `celeborn.data.io.retryWait` on the
+  client side to cover how long a worker restart takes in your cluster.
+
 ## Autoscaling workers with KEDA
 
 `worker.autoscaling` creates a [KEDA](https://keda.sh) `ScaledObject` for each worker

@@ -47,7 +47,8 @@ Create the name of the worker service to use
 {{- end }}
 
 {{/*
-Create worker Service http port params if metrics is enabled
+Create worker Service ports: the http port if metrics is enabled, and the fixed worker ports if
+`worker.recovery` is enabled.
 */}}
 {{- define "celeborn.worker.service.port" -}}
 {{- $metricsEnabled := true -}}
@@ -60,14 +61,76 @@ Create worker Service http port params if metrics is enabled
 {{- $workerPort = $val -}}
 {{- end }}
 {{- end }}
-{{- if eq (toString $metricsEnabled) "true" -}}
+{{- $metricsEnabled = eq (toString $metricsEnabled) "true" }}
+{{- $recoveryPorts := include "celeborn.worker.recovery.ports" . | fromYaml }}
+{{- if or $metricsEnabled $recoveryPorts -}}
 ports:
+{{- if $metricsEnabled }}
   - port: {{ $workerPort }}
     targetPort: {{ $workerPort }}
     protocol: TCP
     name: celeborn-worker-http
 {{- end }}
+{{- range $name, $port := $recoveryPorts }}
+  - port: {{ $port }}
+    targetPort: {{ $name }}
+    protocol: TCP
+    name: celeborn-worker-{{ $name }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Fixed worker ports when `worker.recovery` is enabled, as YAML keyed by the port's short name
+(rpc, push, fetch, replicate). A port set under `celeborn` wins over `worker.recovery.ports`.
+Empty when `worker.recovery` is disabled.
+*/}}
+{{- define "celeborn.worker.recovery.ports" -}}
+{{- $ports := dict -}}
+{{- if .Values.worker.recovery.enabled -}}
+{{- range $name := list "rpc" "push" "fetch" "replicate" -}}
+{{- $key := printf "celeborn.worker.%s.port" $name -}}
+{{- $port := get $.Values.worker.recovery.ports $name -}}
+{{- if hasKey $.Values.celeborn $key -}}
+{{- $port = get $.Values.celeborn $key -}}
+{{- end -}}
+{{- if not (gt ($port | int) 0) -}}
+{{- fail (printf "worker.recovery needs a fixed %s, got %v" $key $port) -}}
+{{- end -}}
+{{- $_ := set $ports $name ($port | int) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $ports -}}
+{{- end -}}
+
+{{/*
+Celeborn configuration that `worker.recovery` adds, as YAML: the fixed worker ports and
+`celeborn.worker.graceful.shutdown.recoverPath`. Keys already set under `celeborn` are left out,
+so the user's value is the one in the config file. Empty when `worker.recovery` is disabled.
+*/}}
+{{- define "celeborn.worker.recovery.conf" -}}
+{{- $conf := dict -}}
+{{- if .Values.worker.recovery.enabled -}}
+{{- range $name, $port := include "celeborn.worker.recovery.ports" . | fromYaml -}}
+{{- $key := printf "celeborn.worker.%s.port" $name -}}
+{{- if not (hasKey $.Values.celeborn $key) -}}
+{{- $_ := set $conf $key ($port | int) -}}
+{{- end -}}
+{{- end -}}
+{{- $recoverKey := "celeborn.worker.graceful.shutdown.recoverPath" -}}
+{{- if not (hasKey .Values.celeborn $recoverKey) -}}
+{{- $path := .Values.worker.recovery.recoverPath -}}
+{{- if not $path -}}
+{{- if not .Values.worker.volumeMounts -}}
+{{- fail "worker.recovery needs worker.recovery.recoverPath, or a worker.volumeMounts entry to keep the recovery database on" -}}
+{{- end -}}
+{{- $path = printf "%s/recover" (trimSuffix "/" (first .Values.worker.volumeMounts).mountPath) -}}
+{{- end -}}
+{{- $_ := set $conf $recoverKey $path -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $conf -}}
+{{- end -}}
 
 {{/*
 Create the name of the worker priority class to use
