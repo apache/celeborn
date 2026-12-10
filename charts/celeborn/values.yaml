@@ -107,16 +107,15 @@ master:
     # key1: value1
     # key2: value2
 
-  # -- Environment variables for Celeborn master containers.
+  # -- Environment variables for Celeborn master containers. JVM options go in
+  # `CELEBORN_MASTER_JAVA_OPTS`, for example `-Xlog:gc*:file=gc-master.out` for GC logs on JDK 9+.
   env:
   - name: CELEBORN_MASTER_MEMORY
     value: 2g
-  - name: CELEBORN_MASTER_JAVA_OPTS
-    value: -XX:-PrintGC -XX:+PrintGCDetails -XX:+PrintGCTimeStamps -XX:+PrintGCDateStamps -Xloggc:gc-master.out -Dio.netty.leakDetectionLevel=advanced
   - name: CELEBORN_NO_DAEMONIZE
     value: "true"
   - name: TZ
-    value: Asia/Shanghai
+    value: UTC
 
   # -- Environment variable sources for Celeborn master containers.
   envFrom:
@@ -382,18 +381,17 @@ worker:
     # key1: value1
     # key2: value2
 
-  # -- Environment variables for Celeborn worker containers.
+  # -- Environment variables for Celeborn worker containers. JVM options go in
+  # `CELEBORN_WORKER_JAVA_OPTS`, for example `-Xlog:gc*:file=gc-worker.out` for GC logs on JDK 9+.
   env:
   - name: CELEBORN_WORKER_MEMORY
     value: 2g
   - name: CELEBORN_WORKER_OFFHEAP_MEMORY
     value: 12g
-  - name: CELEBORN_WORKER_JAVA_OPTS
-    value: -XX:-PrintGC -XX:+PrintGCDetails -XX:+PrintGCTimeStamps -XX:+PrintGCDateStamps -Xloggc:gc-worker.out -Dio.netty.leakDetectionLevel=advanced
   - name: CELEBORN_NO_DAEMONIZE
     value: "true"
   - name: TZ
-    value: Asia/Shanghai
+    value: UTC
 
   # -- Environment variable sources for Celeborn worker containers.
   envFrom:

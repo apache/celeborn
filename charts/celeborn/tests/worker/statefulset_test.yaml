@@ -110,6 +110,24 @@ tests:
           path: spec.template.spec.terminationGracePeriodSeconds
           value: 70
 
+  - it: Should default the worker timezone to UTC
+    template: worker/statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TZ
+            value: UTC
+
+  - it: Should not set JDK 8-only JVM options for the worker by default
+    template: worker/statefulset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_WORKER_JAVA_OPTS
+          any: true
+
   - it: Should add environment variables if `worker.env` is set
     template: worker/statefulset.yaml
     set:

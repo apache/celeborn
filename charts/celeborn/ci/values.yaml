@@ -40,12 +40,10 @@ master:
   env:
   - name: CELEBORN_MASTER_MEMORY
     value: 100m
-  - name: CELEBORN_MASTER_JAVA_OPTS
-    value: -XX:-PrintGC -XX:+PrintGCDetails -XX:+PrintGCTimeStamps -XX:+PrintGCDateStamps -Xloggc:gc-master.out -Dio.netty.leakDetectionLevel=advanced
   - name: CELEBORN_NO_DAEMONIZE
     value: "true"
   - name: TZ
-    value: Asia/Shanghai
+    value: UTC
 
   # -- Volume mounts for Celeborn master containers.
   volumeMounts:
@@ -83,12 +81,10 @@ worker:
     value: 100m
   - name: CELEBORN_WORKER_OFFHEAP_MEMORY
     value: 100m
-  - name: CELEBORN_WORKER_JAVA_OPTS
-    value: -XX:-PrintGC -XX:+PrintGCDetails -XX:+PrintGCTimeStamps -XX:+PrintGCDateStamps -Xloggc:gc-worker.out -Dio.netty.leakDetectionLevel=advanced
   - name: CELEBORN_NO_DAEMONIZE
     value: "true"
   - name: TZ
-    value: Asia/Shanghai
+    value: UTC
 
   # -- Volume mounts for Celeborn worker containers.
   volumeMounts:
