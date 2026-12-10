@@ -418,7 +418,7 @@ if [ "$SBT_ENABLED" == "true" ]; then
   fi
 else
   if [ "$RELEASE" == "true" ]; then
-    build_service
+    build_service $@
     export JAVA_HOME=$JAVA8_HOME
     build_spark_client -Pspark-3.4
     build_spark_client -Pspark-3.5

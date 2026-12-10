@@ -104,6 +104,7 @@ To build Celeborn with Azure Data Lake Storage Gen2 (`abfs://` / `abfss://`) sup
 ```shell
 ./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Pazure
 ```
+The binary release package, and the official Docker image built from it, are built with `-Pazure`, so they support ADLS Gen2 without a custom build.
 
 ### Package Details
 Build procedure will create a compressed package.
@@ -279,7 +280,7 @@ celeborn.storage.oss.secret.key <oss_secret_key>
 celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 ```
 
-Shuffle ADLS Gen2 storage related configurations (requires a distribution built with `-Pazure`):
+Shuffle ADLS Gen2 storage related configurations (requires a distribution built with `-Pazure`, such as the binary release package):
 ```properties
 # ADLS Gen2 is accessed through the Hadoop ABFS connector, so it uses the HDFS storage type.
 # The storage account must have hierarchical namespace enabled.
