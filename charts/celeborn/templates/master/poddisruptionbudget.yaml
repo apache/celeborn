@@ -15,7 +15,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */ -}}
 
-{{- if .Values.master.podDisruptionBudget.enabled }}
+{{- $master := .Values.master | default dict }}
+{{- $pdb := $master.podDisruptionBudget | default dict }}
+{{- if $pdb.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -24,7 +26,7 @@ metadata:
   labels:
     {{- include "celeborn.master.labels" . | nindent 4 }}
 spec:
-  {{- include "celeborn.podDisruptionBudget.budget" .Values.master.podDisruptionBudget | nindent 2 }}
+  {{- include "celeborn.podDisruptionBudget.budget" $pdb | nindent 2 }}
   selector:
     matchLabels:
       {{- include "celeborn.master.selectorLabels" . | nindent 6 }}

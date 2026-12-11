@@ -138,12 +138,30 @@ several workers at once - or two of three masters, which loses the Raft quorum a
 cluster until they come back. `master.podDisruptionBudget.enabled` and
 `worker.podDisruptionBudget.enabled` add a `policy/v1` PodDisruptionBudget for the master
 statefulset and for each worker statefulset, so an eviction that would take more pods down than
-the budget allows waits until the evicted pod is back.
+the budget allows waits until a replacement pod is Ready.
 
 Each budget takes `minAvailable` or `maxUnavailable`. `minAvailable` wins when it is set;
-otherwise the budget uses `maxUnavailable`, which defaults to 1. With zone-aware replication
-every zone's worker statefulset gets its own budget, so one worker per zone can be evicted at a
-time rather than one across the whole cluster.
+otherwise the budget uses `maxUnavailable`, which defaults to 1.
+
+Kubernetes counts a pod toward a disruption budget as soon as its `Ready` condition is true, and
+the chart leaves readiness probes disabled by default. Without a readiness probe, a restarted
+worker counts as healthy while Celeborn is still initializing or registering with the master,
+and a restarted master counts as healthy before its RPC and Ratis process is serving, so a
+second drain can start too early. On a Celeborn image that serves `/healthz`, pair the budgets
+with `master.readinessProbe` and `worker.readinessProbe` (see
+[Health probes](#health-probes)). Enabling `master.readinessProbe` with more than one master
+requires `master.podManagementPolicy: Parallel`, which is immutable on an existing statefulset -
+see [Readiness and pod management policy](#readiness-and-pod-management-policy).
+
+With zone-aware replication, every zone's worker statefulset gets its own independent budget, so
+with the default `maxUnavailable: 1` one worker per zone can be evicted at the same time (and a
+single-worker zone can lose its only worker). Because a shuffle partition's primary and replica
+can live on two of those workers in different zones, concurrent drains across zones can remove
+both copies while applications are still reading them, causing shuffle fetch failures and stage
+recomputation. When live shuffle data must survive maintenance, either serialize node drains one
+zone at a time or use the worker decommission path (`worker.drain.enabled` with
+`worker.drain.alwaysDecommission: true`, or decommissioning workers before draining - see
+[Draining a worker before it is removed](#draining-a-worker-before-it-is-removed)).
 
 A budget only applies to evictions. Deleting a pod, a rolling update and a scale-in from
 `worker.autoscaling` do not go through it. It also holds a node drain for as long as the evicted

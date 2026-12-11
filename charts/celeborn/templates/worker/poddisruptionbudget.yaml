@@ -15,11 +15,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */ -}}
 
-{{- if .Values.worker.podDisruptionBudget.enabled }}
+{{- $worker := .Values.worker | default dict }}
+{{- $pdb := $worker.podDisruptionBudget | default dict }}
+{{- if $pdb.enabled }}
 {{- /* One budget per worker statefulset, so with zone-aware replication each zone has its own. */}}
 {{- $zones := list dict }}
-{{- if .Values.worker.zoneAwareReplication.enabled }}
-{{- $zones = .Values.worker.zoneAwareReplication.zones }}
+{{- $zoneAware := $worker.zoneAwareReplication | default dict }}
+{{- if $zoneAware.enabled }}
+{{- $zones = $zoneAware.zones }}
 {{- end }}
 {{- range $index, $zone := $zones }}
 {{- if $index }}
@@ -34,7 +37,7 @@ metadata:
   labels:
     {{- include "celeborn.worker.labels" . | nindent 4 }}
 spec:
-  {{- include "celeborn.podDisruptionBudget.budget" .Values.worker.podDisruptionBudget | nindent 2 }}
+  {{- include "celeborn.podDisruptionBudget.budget" $pdb | nindent 2 }}
   selector:
     matchLabels:
       {{- include "celeborn.worker.selectorLabels" . | nindent 6 }}

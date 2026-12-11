@@ -30,6 +30,32 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: Should not fail when worker.podDisruptionBudget is unset
+    set:
+      worker:
+        podDisruptionBudget: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should render a single worker budget when worker.zoneAwareReplication is unset
+    set:
+      worker:
+        zoneAwareReplication: null
+        podDisruptionBudget:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - containsDocument:
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          name: celeborn-worker-pdb
+          namespace: celeborn
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+
   - it: Should create a worker pod disruption budget with maxUnavailable 1 when enabled
     set:
       worker:

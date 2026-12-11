@@ -30,6 +30,14 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: Should not fail when master.podDisruptionBudget is unset
+    set:
+      master:
+        podDisruptionBudget: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: Should create a master pod disruption budget with maxUnavailable 1 when enabled
     set:
       master:

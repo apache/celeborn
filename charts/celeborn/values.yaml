@@ -225,15 +225,18 @@ master:
   #   effect: NoSchedule
 
   # Pod disruption budget for the Celeborn master statefulset. It limits voluntary disruptions,
-  # such as node drains during a cluster upgrade, not pod deletions or rollouts. See README.md.
+  # such as node drains during a cluster upgrade, not pod deletions or rollouts. Pair with
+  # `master.readinessProbe` (and `master.podManagementPolicy: Parallel`) on images serving
+  # `/healthz` so a restarted master only restores the budget once it is serving. See README.md.
   podDisruptionBudget:
     # -- Whether to create a PodDisruptionBudget for the Celeborn masters.
     enabled: false
     # -- Minimum number of masters that must stay available. Takes precedence over
     # `maxUnavailable` when set.
     minAvailable:
-    # -- Maximum number of masters that may be unavailable. The default of 1 keeps a Raft quorum
-    # with 3 masters.
+    # -- Maximum number of masters that may be unavailable. With 3 masters, the default of 1
+    # keeps at least 2 pods Ready, which preserves the Raft quorum only when readiness reflects
+    # that a restarted master is serving (for example with `master.readinessProbe`).
     maxUnavailable: 1
 
   # Priority class for Celeborn master pods.
@@ -530,14 +533,20 @@ worker:
 
   # Pod disruption budget for the Celeborn worker statefulsets, one per statefulset (so one per
   # zone with `worker.zoneAwareReplication`). It limits voluntary disruptions, such as node drains
-  # during a cluster upgrade, not pod deletions, rollouts or scale-in. See README.md.
+  # during a cluster upgrade, not pod deletions, rollouts or scale-in. Pair with
+  # `worker.readinessProbe` on images serving `/healthz` so a restarted worker only restores the
+  # budget after registering with the master. Independent per-zone budgets allow concurrent
+  # evictions across zones; serialize zone maintenance or enable `worker.drain` with
+  # `worker.drain.alwaysDecommission` when live shuffle data must survive. See README.md.
   podDisruptionBudget:
     # -- Whether to create a PodDisruptionBudget for each Celeborn worker statefulset.
     enabled: false
     # -- Minimum number of workers per statefulset that must stay available. Takes precedence
     # over `maxUnavailable` when set.
     minAvailable:
-    # -- Maximum number of workers per statefulset that may be unavailable.
+    # -- Maximum number of workers per statefulset that may be unavailable. With zone-aware
+    # replication this applies per zone, so a single-worker zone can still lose its only worker
+    # and concurrent zone drains can evict one worker per zone at once.
     maxUnavailable: 1
 
   # Priority class for Celeborn worker pods.
