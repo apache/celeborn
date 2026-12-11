@@ -142,11 +142,14 @@ class ReducePartitionCommitHandler(
     stageEndShuffleSet.contains(shuffleId)
   }
 
+  override private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean =
+    dataLostShuffleSet.contains(shuffleId)
+
   override def isStageDataLost(shuffleId: Int): Boolean = {
     if (mockShuffleLost) {
       mockShuffleLostShuffle == shuffleId
     } else {
-      dataLostShuffleSet.contains(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
+      isFinalCommitDataLost(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
     }
   }
 
@@ -479,7 +482,8 @@ class ReducePartitionCommitHandler(
       context: RpcCallContext,
       shuffleId: Int,
       serdeVersion: SerdeVersion): Unit = {
-    if (isStageDataLost(shuffleId)) {
+    val dataLost = isStageDataLost(shuffleId)
+    if (dataLost) {
       context.reply(
         GetReducerFileGroupResponse(
           StatusCode.SHUFFLE_DATA_LOST,
@@ -555,6 +559,7 @@ class ReducePartitionCommitHandler(
         context.asInstanceOf[RemoteNettyRpcCallContext].callback.onSuccess(cachedMsg)
       }
     }
+    lifecycleManager.reportReducerFileGroupResponse(shuffleId, dataLost)
   }
 
   private def reusableBroadcast(shuffleId: Int): Option[Array[Byte]] = {

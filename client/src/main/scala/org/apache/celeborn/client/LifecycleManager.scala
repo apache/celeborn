@@ -2430,7 +2430,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
 
   private def fetchStatus(shuffleId: Int): FetchStatus = {
     if (!commitManager.isStageEnd(shuffleId)) FetchStatus.PENDING
-    else if (commitManager.isStageDataLost(shuffleId)) FetchStatus.UNAVAILABLE
+    else if (commitManager.isFinalCommitDataLost(shuffleId)) FetchStatus.SHUFFLE_DATA_LOST
     else FetchStatus.AVAILABLE
   }
 
@@ -2458,15 +2458,42 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     }
   }
 
+  private[client] def reportReducerFileGroupResponse(shuffleId: Int, dataLost: Boolean): Unit = {
+    if (shuffleMappingListener == null) return
+    val info = commitManager.committedPartitionInfo.get(shuffleId)
+    if (info != null && info.reportedReducerDataLost != dataLost) {
+      info.synchronized {
+        if (info.reportedReducerDataLost != dataLost) {
+          info.reportedReducerDataLost = dataLost
+          val appId =
+            if (conf.clientStageRerunEnabled) {
+              Option(celebornShuffleIdToAppShuffleIdMap.get(shuffleId)).map(_.intValue())
+            } else {
+              if (appShuffleDeterminateMap.containsKey(shuffleId)) Some(shuffleId) else None
+            }
+          appId.foreach { id =>
+            val status = if (dataLost) FetchStatus.SHUFFLE_DATA_LOST else FetchStatus.AVAILABLE
+            reportShuffleMapping(id, "", shuffleId, status, fromReducerResponse = true)
+          }
+        }
+      }
+    }
+  }
+
   private def reportShuffleMapping(
       appShuffleId: Int,
       appShuffleIdentifier: String,
       shuffleId: Int,
-      status: FetchStatus): Unit = {
+      status: FetchStatus,
+      fromReducerResponse: Boolean = false): Unit = {
     val listener = shuffleMappingListener
     if (listener != null) {
       try {
-        listener.onShuffleMapped(appShuffleId, appShuffleIdentifier, shuffleId, status)
+        if (fromReducerResponse) {
+          listener.onReducerFileGroupResponse(appShuffleId, shuffleId, status)
+        } else {
+          listener.onShuffleMapped(appShuffleId, appShuffleIdentifier, shuffleId, status)
+        }
       } catch {
         case NonFatal(e) => logWarning(s"Failed to report shuffle mapping for $appShuffleId", e)
       }

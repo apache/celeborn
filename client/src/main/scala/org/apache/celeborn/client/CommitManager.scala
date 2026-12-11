@@ -66,7 +66,9 @@ case class ShuffleCommittedInfo(
     // for ReducePartition, number of in flight commit requests to worker
     allInFlightCommitRequestNum: AtomicInteger,
     // for MapPartition, partition id -> number of in flight commit requests
-    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger])
+    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger]) {
+  @volatile private[client] var reportedReducerDataLost = false
+}
 
 object CommitManager {
   type CommittedPartitionInfo = ConcurrentHashMap[Int, ShuffleCommittedInfo]
@@ -280,6 +282,10 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
 
   def isStageDataLost(shuffleId: Int): Boolean = {
     getCommitHandler(shuffleId).isStageDataLost(shuffleId)
+  }
+
+  private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean = {
+    getCommitHandler(shuffleId).isFinalCommitDataLost(shuffleId)
   }
 
   def isStageEndOrInProcess(shuffleId: Int): Boolean = {

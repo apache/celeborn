@@ -134,7 +134,7 @@ private[celeborn] class CelebornListener(
     case e: CelebornShuffleStageEvent if pluginEnabled =>
       onShuffleStage(e)
     case e: CelebornShuffleFetchStatusEvent if pluginEnabled =>
-      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, e.status)
+      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, e.status, e.fromReducerResponse)
     case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
       updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, FetchStatus.UNAVAILABLE)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
@@ -247,15 +247,29 @@ private[celeborn] class CelebornListener(
   private def updateShuffleFetchStatus(
       appShuffleId: Int,
       shuffleId: Int,
-      status: FetchStatus): Unit = {
-    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, status)
+      status: FetchStatus,
+      fromReducerResponse: Boolean = false): Unit = {
+    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, status, fromReducerResponse)
     val previous =
       try {
         Some(kvstore.read(classOf[ShuffleFetchStatusUIData], row.id))
       } catch {
         case _: NoSuchElementException => None
       }
-    if (previous.forall(_.status.ordinal() < status.ordinal())) {
+    val changed = previous.forall { old =>
+      val readReportedLoss = old.status == FetchStatus.SHUFFLE_DATA_LOST && old.fromReducerResponse
+      status match {
+        case FetchStatus.PENDING => false
+        case FetchStatus.AVAILABLE =>
+          old.status == FetchStatus.PENDING ||
+            (readReportedLoss && fromReducerResponse)
+        case FetchStatus.SHUFFLE_DATA_LOST =>
+          old.status == FetchStatus.PENDING || old.status == FetchStatus.AVAILABLE ||
+            (readReportedLoss && !fromReducerResponse)
+        case FetchStatus.UNAVAILABLE => old.status != FetchStatus.UNAVAILABLE
+      }
+    }
+    if (changed) {
       kvstore.write(row)
     }
     // Status events can arrive before their stage or assignment events.

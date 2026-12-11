@@ -44,7 +44,8 @@ With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle ID
 
 - **Pending** means the physical shuffle is awaiting final commit. This includes the interval after the last mapper finishes while workers are committing files.
 - **Available** means the final commit completed successfully, or the shuffle completed with no files to commit.
-- **Unavailable** means Celeborn reported data loss, invalidated the physical ID, or unregistered the shuffle. This status is final while its records are retained.
+- **Shuffle data lost** means the final commit lost data or a reducer file-group request returned `SHUFFLE_DATA_LOST`. If a worker was temporarily unavailable, a later successful file-group response restores **Available**.
+- **Unavailable** means Celeborn invalidated or unregistered the physical shuffle. This status is final while its records are retained.
 
 **Spark fallback** takes precedence over the Celeborn fetch status. The cell is blank when there is no recorded status and the shuffle did not fall back to Spark.
 

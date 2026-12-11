@@ -39,7 +39,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
 
-import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, UNAVAILABLE}
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, SHUFFLE_DATA_LOST, UNAVAILABLE}
 import org.apache.celeborn.common.protocol.message.StatusCode
 
 @RunWith(classOf[JUnit4])
@@ -252,6 +252,65 @@ class CelebornPluginSuite {
       assertEquals(Some(UNAVAILABLE), status(id))
     } finally {
       sc.stop()
+    }
+  }
+
+  @Test
+  def olderFetchStatusEventsAndRowsRetainTheirLifecycleStatus(): Unit = {
+    val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+    val event = CelebornShuffleFetchStatusEvent(1, 3, UNAVAILABLE)
+    val json = mapper.valueToTree[ObjectNode](event)
+    json.remove("fromReducerResponse")
+    assertEquals(event, mapper.treeToValue(json, classOf[CelebornShuffleFetchStatusEvent]))
+    val oldRow = """{"appShuffleId":1,"shuffleId":3,"status":"AVAILABLE"}"""
+    assertEquals(
+      ShuffleFetchStatusUIData(1, 3, AVAILABLE),
+      mapper.readValue(oldRow, classOf[ShuffleFetchStatusUIData]))
+  }
+
+  @Test
+  def liveAndHistoryShowReducerDataLossAndRecovery(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      try {
+        val listener = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+          .getShuffleMappingListener
+        (1 to 3).foreach { id =>
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(id, 2, 1, false, false))
+          listener.onShuffleMapped(id, "", id, AVAILABLE)
+          listener.onReducerFileGroupResponse(id, id, SHUFFLE_DATA_LOST)
+        }
+        listener.onShuffleMapped(1, "", 1, AVAILABLE)
+        listener.onReducerFileGroupResponse(2, 2, AVAILABLE)
+        listener.onShuffleMapped(3, "3-5-1", 3, SHUFFLE_DATA_LOST)
+        listener.onReducerFileGroupResponse(3, 3, AVAILABLE)
+        sc.listenerBus.waitUntilEmpty()
+        val store = new CelebornStatusStore(sc.statusStore.store)
+        assertTrue(store.registeredShuffles().forall(_.stage.isEmpty))
+        assertEquals(
+          Map(1 -> Some(SHUFFLE_DATA_LOST), 2 -> Some(AVAILABLE), 3 -> Some(SHUFFLE_DATA_LOST)),
+          store.registeredShuffles().map(row => row.appShuffleId -> row.fetchStatus).toMap)
+        listener.onShuffleMapped(3, "", 3, UNAVAILABLE)
+        listener.onReducerFileGroupResponse(3, 3, AVAILABLE)
+      } finally {
+        sc.stop()
+      }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
+        def fetchCell(id: Int, label: String): Boolean =
+          ("""<td class="text-[^"]+">\s*""" + label + """\s*</td>""").r
+            .findFirstIn(page(ui, Map("sparkShuffleId" -> id.toString))).isDefined
+        assertTrue(fetchCell(1, "Shuffle data lost"))
+        assertTrue(fetchCell(2, "Available"))
+        assertTrue(fetchCell(3, "Unavailable"))
+      }
+    } finally {
+      Utils.deleteRecursively(logs)
     }
   }
 

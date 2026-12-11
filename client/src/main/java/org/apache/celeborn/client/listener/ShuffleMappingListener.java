@@ -22,9 +22,14 @@ public interface ShuffleMappingListener {
   void onShuffleMapped(
       int appShuffleId, String appShuffleIdentifier, int shuffleId, FetchStatus status);
 
+  default void onReducerFileGroupResponse(int appShuffleId, int shuffleId, FetchStatus status) {
+    onShuffleMapped(appShuffleId, "", shuffleId, status);
+  }
+
   enum FetchStatus {
     PENDING,
     AVAILABLE,
-    UNAVAILABLE
+    UNAVAILABLE,
+    SHUFFLE_DATA_LOST
   }
 }

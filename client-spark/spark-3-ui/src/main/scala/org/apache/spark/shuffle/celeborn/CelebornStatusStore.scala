@@ -101,7 +101,8 @@ private[celeborn] object ShuffleStageUIData {
 private[celeborn] case class ShuffleFetchStatusUIData(
     appShuffleId: Int,
     shuffleId: Int,
-    status: FetchStatus) {
+    status: FetchStatus,
+    fromReducerResponse: Boolean = false) {
   @JsonIgnore
   @KVIndex
   def id: Array[Int] = Array(appShuffleId, shuffleId)

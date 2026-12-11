@@ -39,7 +39,8 @@ private[celeborn] case class CelebornShuffleStageEvent(
 private[celeborn] case class CelebornShuffleFetchStatusEvent(
     appShuffleId: Int,
     shuffleId: Int,
-    status: FetchStatus) extends SparkListenerEvent
+    status: FetchStatus,
+    fromReducerResponse: Boolean = false) extends SparkListenerEvent
 
 private[celeborn] case class CelebornShuffleInvalidatedEvent(
     appShuffleId: Int,

@@ -156,6 +156,7 @@ private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpSe
         value.fetchStatus match {
           case Some(FetchStatus.PENDING) => ("Pending", "text-warning")
           case Some(FetchStatus.AVAILABLE) => ("Available", "text-success")
+          case Some(FetchStatus.SHUFFLE_DATA_LOST) => ("Shuffle data lost", "text-danger")
           case Some(FetchStatus.UNAVAILABLE) => ("Unavailable", "text-danger")
           case None => ("", "")
         }
