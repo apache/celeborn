@@ -167,23 +167,29 @@ an account key in the configuration.
 {{- fail (printf "%s puts an account key in the configuration; use adls.auth.type=credentialProvider instead" $key) }}
 {{- end }}
 {{- end }}
+{{- $existingHdfsDir := index $conf "celeborn.storage.hdfs.dir" | default "" | toString | trim }}
+{{- if and $existingHdfsDir (ne $existingHdfsDir $dir) }}
+{{- fail (printf "celeborn.storage.hdfs.dir is already set to %q, which conflicts with adls.dir %q; ADLS Gen2 shares the HDFS storage tier, so switch on an idle cluster after removing or updating celeborn.storage.hdfs.dir" $existingHdfsDir $dir) }}
+{{- end }}
 {{- $host := regexReplaceAll "^abfss?://[^@]+@([^/]+).*$" $dir "${1}" }}
-{{- $_ := include "celeborn.storage.addAvailableType" (dict "conf" $conf "type" "HDFS") }}
-{{- $_ := set $conf "celeborn.storage.hdfs.dir" $dir }}
 {{- $auth := $adls.auth | default dict }}
 {{- $authType := $auth.type | default "managedIdentity" }}
 {{- if eq $authType "managedIdentity" }}
+{{- $msi := $auth.managedIdentity | default dict }}
+{{- $tenantId := required "adls.auth.managedIdentity.tenantId is required when adls.auth.type is managedIdentity" ($msi.tenantId | default "" | toString | trim) }}
+{{- $clientId := required "adls.auth.managedIdentity.clientId is required when adls.auth.type is managedIdentity" ($msi.clientId | default "" | toString | trim) }}
 {{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.auth.type.%s" $host) "OAuth" }}
 {{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth.provider.type.%s" $host) "org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider" }}
-{{- $clientId := ($auth.managedIdentity | default dict).clientId }}
-{{- if $clientId }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth2.msi.tenant.%s" $host) $tenantId }}
 {{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth2.client.id.%s" $host) $clientId }}
-{{- end }}
 {{- else if eq $authType "credentialProvider" }}
-{{- $path := required "adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider" ($auth.credentialProvider | default dict).path }}
+{{- $path := required "adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider" (($auth.credentialProvider | default dict).path | default "" | toString | trim) }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.auth.type.%s" $host) "SharedKey" }}
 {{- $_ := set $conf "celeborn.hadoop.hadoop.security.credential.provider.path" $path }}
 {{- else }}
 {{- fail (printf "adls.auth.type %q must be managedIdentity or credentialProvider" $authType) }}
 {{- end }}
+{{- $_ := include "celeborn.storage.addAvailableType" (dict "conf" $conf "type" "HDFS") }}
+{{- $_ := set $conf "celeborn.storage.hdfs.dir" $dir }}
 {{- end }}
 {{- end }}

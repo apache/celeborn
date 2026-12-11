@@ -82,11 +82,15 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: 'fs\.azure|celeborn\.storage\.hdfs\.dir|celeborn\.storage\.availableTypes'
 
-  - it: Should render ADLS with a system-assigned managed identity
+  - it: Should render ADLS with a managed identity
     set:
       adls:
         enabled: true
         dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
     asserts:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
@@ -100,11 +104,17 @@ tests:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
           pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth\.provider\.type\.acct01\.dfs\.core\.windows\.net=org\.apache\.hadoop\.fs\.azurebfs\.oauth2\.MsiTokenProvider$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth2\.msi\.tenant\.acct01\.dfs\.core\.windows\.net=00000000-0000-0000-0000-000000000002$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth2\.client\.id\.acct01\.dfs\.core\.windows\.net=00000000-0000-0000-0000-000000000001$'
       - notMatchRegex:
           path: data["celeborn-defaults.conf"]
-          pattern: 'oauth2\.client\.id|credential\.provider\.path|account\.key'
+          pattern: 'credential\.provider\.path|account\.key'
 
-  - it: Should render the client ID of a user-assigned managed identity
+  - it: Should fail when managedIdentity tenantId is missing
     set:
       adls:
         enabled: true
@@ -113,11 +123,22 @@ tests:
           managedIdentity:
             clientId: 00000000-0000-0000-0000-000000000001
     asserts:
-      - matchRegex:
-          path: data["celeborn-defaults.conf"]
-          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth2\.client\.id\.acct01\.dfs\.core\.windows\.net=00000000-0000-0000-0000-000000000001$'
+      - failedTemplate:
+          errorMessage: adls.auth.managedIdentity.tenantId is required when adls.auth.type is managedIdentity
 
-  - it: Should render a credential provider path instead of a managed identity
+  - it: Should fail when managedIdentity clientId is missing
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+    asserts:
+      - failedTemplate:
+          errorMessage: adls.auth.managedIdentity.clientId is required when adls.auth.type is managedIdentity
+
+  - it: Should render a credential provider path with SharedKey auth
     set:
       adls:
         enabled: true
@@ -129,10 +150,36 @@ tests:
     asserts:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.dfs\.core\.windows\.net=SharedKey$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
           pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/celeborn/abfs/abfs\.jceks$'
       - notMatchRegex:
           path: data["celeborn-defaults.conf"]
-          pattern: 'fs\.azure\.account'
+          pattern: 'oauth\.provider\.type|oauth2\.|account\.key'
+
+  - it: Should select SharedKey in credentialProvider mode even when OAuth is configured
+    set:
+      celeborn:
+        celeborn.hadoop.fs.azure.account.auth.type: OAuth
+        celeborn.hadoop.fs.azure.account.auth.type.acct01.dfs.core.windows.net: OAuth
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          type: credentialProvider
+          credentialProvider:
+            path: jceks://file/etc/celeborn/abfs/abfs.jceks
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.dfs\.core\.windows\.net=SharedKey$'
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.dfs\.core\.windows\.net=OAuth$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/celeborn/abfs/abfs\.jceks$'
 
   - it: Should keep the configured storage types and not add HDFS twice
     set:
@@ -141,6 +188,10 @@ tests:
       adls:
         enabled: true
         dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
     asserts:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
@@ -153,10 +204,48 @@ tests:
       adls:
         enabled: true
         dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
     asserts:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
           pattern: '(?m)^\s*celeborn\.storage\.availableTypes=SSD,HDFS$'
+
+  - it: Should allow celeborn.storage.hdfs.dir when it matches adls.dir
+    set:
+      celeborn:
+        celeborn.storage.hdfs.dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.storage\.hdfs\.dir=abfss://shuffle@acct01\.dfs\.core\.windows\.net/celeborn$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.storage\.availableTypes=HDD,HDFS$'
+
+  - it: Should fail when celeborn.storage.hdfs.dir conflicts with adls.dir
+    set:
+      celeborn:
+        celeborn.storage.hdfs.dir: hdfs://namenode:8020/celeborn
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - failedTemplate:
+          errorMessage: 'celeborn.storage.hdfs.dir is already set to "hdfs://namenode:8020/celeborn", which conflicts with adls.dir "abfss://shuffle@acct01.dfs.core.windows.net/celeborn"; ADLS Gen2 shares the HDFS storage tier, so switch on an idle cluster after removing or updating celeborn.storage.hdfs.dir'
 
   - it: Should fail when adls.dir is missing
     set:
@@ -204,6 +293,10 @@ tests:
       adls:
         enabled: true
         dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
     asserts:
       - failedTemplate:
           errorMessage: celeborn.hadoop.fs.azure.account.key.acct01.dfs.core.windows.net puts an account key in the configuration; use adls.auth.type=credentialProvider instead

@@ -531,17 +531,26 @@ see [Draining a worker before it is removed](#draining-a-worker-before-it-is-rem
 
 The `adls` values make Azure Data Lake Storage Gen2 a storage tier of the cluster. ADLS Gen2 goes
 through the Hadoop ABFS connector, so Celeborn treats it as the `HDFS` storage type with an
-`abfss://` directory. The image needs hadoop-azure: the release image has it, and a custom image
-needs a distribution built with `-Pazure`.
+`abfss://` directory. The image needs `hadoop-azure`: official releases built with `-Pazure`
+(starting with `1.0.0`) include it, or you can use a custom image built with `-Pazure`. The
+chart's default image (`apache/celeborn:0.7.0`) predates `-Pazure` packaging, so set `image.tag`
+(and `image.repository` if using a custom build) explicitly.
 
 ```yaml
+image:
+  # Use an official release built with -Pazure (1.0.0 or later) or a custom -Pazure image.
+  # The chart's default image (apache/celeborn:0.7.0) does not include hadoop-azure.
+  repository: apache/celeborn
+  tag: <1.0.0-or-custom-tag>
+
 adls:
   enabled: true
   dir: abfss://<container>@<account>.dfs.core.windows.net/celeborn
   auth:
     type: managedIdentity
     managedIdentity:
-      clientId: <client ID of a user-assigned identity, or empty for the system-assigned one>
+      tenantId: <Azure tenant ID>
+      clientId: <client ID of the managed identity>
 ```
 
 The chart sets `celeborn.storage.hdfs.dir`, adds `HDFS` to `celeborn.storage.availableTypes`
@@ -550,14 +559,28 @@ for the account in `adls.dir`. It fails to render when `adls.dir` is not an ADLS
 endpoint. The storage account must have hierarchical namespace enabled, and the identity needs the
 `Storage Blob Data Contributor` role on the container.
 
+Because ADLS Gen2 shares `StorageInfo.Type.HDFS` and `celeborn.storage.hdfs.dir` with HDFS, a
+cluster cannot run HDFS and ADLS Gen2 as separate tiers at the same time. If
+`celeborn.storage.hdfs.dir` is already set in `celeborn` to a different URI, the chart fails to
+render rather than silently replacing it. Switching an existing cluster from HDFS (or another
+`celeborn.storage.hdfs.dir`) to ADLS Gen2 requires an idle cluster with no in-flight shuffles
+referencing old HDFS locations, matching client configuration (`hadoop-azure` and
+`spark.celeborn.hadoop.fs.azure.*`), and removing or updating the existing
+`celeborn.storage.hdfs.dir` in `celeborn` before enabling `adls`.
+
 Two authentication types are supported, and neither puts a secret in the ConfigMap:
 
 - `managedIdentity` uses hadoop-azure's `MsiTokenProvider`, which gets tokens from the instance
-  metadata endpoint, so the identity must be assigned to the nodes the pods run on. Kubernetes
-  workload identity needs hadoop-azure's `WorkloadIdentityTokenProvider`, which is not in the
-  Hadoop version Celeborn ships.
-- `credentialProvider` sets `hadoop.security.credential.provider.path`. Store the account key in
-  a Hadoop credential store
+  metadata endpoint, so the identity must be assigned to the nodes the pods run on. On the
+  bundled Hadoop 3.3.6, `MsiTokenProvider` requires both `adls.auth.managedIdentity.tenantId` and
+  `adls.auth.managedIdentity.clientId` (even when using a system-assigned identity, where
+  `clientId` is that identity's client/application ID), rendered as account-scoped
+  `fs.azure.account.oauth2.msi.tenant.<host>` and `fs.azure.account.oauth2.client.id.<host>`.
+  Kubernetes workload identity needs hadoop-azure's `WorkloadIdentityTokenProvider`, which is not
+  in the Hadoop version Celeborn ships.
+- `credentialProvider` sets `fs.azure.account.auth.type.<account>.dfs.core.windows.net=SharedKey`
+  and `hadoop.security.credential.provider.path`. Store the account key in a Hadoop credential
+  store
   (`hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net -provider <path>`),
   and mount it into masters and workers with `master.volumes`/`master.volumeMounts` and
   `worker.volumes`/`worker.volumeMounts`.
