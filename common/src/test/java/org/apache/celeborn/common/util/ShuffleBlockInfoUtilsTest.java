@@ -17,6 +17,7 @@
 
 package org.apache.celeborn.common.util;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -130,6 +131,25 @@ public class ShuffleBlockInfoUtilsTest {
 
     Assert.assertEquals(
         "Unexpected number of components in target buffer", 2, targetByteBuf.numComponents());
+  }
+
+  @Test
+  public void testSliceSortedBufferByMapRangeSplitsEveryChunk() {
+    Map<Integer, List<ShuffleBlockInfo>> indexMap = new HashMap<>();
+    List<ShuffleBlockInfo> blocks = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      blocks.add(new ShuffleBlockInfo(i * 60, 60));
+    }
+    indexMap.put(0, blocks);
+    sortedByteBuf.addComponents(true, Unpooled.wrappedBuffer(new byte[360]));
+
+    ShuffleBlockInfoUtils.sliceSortedBufferByMapRange(
+        0, 1, indexMap, sortedByteBuf, targetByteBuf, shuffleChunkSize);
+
+    Assert.assertEquals(3, targetByteBuf.numComponents());
+    for (int i = 0; i < targetByteBuf.numComponents(); i++) {
+      Assert.assertEquals(120, targetByteBuf.component(i).readableBytes());
+    }
   }
 
   @Test

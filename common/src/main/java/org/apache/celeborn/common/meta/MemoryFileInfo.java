@@ -71,12 +71,18 @@ public class MemoryFileInfo extends FileInfo {
     this.sortedIndexes = sortedIndexes;
   }
 
-  public int releaseMemoryBuffers() {
+  public synchronized int releaseMemoryBuffers() {
     int bufferSize = 0;
     if (buffer != null) {
-      bufferSize = buffer.writerIndex();
-      buffer.release();
+      if (buffer.refCnt() > 0) {
+        bufferSize = buffer.writerIndex();
+        buffer.release();
+      }
+      buffer = null;
     }
+
+    sortedBuffer = null;
+    sortedIndexes = null;
     logger.info("Memory File Info {} expire, removed {}", this, bufferSize);
     return bufferSize;
   }
