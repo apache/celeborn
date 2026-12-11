@@ -67,7 +67,10 @@ case class ShuffleCommittedInfo(
     allInFlightCommitRequestNum: AtomicInteger,
     // for MapPartition, partition id -> number of in flight commit requests
     partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger]) {
-  @volatile private[client] var reportedReducerDataLost = false
+  // Guarded by this record's monitor.
+  private[client] var reducerResponseSequence = 0L
+  private[client] var lastAcceptedReducerResponseSequence = 0L
+  private[client] var reportedReducerDataLost = false
 }
 
 object CommitManager {

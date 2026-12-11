@@ -2407,6 +2407,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     shuffleMappingListener = listener
   }
 
+  private[client] def hasShuffleMappingListener: Boolean = shuffleMappingListener != null
+
   private def reportIntegrityFailure(shuffleId: Int): Unit = {
     if (shuffleMappingListener != null && !conf.clientStageRerunEnabled) {
       reportShuffleMapping(shuffleId, "", shuffleId, FetchStatus.UNAVAILABLE)
@@ -2458,11 +2460,16 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     }
   }
 
-  private[client] def reportReducerFileGroupResponse(shuffleId: Int, dataLost: Boolean): Unit = {
+  private[client] def reportReducerFileGroupResponse(
+      shuffleId: Int,
+      info: ShuffleCommittedInfo,
+      sequence: Long,
+      dataLost: Boolean): Unit = {
     if (shuffleMappingListener == null) return
-    val info = commitManager.committedPartitionInfo.get(shuffleId)
-    if (info != null && info.reportedReducerDataLost != dataLost) {
-      info.synchronized {
+    info.synchronized {
+      if (sequence > info.lastAcceptedReducerResponseSequence &&
+        (commitManager.committedPartitionInfo.get(shuffleId) eq info)) {
+        info.lastAcceptedReducerResponseSequence = sequence
         if (info.reportedReducerDataLost != dataLost) {
           info.reportedReducerDataLost = dataLost
           val appId =

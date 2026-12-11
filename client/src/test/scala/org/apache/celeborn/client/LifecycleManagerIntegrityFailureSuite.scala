@@ -18,7 +18,7 @@
 package org.apache.celeborn.client
 
 import java.util.Collections
-import java.util.concurrent.{ConcurrentHashMap, ThreadPoolExecutor}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, FutureTask, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Consumer
 
@@ -287,52 +287,98 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     }
   }
 
+  private def commitReducerShuffle(
+      manager: LifecycleManager,
+      commit: CommitManager,
+      stageRerun: Boolean): (Int, WorkerInfo) = {
+    manager.conf.set(CelebornConf.CLIENT_STAGE_RERUN_ENABLED, stageRerun)
+    manager.conf.set(CelebornConf.CLIENT_SHUFFLE_DATA_LOST_ON_UNKNOWN_WORKER_ENABLED, true)
+    val id = if (stageRerun) shuffleId(manager, 0).getShuffleId else 10
+    val worker = new WorkerInfo("localhost", 1001, 1002, 1003, 1004)
+    manager.registeredShuffle.add(id)
+    manager.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+    manager.shuffleAllocatedWorkers.get(id).put(
+      worker.toUniqueId,
+      new ShufflePartitionLocationInfo(worker))
+    commit.registerShuffle(id, 2, false, 1)
+    mapperEnd(manager, id, 0)
+    mapperEnd(manager, id, 1)
+    manager.receive(StageEnd(id))
+    (id, worker)
+  }
+
+  private def readReducerFileGroup(manager: LifecycleManager, id: Int): StatusCode = {
+    val reader = mock(classOf[LocalNettyRpcCallContext])
+    manager.receiveAndReply(reader)(GetReducerFileGroup(id, false, SerdeVersion.V1))
+    val result = ArgumentCaptor.forClass(classOf[GetReducerFileGroupResponse])
+    verify(reader).reply(result.capture())
+    result.getValue.status
+  }
+
+  private def heartbeat(
+      tracker: WorkerStatusTracker,
+      id: Int,
+      unknown: java.util.List[WorkerInfo]): Unit =
+    tracker.handleHeartbeatResponse(HeartbeatFromApplicationResponse(
+      StatusCode.SUCCESS,
+      Collections.emptyList(),
+      unknown,
+      Collections.emptyList(),
+      Collections.singletonList(Int.box(id)),
+      CheckQuotaResponse(true, "")))
+
   Seq(false, true).foreach { stageRerun =>
     test(s"file-group responses report worker loss and recovery, stageRerun=$stageRerun") {
       withCommitManager { (manager, commit, tracker) =>
-        manager.conf.set(CelebornConf.CLIENT_STAGE_RERUN_ENABLED, stageRerun)
-        manager.conf.set(CelebornConf.CLIENT_SHUFFLE_DATA_LOST_ON_UNKNOWN_WORKER_ENABLED, true)
         val observations = observeFetchStatus(manager)
-        val id = if (stageRerun) shuffleId(manager, 0).getShuffleId else 10
-        val worker = new WorkerInfo("localhost", 1001, 1002, 1003, 1004)
-        manager.registeredShuffle.add(id)
-        manager.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
-        manager.shuffleAllocatedWorkers.get(id).put(
-          worker.toUniqueId,
-          new ShufflePartitionLocationInfo(worker))
-        commit.registerShuffle(id, 2, false, 1)
-        mapperEnd(manager, id, 0)
-        mapperEnd(manager, id, 1)
-        manager.receive(StageEnd(id))
+        val (id, worker) = commitReducerShuffle(manager, commit, stageRerun)
         assert(observations.last == ((10, id, AVAILABLE)))
         observations.clear()
 
-        def read(): StatusCode = {
-          val reader = mock(classOf[LocalNettyRpcCallContext])
-          manager.receiveAndReply(reader)(GetReducerFileGroup(id, false, SerdeVersion.V1))
-          val result = ArgumentCaptor.forClass(classOf[GetReducerFileGroupResponse])
-          verify(reader).reply(result.capture())
-          result.getValue.status
-        }
-        def heartbeat(unknown: java.util.List[WorkerInfo]): Unit =
-          tracker.handleHeartbeatResponse(HeartbeatFromApplicationResponse(
-            StatusCode.SUCCESS,
-            Collections.emptyList(),
-            unknown,
-            Collections.emptyList(),
-            Collections.singletonList(Int.box(id)),
-            CheckQuotaResponse(true, "")))
-
-        assert(read() == StatusCode.SUCCESS)
-        heartbeat(Collections.singletonList(worker))
+        assert(readReducerFileGroup(manager, id) == StatusCode.SUCCESS)
+        heartbeat(tracker, id, Collections.singletonList(worker))
         assert(observations.isEmpty)
-        assert(read() == StatusCode.SHUFFLE_DATA_LOST)
-        assert(read() == StatusCode.SHUFFLE_DATA_LOST)
-        heartbeat(Collections.emptyList())
+        assert(readReducerFileGroup(manager, id) == StatusCode.SHUFFLE_DATA_LOST)
+        assert(readReducerFileGroup(manager, id) == StatusCode.SHUFFLE_DATA_LOST)
+        heartbeat(tracker, id, Collections.emptyList())
         assert(observations.toList == List((10, id, SHUFFLE_DATA_LOST)))
-        assert(read() == StatusCode.SUCCESS)
-        assert(read() == StatusCode.SUCCESS)
+        assert(readReducerFileGroup(manager, id) == StatusCode.SUCCESS)
+        assert(readReducerFileGroup(manager, id) == StatusCode.SUCCESS)
         assert(observations.toList == List((10, id, SHUFFLE_DATA_LOST), (10, id, AVAILABLE)))
+      }
+    }
+
+    test(s"a delayed file-group loss cannot override a newer success, stageRerun=$stageRerun") {
+      withCommitManager { (manager, commit, tracker) =>
+        val observations = observeFetchStatus(manager)
+        val (id, worker) = commitReducerShuffle(manager, commit, stageRerun)
+        assert(observations.last == ((10, id, AVAILABLE)))
+        observations.clear()
+
+        heartbeat(tracker, id, Collections.singletonList(worker))
+        val lossReplyStarted = new CountDownLatch(1)
+        val releaseLossReply = new CountDownLatch(1)
+        val reader = mock(classOf[LocalNettyRpcCallContext])
+        doAnswer((invocation: InvocationOnMock) => {
+          val response = invocation.getArgument[GetReducerFileGroupResponse](0)
+          assert(response.status == StatusCode.SHUFFLE_DATA_LOST)
+          lossReplyStarted.countDown()
+          assert(releaseLossReply.await(10, TimeUnit.SECONDS))
+          null
+        }).when(reader).reply(any())
+        val delayedRead = new FutureTask[Unit](() =>
+          manager.receiveAndReply(reader)(GetReducerFileGroup(id, false, SerdeVersion.V1)))
+        new Thread(delayedRead, "delayed-reducer-file-group").start()
+        try {
+          assert(lossReplyStarted.await(10, TimeUnit.SECONDS))
+          heartbeat(tracker, id, Collections.emptyList())
+          assert(readReducerFileGroup(manager, id) == StatusCode.SUCCESS)
+          assert(observations.isEmpty)
+        } finally {
+          releaseLossReply.countDown()
+          delayedRead.get(10, TimeUnit.SECONDS)
+        }
+        assert(observations.isEmpty)
       }
     }
   }
