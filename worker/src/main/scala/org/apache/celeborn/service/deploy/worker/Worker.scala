@@ -1219,10 +1219,15 @@ private[celeborn] class Worker(
     workerStatusManager.transitionState(State.Exit)
   }
 
-  def sendWorkerDecommissionToMaster(): Unit = {
+  def sendWorkerDecommissionToMaster(): Unit =
+    sendWorkerDecommissionToMaster(MasterClient.genRequestId())
+
+  // The request id's call id orders the report against this worker's heartbeats on the master.
+  def sendWorkerDecommissionToMaster(requestId: String): Unit = {
     try {
       masterClient.askSync(
         ReportWorkerDecommission(List(workerInfo).asJava),
+        requestId,
         OneWayMessageResponse.getClass)
     } catch {
       case e: Throwable =>

@@ -25,6 +25,7 @@ import scala.collection.immutable.HashSet
 import com.google.common.collect.Sets
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.WorkerStatus
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
@@ -83,19 +84,21 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
       decommissionTimeoutMs: Option[Long]): Unit = {
     // The report to the master runs outside the lock, so a slow master can't block the shutdown
     // hook, which takes the lock to pick its exit mode.
-    if (transition(eventType, decommissionTimeoutMs)) {
-      worker.sendWorkerDecommissionToMaster()
+    transition(eventType, decommissionTimeoutMs).foreach { requestId =>
+      worker.sendWorkerDecommissionToMaster(requestId)
       checkIfNeedTransitionStatus()
     }
   }
 
-  // Returns whether the worker entered DecommissionThenIdle and still has to tell the master.
+  // Returns the request id of the report to send after entering DecommissionThenIdle. It is drawn
+  // under the lock Recommission takes, so the report is numbered below the Normal heartbeat after
+  // a Recommission, and the master can drop a report that arrives after that heartbeat.
   private def transition(
       eventType: WorkerEventType,
-      decommissionTimeoutMs: Option[Long]): Boolean = this.synchronized {
+      decommissionTimeoutMs: Option[Long]): Option[String] = this.synchronized {
     if (inExitStatus()) {
       logDebug(s"Worker receive event: $eventType, but in exit State: ${getWorkerState()} ")
-      false
+      None
     } else {
       logDebug(s"Worker receive event: $eventType, currentState: ${getWorkerState()} ")
       checkIfNeedTransitionStatus()
@@ -104,20 +107,20 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
         case WorkerEventType.DecommissionThenIdle if currentState == State.Normal =>
           shutdown.set(true)
           transitionState(State.InDecommissionThenIdle)
-          true
+          Some(MasterClient.genRequestId())
         case WorkerEventType.Recommission
             if currentState == State.InDecommissionThenIdle || currentState == State.Idle =>
           recommissionWorker()
-          false
+          None
         case WorkerEventType.Graceful | WorkerEventType.Immediately | WorkerEventType.Decommission =>
           if (eventType == WorkerEventType.Decommission) {
             worker.configureDecommissionTimeout(decommissionTimeoutMs)
           }
           exit(eventType)
-          false
+          None
         case _ =>
           logDebug(s"Worker receive event: $eventType, and has nothing to do ")
-          false
+          None
       }
     }
   }
