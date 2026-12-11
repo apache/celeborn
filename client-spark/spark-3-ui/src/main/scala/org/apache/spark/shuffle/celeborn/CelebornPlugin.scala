@@ -148,7 +148,7 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
           identifier: String,
           shuffleId: Int,
           status: FetchStatus): Unit = {
-        if (status == FetchStatus.UNAVAILABLE || status == FetchStatus.SHUFFLE_DATA_LOST) {
+        if (status == FetchStatus.UNAVAILABLE) {
           sc.listenerBus.post(CelebornShuffleFetchStatusEvent(appId, shuffleId, status))
         } else {
           SparkCommonUtils.decodeAppShuffleIdentifier(identifier) match {

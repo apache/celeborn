@@ -2449,11 +2449,9 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         shuffleIds <- Option(shuffleIdMapping.get(appShuffleId))
       } {
         shuffleIds.synchronized {
-          if (integrityFailure(shuffleIds).isEmpty) {
-            shuffleIds.collectFirst {
-              case (identifier, (id, true)) if id == shuffleId => identifier
-            }.foreach(identifier =>
-              reportShuffleMapping(appShuffleId, identifier, shuffleId, fetchStatus(shuffleId)))
+          if (integrityFailure(shuffleIds).isEmpty &&
+            shuffleIds.valuesIterator.contains((shuffleId, true))) {
+            reportShuffleMapping(appShuffleId, "", shuffleId, fetchStatus(shuffleId))
           }
         }
       }

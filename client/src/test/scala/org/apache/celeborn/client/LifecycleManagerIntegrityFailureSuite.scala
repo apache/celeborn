@@ -260,7 +260,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
       (10, "10-0-0", first, PENDING),
       (10, "10-0-1", first, PENDING),
       (10, "10-0-1", first, PENDING),
-      (10, "10-0-0", first, AVAILABLE),
+      (10, "", first, AVAILABLE),
       (10, "10-0-1", first, AVAILABLE),
       (10, "10-0-0", first, UNAVAILABLE),
       (10, "10-0-2", second, PENDING),
@@ -386,7 +386,10 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
   Seq(false, true).foreach { dataLost =>
     test(s"registered shuffle reports the final commit result, dataLost=$dataLost") {
       withCommitManager { (manager, commit, tracker) =>
-        val observations = observeFetchStatus(manager)
+        val observations = mutable.ArrayBuffer.empty[(Int, String, Int, FetchStatus)]
+        manager.registerShuffleMappingListener((appId, identifier, id, status) => {
+          observations += ((appId, identifier, id, status))
+        })
         val id = shuffleId(manager, 0).getShuffleId
         manager.registeredShuffle.add(id)
         manager.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
@@ -397,7 +400,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
         manager.receiveAndReply(reader)(GetReducerFileGroup(id, false, SerdeVersion.V1))
         verify(reader, never()).reply(any())
         assert(shuffleId(manager, 0).getShuffleId == id)
-        assert(observations.map(_._3).toList == List(PENDING, PENDING))
+        assert(observations.map(_._4).toList == List(PENDING, PENDING))
 
         if (dataLost) {
           commit.committedPartitionInfo.get(id).failedPrimaryPartitionIds.put(
@@ -408,7 +411,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
         doAnswer((_: InvocationOnMock) => {
           assert(commit.isStageEndOrInProcess(id) && !commit.isStageEnd(id))
           assert(shuffleId(manager, 0).getShuffleId == id)
-          assert(observations.last._3 == PENDING)
+          assert(observations.last._4 == PENDING)
           verify(reader, never()).reply(any())
           null
         }).when(tracker).recordWorkerFailure(any())
@@ -417,10 +420,10 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
         verify(reader).reply(response.capture())
         assert(response.getValue.status ==
           (if (dataLost) StatusCode.SHUFFLE_DATA_LOST else StatusCode.SUCCESS))
-        assert(shuffleId(manager, 0).getShuffleId == id)
         val expected = if (dataLost) SHUFFLE_DATA_LOST else AVAILABLE
-        val reported = observations.map(_._3).dropWhile(_ == PENDING)
-        assert(reported.nonEmpty && reported.forall(_ == expected))
+        assert(observations.last == ((10, "", id, expected)))
+        assert(shuffleId(manager, 0).getShuffleId == id)
+        assert(observations.last == ((10, "10-0-0", id, expected)))
       }
     }
   }

@@ -40,7 +40,11 @@ import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
 
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, SHUFFLE_DATA_LOST, UNAVAILABLE}
+import org.apache.celeborn.common.meta.WorkerInfo
+import org.apache.celeborn.common.protocol.{PbGetShuffleId, PbGetShuffleIdResponse}
+import org.apache.celeborn.common.protocol.message.ControlMessages.StageEnd
 import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.util.JavaUtils
 
 @RunWith(classOf[JUnit4])
 class CelebornPluginSuite {
@@ -256,6 +260,53 @@ class CelebornPluginSuite {
   }
 
   @Test
+  def determinateWriterRetryShowsReusedShuffleWithFinalCommitDataLoss(): Unit = {
+    val conf = localShuffleConf
+      .set("spark.celeborn.quota.enabled", "false")
+      .set("spark.celeborn.client.shuffle.checkWorker.enabled", "false")
+    val sc = new SparkContext(conf)
+    try {
+      val shuffled = sc.parallelize(Seq(1 -> 2), 1).partitionBy(new HashPartitioner(1))
+      val appId = shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+      val lifecycle = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+        .getLifecycleManager
+      def writerShuffleId(attempt: Int): Int = {
+        val response = lifecycle.self.askSync[PbGetShuffleIdResponse](PbGetShuffleId.newBuilder()
+          .setAppShuffleId(appId)
+          .setAppShuffleIdentifier(s"$appId-7-$attempt")
+          .setIsShuffleWriter(true)
+          .build())
+        assertTrue(response.getSuccess)
+        response.getShuffleId
+      }
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      def stageRows = {
+        sc.listenerBus.waitUntilEmpty()
+        store.registeredShuffles().filter(_.appShuffleId == appId).map { row =>
+          (row.stage.map(stage => stage.stageId -> stage.attempt), row.shuffleId, row.fetchStatus)
+        }.toSet
+      }
+
+      val id = writerShuffleId(0)
+      sc.listenerBus.post(CelebornShuffleStageEvent(appId, 7, 1, None))
+      lifecycle.registeredShuffle.add(id)
+      lifecycle.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+      lifecycle.commitManager.registerShuffle(id, 1, false, 1)
+      lifecycle.commitManager.committedPartitionInfo.get(id).failedPrimaryPartitionIds.put(
+        "0-0",
+        new WorkerInfo("localhost", 1001, 1002, 1003, 1004))
+      lifecycle.receive(StageEnd(id))
+
+      val first = (Some(7 -> 0), Some(id), Some(SHUFFLE_DATA_LOST))
+      assertEquals(Set(first, (Some(7 -> 1), None, None)), stageRows)
+      assertEquals(id, writerShuffleId(1))
+      assertEquals(Set(first, (Some(7 -> 1), Some(id), Some(SHUFFLE_DATA_LOST))), stageRows)
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
   def olderFetchStatusEventsAndRowsRetainTheirLifecycleStatus(): Unit = {
     val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
     val event = CelebornShuffleFetchStatusEvent(1, 3, UNAVAILABLE)
@@ -288,7 +339,7 @@ class CelebornPluginSuite {
         }
         listener.onShuffleMapped(1, "", 1, AVAILABLE)
         listener.onReducerFileGroupResponse(2, 2, AVAILABLE)
-        listener.onShuffleMapped(3, "3-5-1", 3, SHUFFLE_DATA_LOST)
+        listener.onShuffleMapped(3, "", 3, SHUFFLE_DATA_LOST)
         listener.onReducerFileGroupResponse(3, 3, AVAILABLE)
         sc.listenerBus.waitUntilEmpty()
         val store = new CelebornStatusStore(sc.statusStore.store)
