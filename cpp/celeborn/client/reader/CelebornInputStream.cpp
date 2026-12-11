@@ -18,6 +18,7 @@
 #include "celeborn/client/reader/CelebornInputStream.h"
 #include <folly/ScopeGuard.h>
 #include <lz4.h>
+#include <climits>
 #include <optional>
 #include <thread>
 #include <unordered_set>
@@ -180,9 +181,6 @@ bool CelebornInputStream::fillBuffer() {
     CELEBORN_CHECK_GE(currChunk_->remainingSize(), size);
     CELEBORN_CHECK_LT(mapId, attempts_.size());
 
-    // Consume the body once, before any skip decision, so the cursor always
-    // lands on the next batch header (like the Java reader, which `continue`s
-    // on skipped batches).
     std::unique_ptr<memory::ReadOnlyByteBuffer> rawBatch;
     if (decompressor_) {
       if (size > compressedBuf_.size()) {
@@ -193,28 +191,15 @@ bool CelebornInputStream::fillBuffer() {
       rawBatch = currChunk_->readToReadOnlyBuffer(size);
     }
 
-    // Drop a batch from a stale (non-winning) map attempt.
-    if (attemptId != attempts_[mapId]) {
-      continue;
-    }
-    // Skip batches pushed, failed, then retried on another worker, to avoid
-    // duplicates (like the Java reader); only for a skew partition without a
-    // map range. The emptiness check keeps uniqueId() off the common path.
-    if (readSkewPartitionWithoutMapRange_ && pushFailedBatches_ &&
-        !pushFailedBatches_->empty() &&
-        isPushFailedBatch(
-            currReader_->getLocation().uniqueId(), mapId, attemptId, batchId)) {
-      LOG(WARNING) << "Skip duplicated batch: mapId=" << mapId
-                   << ", attemptId=" << attemptId << ", batchId=" << batchId
-                   << ".";
-      continue;
-    }
-    auto& batchRecord = getBatchRecord(mapId);
-    if (batchRecord.count(batchId) > 0) {
-      continue;
-    }
+    const bool skip = shouldSkipBatch(mapId, attemptId, batchId);
     if (decompressor_) {
       try {
+        if (skip) {
+          // An invalid outer length could also skip the following batch.
+          compress::Decompressor::validatedCompressedSize(
+              compressionCodec_, compressedBuf_.data(), size);
+          continue;
+        }
         const auto originalLength =
             compress::Decompressor::validatedOriginalLen(
                 compressionCodec_, compressedBuf_.data(), size);
@@ -225,8 +210,15 @@ bool CelebornInputStream::fillBuffer() {
         decompressedChunk_ = memory::ByteBuffer::createReadOnly(
             std::move(decompressedBuf), false);
       } catch (const utils::CelebornException& e) {
-        if (!tryFallbackToNetwork(e)) {
-          throw;
+        if (!tryRecoverLocalRead(e)) {
+          const auto& location = currReader_->getLocation();
+          if (!replayingLocalRead_ || readSkewPartitionWithoutMapRange_ ||
+              fetchChunkMaxRetry_ - fetchChunkRetryCnt_ <= 1 ||
+              !location.hasPeer() || isExcluded(*location.getPeer())) {
+            throw;
+          }
+          // A TCP replay can read the same damaged file as the local reader.
+          retryFetchChunk(e);
         }
         if (!moveToNextChunk()) {
           return false;
@@ -234,11 +226,14 @@ bool CelebornInputStream::fillBuffer() {
         continue;
       }
     } else {
+      if (skip) {
+        continue;
+      }
       currBatchSize_ = size;
       decompressedChunk_ = std::move(rawBatch);
     }
     // A failed decode can be replayed by the network reader.
-    batchRecord.insert(batchId);
+    getBatchRecord(mapId).insert(batchId);
     currBatchPos_ = 0;
     hasData = true;
     break;
@@ -281,93 +276,122 @@ CelebornInputStream::getNextChunk() {
       verifyChunk(chunk);
       return std::move(chunk);
     } catch (const std::exception& e) {
-      if (!excluded && tryFallbackToNetwork(e)) {
+      if (!excluded && tryRecoverLocalRead(e)) {
         continue;
       }
-      auto failedLocation = currReader_->getLocation();
-      shuffleClient_->excludeFailedFetchLocation(
-          failedLocation.hostAndFetchPort(), e);
-      fetchChunkRetryCnt_++;
-      currReader_ = nullptr;
-
-      if (fetchChunkRetryCnt_ == fetchChunkMaxRetry_) {
-        CELEBORN_FAIL(
-            "Fetch chunk failed for {} times for location {}. Error: {}",
-            fetchChunkRetryCnt_,
-            failedLocation.hostAndFetchPort(),
-            e.what());
-      }
-
-      if (failedLocation.hasPeer() && !readSkewPartitionWithoutMapRange_) {
-        LOG(WARNING) << "Fetch chunk failed " << fetchChunkRetryCnt_ << "/"
-                     << fetchChunkMaxRetry_ << " times for location "
-                     << failedLocation.hostAndFetchPort()
-                     << ", change to peer. Error: " << e.what();
-        // fetchChunkRetryCnt_ % 2 == 0 means both replicas have been tried,
-        // so sleep before next try.
-        if (fetchChunkRetryCnt_ % 2 == 0) {
-          std::this_thread::sleep_for(retryWait_);
-        }
-        currReader_ = createReaderWithRetry(*failedLocation.getPeer());
-      } else {
-        LOG(WARNING) << "Fetch chunk failed " << fetchChunkRetryCnt_ << "/"
-                     << fetchChunkMaxRetry_ << " times for location "
-                     << failedLocation.hostAndFetchPort()
-                     << ". Error: " << e.what();
-        std::this_thread::sleep_for(retryWait_);
-        // TODO: Pass checkpoint metadata when supported to skip
-        // already-read chunks, improving retry performance.
-        currReader_ = createReaderWithRetry(failedLocation);
-      }
+      retryFetchChunk(e);
     }
   }
 
   CELEBORN_FAIL("Fetch chunk failed!");
 }
 
+void CelebornInputStream::retryFetchChunk(const std::exception& e) {
+  auto failedLocation = currReader_->getLocation();
+  const bool retryOnPeer =
+      failedLocation.hasPeer() && !readSkewPartitionWithoutMapRange_;
+  shuffleClient_->excludeFailedFetchLocation(
+      failedLocation.hostAndFetchPort(), e);
+  fetchChunkRetryCnt_++;
+  if (replayingLocalRead_ && retryOnPeer &&
+      fetchChunkRetryCnt_ < fetchChunkMaxRetry_) {
+    // A failed TCP replay must release its old stream without delaying the
+    // replica, regardless of where the read failure was detected.
+    static_cast<WorkerPartitionReader&>(*currReader_).closeForReplicaRetry();
+  }
+  replayingLocalRead_ = false;
+  currReader_ = nullptr;
+
+  if (fetchChunkRetryCnt_ == fetchChunkMaxRetry_) {
+    CELEBORN_FAIL(
+        "Fetch chunk failed for {} times for location {}. Error: {}",
+        fetchChunkRetryCnt_,
+        failedLocation.hostAndFetchPort(),
+        e.what());
+  }
+
+  if (retryOnPeer) {
+    LOG(WARNING) << "Fetch chunk failed " << fetchChunkRetryCnt_ << "/"
+                 << fetchChunkMaxRetry_ << " times for location "
+                 << failedLocation.hostAndFetchPort()
+                 << ", change to peer. Error: " << e.what();
+    // fetchChunkRetryCnt_ % 2 == 0 means both replicas have been tried,
+    // so sleep before next try.
+    if (fetchChunkRetryCnt_ % 2 == 0) {
+      std::this_thread::sleep_for(retryWait_);
+    }
+    currReader_ = createReaderWithRetry(*failedLocation.getPeer());
+  } else {
+    LOG(WARNING) << "Fetch chunk failed " << fetchChunkRetryCnt_ << "/"
+                 << fetchChunkMaxRetry_ << " times for location "
+                 << failedLocation.hostAndFetchPort()
+                 << ". Error: " << e.what();
+    std::this_thread::sleep_for(retryWait_);
+    // TODO: Pass checkpoint metadata when supported to skip
+    // already-read chunks, improving retry performance.
+    currReader_ = createReaderWithRetry(failedLocation);
+  }
+}
+
 struct CelebornInputStream::LocalReadFallback {
   const std::shared_ptr<network::TransportClient> originalClient;
-  std::optional<int64_t> streamId;
+  std::function<void(network::TransportClient*)> closeStream;
 
   bool canCloseOn(const network::TransportClient& client) const {
     const auto& peer = originalClient->peerAddress();
-    return streamId &&
-        (originalClient.get() == &client ||
-         (peer && peer == client.peerAddress()));
+    return originalClient.get() == &client ||
+        (peer && peer == client.peerAddress());
   }
 };
 
-bool CelebornInputStream::tryFallbackToNetwork(const std::exception& error) {
+bool CelebornInputStream::tryRecoverLocalRead(const std::exception& error) {
   auto client = currReader_->getClientForNetworkFallback();
-  if (!client || isExcluded(currReader_->getLocation())) {
+  if (!client) {
     return false;
   }
   auto failedLocation = currReader_->getLocation();
+  const bool excluded = isExcluded(failedLocation);
+  if (excluded &&
+      (!failedLocation.hasPeer() || readSkewPartitionWithoutMapRange_ ||
+       fetchChunkMaxRetry_ - fetchChunkRetryCnt_ <= 1)) {
+    return false;
+  }
+
+  networkOnlyLocations_.insert(localReadLocationKey(failedLocation));
+  currChunk_.reset();
+  if (excluded) {
+    // A buffered local chunk can fail after another stream excludes its worker.
+    retryFetchChunk(error);
+    return true;
+  }
+
   LOG(WARNING) << "Local shuffle read failed for "
                << failedLocation.hostAndFetchPort()
                << ", falling back to network reads: " << error.what();
-  networkOnlyLocations_.insert(localReadLocationKey(failedLocation));
-  currChunk_.reset();
-  LocalReadFallback fallback{
-      std::move(client), currReader_->takeStreamIdForClose()};
+  LocalReadFallback fallback{std::move(client), {}};
+  if (auto streamId = currReader_->takeStreamIdForClose()) {
+    fallback.closeStream = LocalPartitionReader::prepareStreamEnd(
+        failedLocation, *streamId, fallback.originalClient->peerAddress());
+  }
   currReader_.reset();
   SCOPE_EXIT {
-    if (fallback.streamId) {
-      LocalPartitionReader::scheduleStreamEnd(
-          clientFactory_,
-          failedLocation,
-          *fallback.streamId,
-          fallback.originalClient->peerAddress());
+    if (fallback.closeStream) {
+      fallback.closeStream(nullptr);
     }
   };
   // TODO: Pass checkpoint metadata when reopening over the network to
   // avoid fetching batches already delivered by the local reader.
   currReader_ = createReaderWithRetry(failedLocation, &fallback);
+  replayingLocalRead_ = localReadLocationKey(currReader_->getLocation()) ==
+      localReadLocationKey(failedLocation);
   return true;
 }
 
 void CelebornInputStream::verifyChunk(
     const std::unique_ptr<memory::ReadOnlyByteBuffer>& chunk) {
+  // Use the same range semantics as the Worker's OpenStream handler.
+  const bool hasFiniteMapRange = endMapIndex_ != INT_MAX &&
+      endMapIndex_ != -1 && endMapIndex_ >= startMapIndex_;
   auto data = chunk->clone();
   while (data->remainingSize() > 0) {
     CELEBORN_CHECK_GE(data->remainingSize(), 4 * 4);
@@ -379,11 +403,19 @@ void CelebornInputStream::verifyChunk(
     int size = data->readLE<int>();
     CELEBORN_CHECK_GE(data->remainingSize(), size);
     CELEBORN_CHECK_LT(mapId, attempts_.size());
+    CELEBORN_CHECK(
+        !hasFiniteMapRange || (mapId >= startMapIndex_ && mapId < endMapIndex_),
+        "Map ID {} is outside the requested range [{}, {})",
+        mapId,
+        startMapIndex_,
+        endMapIndex_);
     data->skip(size);
   }
 }
 
 void CelebornInputStream::moveToNextReader() {
+  replayingLocalRead_ = false;
+  useBoundedNetworkOpen_ = false;
   cleanupReader();
   auto location = nextReadableLocation();
   if (!location) {
@@ -426,8 +458,8 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReaderWithRetry(
             currentLocation->hostAndFetchPort());
       }
       const bool originalLocation = fallback &&
-          currentLocation->host == location.host &&
-          currentLocation->fetchPort == location.fetchPort;
+          localReadLocationKey(*currentLocation) ==
+              localReadLocationKey(location);
       return createReader(
           *currentLocation,
           std::move(networkClient),
@@ -477,6 +509,10 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
   switch (location.storageInfo->type) {
     case protocol::StorageInfo::HDD:
     case protocol::StorageInfo::SSD: {
+      const bool localReadCandidate =
+          !localReadHost_.empty() && location.host == localReadHost_;
+      // Keep the deadline for TCP opens across this location's retry chain.
+      useBoundedNetworkOpen_ = useBoundedNetworkOpen_ || localReadCandidate;
       auto connect = [&] {
         CELEBORN_CHECK_NOT_NULL(clientFactory_);
         auto client =
@@ -487,45 +523,64 @@ std::shared_ptr<PartitionReader> CelebornInputStream::createReader(
       if (!networkClient || !networkClient->active()) {
         networkClient = connect();
       }
-      if (fallback && fallback->canCloseOn(*networkClient) &&
-          networkClient->active()) {
-        LocalPartitionReader::sendStreamEnd(
-            *networkClient, clientFactory_, location, *fallback->streamId);
-        // The write-failure callback now owns any retry for this ID.
-        fallback->streamId.reset();
-        if (!networkClient->active()) {
-          networkClient = connect();
+      if (fallback && fallback->closeStream) {
+        auto closeStream = std::exchange(fallback->closeStream, {});
+        if (fallback->canCloseOn(*networkClient) && networkClient->active()) {
+          // Queue the close ahead of OpenStream on this connection.
+          closeStream(networkClient.get());
+        } else {
+          closeStream(nullptr);
         }
       }
-      if (!localReadHost_.empty() && location.host == localReadHost_) {
-        auto locationKey = localReadLocationKey(location);
-        if (networkOnlyLocations_.count(locationKey) == 0) {
-          auto localReader = LocalPartitionReader::tryCreate(
-              conf_,
-              shuffleKey_,
-              location,
-              startMapIndex_,
-              endMapIndex_,
-              networkClient,
-              clientFactory_,
-              workersWithLocalOpenFailures_.get());
-          if (localReader) {
-            localReadReport_.openedLocalReader = true;
-            return localReader;
-          }
-          networkOnlyLocations_.insert(std::move(locationKey));
-          if (!networkClient->active()) {
-            networkClient = connect();
+      auto openReader = [&]() -> std::shared_ptr<PartitionReader> {
+        if (localReadCandidate) {
+          auto locationKey = localReadLocationKey(location);
+          if (networkOnlyLocations_.count(locationKey) == 0) {
+            auto localReader = LocalPartitionReader::tryCreate(
+                conf_,
+                shuffleKey_,
+                location,
+                startMapIndex_,
+                endMapIndex_,
+                networkClient,
+                workersWithLocalOpenFailures_.get());
+            if (!localReader) {
+              return nullptr;
+            }
+            if (*localReader) {
+              localReadReport_.openedLocalReader = true;
+              return std::move(*localReader);
+            }
+            networkOnlyLocations_.insert(std::move(locationKey));
           }
         }
+        return WorkerPartitionReader::create(
+            conf_,
+            shuffleKey_,
+            location,
+            startMapIndex_,
+            endMapIndex_,
+            std::move(networkClient),
+            /*skipIfInactiveBeforeOpen=*/useBoundedNetworkOpen_);
+      };
+      if (auto reader = openReader()) {
+        return reader;
       }
-      return WorkerPartitionReader::create(
-          conf_,
-          shuffleKey_,
-          location,
-          startMapIndex_,
-          endMapIndex_,
-          std::move(networkClient));
+      // The connection retired before OpenStream was submitted. Reselect once
+      // within this read attempt and apply the same timeout to the new open.
+      networkClient = connect();
+      if (auto reader = openReader()) {
+        return reader;
+      }
+      throw utils::CelebornRuntimeError(
+          __FILE__,
+          __LINE__,
+          __FUNCTION__,
+          /*expression=*/"",
+          /*message=*/"Replacement connection closed before OpenStream",
+          utils::error_source::kErrorSourceRuntime,
+          utils::error_code::kInvalidState,
+          /*isRetriable=*/true);
     }
     case protocol::StorageInfo::HDFS:
     default:
@@ -545,6 +600,26 @@ CelebornInputStream::nextReadableLocation() {
   // TODO: support skipLocation functionality...
   // TODO: the currLocationIndex_ management is a mess. might be
   // managed all within this function?
+}
+
+bool CelebornInputStream::shouldSkipBatch(
+    int mapId,
+    int attemptId,
+    int batchId) {
+  if (attemptId != attempts_[mapId]) {
+    return true;
+  }
+  // A push-failed batch can be retried on another worker.
+  if (readSkewPartitionWithoutMapRange_ && pushFailedBatches_ &&
+      !pushFailedBatches_->empty() &&
+      isPushFailedBatch(
+          currReader_->getLocation().uniqueId(), mapId, attemptId, batchId)) {
+    LOG(WARNING) << "Skip duplicated batch: mapId=" << mapId
+                 << ", attemptId=" << attemptId << ", batchId=" << batchId
+                 << ".";
+    return true;
+  }
+  return getBatchRecord(mapId).count(batchId) > 0;
 }
 
 std::unordered_set<int>& CelebornInputStream::getBatchRecord(int mapId) {

@@ -35,6 +35,12 @@ class Decompressor {
 
   virtual int getOriginalLen(const uint8_t* src) = 0;
 
+  // Read the payload length and check that the block fills the outer batch.
+  static uint32_t validatedCompressedSize(
+      protocol::CompressionCodec codec,
+      const uint8_t* src,
+      size_t srcSize);
+
   // Validate the block before allocating its declared output size.
   static int validatedOriginalLen(
       protocol::CompressionCodec codec,

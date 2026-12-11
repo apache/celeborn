@@ -15,13 +15,20 @@
  * limitations under the License.
  */
 
+#include <folly/Exception.h>
 #include <folly/File.h>
-#include <folly/Synchronized.h>
+#include <folly/ScopeGuard.h>
 #include <folly/concurrency/UnboundedQueue.h>
+#include <folly/executors/IOThreadPoolExecutor.h>
+#include <folly/io/async/EventBaseManager.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/synchronization/Baton.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
@@ -38,6 +45,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <thread>
 
 #include "celeborn/client/ShuffleClient.h"
 #include "celeborn/client/compress/Compressor.h"
@@ -47,30 +55,23 @@
 #include "celeborn/client/reader/CelebornInputStream.h"
 #include "celeborn/client/reader/LocalPartitionReader.h"
 #include "celeborn/conf/CelebornConf.h"
+#include "celeborn/network/FrameDecoder.h"
 #include "celeborn/network/internal/TransportClientAddress.h"
 #include "celeborn/utils/ProcessBase.h"
 
-namespace celeborn::network {
-
-class TransportClientFactoryTestPeer {
+namespace celeborn::client {
+class LocalStreamCleanupTestPeer {
  public:
-  // Let a test publish the replacement client while holding the same endpoint
-  // lock as a foreground reconnect, without racing a real socket handshake.
-  static auto installPool(
-      TransportClientFactory& factory,
-      const std::string& host,
-      uint16_t port,
-      std::shared_ptr<TransportClient> initial = nullptr) {
-    auto pool = std::make_shared<TransportClientFactory::ClientPool>();
-    pool->clients.resize(factory.numConnectionsPerPeer_);
-    pool->clients.at(0) = std::move(initial);
-    const auto address = detail::resolveAddress(host, port);
-    EXPECT_TRUE(factory.clientPools_.lock()->emplace(address, pool).second);
-    return pool;
+  static void schedule(
+      const protocol::PartitionLocation& location,
+      int64_t streamId,
+      const folly::SocketAddress& peer,
+      detail::StreamCleanupConnect connect) {
+    LocalPartitionReader::scheduleStreamEnd(
+        location, streamId, peer, std::move(connect));
   }
 };
-
-} // namespace celeborn::network
+} // namespace celeborn::client
 
 using namespace celeborn;
 using namespace celeborn::client;
@@ -81,7 +82,6 @@ using namespace celeborn::memory;
 
 namespace {
 using MS = std::chrono::milliseconds;
-using CleanupDeadline = std::chrono::steady_clock::time_point;
 
 class StubShuffleClient : public ShuffleClient {
  public:
@@ -494,12 +494,11 @@ class LocalFallbackTransportClient : public SequencedMockTransportClient {
 
 class SequencedMockClientFactory : public TransportClientFactory {
  public:
-  explicit SequencedMockClientFactory(
-      std::shared_ptr<SequencedMockTransportClient> client)
+  explicit SequencedMockClientFactory(std::shared_ptr<TransportClient> client)
       : TransportClientFactory(std::make_shared<CelebornConf>()),
         clients_{std::move(client)} {}
 
-  void addClient(std::shared_ptr<SequencedMockTransportClient> client) {
+  void addClient(std::shared_ptr<TransportClient> client) {
     clients_.push_back(std::move(client));
   }
 
@@ -519,7 +518,7 @@ class SequencedMockClientFactory : public TransportClientFactory {
   }
 
  private:
-  std::deque<std::shared_ptr<SequencedMockTransportClient>> clients_;
+  std::deque<std::shared_ptr<TransportClient>> clients_;
   std::vector<std::string> hosts_;
 };
 } // namespace
@@ -1438,25 +1437,14 @@ class StreamCleanupClientFactory : public SequencedMockClientFactory {
       throw std::runtime_error(
           "test worker is unavailable for foreground reads");
     }
+    if (!hosts().empty() && beforeReconnect) {
+      std::exchange(beforeReconnect, {})();
+    }
     return SequencedMockClientFactory::createClient(host, port);
   }
 
-  folly::Future<std::shared_ptr<TransportClient>>
-  getClientForStreamCleanupAsync(
-      const std::string& host,
-      uint16_t port,
-      CleanupDeadline deadline,
-      const std::optional<folly::SocketAddress>& peerAddress) override {
-    EXPECT_EQ(peerAddress, expectedCleanupPeer);
-    cleanupDeadlines.wlock()->push_back(deadline);
-    return folly::makeFuture(reconnectForCleanup(host, port));
-  }
-
-  folly::Synchronized<std::vector<CleanupDeadline>> cleanupDeadlines;
-  std::optional<folly::SocketAddress> expectedCleanupPeer;
   std::string unreachableHost;
-  std::function<std::shared_ptr<TransportClient>(const std::string&, uint16_t)>
-      reconnectForCleanup;
+  std::function<void()> beforeReconnect;
 };
 
 class DisconnectableDispatcher : public MessageDispatcher {
@@ -1469,16 +1457,12 @@ class DisconnectableDispatcher : public MessageDispatcher {
 
 class DeferredCloseClient : public SequencedMockTransportClient {
  public:
-  using Write = std::pair<int64_t, std::function<void(bool)>>;
+  explicit DeferredCloseClient(const folly::SocketAddress& peer)
+      : SequencedMockTransportClient(
+            std::make_unique<MessageDispatcher>(),
+            peer) {}
 
-  RpcResponse sendRpcRequestSync(const RpcRequest& request, Timeout timeout)
-      override {
-    auto response =
-        SequencedMockTransportClient::sendRpcRequestSync(request, timeout);
-    return openStreamRequests().back().readlocalshuffle()
-        ? response
-        : makeStreamHandlerResponse();
-  }
+  using Write = std::pair<int64_t, std::function<void(bool)>>;
 
   void sendRpcRequestWithoutResponse(
       const RpcRequest& request,
@@ -1498,54 +1482,73 @@ class DeferredCloseClient : public SequencedMockTransportClient {
   folly::UMPSCQueue<Write, true> writes_;
 };
 
-class ObservedCleanupFactory
-    : public TransportClientFactory,
-      public std::enable_shared_from_this<ObservedCleanupFactory> {
+// Observe the actual wire bytes from the independent cleanup connection.
+class StreamCloseReceiver {
  public:
-  using TransportClientFactory::TransportClientFactory;
-
-  ~ObservedCleanupFactory() {
-    finished.set_value(unavailableAttempts_);
-  }
-
-  folly::Future<std::shared_ptr<TransportClient>>
-  getClientForStreamCleanupAsync(
-      const std::string& host,
-      uint16_t port,
-      CleanupDeadline deadline,
-      const std::optional<folly::SocketAddress>& peerAddress) override {
-    return TransportClientFactory::getClientForStreamCleanupAsync(
-               host, port, deadline, peerAddress)
-        .thenTryInline([self = shared_from_this()](auto&& result) {
-          if ((result.hasException() || !result.value()) &&
-              ++self->unavailableAttempts_ == 1) {
-            self->firstUnavailable.set_value();
-          }
-          return std::move(result).value();
-        });
-  }
-
-  std::promise<void> firstUnavailable;
-  std::promise<int> finished;
-  std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> nextBootstrap;
-
- protected:
-  std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>>
-  makeStreamCleanupBootstrap() override {
-    if (!nextBootstrap) {
-      ADD_FAILURE() << "Unexpected cold cleanup connection";
-      throw std::logic_error("Unexpected cold cleanup connection");
+  explicit StreamCloseReceiver(bool listening = true)
+      : socket_(::socket(AF_INET, SOCK_STREAM, 0), true) {
+    folly::checkUnixError(socket_.fd(), "create close receiver");
+    sockaddr_storage address;
+    const auto size = folly::SocketAddress("127.0.0.1", 0).getAddress(&address);
+    folly::checkUnixError(
+        ::bind(socket_.fd(), reinterpret_cast<sockaddr*>(&address), size),
+        "bind close receiver");
+    address_.setFromLocalAddress(folly::NetworkSocket::fromFd(socket_.fd()));
+    if (listening) {
+      folly::checkUnixError(
+          ::listen(socket_.fd(), 16), "listen for stream close");
     }
-    return std::move(nextBootstrap);
+  }
+
+  const folly::SocketAddress& address() const {
+    return address_;
+  }
+
+  bool hasConnection(MS timeout) {
+    pollfd listener{socket_.fd(), POLLIN, 0};
+    return ::poll(&listener, 1, static_cast<int>(timeout.count())) == 1 &&
+        (listener.revents & POLLIN);
+  }
+
+  void expectClose(int64_t streamId, MS timeout = MS(3000)) {
+    ASSERT_TRUE(hasConnection(timeout))
+        << "No connection for stream " << streamId;
+    folly::File client(::accept(socket_.fd(), nullptr, nullptr), true);
+    ASSERT_NE(client.fd(), -1);
+    timeval receiveTimeout{2, 0};
+    ASSERT_EQ(
+        ::setsockopt(
+            client.fd(),
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &receiveTimeout,
+            sizeof(receiveTimeout)),
+        0);
+
+    BufferStreamEnd end;
+    end.streamId = streamId;
+    auto body = end.toTransportMessage().toReadOnlyByteBuffer();
+    const auto encoded = RpcRequest(0, body->clone()).encode();
+    const auto expectedBody = body->readToString();
+    std::string frame(encoded->remainingSize(), '\0');
+    ASSERT_EQ(
+        ::recv(client.fd(), frame.data(), frame.size(), MSG_WAITALL),
+        static_cast<ssize_t>(frame.size()));
+    EXPECT_EQ(frame.substr(frame.size() - expectedBody.size()), expectedBody);
+    char byte;
+    // The independent connection is released after this one request.
+    EXPECT_EQ(::recv(client.fd(), &byte, 1, 0), 0);
   }
 
  private:
-  int unavailableAttempts_{0};
+  folly::File socket_;
+  folly::SocketAddress address_;
 };
 
 void expectLocalStreamClosedAfterDisconnect(
     DisconnectOutcome outcome,
-    std::optional<std::string> replacementIp = "192.0.2.1") {
+    std::optional<std::string> replacementIp = "127.0.0.1",
+    bool stallReconnect = false) {
   const bool usePeer = outcome == DisconnectOutcome::PeerFallback;
   const bool closeWriteFails = outcome == DisconnectOutcome::CloseWriteFailure;
   const bool failLocalRead = usePeer || closeWriteFails ||
@@ -1555,7 +1558,9 @@ void expectLocalStreamClosedAfterDisconnect(
 
   auto location = usePeer ? makeLocationWithPeer() : makeLocalLocation();
   location->host = utils::getCelebornLocalHostName();
-  const folly::SocketAddress originalPeer("192.0.2.1", location->fetchPort);
+  StreamCloseReceiver receiver(/*listening=*/!cleanupFails);
+  const auto& originalPeer = receiver.address();
+  location->fetchPort = originalPeer.getPort();
   auto dispatcher = std::make_unique<DisconnectableDispatcher>();
   auto* connection = dispatcher.get();
   auto localClient = std::make_shared<SequencedMockTransportClient>(
@@ -1579,7 +1584,13 @@ void expectLocalStreamClosedAfterDisconnect(
   localClient->setStreamHandler(handler);
 
   auto factory = std::make_shared<StreamCleanupClientFactory>(localClient);
-  factory->expectedCleanupPeer = originalPeer;
+  bool closedDuringReconnect = false;
+  if (stallReconnect) {
+    factory->beforeReconnect = [&] {
+      receiver.expectClose(handler.streamid(), MS(2000));
+      closedDuringReconnect = true;
+    };
+  }
   std::optional<folly::SocketAddress> replacementPeer;
   if (replacementIp) {
     replacementPeer.emplace(
@@ -1629,30 +1640,6 @@ void expectLocalStreamClosedAfterDisconnect(
   }
   factory->addClient(replacement);
 
-  auto cleanupClient = std::make_shared<SequencedMockTransportClient>();
-  std::promise<void> readFinished;
-  auto readFinishedSignal = readFinished.get_future().share();
-  auto cleanupAttempt = std::make_shared<std::promise<void>>();
-  auto cleanupAttemptSignal = cleanupAttempt->get_future();
-  factory->reconnectForCleanup = [location,
-                                  cleanupClient,
-                                  readFinishedSignal,
-                                  cleanupAttempt,
-                                  cleanupFails](
-                                     const std::string& host, uint16_t port) {
-    EXPECT_EQ(host, location->host);
-    EXPECT_EQ(port, location->fetchPort);
-    // Foreground reads must finish even while the cleanup connection stalls.
-    EXPECT_EQ(
-        readFinishedSignal.wait_for(std::chrono::seconds(5)),
-        std::future_status::ready);
-    cleanupAttempt->set_value();
-    if (cleanupFails) {
-      throw std::runtime_error("test cleanup worker is unavailable");
-    }
-    return cleanupClient;
-  };
-
   auto conf = makeTestConf(/*replicateEnabled=*/usePeer);
   conf->registerProperty(
       CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
@@ -1682,7 +1669,6 @@ void expectLocalStreamClosedAfterDisconnect(
   EXPECT_EQ(stream.read(buffer.data(), 0, 4), 4);
   EXPECT_EQ(std::string(buffer.begin(), buffer.begin() + 4), "next");
   EXPECT_EQ(stream.read(buffer.data(), 0, buffer.size()), -1);
-  readFinished.set_value();
 
   ASSERT_EQ(localClient->openStreamRequests().size(), 1);
   EXPECT_TRUE(localClient->openStreamRequests().front().readlocalshuffle());
@@ -1709,15 +1695,12 @@ void expectLocalStreamClosedAfterDisconnect(
 
   if (closeBeforeOpen) {
     ASSERT_TRUE(replacement->waitForStreamClose(handler.streamid()));
-    EXPECT_EQ(
-        cleanupAttemptSignal.wait_for(std::chrono::seconds(0)),
-        std::future_status::timeout);
+    EXPECT_FALSE(receiver.hasConnection(MS(1100)));
   } else {
-    ASSERT_EQ(
-        cleanupAttemptSignal.wait_for(std::chrono::seconds(5)),
-        std::future_status::ready);
-    if (!cleanupFails) {
-      EXPECT_TRUE(cleanupClient->waitForStreamClose(handler.streamid()));
+    if (stallReconnect) {
+      EXPECT_TRUE(closedDuringReconnect);
+    } else if (!cleanupFails) {
+      receiver.expectClose(handler.streamid());
     }
     const auto networkCloses = replacement->closedStreamIds();
     EXPECT_EQ(
@@ -1736,7 +1719,7 @@ TEST(
     CelebornInputStreamRetryTest,
     closesOriginalStreamWhenWorkerAddressChanges) {
   expectLocalStreamClosedAfterDisconnect(
-      DisconnectOutcome::NetworkFallback, "192.0.2.2");
+      DisconnectOutcome::NetworkFallback, "192.0.2.2", /*stallReconnect=*/true);
 }
 
 TEST(
@@ -1752,170 +1735,488 @@ TEST(
   expectLocalStreamClosedAfterDisconnect(DisconnectOutcome::CloseWriteFailure);
 }
 
+namespace {
+// Serve the first local OpenStream at dispatch time. Subsequent requests use
+// the real socket so the test can control the order of their writes.
+class LocalOpenDispatcher : public MessageDispatcher {
+ public:
+  explicit LocalOpenDispatcher(
+      std::unique_ptr<ReadOnlyByteBuffer> localResponse)
+      : localResponse_(std::move(localResponse)) {}
+
+  folly::Future<std::unique_ptr<Message>> sendRpcRequest(
+      std::unique_ptr<Message> message) override {
+    if (localResponse_) {
+      const auto& request = static_cast<const RpcRequest&>(*message);
+      TransportMessage envelope(request.body());
+      PbOpenStream open;
+      EXPECT_EQ(envelope.type(), OPEN_STREAM);
+      EXPECT_TRUE(open.ParseFromString(envelope.payload()));
+      if (open.readlocalshuffle()) {
+        return folly::makeFuture<std::unique_ptr<Message>>(
+            std::make_unique<RpcResponse>(
+                request.requestId(), std::move(localResponse_)));
+      }
+    }
+    return MessageDispatcher::sendRpcRequest(std::move(message));
+  }
+
+ private:
+  std::unique_ptr<ReadOnlyByteBuffer> localResponse_;
+};
+
+std::shared_ptr<TransportClient> makeLocalOpenClient(
+    std::shared_ptr<folly::AsyncSocket> socket,
+    const TemporaryShuffleFile& file,
+    const folly::SocketAddress& peer,
+    Timeout timeout,
+    const std::vector<int64_t>& offsets = {0, 1}) {
+  PbStreamHandler local;
+  local.set_streamid(42);
+  local.set_numchunks(offsets.size() - 1);
+  local.set_fullpath(file.path());
+  for (auto offset : offsets) {
+    local.add_chunkoffsets(offset);
+  }
+  TransportMessage handler(STREAM_HANDLER, local.SerializeAsString());
+  auto bootstrap =
+      std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+  bootstrap->pipelineFactory(std::make_shared<MessagePipelineFactory>());
+  bootstrap->makePipeline(std::move(socket));
+  auto* pipeline = bootstrap->getPipeline();
+  pipeline->transportActive();
+  auto dispatcher =
+      std::make_unique<LocalOpenDispatcher>(handler.toReadOnlyByteBuffer());
+  dispatcher->setPipeline(pipeline);
+  return std::make_shared<TransportClient>(
+      std::move(bootstrap), std::move(dispatcher), timeout, nullptr, peer);
+}
+
+class FailingCloseSocket : public folly::AsyncSocket {
+ public:
+  FailingCloseSocket(
+      folly::EventBase* loop,
+      folly::NetworkSocket socket,
+      bool failClose,
+      folly::Baton<>& closeEntered,
+      folly::Baton<>& resumeClose)
+      : folly::AsyncSocket(loop, socket),
+        failClose_(failClose),
+        closeEntered_(closeEntered),
+        resumeClose_(resumeClose) {}
+
+ protected:
+  WriteResult performWrite(
+      const iovec* iov,
+      uint32_t count,
+      folly::WriteFlags flags,
+      uint32_t* countWritten,
+      uint32_t* partialWritten,
+      WriteRequestTag tag) override {
+    if (++writes_ == 1) {
+      closeEntered_.post();
+      EXPECT_TRUE(resumeClose_.try_wait_for(MS(2000)));
+      if (!failClose_) {
+        return folly::AsyncSocket::performWrite(
+            iov, count, flags, countWritten, partialWritten, tag);
+      }
+    }
+    errno = EPIPE;
+    return WriteResult(-1);
+  }
+
+ private:
+  const bool failClose_;
+  folly::Baton<>& closeEntered_;
+  folly::Baton<>& resumeClose_;
+  int writes_{0};
+};
+
+void waitForQueuedOpenStream(folly::EventBase& loop) {
+  const auto deadline = std::chrono::steady_clock::now() + MS(800);
+  while (loop.getNotificationQueueSize() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(MS(1));
+  }
+  ASSERT_GT(loop.getNotificationQueueSize(), 0);
+}
+} // namespace
+
+TEST(
+    CelebornInputStreamRetryTest,
+    budgetsOnlyOpenStreamThatReachedTransportSubmission) {
+  for (const auto& scenario :
+       {std::pair{true, false},
+        std::pair{true, true},
+        std::pair{false, false}}) {
+    const auto failClose = scenario.first;
+    const auto missingFile = scenario.second;
+    SCOPED_TRACE(testing::PrintToString(scenario));
+    StreamCloseReceiver worker;
+    auto location = makeLocalLocation();
+    location->fetchPort = worker.address().getPort();
+    auto conf = makeTestConf(false);
+    conf->registerProperty(
+        CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+    conf->registerProperty(
+        CelebornConf::kClientFetchMaxRetriesForEachReplica, "1");
+
+    TemporaryShuffleFile file;
+    if (missingFile) {
+      ASSERT_TRUE(std::filesystem::remove(file.path()));
+    } else {
+      std::ofstream(file.path(), std::ios::binary) << 'x';
+    }
+
+    folly::Baton<> closeEntered;
+    folly::Baton<> resumeClose;
+    folly::ScopedEventBaseThread io;
+    auto* loop = io.getEventBase();
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    folly::File peer(sockets[1], true);
+    std::shared_ptr<TransportClient> initial;
+    loop->runInEventBaseThreadAndWait([&] {
+      folly::AsyncSocket::UniquePtr socket(new FailingCloseSocket(
+          loop,
+          folly::NetworkSocket::fromFd(sockets[0]),
+          failClose,
+          closeEntered,
+          resumeClose));
+      initial = makeLocalOpenClient(
+          std::move(socket), file, worker.address(), MS(3000));
+    });
+
+    auto healthy = std::make_shared<SequencedMockTransportClient>();
+    healthy->addFetchSuccess(makeChunkBuffer(0, 0, 0, "ok"));
+    auto factory = std::make_shared<SequencedMockClientFactory>(initial);
+    factory->addClient(healthy);
+    auto excluded =
+        std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+    StubShuffleClient owner(conf, excluded);
+
+    std::future<std::string> result;
+    auto unblock = folly::makeGuard([&] { resumeClose.post(); });
+    result = std::async(std::launch::async, [&] {
+      CelebornInputStream stream(
+          "shuffle",
+          conf,
+          factory,
+          {location},
+          {0},
+          0,
+          0,
+          1,
+          false,
+          excluded,
+          &owner);
+      uint8_t buffer[2]{};
+      EXPECT_EQ(stream.read(buffer, 0, sizeof(buffer)), sizeof(buffer));
+      return std::string(buffer, buffer + sizeof(buffer));
+    });
+    ASSERT_TRUE(closeEntered.try_wait_for(MS(2000)));
+    // Ensure OpenStream is queued while the old close write is still paused.
+    ASSERT_NO_FATAL_FAILURE(waitForQueuedOpenStream(*loop));
+    unblock.dismiss();
+    resumeClose.post();
+
+    if (failClose) {
+      EXPECT_EQ(result.get(), "ok");
+      EXPECT_EQ(
+          factory->hosts(),
+          (std::vector<std::string>{location->host, location->host}));
+      EXPECT_EQ(healthy->fetchCalls(), 1);
+      worker.expectClose(42);
+    } else {
+      EXPECT_THROW(result.get(), utils::CelebornException);
+      EXPECT_EQ(factory->hosts(), (std::vector<std::string>{location->host}));
+      EXPECT_EQ(healthy->fetchCalls(), 0);
+    }
+  }
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    retriesNextLocalOpenWhenPreviousCloseRetiresConnection) {
+  auto conf = makeTestConf(false);
+  conf->registerProperty(
+      CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+  conf->registerProperty(
+      CelebornConf::kClientFetchMaxRetriesForEachReplica, "1");
+
+  StreamCloseReceiver worker;
+  auto firstLocation = makeLocalLocation();
+  firstLocation->fetchPort = worker.address().getPort();
+  auto secondLocation = std::make_shared<PartitionLocation>(*firstLocation);
+  ++secondLocation->epoch;
+  TemporaryShuffleFile firstFile;
+  TemporaryShuffleFile secondFile;
+  auto firstChunk = makeChunkBuffer(0, 0, 0, "a")->readToString();
+  auto secondChunk = makeChunkBuffer(0, 0, 1, "b")->readToString();
+  std::ofstream(firstFile.path(), std::ios::binary) << firstChunk;
+  std::ofstream(secondFile.path(), std::ios::binary) << secondChunk;
+  PbStreamHandler secondHandler;
+  secondHandler.set_streamid(43);
+  secondHandler.set_numchunks(1);
+  secondHandler.set_fullpath(secondFile.path());
+  secondHandler.add_chunkoffsets(0);
+  secondHandler.add_chunkoffsets(secondChunk.size());
+
+  folly::Baton<> closeEntered;
+  folly::Baton<> resumeClose;
+  folly::ScopedEventBaseThread io;
+  auto* loop = io.getEventBase();
+  int sockets[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+  folly::File peer(sockets[1], true);
+  std::shared_ptr<TransportClient> initial;
+  loop->runInEventBaseThreadAndWait([&] {
+    folly::AsyncSocket::UniquePtr socket(new FailingCloseSocket(
+        loop,
+        folly::NetworkSocket::fromFd(sockets[0]),
+        /*failClose=*/true,
+        closeEntered,
+        resumeClose));
+    initial = makeLocalOpenClient(
+        std::move(socket),
+        firstFile,
+        worker.address(),
+        MS(3000),
+        {0, static_cast<int64_t>(firstChunk.size())});
+  });
+  auto healthy = std::make_shared<LocalFallbackTransportClient>(secondHandler);
+  auto factory = std::make_shared<SequencedMockClientFactory>(initial);
+  // The next local open selects the same connection while close is pending.
+  factory->addClient(initial);
+  factory->addClient(healthy);
+  auto excluded = std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+  StubShuffleClient owner(conf, excluded);
+
+  std::future<std::string> result;
+  auto unblock = folly::makeGuard([&] { resumeClose.post(); });
+  result = std::async(std::launch::async, [&] {
+    CelebornInputStream stream(
+        "shuffle",
+        conf,
+        factory,
+        {firstLocation, secondLocation},
+        {0},
+        0,
+        0,
+        1,
+        false,
+        excluded,
+        &owner);
+    uint8_t buffer[2]{};
+    EXPECT_EQ(stream.read(buffer, 0, sizeof(buffer)), sizeof(buffer));
+    return std::string(buffer, buffer + sizeof(buffer));
+  });
+  ASSERT_TRUE(closeEntered.try_wait_for(MS(2000)));
+  ASSERT_NO_FATAL_FAILURE(waitForQueuedOpenStream(*loop));
+  unblock.dismiss();
+  resumeClose.post();
+
+  EXPECT_EQ(result.get(), "ab");
+  EXPECT_EQ(factory->hosts().size(), 3);
+  ASSERT_EQ(healthy->openStreamRequests().size(), 1);
+  EXPECT_TRUE(healthy->openStreamRequests().front().readlocalshuffle());
+  EXPECT_EQ(healthy->fetchCalls(), 0);
+  worker.expectClose(42);
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    openStreamDeadlineStillAppliesWhenCloseQueueIsFull) {
+  for (const bool useReplica : {false, true}) {
+    SCOPED_TRACE(useReplica);
+    StreamCloseReceiver worker;
+    auto location =
+        useReplica ? makeLocationWithPeer() : makeLocationWithoutPeer();
+    location->host = utils::getCelebornLocalHostName();
+    location->fetchPort = worker.address().getPort();
+    auto conf = makeTestConf(useReplica);
+    conf->registerProperty(
+        CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+    conf->registerProperty(
+        CelebornConf::kClientFetchMaxRetriesForEachReplica, "1");
+    TemporaryShuffleFile file;
+    auto firstChunk = makeChunkBuffer(0, 0, 0, "a")->readToString();
+    std::ofstream(file.path(), std::ios::binary) << firstChunk << 'x';
+    auto firstChunkSize = static_cast<int64_t>(firstChunk.size());
+
+    folly::ScopedEventBaseThread io;
+    auto* loop = io.getEventBase();
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    folly::File peer(sockets[1], true);
+    std::shared_ptr<TransportClient> client;
+    loop->runInEventBaseThreadAndWait([&] {
+      client = makeLocalOpenClient(
+          folly::AsyncSocket::newSocket(
+              loop, folly::NetworkSocket::fromFd(sockets[0])),
+          file,
+          worker.address(),
+          MS(400),
+          {0, firstChunkSize, firstChunkSize + 1});
+    });
+    auto factory = std::make_shared<SequencedMockClientFactory>(client);
+    folly::File replicaPeer;
+    if (useReplica) {
+      ASSERT_NE(location->getPeer()->host, location->host);
+      int replicaSockets[2];
+      ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, replicaSockets), 0);
+      replicaPeer = folly::File(replicaSockets[1], true);
+      loop->runInEventBaseThreadAndWait([&] {
+        factory->addClient(makeLocalOpenClient(
+            folly::AsyncSocket::newSocket(
+                loop, folly::NetworkSocket::fromFd(replicaSockets[0])),
+            file,
+            folly::SocketAddress("127.0.0.1", location->getPeer()->fetchPort),
+            MS(400)));
+      });
+    }
+    auto excluded =
+        std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+    StubShuffleClient owner(conf, excluded);
+    CelebornInputStream stream(
+        "shuffle",
+        conf,
+        factory,
+        {location},
+        {0},
+        0,
+        0,
+        1,
+        false,
+        excluded,
+        &owner);
+    uint8_t firstByte{};
+    ASSERT_EQ(stream.read(&firstByte, 0, 1), 1);
+    ASSERT_EQ(firstByte, 'a');
+
+    folly::Baton<> paused;
+    folly::Baton<> resume;
+    std::future<void> read;
+    loop->runInEventBaseThreadAlwaysEnqueue([&] {
+      paused.post();
+      resume.wait();
+    });
+    auto unblock = folly::makeGuard([&] { resume.post(); });
+    ASSERT_TRUE(paused.try_wait_for(MS(2000)));
+
+    // Leave all 64 close submissions queued. Their short deadline keeps them
+    // from writing to the socket when the I/O loop resumes.
+    const auto closeDeadline = std::chrono::steady_clock::now() + MS(200);
+    for (int id = 100; id < 164; ++id) {
+      BufferStreamEnd close;
+      close.streamId = id;
+      client->submitStreamClose(
+          RpcRequest(
+              Message::nextRequestId(),
+              close.toTransportMessage().toReadOnlyByteBuffer()),
+          closeDeadline,
+          [](bool) {});
+    }
+    ASSERT_EQ(loop->getNotificationQueueSize(), 64);
+
+    read = std::async(std::launch::async, [&] {
+      uint8_t buffer[2]{};
+      stream.read(buffer, 0, sizeof(buffer));
+    });
+    // Each OpenStream gets its own 400 ms budget, including the remote replica.
+    ASSERT_EQ(
+        read.wait_for(useReplica ? MS(1200) : MS(900)),
+        std::future_status::ready);
+    EXPECT_THROW(read.get(), utils::CelebornException);
+    std::vector<std::string> expectedHosts{location->host};
+    if (useReplica) {
+      expectedHosts.push_back(location->getPeer()->host);
+    }
+    EXPECT_EQ(factory->hosts(), expectedHosts);
+    worker.expectClose(42);
+
+    unblock.dismiss();
+    resume.post();
+    loop->runInEventBaseThreadAndWait([] {});
+    auto expectNoWrites = [](const folly::File& socket) {
+      char byte;
+      const auto received = ::recv(socket.fd(), &byte, 1, MSG_DONTWAIT);
+      const auto receiveError = errno;
+      EXPECT_EQ(received, -1);
+      EXPECT_TRUE(receiveError == EAGAIN || receiveError == EWOULDBLOCK);
+    };
+    expectNoWrites(peer);
+    if (useReplica) {
+      expectNoWrites(replicaPeer);
+    }
+  }
+}
+
 TEST(CelebornInputStreamRetryTest, closesLocalStreamAtEofAfterDisconnect) {
   expectLocalStreamClosedAfterDisconnect(DisconnectOutcome::LocalEof);
 }
 
-TEST(CelebornInputStreamRetryTest, closesLocalStreamAfterConcurrentReconnect) {
-  auto conf = makeTestConf(false);
-  auto factory = std::make_shared<ObservedCleanupFactory>(conf);
-  auto location = makeLocationWithoutPeer();
-  // Cleanup can use the original socket address even if the advertised name
-  // no longer resolves.
-  location->host = "worker.invalid";
-  auto dispatcher = std::make_unique<DisconnectableDispatcher>();
-  auto* connection = dispatcher.get();
-  auto original = std::make_shared<SequencedMockTransportClient>(
-      std::move(dispatcher),
-      folly::SocketAddress("127.0.0.1", location->fetchPort));
-  PbStreamHandler handler;
-  handler.set_streamid(42);
-  original->setStreamHandler(handler);
-  auto reader = LocalPartitionReader::tryCreate(
-      conf, "test-shuffle", *location, 0, 1, original, factory);
-  ASSERT_TRUE(reader);
-
-  auto pool = TransportClientFactoryTestPeer::installPool(
-      *factory, "127.0.0.1", location->fetchPort, original);
-  auto otherLocation = *location;
-  otherLocation.host = "127.0.0.1";
-  ++otherLocation.fetchPort;
-  auto other = std::make_shared<SequencedMockTransportClient>();
-  TransportClientFactoryTestPeer::installPool(
-      *factory, otherLocation.host, otherLocation.fetchPort, other);
-
-  // Model the interval in createClient() between taking the pool lock and
-  // publishing the connection that replaces the disconnected one.
-  connection->connected = false;
-  std::unique_lock<std::mutex> reconnecting(pool->mutex);
-  auto firstUnavailable = factory->firstUnavailable.get_future();
-  auto finished = factory->finished.get_future();
-  reader.reset();
-  const auto reconnectAt = std::chrono::steady_clock::now() + MS(1200);
-  ASSERT_EQ(
-      firstUnavailable.wait_for(std::chrono::seconds(5)),
-      std::future_status::ready);
-  LocalPartitionReader::scheduleStreamEnd(factory, otherLocation, 43);
-  ASSERT_TRUE(other->waitForStreamClose(43));
-
-  // Keep the pool busy past one second and check that cleanup is still pending.
-  factory.reset();
-  ASSERT_EQ(finished.wait_until(reconnectAt), std::future_status::timeout);
-  auto replacement = std::make_shared<SequencedMockTransportClient>();
-  pool->clients[0] = replacement;
-  reconnecting.unlock();
-  ASSERT_EQ(
-      finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  EXPECT_TRUE(original->closedStreamIds().empty());
-  EXPECT_EQ(other->closedStreamIds(), std::vector<int64_t>{43});
-  EXPECT_EQ(replacement->closedStreamIds(), std::vector<int64_t>{42});
-}
-
-TEST(CelebornInputStreamRetryTest, expiresStreamCleanupWhilePoolStaysBusy) {
-  auto factory = std::make_shared<ObservedCleanupFactory>(makeTestConf(false));
-  auto location = makeLocationWithoutPeer();
-  location->host = "127.0.0.1";
-  auto client = std::make_shared<SequencedMockTransportClient>();
-  auto pool = TransportClientFactoryTestPeer::installPool(
-      *factory, location->host, location->fetchPort, client);
-  std::lock_guard<std::mutex> reconnecting(pool->mutex);
-  auto finished = factory->finished.get_future();
-  LocalPartitionReader::scheduleStreamEnd(factory, *location, 42);
-  factory.reset();
-
-  // The cleanup task owns the last factory reference until it stops retrying.
-  ASSERT_EQ(
-      finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  EXPECT_GE(finished.get(), 2);
-  EXPECT_TRUE(client->closedStreamIds().empty());
-}
-
-TEST(CelebornInputStreamRetryTest, coldCleanupConnectDoesNotBlockOtherWorkers) {
-  class DeferredConnect : public wangle::ClientBootstrap<SerializePipeline> {
-   public:
-    DeferredConnect(
-        folly::Future<SerializePipeline*> result,
-        folly::File socket)
-        : result_(std::move(result)), socket_(std::move(socket)) {}
-
-    folly::Future<SerializePipeline*> connect(
-        const folly::SocketAddress&,
-        MS timeout) override {
-      auto* eventBase = folly::EventBaseManager::get()->getExistingEventBase();
-      makePipeline(folly::AsyncSocket::newSocket(
-          eventBase, folly::NetworkSocket::fromFd(socket_.release())));
-      getPipeline()->transportActive();
-      EXPECT_TRUE(getPipeline()->getTransport()->good());
-      started.set_value({timeout, getPipeline()});
-      return std::move(result_);
-    }
-
-    std::promise<std::pair<MS, SerializePipeline*>> started;
-
-   private:
-    folly::Future<SerializePipeline*> result_;
-    folly::File socket_;
-  };
-
-  auto factory = std::make_shared<ObservedCleanupFactory>(makeTestConf(false));
-  auto stalled = makeLocationWithoutPeer();
-  stalled->host = "127.0.0.1";
-  TransportClientFactoryTestPeer::installPool(
-      *factory, stalled->host, stalled->fetchPort);
-  auto healthy = *stalled;
-  ++healthy.fetchPort;
-  auto client = std::make_shared<SequencedMockTransportClient>();
-  TransportClientFactoryTestPeer::installPool(
-      *factory, healthy.host, healthy.fetchPort, client);
-
-  folly::Promise<SerializePipeline*> connected;
+TEST(
+    CelebornInputStreamRetryTest,
+    stalledOriginalConnectionDoesNotBlockOtherWorkers) {
+  StreamCloseReceiver originalWorker;
+  StreamCloseReceiver healthyWorker;
+  auto workerIo = std::make_shared<folly::IOThreadPoolExecutor>(1);
+  auto* io = workerIo->getEventBase();
   int sockets[2];
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
   folly::File peer(sockets[1], true);
-  auto bootstrap = std::make_unique<DeferredConnect>(
-      connected.getFuture(), folly::File(sockets[0], true));
-  auto started = bootstrap->started.get_future();
-  factory->nextBootstrap = std::move(bootstrap);
-  auto expired = factory->firstUnavailable.get_future();
-  LocalPartitionReader::scheduleStreamEnd(factory, *stalled, 42);
-  ASSERT_EQ(
-      started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  const auto [timeout, pipeline] = started.get();
-  EXPECT_GT(timeout.count(), 0);
-  EXPECT_LE(timeout, std::chrono::seconds(3));
-  const auto afterDeadline = std::chrono::steady_clock::now() + timeout + MS(1);
+  std::unique_ptr<TransportClient> original;
+  io->runInEventBaseThreadAndWait([&] {
+    auto bootstrap =
+        std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+    bootstrap->pipelineFactory(std::make_shared<MessagePipelineFactory>());
+    bootstrap->makePipeline(folly::AsyncSocket::newSocket(
+        io, folly::NetworkSocket::fromFd(sockets[0])));
+    auto* pipeline = bootstrap->getPipeline();
+    pipeline->transportActive();
+    auto dispatcher = std::make_unique<MessageDispatcher>();
+    dispatcher->setPipeline(pipeline);
+    original = std::make_unique<TransportClient>(
+        std::move(bootstrap),
+        std::move(dispatcher),
+        MS(100),
+        workerIo,
+        originalWorker.address());
+  });
 
-  LocalPartitionReader::scheduleStreamEnd(factory, healthy, 43);
-  EXPECT_TRUE(client->waitForStreamClose(43, std::chrono::seconds(2)));
-  EXPECT_EQ(expired.wait_until(afterDeadline), std::future_status::timeout);
-  // A successful handshake delivered after the original deadline must not
-  // publish a usable cleanup client.
-  connected.setValue(pipeline);
-  EXPECT_EQ(
-      expired.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  EXPECT_EQ(client->closedStreamIds(), std::vector<int64_t>{43});
-}
-
-TEST(CelebornInputStreamRetryTest, refusedColdCleanupConnectIsNotRetried) {
-  class RefusedConnect : public wangle::ClientBootstrap<SerializePipeline> {
-    folly::Future<SerializePipeline*> connect(const folly::SocketAddress&, MS)
-        override {
-      return folly::makeFuture<SerializePipeline*>(
-          std::system_error(ECONNREFUSED, std::generic_category()));
-    }
-  };
-  auto factory = std::make_shared<ObservedCleanupFactory>(makeTestConf(false));
+  std::promise<void> paused;
+  auto ioPaused = paused.get_future();
+  std::promise<void> resume;
+  io->runInEventBaseThreadAlwaysEnqueue(
+      [&paused, resumeSignal = resume.get_future().share()] {
+        paused.set_value();
+        resumeSignal.wait();
+      });
+  std::future<void> firstSend;
+  auto unblock = folly::makeGuard([&] { resume.set_value(); });
+  ASSERT_EQ(ioPaused.wait_for(MS(2000)), std::future_status::ready);
   auto location = makeLocationWithoutPeer();
-  location->host = "127.0.0.1";
-  TransportClientFactoryTestPeer::installPool(
-      *factory, location->host, location->fetchPort);
-  factory->nextBootstrap = std::make_unique<RefusedConnect>();
-  auto finished = factory->finished.get_future();
-  LocalPartitionReader::scheduleStreamEnd(factory, *location, 42);
-  factory.reset();
-  ASSERT_EQ(
-      finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  EXPECT_EQ(finished.get(), 1);
+  firstSend = std::async(std::launch::async, [&original, location] {
+    LocalPartitionReader::sendStreamEnd(*original, *location, 42);
+  });
+
+  const auto submitDeadline = std::chrono::steady_clock::now() + MS(800);
+  while (io->getNotificationQueueSize() == 0 &&
+         std::chrono::steady_clock::now() < submitDeadline) {
+    std::this_thread::sleep_for(MS(1));
+  }
+  ASSERT_GT(io->getNotificationQueueSize(), 0);
+
+  LocalPartitionReader::scheduleStreamEnd(
+      *location, 43, healthyWorker.address());
+  healthyWorker.expectClose(43, MS(800));
+  EXPECT_EQ(firstSend.wait_for(MS(0)), std::future_status::ready);
+  originalWorker.expectClose(42);
+  unblock.dismiss();
+  resume.set_value();
+  firstSend.get();
+  EXPECT_FALSE(originalWorker.hasConnection(MS(150)));
 }
 
 TEST(CelebornInputStreamRetryTest, closesOriginalLocalStreamAfterPeerFallback) {
@@ -1927,165 +2228,338 @@ TEST(CelebornInputStreamRetryTest, localEofDoesNotWaitForUnreachableWorker) {
       DisconnectOutcome::LocalEofWithUnreachableWorker);
 }
 
+TEST(CelebornInputStreamRetryTest, coldCleanupConnectDoesNotBlockOtherWorkers) {
+  using Clock = std::chrono::steady_clock;
+  using ConnectResult = std::unique_ptr<TransportClient>;
+  using ConnectStart = std::pair<folly::EventBase*, Clock::time_point>;
+
+  StreamCloseReceiver stalledWorker(/*listening=*/false);
+  StreamCloseReceiver healthyWorker;
+  const auto location = makeLocationWithoutPeer();
+  auto started = std::make_shared<std::promise<ConnectStart>>();
+  auto start = started->get_future();
+  folly::Promise<ConnectResult> connected;
+  auto handshake = std::make_shared<folly::SemiFuture<ConnectResult>>(
+      connected.getSemiFuture());
+  auto cancelConnect = folly::makeGuard([&connected] {
+    connected.setException(std::runtime_error("Test ended before connect"));
+  });
+  LocalStreamCleanupTestPeer::schedule(
+      *location,
+      42,
+      stalledWorker.address(),
+      [started, handshake, peer = stalledWorker.address()](
+          const auto& address, auto deadline) {
+        EXPECT_EQ(address, peer);
+        auto* loop = folly::EventBaseManager::get()->getExistingEventBase();
+        started->set_value({loop, deadline});
+        return std::move(*handshake).via(loop);
+      });
+  ASSERT_EQ(start.wait_for(MS(2000)), std::future_status::ready);
+  const auto connectAttempt = start.get();
+  auto* loop = connectAttempt.first;
+  const auto deadline = connectAttempt.second;
+
+  // The first handshake is still pending when the other Worker receives its
+  // close.
+  LocalPartitionReader::scheduleStreamEnd(
+      *location, 43, healthyWorker.address());
+  ASSERT_NO_FATAL_FAILURE(healthyWorker.expectClose(43, MS(1500)));
+  EXPECT_LT(Clock::now(), deadline);
+
+  int sockets[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+  folly::File peer(sockets[1], true);
+  std::this_thread::sleep_until(deadline);
+  cancelConnect.dismiss();
+  loop->runInEventBaseThreadAlwaysEnqueue(
+      [loop,
+       connected = std::move(connected),
+       socket = folly::File(sockets[0], true)]() mutable {
+        auto bootstrap =
+            std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+        bootstrap->pipelineFactory(std::make_shared<MessagePipelineFactory>());
+        bootstrap->makePipeline(folly::AsyncSocket::newSocket(
+            loop, folly::NetworkSocket::fromFd(socket.release())));
+        auto* pipeline = bootstrap->getPipeline();
+        pipeline->transportActive();
+        EXPECT_TRUE(pipeline->getTransport()->good());
+        auto dispatcher = std::make_unique<MessageDispatcher>();
+        dispatcher->setPipeline(pipeline);
+        connected.setValue(std::make_unique<TransportClient>(
+            std::move(bootstrap), std::move(dispatcher), MS(100)));
+      });
+
+  // A late successful connection is closed without writing BUFFER_STREAM_END.
+  pollfd socket{peer.fd(), POLLIN, 0};
+  ASSERT_EQ(::poll(&socket, 1, 2000), 1);
+  char byte;
+  EXPECT_EQ(::recv(peer.fd(), &byte, 1, MSG_DONTWAIT), 0);
+}
+
 TEST(
     CelebornInputStreamRetryTest,
     retriesFailedReplacementWriteWithinDeadline) {
-  const auto location = makeLocationWithoutPeer();
-  auto firstReplacement = std::make_shared<DeferredCloseClient>();
-  auto secondReplacement = std::make_shared<SequencedMockTransportClient>();
-  auto factory = std::make_shared<StreamCleanupClientFactory>(firstReplacement);
-  factory->reconnectForCleanup = [firstReplacement,
-                                  secondReplacement,
-                                  attempt = 0](const auto&, uint16_t) mutable {
-    return ++attempt == 1 ? firstReplacement : secondReplacement;
+  class FailAfterSubmission
+      : public wangle::Handler<
+            std::unique_ptr<folly::IOBuf>,
+            std::unique_ptr<Message>,
+            std::unique_ptr<Message>,
+            std::unique_ptr<folly::IOBuf>>,
+        public wangle::PipelineFactory<SerializePipeline> {
+   public:
+    using Write = std::pair<int64_t, folly::Promise<folly::Unit>>;
+
+    SerializePipeline::Ptr newPipeline(
+        std::shared_ptr<folly::AsyncTransport>) override {
+      auto pipeline = SerializePipeline::create();
+      pipeline->addBack(FrameDecoder());
+      pipeline->addBack(this);
+      pipeline->finalize();
+      return pipeline;
+    }
+
+    void read(Context*, std::unique_ptr<folly::IOBuf>) override {}
+
+    folly::Future<folly::Unit> write(Context*, std::unique_ptr<Message> message)
+        override {
+      RpcRequest& request = static_cast<RpcRequest&>(*message);
+      TransportMessage body(request.body());
+      PbBufferStreamEnd end;
+      EXPECT_EQ(body.type(), BUFFER_STREAM_END);
+      EXPECT_TRUE(end.ParseFromString(body.payload()));
+      folly::Promise<folly::Unit> written;
+      auto result = written.getFuture();
+      writes.enqueue(Write(end.streamid(), std::move(written)));
+      return result;
+    }
+
+    folly::UMPSCQueue<Write, true> writes;
   };
 
-  LocalPartitionReader::scheduleStreamEnd(factory, *location, 42);
-  auto submitted = firstReplacement->nextWrite();
-  ASSERT_TRUE(submitted);
-  auto [id, completeWrite] = std::move(*submitted);
-  EXPECT_EQ(id, 42);
-  EXPECT_FALSE(secondReplacement->waitForStreamClose(42, MS(150)));
-  completeWrite(false);
-  ASSERT_TRUE(secondReplacement->waitForStreamClose(42));
-  EXPECT_EQ(secondReplacement->closedStreamIds(), std::vector<int64_t>{42});
-  auto deadlines = factory->cleanupDeadlines.copy();
-  ASSERT_EQ(deadlines.size(), 2);
-  EXPECT_EQ(deadlines.front(), deadlines.back());
+  StreamCloseReceiver worker;
+  auto pipeline = std::make_shared<FailAfterSubmission>();
+  auto firstDeadline =
+      std::make_shared<std::optional<std::chrono::steady_clock::time_point>>();
+  const auto location = makeLocationWithoutPeer();
+  LocalStreamCleanupTestPeer::schedule(
+      *location,
+      42,
+      worker.address(),
+      [pipeline, peer = worker.address(), firstDeadline](
+          const auto& address, auto deadline) {
+        EXPECT_EQ(address, peer);
+        if (*firstDeadline) {
+          EXPECT_EQ(**firstDeadline, deadline);
+          return network::connectForStreamCleanup(address, deadline);
+        }
+        *firstDeadline = deadline;
+        auto bootstrap =
+            std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+        bootstrap->pipelineFactory(pipeline);
+        bootstrap->makePipeline(nullptr);
+        auto dispatcher = std::make_unique<MessageDispatcher>();
+        dispatcher->setPipeline(bootstrap->getPipeline());
+        return folly::makeFuture(std::make_unique<TransportClient>(
+            std::move(bootstrap), std::move(dispatcher), MS(100)));
+      });
+
+  auto write = pipeline->writes.try_dequeue_for(MS(2000));
+  ASSERT_TRUE(write);
+  EXPECT_EQ(write->first, 42);
+  EXPECT_FALSE(worker.hasConnection(MS(100)));
+  write->second.setException(std::runtime_error("replacement write failed"));
+  worker.expectClose(42);
+  EXPECT_FALSE(worker.hasConnection(MS(150)));
 }
 
-TEST(CelebornInputStreamRetryTest, stalledWritesReleaseCleanupSlotsAtDeadline) {
-  constexpr int kSlots = 64;
-  auto location = makeLocationWithoutPeer();
-  location->host = "127.0.0.1";
-  auto pending = std::make_shared<DeferredCloseClient>();
-  auto live = std::make_shared<ObservedCleanupFactory>(makeTestConf(false));
-  auto pool = TransportClientFactoryTestPeer::installPool(
-      *live, location->host, location->fetchPort, pending);
-  auto retiring = std::make_shared<ObservedCleanupFactory>(makeTestConf(false));
-  TransportClientFactoryTestPeer::installPool(
-      *retiring, location->host, location->fetchPort, pending);
-  auto retired = retiring->finished.get_future();
-
-  std::vector<DeferredCloseClient::Write> stalled;
-  for (int id = 0; id < kSlots; ++id) {
-    LocalPartitionReader::scheduleStreamEnd(
-        id == 0 ? live : retiring, *location, id);
-    auto write = pending->nextWrite();
+TEST(CelebornInputStreamRetryTest, fullCleanupQueueStillSendsOriginalClose) {
+  StreamCloseReceiver originalWorker;
+  StreamCloseReceiver overflowWorker;
+  const auto location = makeLocationWithoutPeer();
+  auto stalled =
+      std::make_shared<DeferredCloseClient>(originalWorker.address());
+  auto overflow =
+      std::make_shared<DeferredCloseClient>(overflowWorker.address());
+  std::vector<DeferredCloseClient::Write> writes;
+  for (int id = 0; id < 64; ++id) {
+    LocalPartitionReader::sendStreamEnd(*stalled, *location, id);
+    auto write = stalled->nextWrite();
     ASSERT_TRUE(write);
-    EXPECT_EQ(write->first, id);
-    stalled.push_back(std::move(*write));
+    writes.push_back(std::move(*write));
   }
+  LocalPartitionReader::sendStreamEnd(*overflow, *location, 64);
+  auto submitted = overflow->nextWrite();
+  ASSERT_TRUE(submitted);
+  EXPECT_EQ(submitted->first, 64);
+  submitted->second(false);
 
-  // With all writes pending, the 65th close must be dropped. Subsequent
-  // requests use a recorder so an expired write retried on this pool is
-  // visible.
-  auto recorder = std::make_shared<SequencedMockTransportClient>();
-  {
-    std::lock_guard<std::mutex> lock(pool->mutex);
-    pool->clients[0] = recorder;
+  for (const auto& write : writes) {
+    write.second(true);
   }
-  LocalPartitionReader::scheduleStreamEnd(live, *location, kSlots);
-  std::weak_ptr<TransportClient> weakClient = pending;
-  retiring.reset();
-  pending.reset();
-  ASSERT_EQ(
-      retired.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  // No transport callback has completed. Expiry must release capacity on its
-  // own.
-  LocalPartitionReader::scheduleStreamEnd(live, *location, kSlots + 1);
-  ASSERT_TRUE(recorder->waitForStreamClose(kSlots + 1));
-  EXPECT_TRUE(weakClient.expired());
-
-  // Failure from the original write arrives after expiry while its factory
-  // is still live. Leave the other writes uncompleted.
-  stalled.front().second(false);
-  EXPECT_FALSE(recorder->waitForStreamClose(0, MS(250)));
-  EXPECT_EQ(recorder->closedStreamIds(), std::vector<int64_t>{kSlots + 1});
+  EXPECT_FALSE(overflowWorker.hasConnection(MS(150)));
+  EXPECT_FALSE(originalWorker.hasConnection(MS(1100)));
+  LocalPartitionReader::scheduleStreamEnd(
+      *location, 65, overflowWorker.address());
+  overflowWorker.expectClose(65);
 }
 
 TEST(
     CelebornInputStreamRetryTest,
-    retriesLocalStreamCloseAfterDelayedWriteFailure) {
-  enum class Outcome { LocalEof, NetworkFallback, FactoryDestroyed };
+    closesAfterFirstWriteStallsOrFactoryIsDestroyed) {
+  enum class Outcome { Stalled, FailedAfterFactoryDestroyed };
   for (auto outcome :
-       {Outcome::LocalEof,
-        Outcome::NetworkFallback,
-        Outcome::FactoryDestroyed}) {
+       {Outcome::Stalled, Outcome::FailedAfterFactoryDestroyed}) {
     SCOPED_TRACE(testing::PrintToString(outcome));
-    const bool fallback = outcome == Outcome::NetworkFallback;
-    TemporaryShuffleFile file;
-    const auto chunk = makeChunkBuffer(0, 0, 0, "ok")->readToString();
-    const std::string localBytes = fallback ? "x" : chunk;
-    std::ofstream(file.path(), std::ios::binary) << localBytes;
+    StreamCloseReceiver receiver;
+    auto client = std::make_shared<DeferredCloseClient>(receiver.address());
+    auto factory = std::make_shared<SequencedMockClientFactory>(client);
+    auto conf = makeTestConf(false);
     PbStreamHandler handler;
     handler.set_streamid(42);
-    handler.set_fullpath(file.path());
-    handler.set_numchunks(1);
-    handler.add_chunkoffsets(0);
-    handler.add_chunkoffsets(localBytes.size());
-    auto client = std::make_shared<DeferredCloseClient>();
     client->setStreamHandler(handler);
-    if (fallback) {
-      client->addFetchSuccess(makeChunkBuffer(0, 0, 0, "ok"));
-    }
     auto location = makeLocalLocation();
-    auto factory = std::make_shared<StreamCleanupClientFactory>(client);
-    auto cleanupClient = std::make_shared<SequencedMockTransportClient>();
-    factory->reconnectForCleanup = [location, cleanupClient](
-                                       const std::string& host, uint16_t port) {
-      EXPECT_EQ(host, location->host);
-      EXPECT_EQ(port, location->fetchPort);
-      return cleanupClient;
-    };
-    auto conf = makeTestConf(/*replicateEnabled=*/false);
+    auto reader = LocalPartitionReader::tryCreate(
+        conf,
+        "test-shuffle",
+        *location,
+        0,
+        1,
+        factory->createClient(location->host, location->fetchPort));
+    ASSERT_TRUE(reader && *reader);
+    reader.reset();
+
+    auto submitted = client->nextWrite();
+    ASSERT_TRUE(submitted);
+    EXPECT_EQ(submitted->first, 42);
+    std::weak_ptr<TransportClientFactory> weakFactory = factory;
+    std::weak_ptr<TransportClient> weakClient = client;
+    factory.reset();
+    client.reset();
+    EXPECT_TRUE(weakFactory.expired());
+    EXPECT_TRUE(weakClient.expired());
+    if (outcome == Outcome::FailedAfterFactoryDestroyed) {
+      submitted->second(false);
+      receiver.expectClose(42, MS(800));
+    } else {
+      EXPECT_FALSE(receiver.hasConnection(MS(100)));
+      receiver.expectClose(42);
+      // A delayed failure after the replacement completed cannot resend.
+      submitted->second(false);
+    }
+    EXPECT_FALSE(receiver.hasConnection(MS(1100)));
+  }
+}
+
+namespace {
+std::string compressBatch(
+    compress::Compressor& compressor,
+    const std::string& payload) {
+  std::string result(compressor.getDstCapacity(payload.size()), '\0');
+  result.resize(compressor.compress(
+      reinterpret_cast<const uint8_t*>(payload.data()),
+      0,
+      payload.size(),
+      reinterpret_cast<uint8_t*>(result.data()),
+      0));
+  return result;
+}
+
+std::shared_ptr<LocalFallbackTransportClient> makeLocalBatchClient(
+    const TemporaryShuffleFile& file,
+    const std::vector<TestBatch>& batches) {
+  const auto chunk = makeMultiBatchChunkBuffer(batches)->readToString();
+  std::ofstream output(file.path(), std::ios::binary);
+  output << chunk;
+  output.close();
+  EXPECT_TRUE(output);
+  PbStreamHandler handler;
+  handler.set_streamid(200);
+  handler.set_numchunks(1);
+  handler.set_fullpath(file.path());
+  handler.add_chunkoffsets(0);
+  handler.add_chunkoffsets(chunk.size());
+  return std::make_shared<LocalFallbackTransportClient>(handler);
+}
+} // namespace
+
+TEST(CelebornInputStreamRetryTest, rejectsBatchesOutsideFiniteMapRange) {
+  for (int mapId : {0, 2}) {
+    SCOPED_TRACE(mapId);
+    auto conf = makeTestConf(true);
+    conf->registerProperty(CelebornConf::kShuffleCompressionCodec, "LZ4");
     conf->registerProperty(
         CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+    auto compressor = compress::Compressor::createCompressor(*conf);
+    const TestBatch wrong{mapId, 0, 0, compressBatch(*compressor, "wrong")};
+    const TestBatch expected{1, 0, 0, compressBatch(*compressor, "right")};
+    TemporaryShuffleFile file;
+    auto primary = makeLocalBatchClient(file, {wrong});
+    primary->addFetchSuccess(makeMultiBatchChunkBuffer({wrong}));
+    auto replica = std::make_shared<SequencedMockTransportClient>();
+    replica->addFetchSuccess(makeMultiBatchChunkBuffer({expected}));
+    auto factory = std::make_shared<SequencedMockClientFactory>(primary);
+    factory->addClient(replica);
+    auto location = makeLocationWithPeer();
+    location->host = utils::getCelebornLocalHostName();
     auto excluded =
         std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
     StubShuffleClient owner(conf, excluded);
-    {
-      CelebornInputStream stream(
-          "test-shuffle-key",
-          conf,
-          factory,
-          {location},
-          {0},
-          0,
-          0,
-          1,
-          false,
-          excluded,
-          &owner);
-      uint8_t buffer[2];
-      ASSERT_EQ(stream.read(buffer, 0, sizeof(buffer)), 2);
-      EXPECT_EQ(std::string(buffer, buffer + sizeof(buffer)), "ok");
-      EXPECT_EQ(stream.read(buffer, 0, sizeof(buffer)), -1);
-    }
-    ASSERT_EQ(client->fetchCalls(), fallback ? 1 : 0);
-    ASSERT_TRUE(client->active());
-    EXPECT_TRUE(cleanupClient->closedStreamIds().empty());
-    // Complete the write only after the reader and fallback state are gone.
-    auto submitted = client->nextWrite();
-    ASSERT_TRUE(submitted);
-    auto [id, completeWrite] = std::move(*submitted);
-    EXPECT_EQ(id, handler.streamid());
-    if (outcome == Outcome::FactoryDestroyed) {
-      std::weak_ptr<TransportClientFactory> weakFactory = factory;
-      factory.reset();
-      EXPECT_TRUE(weakFactory.expired());
-      completeWrite(false);
-      EXPECT_TRUE(cleanupClient->closedStreamIds().empty());
-      continue;
-    }
-    if (outcome == Outcome::LocalEof) {
-      // Time spent waiting for the initial active connection's write result
-      // must not consume the replacement cleanup budget.
-      EXPECT_FALSE(cleanupClient->waitForStreamClose(42, MS(3100)));
-    }
-    completeWrite(false);
-    ASSERT_TRUE(cleanupClient->waitForStreamClose(42));
-    EXPECT_EQ(cleanupClient->closedStreamIds(), std::vector<int64_t>{42});
+    CelebornInputStream stream(
+        "shuffle",
+        conf,
+        factory,
+        {location},
+        {0, 0, 0},
+        0,
+        /*startMapIndex=*/1,
+        /*endMapIndex=*/2,
+        /*needCompression=*/true,
+        excluded,
+        &owner);
+
+    uint8_t buffer[5];
+    ASSERT_EQ(stream.read(buffer, 0, sizeof(buffer)), sizeof(buffer));
+    EXPECT_EQ(std::string(buffer, buffer + sizeof(buffer)), "right");
+    EXPECT_EQ(stream.read(buffer, 0, 1), -1);
+    EXPECT_EQ(primary->fetchCalls(), 1);
+    EXPECT_EQ(replica->fetchCalls(), 1);
+    const auto& opens = primary->openStreamRequests();
+    ASSERT_EQ(opens.size(), 2);
+    EXPECT_TRUE(opens.front().readlocalshuffle());
+    EXPECT_FALSE(opens.back().readlocalshuffle());
+  }
+}
+
+TEST(CelebornInputStreamRetryTest, preservesNonRangeMapIndexSemantics) {
+  for (const auto& [start, end] :
+       {std::pair{1, INT_MAX}, std::pair{-1, -1}, std::pair{2, 1}}) {
+    SCOPED_TRACE(testing::PrintToString(std::pair{start, end}));
+    auto client = std::make_shared<SequencedMockTransportClient>();
+    client->addFetchSuccess(makeChunkBuffer(0, 0, 0, "data"));
+    auto factory = std::make_shared<SequencedMockClientFactory>(client);
+    auto conf = makeTestConf(false);
+    auto excluded =
+        std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+    StubShuffleClient owner(conf, excluded);
+    CelebornInputStream stream(
+        "shuffle",
+        conf,
+        factory,
+        {makeLocationWithoutPeer()},
+        {0},
+        0,
+        start,
+        end,
+        /*needCompression=*/false,
+        excluded,
+        &owner);
+
+    uint8_t buffer[4];
+    ASSERT_EQ(stream.read(buffer, 0, sizeof(buffer)), sizeof(buffer));
+    EXPECT_EQ(std::string(buffer, buffer + sizeof(buffer)), "data");
+    EXPECT_EQ(stream.read(buffer, 0, 1), -1);
+    EXPECT_EQ(client->fetchCalls(), 1);
   }
 }
 
@@ -2099,27 +2573,17 @@ TEST(CelebornInputStreamRetryTest, fallsBackAfterLocalBatchDecodeFailure) {
     conf->registerProperty(
         CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
     auto compressor = compress::Compressor::createCompressor(*conf);
-    auto compressBatch = [&](const std::string& payload) {
-      std::string result(compressor->getDstCapacity(payload.size()), '\0');
-      result.resize(compressor->compress(
-          reinterpret_cast<const uint8_t*>(payload.data()),
-          0,
-          payload.size(),
-          reinterpret_cast<uint8_t*>(result.data()),
-          0));
-      return result;
-    };
     const std::string first(128, 'a');
     const std::string second(128, 'b');
-    const auto compressedFirst = compressBatch(first);
-    const auto compressedSecond = compressBatch(second);
+    const auto compressedFirst = compressBatch(*compressor, first);
+    const auto compressedSecond = compressBatch(*compressor, second);
     auto badChecksum = compressedSecond;
     badChecksum[headerLength - 1] ^= 1;
     auto shortPayload = compressedSecond;
     shortPayload.pop_back();
     auto badOriginalSize = compressedSecond;
     badOriginalSize[headerLength - 6] = 16;
-    auto badRawSize = compressBatch("raw");
+    auto badRawSize = compressBatch(*compressor, "raw");
     ++badRawSize[headerLength - 8];
 
     for (const auto& [failure, corruptSecond] :
@@ -2140,22 +2604,8 @@ TEST(CelebornInputStreamRetryTest, fallsBackAfterLocalBatchDecodeFailure) {
             utils::CelebornException);
       }
       TemporaryShuffleFile localFile;
-      const auto localChunk =
-          makeMultiBatchChunkBuffer(
-              {{0, 0, 0, compressedFirst}, {0, 0, 1, corruptSecond}})
-              ->readToString();
-      std::ofstream output(localFile.path(), std::ios::binary);
-      output << localChunk;
-      output.close();
-      ASSERT_TRUE(output);
-
-      PbStreamHandler handler;
-      handler.set_streamid(200);
-      handler.set_numchunks(1);
-      handler.set_fullpath(localFile.path());
-      handler.add_chunkoffsets(0);
-      handler.add_chunkoffsets(localChunk.size());
-      auto client = std::make_shared<LocalFallbackTransportClient>(handler);
+      auto client = makeLocalBatchClient(
+          localFile, {{0, 0, 0, compressedFirst}, {0, 0, 1, corruptSecond}});
       client->addFetchSuccess(makeMultiBatchChunkBuffer(
           {{0, 0, 0, compressedFirst}, {0, 0, 1, compressedSecond}}));
       auto factory = std::make_shared<SequencedMockClientFactory>(client);
@@ -2190,6 +2640,330 @@ TEST(CelebornInputStreamRetryTest, fallsBackAfterLocalBatchDecodeFailure) {
       EXPECT_EQ(opens.front().filename(), opens.back().filename());
     }
   }
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    validatesCompressedBoundaryBeforeSkippingBatch) {
+  enum class Skip { StaleAttempt, Duplicate, PushFailed };
+  for (const auto& [codec, headerLength] :
+       {std::pair{"LZ4", compress::Lz4Trait::kHeaderLength},
+        std::pair{"ZSTD", compress::ZstdTrait::kHeaderLength}}) {
+    SCOPED_TRACE(codec);
+    auto conf = makeTestConf(false);
+    conf->registerProperty(CelebornConf::kShuffleCompressionCodec, codec);
+    conf->registerProperty(
+        CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+    conf->registerProperty(
+        CelebornConf::kClientAdaptiveOptimizeSkewedPartitionReadEnabled,
+        "true");
+    auto compressor = compress::Compressor::createCompressor(*conf);
+    const TestBatch first{0, 0, 0, compressBatch(*compressor, "first")};
+    const TestBatch winner{0, 0, 2, compressBatch(*compressor, "winner")};
+    auto skippedPayload = compressBatch(*compressor, std::string(256, 'x'));
+    // A correctly delimited skipped batch needs neither decompression nor a
+    // checksum check. Corrupt its codec payload in both copies.
+    std::fill(skippedPayload.begin() + headerLength, skippedPayload.end(), 0);
+    skippedPayload[headerLength - 1] ^= 1;
+    for (auto skip : {Skip::StaleAttempt, Skip::Duplicate, Skip::PushFailed}) {
+      SCOPED_TRACE(testing::PrintToString(skip));
+      auto location = makeLocalLocation();
+      TestBatch skipped{
+          0,
+          skip == Skip::StaleAttempt ? 1 : 0,
+          skip == Skip::Duplicate ? 0 : 1,
+          skippedPayload};
+      auto pushFailed = std::make_shared<PartitionPushFailedBatches>();
+      if (skip == Skip::PushFailed) {
+        (*pushFailed)[location->uniqueId()][utils::makeAttemptKey(0, 0)].insert(
+            skipped.batchId);
+      }
+
+      // The outer size of the skipped batch swallows the entire winning batch.
+      auto damaged = skipped;
+      damaged.payload += makeMultiBatchChunkBuffer({winner})->readToString();
+      TemporaryShuffleFile file;
+      auto client = makeLocalBatchClient(file, {first, damaged});
+      client->addFetchSuccess(
+          makeMultiBatchChunkBuffer({first, skipped, winner}));
+      auto factory = std::make_shared<SequencedMockClientFactory>(client);
+      auto excluded =
+          std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+      StubShuffleClient owner(conf, excluded);
+      CelebornInputStream stream(
+          "shuffle",
+          conf,
+          factory,
+          {location},
+          {0},
+          0,
+          /*startMapIndex=*/2,
+          /*endMapIndex=*/1,
+          true,
+          excluded,
+          &owner,
+          pushFailed);
+
+      uint8_t buf[11];
+      ASSERT_EQ(stream.read(buf, 0, 5), 5);
+      EXPECT_EQ(client->fetchCalls(), 0);
+      ASSERT_EQ(stream.read(buf, 5, 6), 6);
+      EXPECT_EQ(std::string(buf, buf + sizeof(buf)), "firstwinner");
+      EXPECT_EQ(stream.read(buf, 0, 1), -1);
+      EXPECT_EQ(client->fetchCalls(), 1);
+    }
+  }
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    retriesReplicaAfterExcludedLocalBatchFailsDecode) {
+  enum class ReadMode {
+    ReplicatedLocal,
+    NoPeer,
+    SkewWithoutRange,
+    NoRetry,
+    Network
+  };
+  for (auto mode :
+       {ReadMode::ReplicatedLocal,
+        ReadMode::NoPeer,
+        ReadMode::SkewWithoutRange,
+        ReadMode::NoRetry,
+        ReadMode::Network}) {
+    SCOPED_TRACE(testing::PrintToString(mode));
+    const bool local = mode != ReadMode::Network;
+    const bool skew = mode == ReadMode::SkewWithoutRange;
+    const bool hasPeer = mode != ReadMode::NoPeer;
+    auto conf = makeTestConf(hasPeer && mode != ReadMode::NoRetry);
+    conf->registerProperty(
+        CelebornConf::kClientFetchMaxRetriesForEachReplica, "1");
+    conf->registerProperty(CelebornConf::kShuffleCompressionCodec, "LZ4");
+    conf->registerProperty(
+        CelebornConf::kClientReadLocalShuffleFileEnabled,
+        local ? "true" : "false");
+    conf->registerProperty(
+        CelebornConf::kClientAdaptiveOptimizeSkewedPartitionReadEnabled,
+        skew ? "true" : "false");
+
+    auto compressor = compress::Compressor::createCompressor(*conf);
+    const TestBatch first{0, 0, 0, compressBatch(*compressor, "first")};
+    const TestBatch second{0, 0, 1, compressBatch(*compressor, "next")};
+    auto damaged = second;
+    damaged.payload[compress::Lz4Trait::kHeaderLength - 1] ^= 1;
+    TemporaryShuffleFile file;
+    std::shared_ptr<SequencedMockTransportClient> primary;
+    if (local) {
+      primary = makeLocalBatchClient(file, {first, damaged});
+    } else {
+      primary = std::make_shared<SequencedMockTransportClient>();
+      primary->addFetchSuccess(makeMultiBatchChunkBuffer({first, damaged}));
+    }
+    auto replica = std::make_shared<SequencedMockTransportClient>();
+    replica->addFetchSuccess(makeMultiBatchChunkBuffer({first, second}));
+    auto factory = std::make_shared<SequencedMockClientFactory>(primary);
+    factory->addClient(replica);
+    auto location =
+        hasPeer ? makeLocationWithPeer() : makeLocationWithoutPeer();
+    location->host = utils::getCelebornLocalHostName();
+    auto excluded =
+        std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+    StubShuffleClient owner(conf, excluded);
+    CelebornInputStream stream(
+        "shuffle",
+        conf,
+        factory,
+        {location},
+        {0},
+        0,
+        skew ? 2 : 0,
+        1,
+        true,
+        excluded,
+        &owner);
+
+    uint8_t buffer[9];
+    ASSERT_EQ(stream.read(buffer, 0, 5), 5);
+    EXPECT_EQ(std::string(buffer, buffer + 5), "first");
+    // Another read excludes the primary while this stream still has a chunk.
+    excluded->set(
+        location->hostAndFetchPort(),
+        std::chrono::duration_cast<MS>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+
+    if (mode == ReadMode::ReplicatedLocal) {
+      ASSERT_EQ(stream.read(buffer, 5, 4), 4);
+      EXPECT_EQ(std::string(buffer, buffer + sizeof(buffer)), "firstnext");
+      EXPECT_EQ(stream.read(buffer, 0, 1), -1);
+      EXPECT_EQ(replica->fetchCalls(), 1);
+      EXPECT_EQ(
+          factory->hosts(),
+          (std::vector<std::string>{
+              location->host, location->getPeer()->host}));
+    } else {
+      EXPECT_THROW(stream.read(buffer, 5, 4), utils::CelebornException);
+      EXPECT_EQ(replica->fetchCalls(), 0);
+      EXPECT_EQ(factory->hosts(), std::vector<std::string>{location->host});
+    }
+    EXPECT_EQ(primary->fetchCalls(), local ? 0 : 1);
+  }
+}
+
+namespace {
+void expectReplicaWithoutWaitingForTcpReplayClose(bool invalidMapId) {
+  // Serve reads from fixtures while using real Folly/Wangle socket writes
+  // for stream cleanup.
+  class ReplayDispatcher : public MessageDispatcher {
+   public:
+    ReplayDispatcher(
+        RpcResponse local,
+        std::unique_ptr<ReadOnlyByteBuffer> validChunk,
+        std::unique_ptr<ReadOnlyByteBuffer> invalidChunk)
+        : local_(std::move(local)),
+          validChunk_(std::move(validChunk)),
+          invalidChunk_(std::move(invalidChunk)) {}
+
+    folly::Future<std::unique_ptr<Message>> sendRpcRequest(
+        std::unique_ptr<Message> request) override {
+      TransportMessage message(static_cast<RpcRequest&>(*request).body());
+      EXPECT_EQ(message.type(), OPEN_STREAM);
+      PbOpenStream open;
+      EXPECT_TRUE(open.ParseFromString(message.payload()));
+      return folly::makeFuture<std::unique_ptr<Message>>(
+          std::make_unique<RpcResponse>(
+              open.readlocalshuffle() ? local_ : makeStreamHandlerResponse(2)));
+    }
+
+    folly::Future<std::unique_ptr<Message>> sendFetchChunkRequest(
+        const StreamChunkSlice& slice,
+        std::unique_ptr<Message>) override {
+      auto& chunk = slice.chunkIndex == 0 ? validChunk_ : invalidChunk_;
+      return folly::makeFuture<std::unique_ptr<Message>>(
+          std::make_unique<ChunkFetchSuccess>(slice, std::move(chunk)));
+    }
+
+   private:
+    const RpcResponse local_;
+    std::unique_ptr<ReadOnlyByteBuffer> validChunk_;
+    std::unique_ptr<ReadOnlyByteBuffer> invalidChunk_;
+  };
+
+  auto conf = makeTestConf(true);
+  conf->registerProperty(CelebornConf::kShuffleCompressionCodec, "LZ4");
+  conf->registerProperty(
+      CelebornConf::kClientReadLocalShuffleFileEnabled, "true");
+  conf->registerProperty(CelebornConf::kClientFetchMaxReqsInFlight, "2");
+  auto compressor = compress::Compressor::createCompressor(*conf);
+  const TestBatch first{1, 0, 0, compressBatch(*compressor, "first")};
+  const TestBatch middle{1, 0, 1, compressBatch(*compressor, "middle")};
+  const TestBatch last{1, 0, 2, compressBatch(*compressor, "last")};
+  auto damaged = last;
+  damaged.payload[compress::Lz4Trait::kHeaderLength - 1] ^= 1;
+  const TestBatch outOfRange{0, 0, last.batchId, last.payload};
+  TemporaryShuffleFile file;
+  const auto localBytes =
+      makeMultiBatchChunkBuffer({first, damaged})->readToString();
+  std::ofstream(file.path(), std::ios::binary) << localBytes;
+  PbStreamHandler local;
+  local.set_streamid(42);
+  local.set_numchunks(1);
+  local.set_fullpath(file.path());
+  local.add_chunkoffsets(0);
+  local.add_chunkoffsets(localBytes.size());
+  TransportMessage localResponse(STREAM_HANDLER, local.SerializeAsString());
+
+  StreamCloseReceiver primaryWorker;
+  auto io = std::make_shared<folly::IOThreadPoolExecutor>(1);
+  auto* loop = io->getEventBase();
+  int sockets[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+  folly::File peer(sockets[1], true);
+  std::shared_ptr<TransportClient> primary;
+  loop->runInEventBaseThreadAndWait([&] {
+    auto bootstrap =
+        std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+    bootstrap->group(io);
+    bootstrap->pipelineFactory(std::make_shared<MessagePipelineFactory>());
+    bootstrap->makePipeline(folly::AsyncSocket::newSocket(
+        loop, folly::NetworkSocket::fromFd(sockets[0])));
+    auto* pipeline = bootstrap->getPipeline();
+    pipeline->transportActive();
+    auto dispatcher = std::make_unique<ReplayDispatcher>(
+        RpcResponse(0, localResponse.toReadOnlyByteBuffer()),
+        makeMultiBatchChunkBuffer({first, middle}),
+        makeMultiBatchChunkBuffer({invalidMapId ? outOfRange : damaged}));
+    dispatcher->setPipeline(pipeline);
+    primary = std::make_shared<TransportClient>(
+        std::move(bootstrap),
+        std::move(dispatcher),
+        MS(1000),
+        io,
+        primaryWorker.address());
+  });
+  auto replica = std::make_shared<SequencedMockTransportClient>();
+  replica->addFetchSuccess(makeMultiBatchChunkBuffer({first, middle, last}));
+  // Once the factory hands out the primary, only the reader retains it.
+  auto factory =
+      std::make_shared<SequencedMockClientFactory>(std::move(primary));
+  factory->addClient(replica);
+  auto location = makeLocationWithPeer();
+  location->host = utils::getCelebornLocalHostName();
+  location->fetchPort = primaryWorker.address().getPort();
+  auto excluded = std::make_shared<CelebornInputStream::FetchExcludedWorkers>();
+  StubShuffleClient owner(conf, excluded);
+  CelebornInputStream stream(
+      "shuffle",
+      conf,
+      factory,
+      {location},
+      {0, 0},
+      0,
+      1,
+      2,
+      true,
+      excluded,
+      &owner);
+
+  uint8_t buffer[15]{};
+  ASSERT_EQ(stream.read(buffer, 0, 5), 5);
+  ASSERT_EQ(stream.read(buffer, 5, 6), 6);
+  ASSERT_EQ(std::string(buffer, buffer + 11), "firstmiddle");
+
+  // Both replay chunks are already prefetched. Pause the primary before the
+  // reader encounters the invalid chunk and switches to the replica.
+  folly::Baton<> paused;
+  folly::Baton<> resume;
+  std::future<int> result;
+  auto unblock = folly::makeGuard([&] { resume.post(); });
+  loop->runInEventBaseThreadAlwaysEnqueue([&] {
+    paused.post();
+    resume.wait();
+  });
+  ASSERT_TRUE(paused.try_wait_for(MS(1000)));
+  result = std::async(
+      std::launch::async, [&] { return stream.read(buffer, 11, 4); });
+  ASSERT_EQ(result.wait_for(MS(1500)), std::future_status::ready);
+  ASSERT_EQ(result.get(), 4);
+  EXPECT_EQ(std::string(buffer, buffer + sizeof(buffer)), "firstmiddlelast");
+  EXPECT_EQ(stream.read(buffer, 0, 1), -1);
+  EXPECT_EQ(replica->fetchCalls(), 1);
+  // The replacement connection closes the original TCP stream while its
+  // original I/O thread is still paused. makeStreamHandlerResponse uses 100.
+  primaryWorker.expectClose(100);
+}
+} // namespace
+
+TEST(
+    CelebornInputStreamRetryTest,
+    retriesReplicaWithoutWaitingForTcpReplayClose) {
+  expectReplicaWithoutWaitingForTcpReplayClose(/*invalidMapId=*/false);
+}
+
+TEST(
+    CelebornInputStreamRetryTest,
+    retriesReplicaWithoutWaitingForTcpReplayCloseOnInvalidMapId) {
+  expectReplicaWithoutWaitingForTcpReplayClose(/*invalidMapId=*/true);
 }
 
 TEST(CelebornInputStreamRetryTest, keepsNetworkModeAfterTransientFailure) {

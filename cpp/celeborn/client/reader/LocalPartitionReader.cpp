@@ -21,6 +21,7 @@
 #include <folly/io/async/HHWheelTimer.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/synchronization/LifoSem.h>
+#include <algorithm>
 #include <chrono>
 #include <limits>
 
@@ -30,33 +31,35 @@
 namespace celeborn {
 namespace client {
 
-std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
+std::optional<std::shared_ptr<LocalPartitionReader>>
+LocalPartitionReader::tryCreate(
     const std::shared_ptr<const conf::CelebornConf>& conf,
     const std::string& shuffleKey,
     const protocol::PartitionLocation& location,
     int32_t startMapIndex,
     int32_t endMapIndex,
     std::shared_ptr<network::TransportClient> client,
-    std::shared_ptr<network::TransportClientFactory> clientFactory,
     utils::ConcurrentHashSet<std::string>* workersWithLocalOpenFailures) {
   CELEBORN_CHECK_NOT_NULL(client.get());
-  CELEBORN_CHECK_NOT_NULL(clientFactory.get());
   const auto worker = location.hostAndFetchPort();
   if (workersWithLocalOpenFailures &&
       workersWithLocalOpenFailures->contains(worker)) {
-    return nullptr;
+    return std::shared_ptr<LocalPartitionReader>{};
   }
-  auto reader = std::shared_ptr<LocalPartitionReader>(new LocalPartitionReader(
-      location, std::move(client), std::move(clientFactory)));
+  auto reader = std::shared_ptr<LocalPartitionReader>(
+      new LocalPartitionReader(location, std::move(client)));
   protocol::OpenStream openStream(
       shuffleKey, location.filename(), startMapIndex, endMapIndex, true);
   network::RpcRequest request(
       network::Message::nextRequestId(),
       openStream.toTransportMessage().toReadOnlyByteBuffer());
-  auto response =
-      reader->client_->sendRpcRequestSync(request, conf->clientFetchTimeout());
+  auto response = reader->client_->sendRpcRequestSyncIfActive(
+      request, conf->clientFetchTimeout());
+  if (!response) {
+    return std::nullopt;
+  }
   reader->streamHandler_ = protocol::StreamHandler::fromTransportMessage(
-      protocol::TransportMessage(response.body()));
+      protocol::TransportMessage(response->body()));
   try {
     if (reader->tryOpenFile()) {
       ShuffleClient::recordLocalReader();
@@ -73,29 +76,21 @@ std::shared_ptr<LocalPartitionReader> LocalPartitionReader::tryCreate(
                  << reader->streamHandler_->fullPath
                  << ", falling back to network reads: " << e.what();
   }
-  // Destroying the reader sends BUFFER_STREAM_END before the network open.
-  return nullptr;
+  // Destroying the reader schedules the close for this local stream.
+  return std::shared_ptr<LocalPartitionReader>{};
 }
 
 LocalPartitionReader::LocalPartitionReader(
     const protocol::PartitionLocation& location,
-    std::shared_ptr<network::TransportClient> client,
-    std::shared_ptr<network::TransportClientFactory> clientFactory)
-    : location_(location),
-      client_(std::move(client)),
-      clientFactory_(std::move(clientFactory)) {}
+    std::shared_ptr<network::TransportClient> client)
+    : location_(location), client_(std::move(client)) {}
 
 LocalPartitionReader::~LocalPartitionReader() {
   if (file_.is_open()) {
     file_.close();
   }
   if (auto streamId = takeStreamIdForClose()) {
-    if (client_->active()) {
-      sendStreamEnd(*client_, clientFactory_, location_, *streamId);
-    } else {
-      scheduleStreamEnd(
-          clientFactory_, location_, *streamId, client_->peerAddress());
-    }
+    sendStreamEnd(*client_, location_, *streamId);
   }
 }
 
@@ -117,219 +112,281 @@ network::RpcRequest streamEndRequest(int64_t streamId) {
       streamEnd.toTransportMessage().toReadOnlyByteBuffer());
 }
 
+using Clock = std::chrono::steady_clock;
+constexpr auto kCleanupTimeout = std::chrono::seconds(3);
+// Leave most of the total budget for connecting to the original Worker.
+constexpr auto kFirstWriteTimeout = std::chrono::seconds(1);
+constexpr auto kReplacementRetryInterval = std::chrono::milliseconds(50);
+
+enum class CloseAttempt { Original, Replacement };
+
 struct StreamCleanupExecutor {
-  // A delayed retry keeps its slot until the close completes or expires.
   folly::LifoSem slots{64};
   folly::ScopedEventBaseThread thread{"StreamCleanup"};
 };
-
-StreamCleanupExecutor& streamCleanupExecutor() {
-  static StreamCleanupExecutor executor;
-  return executor;
-}
-
-using Clock = std::chrono::steady_clock;
-constexpr auto kCleanupTimeout = std::chrono::seconds(3);
-constexpr auto kCleanupRetryInterval = std::chrono::milliseconds(50);
 
 class PendingStreamEnd : public folly::HHWheelTimer::Callback,
                          public std::enable_shared_from_this<PendingStreamEnd> {
  public:
   PendingStreamEnd(
-      std::string host,
-      uint16_t port,
+      folly::SocketAddress address,
       int64_t streamId,
-      std::optional<folly::SocketAddress> peer,
-      Clock::time_point deadline,
-      StreamCleanupExecutor& cleanup)
-      : host_(std::move(host)),
-        port_(port),
+      Clock::time_point startedAt,
+      StreamCleanupExecutor& cleanup,
+      detail::StreamCleanupConnect connect)
+      : address_(std::move(address)),
         streamId_(streamId),
-        peer_(std::move(peer)),
-        deadline_(deadline),
-        executor_(folly::getKeepAliveToken(cleanup.thread.getEventBase())),
-        slots_(cleanup.slots) {}
+        firstWriteDeadline_(startedAt + kFirstWriteTimeout),
+        deadline_(startedAt + kCleanupTimeout),
+        slots_(cleanup.slots),
+        connect_(std::move(connect)),
+        loop_(folly::getKeepAliveToken(cleanup.thread.getEventBase())) {}
 
   ~PendingStreamEnd() override {
     slots_.post();
   }
 
-  void start(std::shared_ptr<network::TransportClientFactory> factory) {
-    factory_ = std::move(factory);
-    auto remaining = deadline_ - Clock::now();
-    if (!factory_ || remaining <= Clock::duration::zero()) {
-      return;
-    }
-    executor_->timer().scheduleTimeout(
-        this, std::chrono::ceil<std::chrono::milliseconds>(remaining));
-    // Keep the task alive until write completion or expiry. A transport may
-    // hold its callback longer, so it only gets a weak reference.
+  void start(bool hasFirstWrite) {
     pending_ = shared_from_this();
-    connect();
+    if (hasFirstWrite && Clock::now() < firstWriteDeadline_) {
+      armTimer(firstWriteDeadline_);
+    } else {
+      sendReplacement();
+    }
+  }
+
+  // The original transport reports its result from any thread. Post both
+  // results to our EventBase so only it can change the task or close its
+  // socket.
+  static void postWriteResult(
+      const std::weak_ptr<PendingStreamEnd>& weak,
+      CloseAttempt attempt,
+      bool written) noexcept {
+    if (auto task = weak.lock()) {
+      folly::makeTryWith([&] {
+        task->loop_->runInEventBaseThreadAlwaysEnqueue(
+            [weak, attempt, written] {
+              if (auto task = weak.lock()) {
+                task->onWriteResult(attempt, written);
+              }
+            });
+      });
+    }
   }
 
  private:
+  void armTimer(Clock::time_point deadline) {
+    const auto remaining =
+        std::max(Clock::duration::zero(), deadline - Clock::now());
+    loop_->timer().scheduleTimeout(
+        this, std::chrono::ceil<std::chrono::milliseconds>(remaining));
+  }
+
   void finish() {
     cancelTimeout();
+    connection_.reset();
     pending_.reset();
   }
 
   void timeoutExpired() noexcept override {
-    finish();
+    // finish() can drop the task's last shared reference.
+    auto self = shared_from_this();
+    if (attempt_ == CloseAttempt::Replacement) {
+      finish();
+    } else {
+      sendReplacement();
+    }
   }
 
-  void connect() {
+  void onWriteResult(CloseAttempt attempt, bool written) {
+    if (!pending_ || attempt != attempt_) {
+      return;
+    }
+    if (written || Clock::now() >= deadline_) {
+      finish();
+    } else if (attempt == CloseAttempt::Original) {
+      sendReplacement();
+    } else {
+      retryReplacement();
+    }
+  }
+
+  void sendReplacement() {
+    attempt_ = CloseAttempt::Replacement;
+    cancelTimeout();
+    armTimer(deadline_);
+    connectReplacement();
+  }
+
+  void connectReplacement() {
     if (!pending_ || Clock::now() >= deadline_) {
       finish();
       return;
     }
     folly::makeFutureWith([&] {
-      return factory_->getClientForStreamCleanupAsync(
-          host_, port_, deadline_, peer_);
+      return connect_(address_, deadline_);
     }).thenTryInline([weak = weak_from_this()](auto&& result) {
       if (auto task = weak.lock()) {
-        task->write(std::move(result));
+        task->writeOnReplacement(std::move(result));
       }
     });
   }
 
-  void write(folly::Try<std::shared_ptr<network::TransportClient>> result) {
-    if (result.hasException()) {
-      VLOG(1) << "Failed to close local shuffle stream " << streamId_ << ": "
-              << result.exception().what();
+  void retryReplacement() {
+    connection_.reset();
+    const auto retryAt = Clock::now() + kReplacementRetryInterval;
+    if (retryAt >= deadline_) {
       finish();
       return;
     }
-    if (!pending_ || Clock::now() >= deadline_) {
-      finish();
-      return;
-    }
-    auto client = std::move(result).value();
-    if (!client) {
-      retry();
-      return;
-    }
-    client_ = std::move(client);
-    try {
-      client_->sendRpcRequestWithoutResponse(
-          streamEndRequest(streamId_), [weak = weak_from_this()](bool written) {
-            if (auto task = weak.lock()) {
-              // A pooled client can report completion on its transport thread.
-              // Release the client and factory on the cleanup loop.
-              auto* eventBase = task->executor_.get();
-              eventBase->runInEventBaseThreadAlwaysEnqueue(
-                  [task = std::move(task), written] {
-                    if (written) {
-                      task->finish();
-                    } else {
-                      task->retry();
-                    }
-                  });
-            }
-          });
-    } catch (...) {
-      retry();
-    }
-  }
-
-  void retry() {
-    client_.reset();
-    const auto retryAt = Clock::now() + kCleanupRetryInterval;
-    if (!pending_ || retryAt >= deadline_) {
-      finish();
-      return;
-    }
-    executor_->scheduleAt(
+    loop_->scheduleAt(
         [weak = weak_from_this()] {
           if (auto task = weak.lock()) {
-            task->connect();
+            task->connectReplacement();
           }
         },
         retryAt);
   }
 
-  std::string host_;
-  uint16_t port_;
-  int64_t streamId_;
-  std::optional<folly::SocketAddress> peer_;
-  Clock::time_point deadline_;
-  folly::Executor::KeepAlive<folly::EventBase> executor_;
-  folly::LifoSem& slots_;
-  std::shared_ptr<network::TransportClientFactory> factory_;
-  std::shared_ptr<network::TransportClient> client_;
-  std::shared_ptr<PendingStreamEnd> pending_;
-};
-
-template <typename GetFactory>
-void enqueueStreamEnd(
-    const std::string& host,
-    uint16_t port,
-    int64_t streamId,
-    const std::optional<folly::SocketAddress>& peer,
-    GetFactory getFactory) noexcept {
-  try {
-    const auto deadline = Clock::now() + kCleanupTimeout;
-    auto& cleanup = streamCleanupExecutor();
-    if (!cleanup.slots.tryWait()) {
-      LOG(WARNING) << "Stream cleanup queue is full, dropping close for stream "
-                   << streamId;
+  void writeOnReplacement(
+      folly::Try<std::unique_ptr<network::TransportClient>> result) {
+    if (!pending_ || Clock::now() >= deadline_ || result.hasException()) {
+      finish();
       return;
     }
-    auto slot = folly::makeGuard([&cleanup] { cleanup.slots.post(); });
+    connection_ = std::move(result).value();
+    if (folly::makeTryWith([&] {
+          connection_->sendRpcRequestWithoutResponse(
+              streamEndRequest(streamId_),
+              [weak = weak_from_this()](bool written) {
+                postWriteResult(weak, CloseAttempt::Replacement, written);
+              });
+        }).hasException()) {
+      retryReplacement();
+    }
+  }
+
+  const folly::SocketAddress address_;
+  const int64_t streamId_;
+  const Clock::time_point firstWriteDeadline_;
+  const Clock::time_point deadline_;
+  folly::LifoSem& slots_;
+  detail::StreamCleanupConnect connect_;
+  folly::Executor::KeepAlive<folly::EventBase> loop_;
+  std::shared_ptr<PendingStreamEnd> pending_;
+  std::unique_ptr<network::TransportClient> connection_;
+  CloseAttempt attempt_{CloseAttempt::Original};
+};
+
+std::weak_ptr<PendingStreamEnd> trackStreamEnd(
+    const protocol::PartitionLocation& location,
+    int64_t streamId,
+    const std::optional<folly::SocketAddress>& peer,
+    bool hasFirstWrite,
+    Clock::time_point startedAt,
+    detail::StreamCleanupConnect connect =
+        network::connectForStreamCleanup) noexcept {
+  try {
+    // Production transports record their actual peer. A numeric endpoint is
+    // also safe to use. Resolving the advertised hostname again is unsafe here.
+    const auto address = peer
+        ? *peer
+        : folly::SocketAddress(location.host, location.fetchPort, false);
+    static StreamCleanupExecutor cleanup;
+    if (!cleanup.slots.tryWait()) {
+      VLOG(1) << "Stream cleanup queue is full for stream " << streamId;
+      return {};
+    }
+    auto slot = folly::makeGuard(
+        [&cleanupSlots = cleanup.slots] { cleanupSlots.post(); });
     auto task = std::make_shared<PendingStreamEnd>(
-        host, port, streamId, peer, deadline, cleanup);
+        address, streamId, startedAt, cleanup, std::move(connect));
     slot.dismiss();
-    cleanup.thread.add(
-        [task = std::move(task), getFactory = std::move(getFactory)] {
-          task->start(getFactory());
-        });
+    std::weak_ptr<PendingStreamEnd> weak = task;
+    cleanup.thread.add([task = std::move(task), hasFirstWrite] {
+      task->start(hasFirstWrite);
+    });
+    return weak;
   } catch (const std::exception& e) {
-    LOG(WARNING) << "Failed to schedule close for local shuffle stream "
-                 << streamId << ": " << e.what();
+    VLOG(1) << "Cannot track close for local shuffle stream " << streamId
+            << ": " << e.what();
   } catch (...) {
-    LOG(WARNING) << "Failed to schedule close for local shuffle stream "
-                 << streamId;
+    VLOG(1) << "Cannot track close for local shuffle stream " << streamId;
+  }
+  return {};
+}
+
+void sendOriginal(
+    network::TransportClient& client,
+    int64_t streamId,
+    Clock::time_point deadline,
+    const std::weak_ptr<PendingStreamEnd>& task) noexcept {
+  try {
+    client.submitStreamClose(
+        streamEndRequest(streamId), deadline, [task](bool written) {
+          PendingStreamEnd::postWriteResult(
+              task, CloseAttempt::Original, written);
+        });
+  } catch (...) {
+    PendingStreamEnd::postWriteResult(task, CloseAttempt::Original, false);
   }
 }
 } // namespace
 
 void LocalPartitionReader::sendStreamEnd(
     network::TransportClient& client,
-    const std::shared_ptr<network::TransportClientFactory>& clientFactory,
     const protocol::PartitionLocation& location,
     int64_t streamId) noexcept {
-  try {
-    client.sendRpcRequestWithoutResponse(
-        streamEndRequest(streamId),
-        [factory = std::weak_ptr{clientFactory},
-         host = location.host,
-         port = location.fetchPort,
-         peer = client.peerAddress(),
-         streamId](bool written) {
-          // Only acquire the factory on the cleanup thread. Releasing its last
-          // reference on the transport thread could make the executor join
-          // itself.
-          if (!written && !factory.expired()) {
-            enqueueStreamEnd(host, port, streamId, peer, [factory] {
-              return factory.lock();
-            });
-          }
-        });
-  } catch (...) {
-    // The request or callback could not be constructed for the first send.
-    scheduleStreamEnd(clientFactory, location, streamId, client.peerAddress());
+  if (!client.active()) {
+    scheduleStreamEnd(location, streamId, client.peerAddress());
+    return;
   }
+  const auto startedAt = Clock::now();
+  const auto task = trackStreamEnd(
+      location,
+      streamId,
+      client.peerAddress(),
+      /*hasFirstWrite=*/true,
+      startedAt);
+  sendOriginal(client, streamId, startedAt + kCleanupTimeout, task);
 }
 
 void LocalPartitionReader::scheduleStreamEnd(
-    const std::shared_ptr<network::TransportClientFactory>& clientFactory,
     const protocol::PartitionLocation& location,
     int64_t streamId,
     const std::optional<folly::SocketAddress>& peer) noexcept {
-  enqueueStreamEnd(
-      location.host, location.fetchPort, streamId, peer, [clientFactory] {
-        return clientFactory;
-      });
+  scheduleStreamEnd(location, streamId, peer, network::connectForStreamCleanup);
+}
+
+void LocalPartitionReader::scheduleStreamEnd(
+    const protocol::PartitionLocation& location,
+    int64_t streamId,
+    const std::optional<folly::SocketAddress>& peer,
+    detail::StreamCleanupConnect connect) noexcept {
+  trackStreamEnd(
+      location,
+      streamId,
+      peer,
+      /*hasFirstWrite=*/false,
+      Clock::now(),
+      std::move(connect));
+}
+
+std::function<void(network::TransportClient*)>
+LocalPartitionReader::prepareStreamEnd(
+    const protocol::PartitionLocation& location,
+    int64_t streamId,
+    const std::optional<folly::SocketAddress>& peer) {
+  const auto startedAt = Clock::now();
+  const auto task = trackStreamEnd(
+      location, streamId, peer, /*hasFirstWrite=*/true, startedAt);
+  return [task, streamId, startedAt](network::TransportClient* client) {
+    if (client && Clock::now() < startedAt + kFirstWriteTimeout) {
+      sendOriginal(*client, streamId, startedAt + kCleanupTimeout, task);
+    } else {
+      PendingStreamEnd::postWriteResult(task, CloseAttempt::Original, false);
+    }
+  };
 }
 
 bool LocalPartitionReader::tryOpenFile() {

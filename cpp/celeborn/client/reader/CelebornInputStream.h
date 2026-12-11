@@ -77,11 +77,15 @@ class CelebornInputStream {
 
   bool fillBuffer();
 
+  bool shouldSkipBatch(int mapId, int attemptId, int batchId);
+
   bool moveToNextChunk();
 
   std::unique_ptr<memory::ReadOnlyByteBuffer> getNextChunk();
 
-  bool tryFallbackToNetwork(const std::exception& error);
+  void retryFetchChunk(const std::exception& error);
+
+  bool tryRecoverLocalRead(const std::exception& error);
 
   void verifyChunk(const std::unique_ptr<memory::ReadOnlyByteBuffer>& chunk);
 
@@ -142,6 +146,9 @@ class CelebornInputStream {
   size_t currBatchPos_;
   size_t currBatchSize_;
   std::shared_ptr<PartitionReader> currReader_;
+  bool replayingLocalRead_{false};
+  // Keep network opens bounded through every retry of a local-read fallback.
+  bool useBoundedNetworkOpen_{false};
   std::unordered_set<std::string> networkOnlyLocations_;
   std::vector<std::unique_ptr<std::unordered_set<int>>> batchRecords_;
 

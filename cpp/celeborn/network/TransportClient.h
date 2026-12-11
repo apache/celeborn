@@ -84,11 +84,24 @@ class TransportClient {
       std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor = nullptr,
       std::optional<folly::SocketAddress> peerAddress = std::nullopt);
 
+  TransportClient(const TransportClient&) = delete;
+  TransportClient& operator=(const TransportClient&) = delete;
+
   virtual RpcResponse sendRpcRequestSync(const RpcRequest& request) {
     return sendRpcRequestSync(request, defaultTimeout_);
   }
 
   virtual RpcResponse sendRpcRequestSync(
+      const RpcRequest& request,
+      Timeout timeout);
+
+  // Queue a bounded RPC after earlier work on the socket's EventBase. Return
+  // nullopt if the connection retired before submission. Call from a read
+  // thread, since it waits for the RPC response.
+  std::optional<RpcResponse> sendRpcRequestSyncIfActive(
+      const RpcRequest& request);
+
+  std::optional<RpcResponse> sendRpcRequestSyncIfActive(
       const RpcRequest& request,
       Timeout timeout);
 
@@ -116,23 +129,29 @@ class TransportClient {
       const RpcRequest& request,
       std::function<void(bool)> onWriteComplete);
 
-  bool active() const {
-    return dispatcher_->isAvailable();
-  }
+  // Submit a best-effort close on the socket's EventBase, without waiting
+  // for that EventBase. Later RPCs from the same caller preserve write order.
+  void submitStreamClose(
+      RpcRequest request,
+      std::chrono::steady_clock::time_point deadline,
+      std::function<void(bool)> onWriteComplete);
+
+  // A reader switching replicas must be able to drop its client even when
+  // the old socket's EventBase is stalled.
+  void deferConnectionTeardown() noexcept;
+
+  bool active() const;
 
   const std::optional<folly::SocketAddress>& peerAddress() const {
     return peerAddress_;
   }
 
-  ~TransportClient() = default;
+  ~TransportClient();
 
  private:
-  // The bootstrap releases its executor reference before destroying the
-  // pipeline. Keep the event bases alive until all pipeline handlers have been
-  // destroyed.
-  std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor_;
-  std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client_;
-  std::unique_ptr<MessageDispatcher> dispatcher_;
+  struct Connection;
+
+  std::shared_ptr<Connection> connection_;
   Timeout defaultTimeout_;
   const std::optional<folly::SocketAddress> peerAddress_;
 };
@@ -144,9 +163,13 @@ class MessagePipelineFactory
       std::shared_ptr<folly::AsyncTransport> sock) override;
 };
 
-class TransportClientFactory {
-  friend class TransportClientFactoryTestPeer;
+// Opens a private client on the calling EventBase. Use and release the result
+// on that same EventBase.
+folly::Future<std::unique_ptr<TransportClient>> connectForStreamCleanup(
+    const folly::SocketAddress& address,
+    std::chrono::steady_clock::time_point deadline);
 
+class TransportClientFactory {
  public:
   TransportClientFactory(const std::shared_ptr<const conf::CelebornConf>& conf);
 
@@ -156,19 +179,6 @@ class TransportClientFactory {
 
   virtual std::shared_ptr<TransportClient>
   createClient(const std::string& host, uint16_t port, int32_t partitionId);
-
-  // Called and completed on the cleanup EventBase. A null client means the
-  // pool is busy. Connection failures complete the future with an exception.
-  virtual folly::Future<std::shared_ptr<TransportClient>>
-  getClientForStreamCleanupAsync(
-      const std::string& host,
-      uint16_t port,
-      std::chrono::steady_clock::time_point deadline,
-      const std::optional<folly::SocketAddress>& peerAddress = std::nullopt);
-
- protected:
-  virtual std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>>
-  makeStreamCleanupBootstrap();
 
  private:
   struct ClientPool {

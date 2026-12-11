@@ -79,12 +79,11 @@ class LocalPartitionReaderTest : public testing::Test {
     location.storageInfo = std::make_unique<StorageInfo>();
     location.storageInfo->type = StorageInfo::HDD;
     return LocalPartitionReader::tryCreate(
-        conf, "test-shuffle", location, 0, 1, client, clientFactory);
+               conf, "test-shuffle", location, 0, 1, client)
+        .value();
   }
 
   std::shared_ptr<CelebornConf> conf = std::make_shared<CelebornConf>();
-  std::shared_ptr<TransportClientFactory> clientFactory =
-      std::make_shared<TransportClientFactory>(conf);
   std::shared_ptr<StreamHandlerClient> client =
       std::make_shared<StreamHandlerClient>();
 };

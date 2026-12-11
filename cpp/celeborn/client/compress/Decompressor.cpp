@@ -36,19 +36,34 @@ uint32_t readUInt32LE(const uint8_t* data) {
 }
 } // namespace
 
-int Decompressor::validatedOriginalLen(
+uint32_t Decompressor::validatedCompressedSize(
     protocol::CompressionCodec codec,
     const uint8_t* src,
     size_t srcSize) {
   const bool lz4 = codec == protocol::CompressionCodec::LZ4;
   CELEBORN_CHECK(lz4 || codec == protocol::CompressionCodec::ZSTD);
-  const auto magic = lz4
-      ? std::string_view(Lz4Trait::kMagic, Lz4Trait::kMagicLength)
-      : std::string_view(ZstdTrait::kMagic, ZstdTrait::kMagicLength);
+  const auto magicSize = lz4 ? Lz4Trait::kMagicLength : ZstdTrait::kMagicLength;
   const auto headerSize =
       lz4 ? Lz4Trait::kHeaderLength : ZstdTrait::kHeaderLength;
   CELEBORN_CHECK_GE(
       srcSize, headerSize, "Truncated shuffle compression header");
+  const auto compressedSize = readUInt32LE(src + magicSize + 1);
+  CELEBORN_CHECK_EQ(
+      compressedSize,
+      srcSize - headerSize,
+      "Shuffle compression payload length mismatch");
+  return compressedSize;
+}
+
+int Decompressor::validatedOriginalLen(
+    protocol::CompressionCodec codec,
+    const uint8_t* src,
+    size_t srcSize) {
+  const auto compressedSize = validatedCompressedSize(codec, src, srcSize);
+  const bool lz4 = codec == protocol::CompressionCodec::LZ4;
+  const auto magic = lz4
+      ? std::string_view(Lz4Trait::kMagic, Lz4Trait::kMagicLength)
+      : std::string_view(ZstdTrait::kMagic, ZstdTrait::kMagicLength);
   CELEBORN_CHECK_EQ(
       std::memcmp(src, magic.data(), magic.size()),
       0,
@@ -66,15 +81,10 @@ int Decompressor::validatedOriginalLen(
       "Unsupported shuffle compression method {}",
       method);
 
-  const auto compressedSize = readUInt32LE(fields + 1);
   const auto originalSize = readUInt32LE(fields + 5);
   constexpr auto maxSize = std::numeric_limits<int32_t>::max();
   CELEBORN_CHECK_LE(compressedSize, maxSize, "Invalid compressed shuffle size");
   CELEBORN_CHECK_LE(originalSize, maxSize, "Invalid original shuffle size");
-  CELEBORN_CHECK_EQ(
-      compressedSize,
-      srcSize - headerSize,
-      "Shuffle compression payload length mismatch");
   if (raw) {
     CELEBORN_CHECK_EQ(
         compressedSize, originalSize, "Invalid raw shuffle block sizes");
@@ -95,7 +105,7 @@ int Decompressor::validatedOriginalLen(
         originalSize,
         (compressedSize / 3) * maxBlockSize,
         "Invalid Zstd block expansion");
-    const auto* frame = src + headerSize;
+    const auto* frame = src + ZstdTrait::kHeaderLength;
     const auto contentSize = ZSTD_getFrameContentSize(frame, compressedSize);
     CELEBORN_CHECK_NE(
         contentSize, ZSTD_CONTENTSIZE_ERROR, "Invalid Zstd frame");
