@@ -40,7 +40,8 @@ A typical layout:
 |---|---|---|---|
 | `system` | Regular | OS disk | System pods |
 | `celeborn` | Regular (not Spot) | Local NVMe (for example the Lsv3 / Lasv3 series) or a VM size with a local temporary SSD | Celeborn masters and workers |
-| `spark` | Spot or regular | Any | Spark driver and executors |
+| `sparkdriver` | Regular (not Spot) | OS disk | Spark driver pods |
+| `sparkexec` | Spot (or regular) | Any | Spark executor pods |
 
 Keep the cluster autoscaler off for the `celeborn` pool, or make sure it never removes a node that hosts a worker:
 scaling a worker node down loses its shuffle data, unless the workers are drained first (see
@@ -53,33 +54,110 @@ az aks nodepool add -g <resource-group> --cluster-name <cluster> -n celeborn \
   --node-count 3 --node-vm-size <vm-size-with-local-nvme-or-temp-ssd> \
   --labels pool=celeborn --node-taints celeborn=true:NoSchedule --mode User
 
-az aks nodepool add -g <resource-group> --cluster-name <cluster> -n spark \
-  --node-count 3 --node-vm-size <vm-size> --labels pool=spark --mode User \
+# Keep Spark drivers on regular nodes so Spot evictions do not fail the application.
+az aks nodepool add -g <resource-group> --cluster-name <cluster> -n sparkdriver \
+  --node-count 1 --node-vm-size <driver-vm-size> \
+  --labels pool=spark-driver --mode User
+
+# Run Spark executors on Spot nodes; AKS automatically adds the taint
+# kubernetes.azure.com/scalesetpriority=spot:NoSchedule.
+az aks nodepool add -g <resource-group> --cluster-name <cluster> -n sparkexec \
+  --node-count 3 --node-vm-size <executor-vm-size> \
+  --labels pool=spark-executor --mode User \
   --priority Spot --eviction-policy Delete --spot-max-price -1
 ```
 
-AKS adds the taint `kubernetes.azure.com/scalesetpriority=spot:NoSchedule` to Spot nodes, so Spark pods need a
-matching toleration (see [Spark Client Settings](#spark-client-settings)).
+If you run both Spark drivers and executors on regular (non-Spot) nodes, a single regular Spark node pool is
+sufficient. When executors use a Spot pool, AKS adds the taint `kubernetes.azure.com/scalesetpriority=spot:NoSchedule`
+to Spot nodes ([AKS Spot node pools](https://learn.microsoft.com/azure/aks/spot-node-pool)), so target drivers and
+executors to separate pools and add the Spot toleration only to executors (see
+[Spark Client Settings](#spark-client-settings)).
 
 ## Prepare Local Disks
 
 How local disks show up depends on the VM size:
 
 - **Temporary SSD** (VM sizes with a `d` in the name, for example `Standard_D16ds_v5`): AKS formats it and mounts it
-  at `/mnt` on the node. You can use a directory under `/mnt` directly as a `hostPath` volume.
-- **Local NVMe** (for example the Lsv3 series): the disks are attached as raw block devices (`/dev/nvme*n1`) and
-  are not formatted or mounted. You need to format and mount them yourself, for example with a privileged DaemonSet
-  that runs on the Celeborn nodes.
+  at `/mnt` on the node before kubelet starts. You can use a subdirectory under `/mnt` (such as `/mnt/celeborn`)
+  directly as a `hostPath` volume.
+- **Local NVMe** (for example the Lsv3 / Lasv3 series or v6 NVMe VMs): the disks are attached as raw block devices and
+  are not formatted or mounted. You need to format and mount them yourself, for example with a DaemonSet that runs on
+  the `celeborn` nodes and marks each node ready only after the expected mounts are verified.
 
 Both kinds of disk are ephemeral: their contents are lost when the VM is deallocated, resized or re-imaged, which is
 acceptable for shuffle data.
 
-Check which devices a node has before formatting anything. Some VM sizes expose the OS disk as an NVMe device too, so
-never format a device that has partitions or is mounted. The following DaemonSet is a starting point that only
-formats NVMe devices with no filesystem, no partitions and no mount point, and mounts them at `/mnt/disk1`,
-`/mnt/disk2`, ...:
+### Identify Target NVMe Devices First
+
+Some Azure VM sizes also expose the OS disk and attached managed data disks as NVMe devices, so never select disks by a
+broad `nvme` name match. Azure identifies local NVMe disks through stable udev symlinks
+([Azure temporary disk identification](https://learn.microsoft.com/en-us/azure/virtual-machines/linux/disks-format-mount-temp-disks-linux)):
+
+- On node images with `azure-vm-utils`, local NVMe disks appear under `/dev/disk/azure/local/by-index/*` (v6 and newer
+  VMs) or `/dev/disk/azure/local/by-serial/*`, while the OS disk is `/dev/disk/azure/os` and attached managed data disks
+  appear under `/dev/disk/azure/data/by-lun/*`.
+- On older node images without `azure-vm-utils`, Azure local NVMe disks appear under
+  `/dev/disk/by-id/nvme-Microsoft_NVMe_Direct_Disk*` (distinct from managed NVMe data disks, which use
+  `MSFT_NVMe_Accelerator_Disk`).
+
+Before enabling formatting on a node pool, inspect a node in read-only mode (for example via
+`kubectl debug node/<node> -it --image=ubuntu:24.04` and `chroot /host`) and confirm the exact local NVMe symlinks and
+disk count:
+
+```shell
+ls -l /dev/disk/azure/local/by-index /dev/disk/azure/local/by-serial \
+  /dev/disk/by-id/nvme-Microsoft_NVMe_Direct_Disk* 2>/dev/null
+lsblk -o NAME,TYPE,SIZE,MODEL,SERIAL,MOUNTPOINT
+```
+
+### Format, Mount, and Gate Worker Scheduling
+
+The manifest below prepares local NVMe disks safely and gates Celeborn worker scheduling on verified host mounts:
+
+- **Positive identification and safe probing**: selects only positively identified Azure local NVMe symlinks (or an
+  operator-provided `ALLOWED_DEVICES` allowlist), rejects the OS disk or partitioned disks, and inspects `blkid -p`
+  exit codes explicitly (`0` requires an existing `ext4` filesystem with no partition table; `2` formats only when
+  `CONFIRM_FORMAT` is explicitly set to `"true"`; `8` for ambivalent signatures or any other probe error aborts).
+- **Deterministic mount mapping across retries**: builds the full sorted list of stable device identities without
+  skipping already-mounted disks, checks that the count equals `EXPECTED_DISKS`, maps each device deterministically to
+  `/mnt/disk1`, `/mnt/disk2`, ..., verifies the actual mounted source with `findmnt -n -o SOURCE --mountpoint`, logs
+  every mapping, and fails if any expected disk is missing or mismatched.
+- **Node readiness gate**: `clear-label` removes `celeborn.apache.org/local-disk-ready` at pod startup, `prepare-disks`
+  mounts and verifies every disk and creates `/mnt/diskN/celeborn` (and `/mnt/diskN/abfs-buffer`) *inside* each mounted
+  filesystem, and `label-node` sets `celeborn.apache.org/local-disk-ready=true` only after `prepare-disks` succeeds.
+
+Leave `CONFIRM_FORMAT: "false"` on the first apply to verify the discovered devices in the pod logs, then set
+`CONFIRM_FORMAT: "true"` (and set `EXPECTED_DISKS` or `ALLOWED_DEVICES` to match your VM size) to enable formatting:
 
 ```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: celeborn-disk-setup
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: celeborn-disk-setup
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: celeborn-disk-setup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: celeborn-disk-setup
+subjects:
+- kind: ServiceAccount
+  name: celeborn-disk-setup
+  namespace: kube-system
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -92,36 +170,240 @@ spec:
     metadata:
       labels: {app: celeborn-disk-setup}
     spec:
+      serviceAccountName: celeborn-disk-setup
       nodeSelector: {pool: celeborn}
       tolerations: [{operator: Exists}]
       hostPID: true
-      containers:
-      - name: setup
+      initContainers:
+      - name: clear-label
+        image: registry.k8s.io/kubectl:v1.34.0
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        args:
+        - label
+        - node
+        - $(NODE_NAME)
+        - celeborn.apache.org/local-disk-ready-
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+      - name: prepare-disks
         image: ubuntu:24.04
         securityContext: {privileged: true}
+        env:
+        # Set to "true" only after confirming the target local NVMe devices on your nodes.
+        - name: CONFIRM_FORMAT
+          value: "false"
+        # Exact number of local NVMe disks expected on each node in the celeborn pool.
+        - name: EXPECTED_DISKS
+          value: "1"
+        # Optional space-separated allowlist of stable host device paths, for example:
+        # "/dev/disk/azure/local/by-index/0 /dev/disk/azure/local/by-index/1"
+        - name: ALLOWED_DEVICES
+          value: ""
         command: ["/bin/bash", "-c"]
         args:
         - |
           set -euo pipefail
-          H="nsenter -t 1 -m -u -i -n --"
-          i=0
-          for dev in $($H lsblk -dnpo NAME,TYPE | awk '$2=="disk" && $1 ~ /nvme/ {print $1}'); do
-            # Skip devices that have partitions or are in use (for example an NVMe OS disk).
-            [ "$($H lsblk -nro NAME "$dev" | wc -l)" -gt 1 ] && continue
-            [ -n "$($H lsblk -nro MOUNTPOINT "$dev")" ] && continue
-            i=$((i+1)); mnt=/mnt/disk$i
-            # ext4 tools ship with both Ubuntu and Azure Linux node images.
-            $H blkid "$dev" >/dev/null 2>&1 || $H mkfs.ext4 -F -q -m 0 "$dev"
-            $H mkdir -p "$mnt"
-            $H findmnt "$mnt" >/dev/null || $H mount -o noatime "$dev" "$mnt"
+          H=(nsenter -t 1 -m -u -i -n --)
+          expected="${EXPECTED_DISKS:?EXPECTED_DISKS must be set}"
+          confirm_format="${CONFIRM_FORMAT:-false}"
+
+          # Build the complete ordered list of stable device identities without skipping
+          # mounted disks, so device -> /mnt/diskN stays identical across retries.
+          id_paths=()
+          declare -A seen_devs=()
+          if [ -n "${ALLOWED_DEVICES:-}" ]; then
+            read -r -a raw_list <<< "$ALLOWED_DEVICES"
+            for p in "${raw_list[@]}"; do
+              if ! "${H[@]}" test -b "$p"; then
+                echo "ERROR: allowlisted device missing on host: $p" >&2
+                exit 1
+              fi
+              dev="$("${H[@]}" readlink -f "$p")"
+              if [ -n "${seen_devs[$dev]+x}" ]; then
+                echo "ERROR: duplicate underlying device $dev in ALLOWED_DEVICES" >&2
+                exit 1
+              fi
+              seen_devs["$dev"]=1
+              id_paths+=("$p")
+            done
+          else
+            raw_paths="$(
+              "${H[@]}" bash -c '
+                shopt -s nullglob
+                LC_ALL=C
+                paths=(/dev/disk/azure/local/by-index/*)
+                [ ${#paths[@]} -eq 0 ] && paths=(/dev/disk/azure/local/by-serial/*)
+                [ ${#paths[@]} -eq 0 ] && paths=(/dev/disk/by-id/nvme-Microsoft_NVMe_Direct_Disk*)
+                for p in "${paths[@]}"; do
+                  [[ "$p" == *-part* ]] && continue
+                  printf "%s\n" "$p"
+                done | sort -V
+              '
+            )"
+            while IFS= read -r p; do
+              [ -z "$p" ] && continue
+              dev="$("${H[@]}" readlink -f "$p")"
+              [ -n "${seen_devs[$dev]+x}" ] && continue
+              seen_devs["$dev"]=1
+              id_paths+=("$p")
+            done <<< "$raw_paths"
+          fi
+
+          if [ "${#id_paths[@]}" -ne "$expected" ]; then
+            echo "ERROR: found ${#id_paths[@]} local NVMe disk(s) (${id_paths[*]:-none}), expected $expected" >&2
+            exit 1
+          fi
+
+          echo "planned local NVMe mappings ($expected):"
+          for idx in "${!id_paths[@]}"; do
+            p="${id_paths[$idx]}"
+            echo "  /mnt/disk$((idx + 1)) <- $p ($("${H[@]}" readlink -f "$p"))"
           done
-          echo "prepared $i disk(s)"; sleep infinity
+
+          os_dev="$("${H[@]}" readlink -f /dev/disk/azure/os 2>/dev/null || true)"
+          slot=0
+          for id_path in "${id_paths[@]}"; do
+            slot=$((slot + 1))
+            mnt="/mnt/disk${slot}"
+            dev="$("${H[@]}" readlink -f "$id_path")"
+
+            if ! "${H[@]}" test -b "$dev"; then
+              echo "ERROR: $id_path resolved to non-block device $dev" >&2
+              exit 1
+            fi
+            if [ -n "$os_dev" ] && [ "$dev" = "$os_dev" ]; then
+              echo "ERROR: refusing to use OS disk $dev ($id_path)" >&2
+              exit 1
+            fi
+            dtype="$("${H[@]}" lsblk -dnro TYPE "$dev")"
+            if [ "$dtype" != "disk" ]; then
+              echo "ERROR: $id_path ($dev) has TYPE=$dtype, expected disk" >&2
+              exit 1
+            fi
+            if [ "$("${H[@]}" lsblk -nro NAME "$dev" | wc -l)" -ne 1 ]; then
+              echo "ERROR: $id_path ($dev) has partitions; refusing to use" >&2
+              exit 1
+            fi
+            size_bytes="$("${H[@]}" blockdev --getsize64 "$dev")"
+            if [ -z "$size_bytes" ] || [ "$size_bytes" -le 0 ]; then
+              echo "ERROR: unable to read block device size for $id_path ($dev)" >&2
+              exit 1
+            fi
+
+            dev_mnt="$("${H[@]}" findmnt -n -o TARGET --source "$dev" 2>/dev/null | head -n1 || true)"
+            if [ -n "$dev_mnt" ] && [ "$dev_mnt" != "$mnt" ]; then
+              echo "ERROR: $id_path ($dev) is already mounted at $dev_mnt (expected $mnt)" >&2
+              exit 1
+            fi
+
+            cur_src="$("${H[@]}" findmnt -n -o SOURCE --mountpoint "$mnt" 2>/dev/null || true)"
+            if [ -n "$cur_src" ]; then
+              cur_dev="$("${H[@]}" readlink -f "$cur_src")"
+              if [ "$cur_dev" != "$dev" ]; then
+                echo "ERROR: $mnt is mounted from $cur_src ($cur_dev), expected $id_path ($dev)" >&2
+                exit 1
+              fi
+              echo "verified: $id_path ($dev) -> $mnt"
+            else
+              set +e
+              "${H[@]}" blkid -p "$dev" >/dev/null 2>&1
+              rc=$?
+              set -e
+              case "$rc" in
+                0)
+                  pttype="$("${H[@]}" blkid -p -o value -s PTTYPE "$dev" 2>/dev/null || true)"
+                  fstype="$("${H[@]}" blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)"
+                  if [ -n "$pttype" ] || [ "$fstype" != "ext4" ]; then
+                    echo "ERROR: $id_path ($dev) has unexpected signature (TYPE=${fstype:-none}, PTTYPE=${pttype:-none}); aborting" >&2
+                    exit 1
+                  fi
+                  ;;
+                2)
+                  if [ "$confirm_format" != "true" ]; then
+                    echo "ERROR: $id_path ($dev) -> $mnt is unformatted; confirm target devices and set CONFIRM_FORMAT=true" >&2
+                    exit 1
+                  fi
+                  echo "formatting: $id_path ($dev)"
+                  # ext4 tools ship with both Ubuntu and Azure Linux node images.
+                  "${H[@]}" mkfs.ext4 -F -q -m 0 "$dev"
+                  ;;
+                *)
+                  echo "ERROR: blkid probe failed or was ambivalent for $id_path ($dev) (exit code $rc); aborting" >&2
+                  exit 1
+                  ;;
+              esac
+
+              "${H[@]}" mkdir -p "$mnt"
+              "${H[@]}" mount -o noatime "$dev" "$mnt"
+              actual_src="$("${H[@]}" findmnt -n -o SOURCE --mountpoint "$mnt" 2>/dev/null || true)"
+              actual_dev="$("${H[@]}" readlink -f "$actual_src" 2>/dev/null || true)"
+              if [ "$actual_dev" != "$dev" ]; then
+                echo "ERROR: mount verification failed for $mnt (got ${actual_src:-none}, expected $dev)" >&2
+                exit 1
+              fi
+              echo "mounted: $id_path ($dev) -> $mnt"
+            fi
+
+            # Create worker subdirectories only inside the verified mount, never on the OS disk.
+            "${H[@]}" mkdir -p "$mnt/celeborn" "$mnt/abfs-buffer"
+          done
+          echo "prepared and verified $slot/$expected local NVMe disk(s)"
         resources:
           requests: {cpu: 10m, memory: 16Mi}
+      - name: label-node
+        image: registry.k8s.io/kubectl:v1.34.0
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        args:
+        - label
+        - node
+        - $(NODE_NAME)
+        - celeborn.apache.org/local-disk-ready=true
+        - --overwrite
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+      containers:
+      - name: hold
+        image: ubuntu:24.04
+        command: ["/bin/sleep", "infinity"]
+        resources:
+          requests: {cpu: 5m, memory: 8Mi}
 ```
 
-The mounts are not persisted in `/etc/fstab`; the DaemonSet mounts the disks again after a node reboot, so start
-workers only when it is running (for example with an init container that waits for the mount point).
+Verify the actual device mappings and node readiness label before installing Celeborn:
+
+```shell
+kubectl logs -n kube-system -l app=celeborn-disk-setup -c prepare-disks
+kubectl get nodes -l pool=celeborn -L celeborn.apache.org/local-disk-ready
+```
+
+Why both the node label gate and a subdirectory under the mount matter on reboot:
+
+- **Mount propagation**: a `hostPath` volume uses `mountPropagation: None` by default
+  ([Kubernetes mount propagation](https://kubernetes.io/docs/concepts/storage/volumes/#mount-propagation)). Because the
+  NVMe mounts are not written to `/etc/fstab`, after a node reboot the empty `/mnt/disk1` mount point still exists on
+  the OS disk. If a worker pod mounted `/mnt/disk1` directly and kubelet started it before the DaemonSet mounted the
+  NVMe disk, kubelet would bind the OS-disk directory and the later host mount would remain invisible to the worker.
+- **How the gate is restored on replacement and reboot**:
+  - **New, scaled-out, or replaced nodes** do not have `celeborn.apache.org/local-disk-ready=true`, so worker pods
+    (whose `nodeSelector` requires that label) wait until `prepare-disks` verifies every expected block device and
+    `label-node` applies the label.
+  - **Planned reboots**: drain the node and remove the label (`kubectl label node <node> celeborn.apache.org/local-disk-ready-`)
+    before rebooting so no worker schedules while the disk is unmounted.
+  - **Unplanned in-place reboots**: Kubernetes preserves node labels across reboots. When the node comes back, kubelet
+    recreates the DaemonSet pod sandbox and re-runs its init containers in order, so `clear-label` immediately clears
+    `celeborn.apache.org/local-disk-ready` until `prepare-disks` remounts and verifies every disk and `label-node`
+    restores it. In addition, because the worker's `hostPath` points to `/mnt/disk1/celeborn` (`type: Directory`)—a
+    subdirectory created *only inside the mounted NVMe filesystem* and absent from the OS disk—any already-scheduled
+    worker pod restarting during that window fails the `hostPath` directory check (`FailedMount`) instead of binding
+    the OS disk, and starts cleanly once the NVMe filesystem is remounted.
 
 ## Install Celeborn
 
@@ -136,7 +418,7 @@ image:
   tag: <tag>
 
 celeborn:
-  celeborn.worker.storage.dirs: /mnt/disk1:disktype=SSD:capacity=<size>Gi
+  celeborn.worker.storage.dirs: /mnt/disk1/celeborn:disktype=SSD:capacity=<size>Gi
 
 master:
   replicas: 3
@@ -145,7 +427,9 @@ master:
 
 worker:
   replicas: 3
-  nodeSelector: {pool: celeborn}
+  nodeSelector:
+    pool: celeborn
+    celeborn.apache.org/local-disk-ready: "true"
   tolerations: [{key: celeborn, operator: Equal, value: "true", effect: NoSchedule}]
   resources:
     requests: {cpu: "<cpu>", memory: <memory>Gi}
@@ -159,15 +443,17 @@ worker:
     value: 32g
   volumeMounts:
   - name: disk1
-    mountPath: /mnt/disk1
+    mountPath: /mnt/disk1/celeborn
   volumes:
   - name: disk1
     hostPath:
       type: Directory
-      path: /mnt/disk1
+      path: /mnt/disk1/celeborn
 ```
 
-For the temporary SSD, use a directory such as `/mnt/celeborn` with `type: DirectoryOrCreate` instead.
+For the temporary SSD (already mounted by AKS at `/mnt`), omit `celeborn.apache.org/local-disk-ready` from
+`worker.nodeSelector`, set `celeborn.worker.storage.dirs` to `/mnt/celeborn:disktype=SSD:capacity=<size>Gi`, and mount
+`/mnt/celeborn` with `type: DirectoryOrCreate` instead.
 
 ```shell
 helm install celeborn ./charts/celeborn -n celeborn --create-namespace -f values-aks.yaml
@@ -175,10 +461,10 @@ helm install celeborn ./charts/celeborn -n celeborn --create-namespace -f values
 
 Things to watch out for:
 
-- Helm replaces lists instead of merging them. If you override `master.env` or `worker.env`, copy every entry you
-  still need from the chart's default `values.yaml`. In particular, without `CELEBORN_NO_DAEMONIZE=true` the start
-  script runs the server in the background, the container exits with code 0 and the pod ends up in
-  `CrashLoopBackOff`. Check the chart's `values.yaml` for your version, as its defaults may change.
+- Helm replaces lists instead of merging them. If you override `master.env`, `worker.env`, `worker.volumeMounts`, or
+  `worker.volumes`, copy every entry you still need from the chart's default `values.yaml`. In particular, without
+  `CELEBORN_NO_DAEMONIZE=true` the start script runs the server in the background, the container exits with code 0 and
+  the pod ends up in `CrashLoopBackOff`. Check the chart's `values.yaml` for your version, as its defaults may change.
 - The masters keep their Ratis state on a `hostPath` (`/mnt/celeborn_ratis` by default). After uninstalling and
   reinstalling the release on the same nodes, the masters reload that state and may briefly advertise workers that no
   longer exist. Wait until the masters have elected a leader and the new workers have registered (a couple of minutes)
@@ -195,12 +481,36 @@ options and the known limitations are described in the
 
 ### Authentication
 
-Prefer a managed identity, so that no secret is stored in the Celeborn or Spark configuration:
+Prefer the AKS-managed kubelet identity ([AKS managed identities](https://learn.microsoft.com/azure/aks/managed-identity-overview))
+so that no secret is stored in the Celeborn or Spark configuration and the identity assignment survives node upgrades,
+scaling, and node replacement. Do not attach a managed identity directly to the AKS-managed VM scale sets: direct VMSS
+customization is outside the [AKS support policy](https://learn.microsoft.com/azure/aks/support-policies) and may be
+overwritten when AKS upgrades or replaces nodes.
 
-1. Create a user-assigned managed identity, grant it the `Storage Blob Data Contributor` role on the storage account
-   (or container), and assign it to the VM scale sets of the `celeborn` node pool (and the `spark` pool, since shuffle
-   readers fetch data directly from ADLS). You can also grant the role to the cluster's kubelet identity.
-2. Configure the ABFS connector to use it:
+AKS attaches the cluster's kubelet identity (either the default identity AKS creates or a pre-created user-assigned
+identity passed via `--assign-kubelet-identity` at cluster creation) to every node pool automatically.
+
+1. Look up the kubelet identity and tenant ID, and grant it the `Storage Blob Data Contributor` role on the storage
+   account (or scope `--scope` to a single container):
+
+```shell
+KUBELET_OBJECT_ID=$(az aks show -g <resource-group> -n <cluster> \
+  --query identityProfile.kubeletidentity.objectId -o tsv)
+KUBELET_CLIENT_ID=$(az aks show -g <resource-group> -n <cluster> \
+  --query identityProfile.kubeletidentity.clientId -o tsv)
+TENANT_ID=$(az account show --query tenantId -o tsv)
+STORAGE_ID=$(az storage account show -g <storage-resource-group> -n <account> --query id -o tsv)
+
+az role assignment create \
+  --assignee-object-id "$KUBELET_OBJECT_ID" \
+  --assignee-principal-type ServicePrincipal \
+  --role "Storage Blob Data Contributor" \
+  --scope "$STORAGE_ID"
+```
+
+2. Configure the ABFS connector in Celeborn's Helm values. On Hadoop 3.3.6, `MsiTokenProvider` requires **both** the
+   account-scoped tenant ID (`fs.azure.account.oauth2.msi.tenant`) and client ID (`fs.azure.account.oauth2.client.id`);
+   omitting either fails filesystem initialization before the first token request:
 
 ```yaml
 celeborn:
@@ -209,9 +519,31 @@ celeborn:
   celeborn.worker.storage.dirs: null
   celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net: OAuth
   celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net: org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
-  celeborn.hadoop.fs.azure.account.oauth2.client.id.<account>.dfs.core.windows.net: <managed-identity-client-id>
+  celeborn.hadoop.fs.azure.account.oauth2.msi.tenant.<account>.dfs.core.windows.net: <tenant-id>
+  celeborn.hadoop.fs.azure.account.oauth2.client.id.<account>.dfs.core.windows.net: <kubelet-client-id>
 ```
 
+3. Verify that the Azure Instance Metadata Service (IMDS) endpoint (`169.254.169.254`) is reachable and can mint a
+   storage token for `<kubelet-client-id>` from both a Celeborn worker pod and your Spark driver and executor pods
+   (shuffle readers fetch data directly from ADLS). If you enforce egress `NetworkPolicy` rules, allow TCP port `80` to
+   `169.254.169.254/32` for the Celeborn and Spark pods:
+
+```shell
+# From a Celeborn worker pod (the official Celeborn image bundles BusyBox wget):
+kubectl exec -n celeborn celeborn-worker-0 -- \
+  wget -qO- --header="Metadata: true" \
+  "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/&client_id=<kubelet-client-id>" \
+  | grep -q '"access_token"' && echo "Celeborn worker IMDS OK"
+
+# From a Spark driver or executor pod (verify both driver and executor pools if policies differ):
+kubectl exec -n <spark-namespace> <spark-pod> -- \
+  curl -sf -H "Metadata: true" \
+  "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/&client_id=<kubelet-client-id>" \
+  | grep -q '"access_token"' && echo "Spark pod IMDS OK"
+```
+
+Because the kubelet identity is shared across all nodes in the cluster, restrict storage RBAC to the dedicated shuffle
+storage account or container (and use network policies to limit IMDS access if untrusted workloads share the cluster).
 If you have to use a shared key, keep it in a Hadoop credential provider file mounted from a Kubernetes Secret and set
 `celeborn.hadoop.hadoop.security.credential.provider.path`. Do not put `fs.azure.account.key.*` in the configuration,
 as the default redaction rules do not mask it.
@@ -219,20 +551,57 @@ as the default redaction rules do not mask it.
 ### Local Scratch Space
 
 The ABFS connector buffers each block on local disk before it uploads it (`fs.azure.data.blocks.buffer=disk`), so
-workers still need some local space even when ADLS is the only storage. Point the buffer at a local disk:
+workers still need local disk space even when ADLS is the only shuffle storage. Place the buffer in a subdirectory on
+the verified local NVMe or temporary SSD mount—not a sibling path under `/mnt` on NVMe nodes, where `/mnt` itself sits
+on the OS disk and can fill during a large shuffle.
+
+For **ADLS-only** storage on local NVMe nodes (reusing `/mnt/disk1/abfs-buffer` created inside the verified mount by
+`celeborn-disk-setup`):
 
 ```yaml
 celeborn:
-  celeborn.hadoop.fs.azure.buffer.dir: /abfs-buffer
+  celeborn.hadoop.fs.azure.buffer.dir: /mnt/disk1/abfs-buffer
 worker:
+  nodeSelector:
+    pool: celeborn
+    celeborn.apache.org/local-disk-ready: "true"
   volumeMounts:
   - name: abfs-buffer
-    mountPath: /abfs-buffer
+    mountPath: /mnt/disk1/abfs-buffer
   volumes:
   - name: abfs-buffer
     hostPath:
-      type: DirectoryOrCreate
-      path: /mnt/abfs-buffer
+      type: Directory
+      path: /mnt/disk1/abfs-buffer
+```
+
+- On **temporary SSD** nodes (where AKS mounts the temporary SSD at `/mnt`), `/mnt/abfs-buffer` is already under the
+  temporary SSD mount, so you can omit `celeborn.apache.org/local-disk-ready` and use `path: /mnt/abfs-buffer` with
+  `type: DirectoryOrCreate`.
+- For **mixed storage** (for example `celeborn.storage.availableTypes: SSD,HDFS`), Helm replaces `worker.volumeMounts`
+  and `worker.volumes` rather than merging them, so combine both the local shuffle volume(s) and the ABFS scratch
+  volume in the same lists (and leave capacity headroom in `celeborn.worker.storage.dirs` when both share a disk):
+
+```yaml
+celeborn:
+  celeborn.storage.availableTypes: SSD,HDFS
+  celeborn.worker.storage.dirs: /mnt/disk1/celeborn:disktype=SSD:capacity=<size>Gi
+  celeborn.hadoop.fs.azure.buffer.dir: /mnt/disk1/abfs-buffer
+worker:
+  volumeMounts:
+  - name: disk1
+    mountPath: /mnt/disk1/celeborn
+  - name: abfs-buffer
+    mountPath: /mnt/disk1/abfs-buffer
+  volumes:
+  - name: disk1
+    hostPath:
+      type: Directory
+      path: /mnt/disk1/celeborn
+  - name: abfs-buffer
+    hostPath:
+      type: Directory
+      path: /mnt/disk1/abfs-buffer
 ```
 
 ### Flusher Tuning
@@ -258,14 +627,90 @@ are running.
 
 ## Spark Client Settings
 
+### Install the Celeborn Client and ABFS Dependencies
+
+Install the matching shaded Celeborn Spark client JAR—built with the profile for your Spark version (for example
+`-Pspark-3.5`, producing `$CELEBORN_HOME/spark/celeborn-client-spark-3-shaded_2.12-<celeborn-version>.jar`; see the
+[README](https://github.com/apache/celeborn/blob/main/README.md#build))—into `$SPARK_HOME/jars/` (`/opt/spark/jars/`
+in official `apache/spark` images) so both the Spark driver and executors load it at startup.
+
+When using **ADLS Gen2**, both the driver and executors also need `org.apache.hadoop:hadoop-azure` matching Spark's
+Hadoop version (for example `3.3.6` for Spark 3.5) **together with its required runtime dependencies**. Copying
+`hadoop-azure` alone fails with `ClassNotFoundException: com.microsoft.azure.storage.StorageErrorCode`
+([Hadoop ABFS troubleshooting](https://hadoop.apache.org/docs/r3.3.6/hadoop-azure/abfs.html#Troubleshooting)). For
+Hadoop 3.3.6, the required dependency set is:
+
+- `org.apache.hadoop:hadoop-azure`
+- `com.microsoft.azure:azure-storage`
+- `com.microsoft.azure:azure-keyvault-core`
+- `org.eclipse.jetty:jetty-util-ajax`
+- `org.wildfly.openssl:wildfly-openssl`
+- plus `org.apache.hadoop.thirdparty:hadoop-shaded-guava`, `org.apache.httpcomponents:httpclient`,
+  `org.apache.httpcomponents:httpcore`, and `commons-codec:commons-codec` if not already present in `/opt/spark/jars/`.
+
+The most reliable way on AKS is to bake both the shaded Celeborn Spark client and the ABFS dependency set into a
+custom Spark image and use it for `spark.kubernetes.container.image` (which Kubernetes uses for both driver and
+executor pods by default; if you configure separate driver and executor images, include these JARs in both):
+
+```shell
+# Resolve hadoop-azure and its runtime dependencies matching Spark's Hadoop version
+# (for example 3.3.6 for Spark 3.5).
+mkdir -p abfs-jars
+cat <<'EOF' > abfs-pom.xml
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.example</groupId>
+  <artifactId>spark-abfs-deps</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-azure</artifactId>
+      <version>3.3.6</version>
+    </dependency>
+  </dependencies>
+</project>
+EOF
+mvn -f abfs-pom.xml dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=abfs-jars
+```
+
+```dockerfile
+FROM apache/spark:3.5.3
+
+USER root
+# Copy the matching shaded Celeborn Spark client from $CELEBORN_HOME/spark/.
+COPY celeborn-client-spark-3-shaded_2.12-<celeborn-version>.jar /opt/spark/jars/
+# Copy the resolved ABFS dependency set without replacing jars already in the Spark image.
+COPY abfs-jars/ /tmp/abfs-jars/
+RUN for f in /tmp/abfs-jars/*.jar; do \
+      base=$(basename "$f"); \
+      artifact=$(echo "$base" | sed -E 's/-[0-9].*\.jar$//'); \
+      ls /opt/spark/jars/"${artifact}"-[0-9]*.jar >/dev/null 2>&1 || cp "$f" /opt/spark/jars/; \
+    done && rm -rf /tmp/abfs-jars
+USER spark
+```
+
+Push the image to ACR (for example `<registry>.azurecr.io/spark-celeborn:<tag>`). If you instead supply ABFS
+dependencies at submit time (for example with `--packages org.apache.hadoop:hadoop-azure:<spark-hadoop-version>` and
+`spark.kubernetes.file.upload.path`), verify that the resolved jars are distributed to both the driver and executors.
+
+### Spark Properties
+
+Use role-specific node selectors (`spark.kubernetes.driver.node.selector.*` and
+`spark.kubernetes.executor.node.selector.*`, available since Spark 3.3; see
+[Spark on Kubernetes properties](https://spark.apache.org/docs/3.5.6/running-on-kubernetes.html#spark-properties)) so
+the driver stays on the regular `sparkdriver` pool while executors run on the Spot `sparkexec` pool:
+
 ```properties
+spark.kubernetes.container.image <registry>.azurecr.io/spark-celeborn:<tag>
 spark.shuffle.manager org.apache.spark.shuffle.celeborn.SparkShuffleManager
 spark.shuffle.sort.io.plugin.class org.apache.spark.shuffle.celeborn.CelebornShuffleDataIO
 spark.celeborn.master.endpoints celeborn-master-0.celeborn-master-svc.<namespace>.svc.cluster.local:9097,celeborn-master-1.celeborn-master-svc.<namespace>.svc.cluster.local:9097,celeborn-master-2.celeborn-master-svc.<namespace>.svc.cluster.local:9097
 spark.celeborn.client.spark.fetch.throwsFetchFailure true
 spark.shuffle.service.enabled false
 spark.sql.adaptive.localShuffleReader.enabled false
-spark.kubernetes.node.selector.pool spark
+spark.kubernetes.driver.node.selector.pool spark-driver
+spark.kubernetes.executor.node.selector.pool spark-executor
 ```
 
 While evaluating Celeborn, also set:
@@ -279,10 +724,20 @@ available, for example when all workers are excluded. The job still succeeds, bu
 make test results misleading. Check the driver log for `Fallback to vanilla Spark SortShuffleManager` if you keep
 `AUTO`.
 
-For ADLS Gen2, add the `spark.celeborn.storage.*` and `spark.celeborn.hadoop.fs.azure.*` settings from the README, and
-put the `hadoop-azure` jar matching Spark's Hadoop version on the Spark classpath.
+For ADLS Gen2, add the storage and managed-identity properties below (Celeborn applies `spark.celeborn.hadoop.*` on
+both the Spark driver and executors, and Hadoop 3.3.6 requires both `msi.tenant` and `client.id`; use
+`SSD,HDFS` for `spark.celeborn.storage.availableTypes` when running mixed storage):
 
-To run executors on Spot nodes, add the toleration with an executor pod template
+```properties
+spark.celeborn.storage.availableTypes HDFS
+spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/celeborn
+spark.celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+spark.celeborn.hadoop.fs.azure.account.oauth2.msi.tenant.<account>.dfs.core.windows.net <tenant-id>
+spark.celeborn.hadoop.fs.azure.account.oauth2.client.id.<account>.dfs.core.windows.net <kubelet-client-id>
+```
+
+To allow executors to schedule on the Spot `sparkexec` pool, add the matching toleration in an executor pod template
 (`spark.kubernetes.executor.podTemplateFile`):
 
 ```yaml
@@ -296,7 +751,8 @@ spec:
     effect: NoSchedule
 ```
 
-Keep the driver on regular nodes: losing the driver fails the application.
+Because `spark.kubernetes.driver.node.selector.pool=spark-driver` targets the regular `sparkdriver` pool (which has no
+Spot taint), the driver starts on a regular node and only executors run on Spot nodes.
 
 ## Example Results
 
