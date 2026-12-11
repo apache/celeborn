@@ -291,7 +291,7 @@ void exerciseSynchronousCloseWriteFailure() {
 
 TEST(TransportClientDeathTest, closeWriteCanFailWhileFetchReleasesClient) {
   // A regression can stall both the I/O thread and its teardown.
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
   ASSERT_EXIT(
       exerciseSynchronousCloseWriteFailure(),
       ::testing::ExitedWithCode(EXIT_SUCCESS),

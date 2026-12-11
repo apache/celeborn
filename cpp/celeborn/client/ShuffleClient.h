@@ -103,6 +103,8 @@ class ShuffleClient {
  private:
   // Subsequent partition reads use the network for these worker fetch
   // endpoints.
+  // TODO: Keep immediate TCP fallback and allow local reads again after a
+  // 30-second cooldown per endpoint. Test recovery with the same ShuffleClient.
   const std::shared_ptr<utils::ConcurrentHashSet<std::string>>
       workersWithLocalOpenFailures_ =
           std::make_shared<utils::ConcurrentHashSet<std::string>>();
