@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.worker
 
 import java.io.File
 import java.lang.management.ManagementFactory
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
@@ -26,6 +27,8 @@ import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.JavaConverters._
+import scala.concurrent.Future
+import scala.reflect.ClassTag
 
 import org.junit.Assert
 import org.mockito.{ArgumentCaptor, ArgumentMatchers, MockedConstruction, Mockito}
@@ -46,10 +49,10 @@ import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, WorkerInfo}
 import org.apache.celeborn.common.protocol._
-import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, OneWayMessageResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
-import org.apache.celeborn.common.rpc.RpcCallContext
+import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext, RpcEndpointRef, RpcEnv, RpcTimeout}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ShutdownHookManager, ShutdownHookTestUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.worker.decommission.{AlwaysDecommissionSignalChecker, CountingDecommissionSignalChecker, DecommissionSignalMonitor, NotADecommissionSignalChecker, PolledDecommissionSignalChecker}
@@ -580,6 +583,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       override def prepare(instance: MasterClient, context: MockedConstruction.Context): Unit = {
         Mockito.doAnswer(record).when(instance).askSync(
           ArgumentMatchers.any(classOf[ReportWorkerDecommission]),
+          ArgumentMatchers.anyString(),
           ArgumentMatchers.any[Class[AnyRef]]())
         Mockito.doAnswer(record).when(instance).askSync(
           ArgumentMatchers.any(classOf[PbWorkerLost]),
@@ -883,6 +887,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       override def prepare(instance: MasterClient, context: MockedConstruction.Context): Unit = {
         Mockito.doAnswer(recordShutdown).when(instance).askSync(
           ArgumentMatchers.any(classOf[ReportWorkerDecommission]),
+          ArgumentMatchers.anyString(),
           ArgumentMatchers.any[Class[AnyRef]]())
         Mockito.doAnswer(recordShutdown).when(instance).askSync(
           ArgumentMatchers.any(classOf[ReportWorkerUnavailable]),
@@ -904,6 +909,154 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
           assert(worker.workerStatusManager.getWorkerState() == PbWorkerStatus.State.Exit)
         }
     } finally {
+      mockedMasterClient.close()
+    }
+  }
+
+  // The report's call id must stay below the id of the Normal heartbeat that follows a
+  // Recommission, or a master that orders reports against heartbeats by call id still counts it.
+  test("a decommission report held up past a Recommission is numbered before the next heartbeat") {
+    withRealMasterClient { (reachedMaster, reportReached, releaseReport) =>
+      val status = worker.workerStatusManager
+      val reporter = startThread("test-decommission-reporter") {
+        status.doTransition(WorkerEventType.DecommissionThenIdle)
+      }
+      assert(reportReached.await(30, TimeUnit.SECONDS))
+      status.doTransition(WorkerEventType.Recommission)
+      assert(status.getWorkerState() == PbWorkerStatus.State.Normal)
+
+      assertReportNumberedBeforeNextHeartbeat(reachedMaster, releaseReport, reporter)
+    }
+  }
+
+  test("a Recommission that arrives during the DecommissionThenIdle transition waits for the " +
+    "report to be numbered") {
+    withRealMasterClient { (reachedMaster, reportReached, releaseReport) =>
+      val inTransition = new CountDownLatch(1)
+      val leaveTransition = new CountDownLatch(1)
+      val held = new AtomicBoolean()
+      val status = new WorkerStatusManager(conf)
+      val spied = spy(worker)
+      // transitionState reads it while holding the status manager's lock, right after the state
+      // changes to InDecommissionThenIdle.
+      Mockito.doAnswer(new Answer[WorkerInfo] {
+        override def answer(invocation: InvocationOnMock): WorkerInfo = {
+          if (status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle &&
+            held.compareAndSet(false, true)) {
+            inTransition.countDown()
+            assert(leaveTransition.await(30, TimeUnit.SECONDS))
+          }
+          worker.workerInfo
+        }
+      }).when(spied).workerInfo
+      status.systemExitAction = () => ()
+      status.init(spied)
+
+      val reporter = startThread("test-decommission-reporter") {
+        status.doTransition(WorkerEventType.DecommissionThenIdle)
+      }
+      assert(inTransition.await(30, TimeUnit.SECONDS))
+      val recommission = startThread("test-recommission") {
+        status.doTransition(WorkerEventType.Recommission)
+      }
+      while (recommission.getState != Thread.State.BLOCKED && recommission.isAlive) {
+        Thread.`yield`()
+      }
+      assert(recommission.getState == Thread.State.BLOCKED)
+      leaveTransition.countDown()
+      assert(reportReached.await(30, TimeUnit.SECONDS))
+      recommission.join(30000)
+      assert(!recommission.isAlive)
+      assert(status.getWorkerState() == PbWorkerStatus.State.Normal)
+
+      assertReportNumberedBeforeNextHeartbeat(reachedMaster, releaseReport, reporter)
+    }
+  }
+
+  private def startThread(name: String)(body: => Unit): Thread = {
+    val thread = new Thread(
+      new Runnable {
+        override def run(): Unit = body
+      },
+      name)
+    thread.setDaemon(true)
+    thread.start()
+    thread
+  }
+
+  private def assertReportNumberedBeforeNextHeartbeat(
+      reachedMaster: ConcurrentLinkedQueue[String],
+      releaseReport: CountDownLatch,
+      reporter: Thread): Unit = {
+    // The worker's next heartbeat, which carries Normal, draws its call id from this counter.
+    val heartbeatCallId = MasterClient.decodeRequestId(MasterClient.genRequestId())._2.longValue()
+    releaseReport.countDown()
+    reporter.join(30000)
+    assert(!reporter.isAlive)
+    val reports = reachedMaster.asScala.toList
+    assert(reports.size == 1, s"reports that reached the master: $reports")
+    val reportCallId = Option(MasterClient.decodeRequestId(reports.head)).map(_._2.longValue())
+    assert(
+      reportCallId.exists(_ < heartbeatCallId),
+      s"report ${reports.head} is not numbered below the next heartbeat's call id " +
+        s"$heartbeatCallId, so the master would count it after the Recommission")
+  }
+
+  // Builds the worker on a real MasterClient over a mocked RpcEnv, so request ids are drawn as in
+  // production. Passes the request ids of the decommission reports that reached the master, and a
+  // gate that holds each report before it enters the MasterClient.
+  private def withRealMasterClient(
+      body: (ConcurrentLinkedQueue[String], CountDownLatch, CountDownLatch) => Unit): Unit = {
+    val reachedMaster = new ConcurrentLinkedQueue[String]()
+    val reportReached = new CountDownLatch(1)
+    val releaseReport = new CountDownLatch(1)
+    val endpointRef = mock[RpcEndpointRef]
+    Mockito.doAnswer(new Answer[AnyRef] {
+      override def answer(invocation: InvocationOnMock): AnyRef = {
+        invocation.getArgument[AnyRef](0) match {
+          case report: ReportWorkerDecommission => reachedMaster.add(report.requestId)
+          case _ =>
+        }
+        Future.successful(OneWayMessageResponse)
+      }
+    }).when(endpointRef).ask[AnyRef](ArgumentMatchers.any(), ArgumentMatchers.any[RpcTimeout]())(
+      ArgumentMatchers.any[ClassTag[AnyRef]]())
+    val rpcEnv = mock[RpcEnv]
+    when(rpcEnv.setupEndpointRef(ArgumentMatchers.any[RpcAddress](), ArgumentMatchers.anyString()))
+      .thenReturn(endpointRef)
+    val clientConf = new CelebornConf(false)
+      .set(CelebornConf.HA_ENABLED.key, "false")
+      .set(CelebornConf.MASTER_ENDPOINTS.key, "localhost:9097")
+    val realClient = new MasterClient(rpcEnv, clientConf, true)
+    val delegate = new Answer[AnyRef] {
+      override def answer(invocation: InvocationOnMock): AnyRef = {
+        if (invocation.getArguments.headOption.exists(_.isInstanceOf[ReportWorkerDecommission])) {
+          reportReached.countDown()
+          assert(releaseReport.await(30, TimeUnit.SECONDS))
+        }
+        try {
+          invocation.getMethod.invoke(realClient, invocation.getArguments: _*)
+        } catch {
+          case e: InvocationTargetException => throw e.getCause
+        }
+      }
+    }
+    val mockedMasterClient =
+      mockConstruction(classOf[MasterClient], Mockito.withSettings().defaultAnswer(delegate))
+    val mockedHooks = Mockito.mockStatic(classOf[ShutdownHookManager])
+    try {
+      mockedHooks.when[ShutdownHookManager](() => ShutdownHookManager.get())
+        .thenReturn(mock[ShutdownHookManager])
+      val tmpFile =
+        Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+      conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+      worker = new Worker(conf, workerArgs)
+      worker.workerStatusManager.systemExitAction = () => ()
+      worker.workerStatusManager.init(worker)
+      body(reachedMaster, reportReached, releaseReport)
+    } finally {
+      releaseReport.countDown()
+      mockedHooks.close()
       mockedMasterClient.close()
     }
   }
