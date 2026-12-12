@@ -128,11 +128,11 @@ mkdir -p "$DIST_DIR"
 MVN_DIST_OPT="-DskipTests -Dmaven.javadoc.skip=true -Dmaven.source.skip"
 
 function build_service {
-  VERSION=$("$MVN" help:evaluate -Dexpression=project.version $@ 2>/dev/null \
+  VERSION=$("$MVN" help:evaluate -Dexpression=project.version "$@" 2>/dev/null \
       | grep -v "INFO" \
       | grep -v "WARNING" \
       | tail -n 1)
-  SCALA_VERSION=$("$MVN" help:evaluate -Dexpression=scala.binary.version $@ 2>/dev/null \
+  SCALA_VERSION=$("$MVN" help:evaluate -Dexpression=scala.binary.version "$@" 2>/dev/null \
       | grep -v "INFO" \
       | grep -v "WARNING" \
       | tail -n 1)
@@ -146,7 +146,7 @@ function build_service {
   # Store the command as an array because $MVN variable might have spaces in it.
   # Normal quoting tricks don't work.
   # See: http://mywiki.wooledge.org/BashFAQ/050
-  BUILD_COMMAND=("$MVN" clean package $MVN_DIST_OPT -pl master,worker,cli,lifecycle-manager -am $@)
+  BUILD_COMMAND=("$MVN" clean package $MVN_DIST_OPT -pl master,worker,cli,lifecycle-manager -am "$@")
 
   # Actually build the jar
   echo -e "\nBuilding with..."
@@ -418,7 +418,7 @@ if [ "$SBT_ENABLED" == "true" ]; then
   fi
 else
   if [ "$RELEASE" == "true" ]; then
-    build_service $@
+    build_service "$@"
     export JAVA_HOME=$JAVA8_HOME
     build_spark_client -Pspark-3.4
     build_spark_client -Pspark-3.5
@@ -440,7 +440,7 @@ else
     build_tez_client -Ptez
   else
     ## build release package on demand
-    build_service $@
+    build_service "$@"
     echo "build client with $@"
     ENGINE_COUNT=0
     ENGINES=("spark" "flink" "mr" "tez")

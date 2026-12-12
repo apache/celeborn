@@ -247,6 +247,86 @@ tests:
       - failedTemplate:
           errorMessage: 'celeborn.storage.hdfs.dir is already set to "hdfs://namenode:8020/celeborn", which conflicts with adls.dir "abfss://shuffle@acct01.dfs.core.windows.net/celeborn"; ADLS Gen2 shares the HDFS storage tier, so switch on an idle cluster after removing or updating celeborn.storage.hdfs.dir'
 
+  - it: Should render ADLS with an Azure DNS zone DFS endpoint
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.z1.dfs.storage.azure.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.storage\.hdfs\.dir=abfss://shuffle@acct01\.z1\.dfs\.storage\.azure\.net/celeborn$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.z1\.dfs\.storage\.azure\.net=OAuth$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth\.provider\.type\.acct01\.z1\.dfs\.storage\.azure\.net=org\.apache\.hadoop\.fs\.azurebfs\.oauth2\.MsiTokenProvider$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth2\.msi\.tenant\.acct01\.z1\.dfs\.storage\.azure\.net=00000000-0000-0000-0000-000000000002$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.oauth2\.client\.id\.acct01\.z1\.dfs\.storage\.azure\.net=00000000-0000-0000-0000-000000000001$'
+
+  - it: Should render ADLS with the upper Azure DNS zone boundary z50
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.z50.dfs.storage.azure.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.storage\.hdfs\.dir=abfss://shuffle@acct01\.z50\.dfs\.storage\.azure\.net/celeborn$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.z50\.dfs\.storage\.azure\.net=OAuth$'
+
+  - it: Should render credentialProvider auth with an Azure DNS zone DFS endpoint
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.z1.dfs.storage.azure.net/celeborn
+        auth:
+          type: credentialProvider
+          credentialProvider:
+            path: jceks://file/etc/celeborn/abfs/abfs.jceks
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.storage\.hdfs\.dir=abfss://shuffle@acct01\.z1\.dfs\.storage\.azure\.net/celeborn$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.z1\.dfs\.storage\.azure\.net=SharedKey$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/celeborn/abfs/abfs\.jceks$'
+
+  - it: Should render ADLS with a sovereign cloud DFS endpoint and single hyphens in container name
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuf-fle@acct01.dfs.core.usgovcloudapi.net/my--dir
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.storage\.hdfs\.dir=abfss://shuf-fle@acct01\.dfs\.core\.usgovcloudapi\.net/my--dir$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.dfs\.core\.usgovcloudapi\.net=OAuth$'
+
   - it: Should fail when adls.dir is missing
     set:
       adls:
@@ -262,7 +342,34 @@ tests:
         dir: wasbs://shuffle@acct01.blob.core.windows.net/celeborn
     asserts:
       - failedTemplate:
-          errorMessage: 'adls.dir "wasbs://shuffle@acct01.blob.core.windows.net/celeborn" must look like abfss://<container>@<account>.dfs.core.windows.net/<path>'
+          errorMessage: 'adls.dir "wasbs://shuffle@acct01.blob.core.windows.net/celeborn" must be a valid ADLS Gen2 dfs URI like abfss://<container>@<account>.dfs.core.windows.net/<path> or abfss://<container>@<account>.z<N>.dfs.storage.azure.net/<path>'
+
+  - it: Should fail when adls.dir container name has consecutive hyphens
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuf--fle@acct01.dfs.core.windows.net/celeborn
+    asserts:
+      - failedTemplate:
+          errorMessage: 'adls.dir "abfss://shuf--fle@acct01.dfs.core.windows.net/celeborn" must be a valid ADLS Gen2 dfs URI like abfss://<container>@<account>.dfs.core.windows.net/<path> or abfss://<container>@<account>.z<N>.dfs.storage.azure.net/<path>'
+
+  - it: Should fail when adls.dir uses an out-of-range Azure DNS zone z51
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.z51.dfs.storage.azure.net/celeborn
+    asserts:
+      - failedTemplate:
+          errorMessage: 'adls.dir "abfss://shuffle@acct01.z51.dfs.storage.azure.net/celeborn" must be a valid ADLS Gen2 dfs URI like abfss://<container>@<account>.dfs.core.windows.net/<path> or abfss://<container>@<account>.z<N>.dfs.storage.azure.net/<path>'
+
+  - it: Should fail when adls.dir uses a non-Azure DNS zone suffix
+    set:
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.z1.dfs.storage.example.com/celeborn
+    asserts:
+      - failedTemplate:
+          errorMessage: 'adls.dir "abfss://shuffle@acct01.z1.dfs.storage.example.com/celeborn" must be a valid ADLS Gen2 dfs URI like abfss://<container>@<account>.dfs.core.windows.net/<path> or abfss://<container>@<account>.z<N>.dfs.storage.azure.net/<path>'
 
   - it: Should fail on an unknown authentication type
     set:
@@ -286,10 +393,10 @@ tests:
       - failedTemplate:
           errorMessage: adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider
 
-  - it: Should refuse an account key in the Celeborn configuration
+  - it: Should refuse an account-scoped account key in the Celeborn configuration
     set:
       celeborn:
-        celeborn.hadoop.fs.azure.account.key.acct01.dfs.core.windows.net: secret
+        celeborn.hadoop.fs.azure.account.key.acct01.dfs.core.windows.net: <account-key>
       adls:
         enabled: true
         dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
@@ -300,3 +407,34 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: celeborn.hadoop.fs.azure.account.key.acct01.dfs.core.windows.net puts an account key in the configuration; use adls.auth.type=credentialProvider instead
+
+  - it: Should refuse the unscoped account key in the Celeborn configuration
+    set:
+      celeborn:
+        celeborn.hadoop.fs.azure.account.key: <account-key>
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - failedTemplate:
+          errorMessage: celeborn.hadoop.fs.azure.account.key puts an account key in the configuration; use adls.auth.type=credentialProvider instead
+
+  - it: Should allow an account keyprovider class in the Celeborn configuration
+    set:
+      celeborn:
+        celeborn.hadoop.fs.azure.account.keyprovider.acct02.dfs.core.windows.net: org.apache.hadoop.fs.azurebfs.services.SimpleKeyProvider
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          managedIdentity:
+            tenantId: 00000000-0000-0000-0000-000000000002
+            clientId: 00000000-0000-0000-0000-000000000001
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.keyprovider\.acct02\.dfs\.core\.windows\.net=org\.apache\.hadoop\.fs\.azurebfs\.services\.SimpleKeyProvider$'

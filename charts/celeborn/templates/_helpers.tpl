@@ -159,11 +159,13 @@ an account key in the configuration.
 {{- $adls := .adls | default dict }}
 {{- if $adls.enabled }}
 {{- $dir := required "adls.dir is required when adls.enabled is true" $adls.dir }}
-{{- if not (regexMatch "^abfss?://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]@[a-z0-9]{3,24}\\.dfs\\.core\\.[a-z0-9.]+[a-z](/.*)?$" $dir) }}
-{{- fail (printf "adls.dir %q must look like abfss://<container>@<account>.dfs.core.windows.net/<path>" $dir) }}
+{{- $dirPattern := "^abfss?://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]@[a-z0-9]{3,24}(\\.dfs\\.core\\.([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}|\\.z([1-9]|[1-4][0-9]|50)\\.dfs\\.storage\\.azure\\.net)(/.*)?$" }}
+{{- $container := regexReplaceAll "^abfss?://([^@]+)@.*$" $dir "${1}" }}
+{{- if or (not (regexMatch $dirPattern $dir)) (contains "--" $container) }}
+{{- fail (printf "adls.dir %q must be a valid ADLS Gen2 dfs URI like abfss://<container>@<account>.dfs.core.windows.net/<path> or abfss://<container>@<account>.z<N>.dfs.storage.azure.net/<path>" $dir) }}
 {{- end }}
 {{- range $key, $_ := $conf }}
-{{- if hasPrefix "celeborn.hadoop.fs.azure.account.key" $key }}
+{{- if or (eq $key "celeborn.hadoop.fs.azure.account.key") (hasPrefix "celeborn.hadoop.fs.azure.account.key." $key) }}
 {{- fail (printf "%s puts an account key in the configuration; use adls.auth.type=credentialProvider instead" $key) }}
 {{- end }}
 {{- end }}
