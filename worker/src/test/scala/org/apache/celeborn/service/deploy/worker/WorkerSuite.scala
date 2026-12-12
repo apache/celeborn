@@ -18,10 +18,12 @@
 package org.apache.celeborn.service.deploy.worker
 
 import java.io.File
+import java.lang.management.ManagementFactory
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.JavaConverters._
 
@@ -39,6 +41,8 @@ import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
+import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, WorkerInfo}
 import org.apache.celeborn.common.protocol._
@@ -46,8 +50,9 @@ import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForAppl
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ShutdownHookManager, ShutdownHookTestUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
+import org.apache.celeborn.service.deploy.worker.decommission.{AlwaysDecommissionSignalChecker, CountingDecommissionSignalChecker, DecommissionSignalMonitor, NotADecommissionSignalChecker, PolledDecommissionSignalChecker}
 import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
 
 class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFeature {
@@ -483,6 +488,423 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     } finally {
       shutdownMiniCluster()
       mockedMasterClient.close()
+    }
+  }
+
+  test("worker initialization starts polling the decommission signal checker") {
+    val mockInitializer = new MockInitializer[MasterClient] {
+      override def prepare(instance: MasterClient, context: MockedConstruction.Context): Unit = {
+        doReturn(PbRegisterWorkerResponse.newBuilder().setSuccess(true).build())
+          .when(instance)
+          .askSync(
+            ArgumentMatchers.any(classOf[PbRegisterWorker]),
+            ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+      }
+    }
+    val mockedMasterClient = mockConstruction(classOf[MasterClient], mockInitializer)
+    try {
+      val (_, workers) = setupMiniClusterWithRandomPorts(
+        workerConf = Map(
+          CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECKER.key ->
+            classOf[PolledDecommissionSignalChecker].getName,
+          CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL.key -> "100ms"),
+        workerNum = 1)
+      val checker = workers.head.decommissionSignalMonitor.checker
+        .asInstanceOf[PolledDecommissionSignalChecker]
+      assert(checker.polled.await(30, TimeUnit.SECONDS), "initialize() never started the monitor")
+    } finally {
+      shutdownMiniCluster()
+      mockedMasterClient.close()
+    }
+  }
+
+  test("worker fails fast on an invalid decommission signal checker") {
+    val key = CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECKER.key
+    val tmpFile =
+      Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+    try {
+      worker = new Worker(conf, workerArgs)
+      Seq("does.not.Exist", classOf[NotADecommissionSignalChecker].getName).foreach {
+        className =>
+          conf.set(key, className)
+          // initialize() creates the monitor first, so this fails startup before registration.
+          val e = intercept[CelebornException](worker.initialize())
+          assert(e.getMessage.contains(key))
+          assert(e.getMessage.contains(className))
+      }
+    } finally {
+      conf.unset(key)
+    }
+  }
+
+  test("an invalid signal check interval fails before the checker is constructed") {
+    val key = CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECKER.key
+    val intervalKey = CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL.key
+    val tmpFile =
+      Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+    try {
+      worker = new Worker(conf, workerArgs)
+      conf.set(key, classOf[CountingDecommissionSignalChecker].getName)
+      conf.set(intervalKey, "0ms")
+      CountingDecommissionSignalChecker.constructed.set(0)
+      val e = intercept[IllegalArgumentException](worker.createDecommissionSignalMonitor())
+      assert(e.getMessage.contains(intervalKey))
+      assert(CountingDecommissionSignalChecker.constructed.get == 0)
+      assert(worker.decommissionSignalMonitor == null)
+    } finally {
+      conf.unset(key)
+      conf.unset(intervalKey)
+    }
+  }
+
+  // Records which exit report each master call carried. Unless `realShutdownHooks` is set, keeps
+  // the decommission timeout off the JVM-wide shutdown hooks.
+  private def withExitReports(
+      body: ConcurrentLinkedQueue[String] => Unit,
+      realShutdownHooks: Boolean = false,
+      onDecommissionReport: () => Unit = () => ()): Unit = {
+    val reports = new ConcurrentLinkedQueue[String]()
+    val record = new Answer[AnyRef] {
+      override def answer(invocation: InvocationOnMock): AnyRef = {
+        val message = invocation.getArgument[AnyRef](0)
+        reports.add(message.getClass.getSimpleName)
+        if (message.isInstanceOf[ReportWorkerDecommission]) {
+          onDecommissionReport()
+        }
+        null
+      }
+    }
+    val mockInitializer = new MockInitializer[MasterClient] {
+      override def prepare(instance: MasterClient, context: MockedConstruction.Context): Unit = {
+        Mockito.doAnswer(record).when(instance).askSync(
+          ArgumentMatchers.any(classOf[ReportWorkerDecommission]),
+          ArgumentMatchers.any[Class[AnyRef]]())
+        Mockito.doAnswer(record).when(instance).askSync(
+          ArgumentMatchers.any(classOf[PbWorkerLost]),
+          ArgumentMatchers.any[Class[AnyRef]]())
+      }
+    }
+    val mockedMasterClient = mockConstruction(classOf[MasterClient], mockInitializer)
+    val mockedHooks =
+      if (realShutdownHooks) None else Some(Mockito.mockStatic(classOf[ShutdownHookManager]))
+    try {
+      mockedHooks.foreach(_.when[ShutdownHookManager](() => ShutdownHookManager.get())
+        .thenReturn(mock[ShutdownHookManager]))
+      val tmpFile =
+        Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+      conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+      worker = new Worker(conf, workerArgs)
+      worker.workerStatusManager.systemExitAction = () => ()
+      worker.workerStatusManager.init(worker)
+      body(reports)
+    } finally {
+      mockedHooks.foreach(_.close())
+      mockedMasterClient.close()
+    }
+  }
+
+  private def startShutdownHook(): (Thread, AtomicReference[Throwable]) = {
+    val failure = new AtomicReference[Throwable]()
+    val hook = new Thread(new Runnable {
+      override def run(): Unit =
+        try {
+          worker.runShutdownHook()
+        } catch {
+          case t: Throwable => failure.set(t)
+        }
+    })
+    hook.setDaemon(true)
+    hook.start()
+    (hook, failure)
+  }
+
+  test("a decommission signal that lands as the shutdown hook starts sets the hook's exit path") {
+    withExitReports { reports =>
+      val statusManager = worker.workerStatusManager
+      var hook: Thread = null
+      statusManager.synchronized {
+        hook = startShutdownHook()._1
+        // Let the hook block on the status manager's lock, then signal in that window.
+        val threads = ManagementFactory.getThreadMXBean
+        val deadline = System.currentTimeMillis() + 10000
+        while (threads.getThreadInfo(hook.getId).getLockOwnerId != Thread.currentThread().getId &&
+          System.currentTimeMillis() < deadline) {
+          Thread.sleep(10)
+        }
+        assert(threads.getThreadInfo(hook.getId).getLockOwnerId == Thread.currentThread().getId)
+        statusManager.doTransition(WorkerEventType.Decommission)
+      }
+      hook.join(30000)
+      assert(!hook.isAlive)
+      assert(statusManager.exitEventType == WorkerEventType.Decommission)
+      assert(statusManager.getWorkerState() == PbWorkerStatus.State.Exit)
+      assert(!reports.contains(classOf[PbWorkerLost].getSimpleName), reports)
+    }
+  }
+
+  // Pauses until another thread blocks on the lock that this thread holds.
+  private def awaitBlockedOnMyLock(): Unit = {
+    val threads = ManagementFactory.getThreadMXBean
+    val me = Thread.currentThread().getId
+    def blocked: Boolean =
+      threads.getThreadInfo(threads.getAllThreadIds).exists(t =>
+        t != null && t.getLockOwnerId == me)
+    val deadline = System.currentTimeMillis() + 10000
+    while (!blocked && System.currentTimeMillis() < deadline) {
+      Thread.sleep(10)
+    }
+    assert(blocked)
+  }
+
+  test("a signal that lands as shutdown starts gets the decommission timeout, not the original") {
+    val intervalKey = CelebornConf.WORKER_DECOMMISSION_CHECK_INTERVAL.key
+    val timeoutKey = CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key
+    val gracefulKey = CelebornConf.WORKER_GRACEFUL_SHUTDOWN_TIMEOUT.key
+    conf.set(intervalKey, "100ms")
+    conf.set(timeoutKey, "20s")
+    // The hook's timeout when no decommission was accepted.
+    conf.set(gracefulKey, "1s")
+    val shuffleKey = "1-1"
+    try {
+      withExitReports(
+        { _ =>
+          val hook = worker.shutdownHook
+          try {
+            worker.storageManager.memoryFileInfos.put(shuffleKey, JavaUtils.newConcurrentHashMap())
+            val completed = new AtomicReference[java.lang.Boolean]()
+            val runner = new Thread(new Runnable {
+              override def run(): Unit =
+                completed.set(ShutdownHookTestUtils.runRegisteredHook(hook))
+            })
+            runner.setDaemon(true)
+            val statusManager = worker.workerStatusManager
+            statusManager.synchronized {
+              runner.start()
+              // The hook starts while the signal holds the status manager's lock.
+              awaitBlockedOnMyLock()
+              statusManager.doTransition(WorkerEventType.Decommission)
+            }
+            // A wait on the original 1s timeout cancels the drain, and the runner returns. The
+            // shuffle key holds the drain, so a runner still alive at 2s is waiting on the 20s one.
+            runner.join(2000)
+            assert(runner.isAlive, s"the hook ended at the original timeout: ${completed.get}")
+            assert(statusManager.getWorkerState() == PbWorkerStatus.State.InDecommission)
+            worker.storageManager.memoryFileInfos.remove(shuffleKey)
+            runner.join(30000)
+            assert(!runner.isAlive)
+            assert(completed.get == java.lang.Boolean.TRUE)
+            assert(statusManager.exitEventType == WorkerEventType.Decommission)
+            assert(statusManager.getWorkerState() == PbWorkerStatus.State.Exit)
+          } finally {
+            worker.storageManager.memoryFileInfos.remove(shuffleKey)
+            ShutdownHookManager.get().removeShutdownHook(hook)
+          }
+        },
+        realShutdownHooks = true)
+    } finally {
+      conf.unset(intervalKey)
+      conf.unset(timeoutKey)
+      conf.unset(gracefulKey)
+    }
+  }
+
+  test("the shutdown hook claims its exit mode so a later signal can't change it") {
+    withExitReports { reports =>
+      val statusManager = worker.workerStatusManager
+      assert(statusManager.claimShutdownExit() == WorkerEventType.Immediately)
+      assert(statusManager.getWorkerState() == PbWorkerStatus.State.InExit)
+      statusManager.doTransition(WorkerEventType.Decommission)
+      assert(statusManager.exitEventType == WorkerEventType.Immediately)
+      assert(statusManager.getWorkerState() == PbWorkerStatus.State.InExit)
+      assert(statusManager.claimShutdownExit() == WorkerEventType.Immediately)
+      worker.exitImmediately()
+      assert(statusManager.getWorkerState() == PbWorkerStatus.State.Exit)
+      assert(reports.contains(classOf[PbWorkerLost].getSimpleName))
+      assert(!reports.contains(classOf[ReportWorkerDecommission].getSimpleName), reports)
+    }
+  }
+
+  test("the shutdown hook closes the checker even when the drain is interrupted") {
+    val intervalKey = CelebornConf.WORKER_DECOMMISSION_CHECK_INTERVAL.key
+    conf.set(intervalKey, "1h")
+    val shuffleKey = "1-1"
+    try {
+      withExitReports { _ =>
+        val closed = new CountDownLatch(1)
+        worker.decommissionSignalMonitor = new DecommissionSignalMonitor(
+          new DecommissionSignalChecker {
+            override def shouldDecommission(): Boolean = false
+            override def close(): Unit = closed.countDown()
+          },
+          60000,
+          () => false)
+        worker.storageManager.memoryFileInfos.put(shuffleKey, JavaUtils.newConcurrentHashMap())
+        worker.workerStatusManager.doTransition(WorkerEventType.Decommission)
+        val (hook, failure) = startShutdownHook()
+        val deadline = System.currentTimeMillis() + 10000
+        def inDrain: Boolean = hook.getState == Thread.State.TIMED_WAITING &&
+          hook.getStackTrace.exists(_.getMethodName == "decommissionWorker")
+        while (!inDrain && System.currentTimeMillis() < deadline) {
+          Thread.sleep(10)
+        }
+        assert(inDrain)
+        // ShutdownHookManager interrupts a hook that runs past its timeout.
+        hook.interrupt()
+        hook.join(10000)
+        assert(!hook.isAlive)
+        assert(failure.get.isInstanceOf[InterruptedException], failure.get)
+        assert(closed.await(5, TimeUnit.SECONDS))
+      }
+    } finally {
+      if (worker != null) {
+        worker.storageManager.memoryFileInfos.remove(shuffleKey)
+      }
+      conf.unset(intervalKey)
+    }
+  }
+
+  test("the shutdown hook closes the checker while a decommission report is still blocked") {
+    val reportStarted = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    withExitReports(
+      { reports =>
+        val hook = worker.shutdownHook
+        try {
+          val closes = new AtomicInteger()
+          worker.decommissionSignalMonitor = new DecommissionSignalMonitor(
+            new DecommissionSignalChecker {
+              override def shouldDecommission(): Boolean = false
+              override def close(): Unit = closes.incrementAndGet()
+            },
+            60000,
+            () => false)
+          val statusManager = worker.workerStatusManager
+          // A master-driven DecommissionThenIdle whose ReportWorkerDecommission never returns
+          // during this shutdown.
+          val heartbeatEvent = new Thread(new Runnable {
+            override def run(): Unit =
+              statusManager.doTransition(WorkerEventType.DecommissionThenIdle)
+          })
+          heartbeatEvent.setDaemon(true)
+          heartbeatEvent.start()
+          assert(reportStarted.await(30, TimeUnit.SECONDS))
+
+          // SIGTERM now. A hook stuck on the status manager's lock times out and never reaches
+          // its finally, so the checker stays open.
+          val hookCompleted = ShutdownHookTestUtils.runRegisteredHook(hook)
+          val evidence = s"hookCompleted=$hookCompleted, " +
+            s"state=${statusManager.getWorkerState()}, reports=$reports, closes=${closes.get}"
+          assert(hookCompleted, evidence)
+          assert(closes.get == 1, evidence)
+          assert(reportStarted.getCount == 0 && heartbeatEvent.isAlive, evidence)
+        } finally {
+          release.countDown()
+          ShutdownHookManager.get().removeShutdownHook(hook)
+        }
+      },
+      realShutdownHooks = true,
+      onDecommissionReport = () => {
+        reportStarted.countDown()
+        release.await()
+      })
+  }
+
+  test("a signal that loses to the shutdown hook is not reported as triggered") {
+    withExitReports { _ =>
+      val statusManager = worker.workerStatusManager
+      // The hook claims the exit mode while the checker is answering.
+      val monitor = worker.newDecommissionSignalMonitor(
+        new DecommissionSignalChecker {
+          override def shouldDecommission(): Boolean = {
+            statusManager.claimShutdownExit()
+            true
+          }
+        },
+        60000)
+      try {
+        monitor.checkOnce()
+        assert(statusManager.exitEventType == WorkerEventType.Immediately)
+        assert(!monitor.isTriggered)
+      } finally {
+        monitor.stop()
+      }
+    }
+  }
+
+  test("a signal after a REST decommission is not reported as triggered") {
+    withExitReports { _ =>
+      val statusManager = worker.workerStatusManager
+      worker.exit("DECOMMISSION")
+      assert(statusManager.getWorkerState() == PbWorkerStatus.State.InDecommission)
+      val monitor =
+        worker.newDecommissionSignalMonitor(new AlwaysDecommissionSignalChecker(conf), 60000)
+      try {
+        monitor.checkOnce()
+        assert(!monitor.isTriggered)
+      } finally {
+        monitor.stop()
+      }
+    }
+  }
+
+  test("the decommission drain ends at its timeout even when the master report is slow") {
+    val intervalKey = CelebornConf.WORKER_DECOMMISSION_CHECK_INTERVAL.key
+    val timeoutKey = CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key
+    conf.set(intervalKey, "100ms")
+    conf.set(timeoutKey, "1s")
+    val shuffleKey = "1-1"
+    val slowMaster = new CountDownLatch(1)
+    try {
+      withExitReports(
+        { _ =>
+          // The shuffle never drains, so the drain runs to its timeout.
+          worker.storageManager.memoryFileInfos.put(shuffleKey, JavaUtils.newConcurrentHashMap())
+          val start = System.nanoTime()
+          worker.decommissionWorker()
+          val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+          // The report alone takes the 1s budget. A drain that starts counting after the report
+          // runs to about 2s, past the shutdown hook's deadline.
+          assert(elapsedMs < 1500, s"decommission took ${elapsedMs}ms with a 1s timeout")
+        },
+        onDecommissionReport = () => slowMaster.await(1, TimeUnit.SECONDS))
+    } finally {
+      if (worker != null) {
+        worker.storageManager.memoryFileInfos.remove(shuffleKey)
+      }
+      conf.unset(intervalKey)
+      conf.unset(timeoutKey)
+    }
+  }
+
+  test("decommission signal triggers the Worker DECOMMISSION exit path") {
+    val key = CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECKER.key
+    val timeoutKey = CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key
+    val tmpFile =
+      Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+    conf.set(key, classOf[AlwaysDecommissionSignalChecker].getName)
+    conf.set(timeoutKey, "30s")
+    // Keep this worker's hook out of the JVM-wide ShutdownHookManager.
+    val shutdownHooks = mock[ShutdownHookManager]
+    val mockedHooks = Mockito.mockStatic(classOf[ShutdownHookManager])
+    try {
+      mockedHooks.when[ShutdownHookManager](() => ShutdownHookManager.get())
+        .thenReturn(shutdownHooks)
+      worker = new Worker(conf, workerArgs)
+      worker.workerStatusManager.systemExitAction = () => ()
+      worker.createDecommissionSignalMonitor()
+      worker.workerStatusManager.init(worker)
+      worker.decommissionSignalMonitor.checkOnce()
+      assert(worker.decommissionSignalMonitor.isTriggered)
+      assert(worker.workerStatusManager.getWorkerState() == PbWorkerStatus.State.InDecommission)
+      assert(worker.workerStatusManager.exitEventType == WorkerEventType.Decommission)
+      assert(worker.shutdownHookTimeoutMs == 30000L)
+    } finally {
+      mockedHooks.close()
+      conf.unset(key)
+      conf.unset(timeoutKey)
     }
   }
 

@@ -22,6 +22,7 @@ import java.util
 import java.util.{HashSet => JHashSet, Locale, Map => JMap, UUID}
 import java.util.concurrent._
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicIntegerArray}
+import java.util.function.LongSupplier
 
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
@@ -32,6 +33,7 @@ import io.netty.util.HashedWheelTimer
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf._
 import org.apache.celeborn.common.client.MasterClient
+import org.apache.celeborn.common.decommission.DecommissionSignalChecker
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
@@ -54,6 +56,7 @@ import org.apache.celeborn.common.util.{CelebornExitKind, CollectionUtils, JavaU
 import org.apache.celeborn.common.util.FunctionConverter._
 import org.apache.celeborn.server.common.{HttpService, Service}
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
+import org.apache.celeborn.service.deploy.worker.decommission.DecommissionSignalMonitor
 import org.apache.celeborn.service.deploy.worker.memory.{ChannelsLimiter, MemoryManager}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.ServingState
 import org.apache.celeborn.service.deploy.worker.metrics.{ScaleMetricCollector, ScaleMetricCollectorContext}
@@ -93,6 +96,9 @@ private[celeborn] class Worker(
     JavaUtils.newConcurrentHashMap[String, UserIdentifier]()
 
   val workerStatusManager = new WorkerStatusManager(conf)
+  // Created at the start of initialize() so a failing constructor never leaks the checker, while a
+  // misconfigured checker still fails startup before the worker registers with the master.
+  @volatile private[worker] var decommissionSignalMonitor: DecommissionSignalMonitor = _
   private val authEnabled = conf.authEnabled
   private val secretRegistry = new WorkerSecretRegistryImpl(conf.workerApplicationRegistryCacheSize)
 
@@ -622,7 +628,26 @@ private[celeborn] class Worker(
     }
   }
 
+  private[worker] def createDecommissionSignalMonitor(): Unit = {
+    // Validate the interval first, so a bad value can't leave a constructed checker unclosed.
+    val intervalMs = conf.workerDecommissionSignalCheckInterval
+    decommissionSignalMonitor =
+      newDecommissionSignalMonitor(DecommissionSignalMonitor.createChecker(conf), intervalMs)
+  }
+
+  private[worker] def newDecommissionSignalMonitor(
+      checker: DecommissionSignalChecker,
+      intervalMs: Long): DecommissionSignalMonitor = {
+    // Same transition as the REST DECOMMISSION request. The status manager ignores it once the
+    // worker is exiting, so the signal counts as triggered only if this call was accepted.
+    new DecommissionSignalMonitor(
+      checker,
+      intervalMs,
+      () => workerStatusManager.doTransition(WorkerEventType.Decommission, None))
+  }
+
   override def initialize(): Unit = {
+    createDecommissionSignalMonitor()
     // Exit requests can arrive as soon as the HTTP server or heartbeats start.
     workerStatusManager.init(this)
     super.initialize()
@@ -676,6 +701,7 @@ private[celeborn] class Worker(
     pushDataHandler.init(this)
     replicateHandler.init(this)
     fetchHandler.init(this)
+    decommissionSignalMonitor.start()
 
     controller.init(this)
     rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
@@ -699,6 +725,9 @@ private[celeborn] class Worker(
       }
       if (jvmQuake != null) {
         jvmQuake.stop()
+      }
+      if (decommissionSignalMonitor != null) {
+        decommissionSignalMonitor.stop()
       }
       if (sendHeartbeatTask != null) {
         if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
@@ -1096,11 +1125,18 @@ private[celeborn] class Worker(
 
   private[worker] def decommissionTimeoutMs: Long = effectiveDecommissionTimeoutMs
 
+  // ShutdownHookManager reads this once, right before the worker hook runs. It claims the exit
+  // mode, so a decommission that arrives later can't change the timeout or the exit path.
+  private[worker] def shutdownHookTimeoutMs: Long =
+    workerStatusManager.claimShutdownExit() match {
+      case WorkerEventType.Decommission => decommissionTimeoutMs
+      case _ => ShutdownHookManager.getShutdownTimeout(conf)
+    }
+
   // Called under the status manager's lock, only for an accepted decommission request.
   private[worker] def configureDecommissionTimeout(timeoutMs: Option[Long]): Unit = {
     val effectiveTimeoutMs = timeoutMs.getOrElse(conf.workerDecommissionForceExitTimeout)
     effectiveDecommissionTimeoutMs = effectiveTimeoutMs
-    ShutdownHookManager.get().updateTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
     logInfo(s"Worker decommission with forceExitTimeout=${effectiveTimeoutMs}ms " +
       s"(source=${if (timeoutMs.isDefined) "exit API" else "config"}).")
   }
@@ -1151,7 +1187,9 @@ private[celeborn] class Worker(
     // add this worker to master's excluded list. When restart, register worker will
     // make master remove this worker from excluded list.
     logInfo("Worker start to shutdown gracefully")
-    workerStatusManager.transitionState(State.InGraceFul)
+    if (workerStatusManager.currentWorkerStatus.getState != State.InGraceFul) {
+      workerStatusManager.transitionState(State.InGraceFul)
+    }
     // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
     try {
@@ -1202,6 +1240,9 @@ private[celeborn] class Worker(
 
   def decommissionWorker(): Unit = {
     logInfo("Worker start to decommission")
+    // Starts before the master report, so a slow master can't push the drain past the timeout.
+    val start = System.nanoTime()
+    val deadline = start + TimeUnit.MILLISECONDS.toNanos(decommissionTimeoutMs)
     if (workerStatusManager.currentWorkerStatus.getState != State.InDecommission) {
       workerStatusManager.transitionState(State.InDecommission)
     }
@@ -1209,16 +1250,12 @@ private[celeborn] class Worker(
     shutdown.set(true)
     sendWorkerDecommissionToMaster()
     val interval = conf.workerDecommissionCheckInterval
-    val timeout = decommissionTimeoutMs
-    var waitTimes = 0
-
-    def waitTime: Long = waitTimes * interval
-
-    while (!storageManager.shuffleKeySet().isEmpty && waitTime + interval < timeout) {
+    val intervalNs = TimeUnit.MILLISECONDS.toNanos(interval)
+    while (!storageManager.shuffleKeySet().isEmpty && System.nanoTime() + intervalNs < deadline) {
       Thread.sleep(interval)
-      waitTimes += 1
     }
 
+    val waitTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
     val unreleasedShuffleKeys = storageManager.shuffleKeySet()
     if (unreleasedShuffleKeys.isEmpty) {
       logInfo(s"Waiting for all shuffle expired cost ${waitTime}ms.")
@@ -1234,7 +1271,9 @@ private[celeborn] class Worker(
     // add this worker to master's excluded list. When restart, register worker will
     // make master remove this worker from excluded list.
     logInfo("Worker start to exit immediately")
-    workerStatusManager.transitionState(State.InExit)
+    if (workerStatusManager.currentWorkerStatus.getState != State.InExit) {
+      workerStatusManager.transitionState(State.InExit)
+    }
     // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
     try {
@@ -1256,29 +1295,47 @@ private[celeborn] class Worker(
     workerStatusManager.transitionState(State.Exit)
   }
 
-  ShutdownHookManager.get().addShutdownHook(
-    ThreadUtils.newThread(
-      new Runnable {
-        override def run(): Unit = {
-          logInfo("Shutdown hook called.")
-          workerStatusManager.exitEventType match {
-            case WorkerEventType.Graceful =>
-              shutdownGracefully()
-            case WorkerEventType.Decommission =>
-              decommissionWorker()
-            case _ =>
-              exitImmediately()
-          }
+  private[worker] def runShutdownHook(): Unit = {
+    logInfo("Shutdown hook called.")
+    try {
+      val exitMode = workerStatusManager.claimShutdownExit()
+      exitMode match {
+        case WorkerEventType.Graceful =>
+          shutdownGracefully()
+        case WorkerEventType.Decommission =>
+          decommissionWorker()
+        case _ =>
+          exitImmediately()
+      }
 
-          if (workerStatusManager.exitEventType == WorkerEventType.Graceful) {
-            stop(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-          } else {
-            stop(CelebornExitKind.EXIT_IMMEDIATELY)
-          }
-        }
-      },
-      "worker-shutdown-hook-thread"),
-    WORKER_SHUTDOWN_PRIORITY)
+      if (exitMode == WorkerEventType.Graceful) {
+        stop(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      } else {
+        stop(CelebornExitKind.EXIT_IMMEDIATELY)
+      }
+    } finally {
+      // ShutdownHookManager interrupts a hook that times out, which can end the drain early and
+      // skip stop(). The checker still gets closed. The monitor stops only once.
+      val monitor = decommissionSignalMonitor
+      if (monitor != null) {
+        monitor.stop()
+      }
+    }
+  }
+
+  private[worker] val shutdownHook: Runnable = ThreadUtils.newThread(
+    new Runnable {
+      override def run(): Unit = runShutdownHook()
+    },
+    "worker-shutdown-hook-thread")
+
+  ShutdownHookManager.get().addShutdownHook(
+    shutdownHook,
+    WORKER_SHUTDOWN_PRIORITY,
+    new LongSupplier {
+      override def getAsLong: Long = shutdownHookTimeoutMs
+    },
+    TimeUnit.MILLISECONDS)
 
   @VisibleForTesting
   def getPushFetchServerPort: (Int, Int) = (pushPort, fetchPort)
