@@ -105,6 +105,11 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
   static final long DEFAULT_THROTTLE_BACKOFF_MS = 1000L;
   /** Token responses are a few KB; anything larger is not a token response. */
   public static final int MAX_RESPONSE_BYTES = 64 * 1024;
+  /**
+   * Maximum nesting of JSON objects and arrays in a token response, which has at most two levels.
+   * Checked before recursing, so a small but deeply nested body cannot exhaust the stack.
+   */
+  public static final int MAX_JSON_DEPTH = 16;
 
   static final String ENV_CLIENT_ID = "AZURE_CLIENT_ID";
   static final String ENV_TENANT_ID = "AZURE_TENANT_ID";
@@ -503,7 +508,8 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
   /**
    * Parses a JSON object into maps, lists, strings (also used for numbers), booleans and nulls. The
    * token response is a small flat object, so this avoids a JSON library dependency: the shaded
-   * Spark and Flink client jars do not bundle Jackson.
+   * Spark and Flink client jars do not bundle Jackson. Nesting deeper than {@value #MAX_JSON_DEPTH}
+   * levels is rejected with an IllegalArgumentException that does not include the input.
    */
   static Map<String, Object> parseJsonObject(String text) {
     JsonReader reader = new JsonReader(text == null ? "" : text);
@@ -523,6 +529,7 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
   private static final class JsonReader {
     private final String text;
     private int pos;
+    private int depth;
 
     JsonReader(String text) {
       this.text = text;
@@ -533,9 +540,19 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
       char c = peek();
       switch (c) {
         case '{':
-          return readObject();
+          enter();
+          try {
+            return readObject();
+          } finally {
+            depth--;
+          }
         case '[':
-          return readArray();
+          enter();
+          try {
+            return readArray();
+          } finally {
+            depth--;
+          }
         case '"':
           return readString();
         case 't':
@@ -659,6 +676,13 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
         throw error();
       }
       return text.substring(start, pos);
+    }
+
+    private void enter() {
+      if (++depth > MAX_JSON_DEPTH) {
+        throw new IllegalArgumentException(
+            "JSON nesting deeper than " + MAX_JSON_DEPTH + " levels at position " + pos);
+      }
     }
 
     private void expect(String literal) {
