@@ -1151,7 +1151,7 @@ trait SparkClientProjects {
         commonSettings,
         libraryDependencies ++= Seq(
           "org.apache.spark" %% "spark-core" % sparkVersion % "provided",
-          "org.apache.spark" %% "spark-sql" % sparkVersion % "test",
+          "org.apache.spark" %% "spark-sql" % sparkVersion % "provided",
           Dependencies.javaxServletApi % "provided",
           Dependencies.jakartaServletApi % "provided"
         ) ++ commonUnitTestDependencies,
@@ -1198,6 +1198,7 @@ trait SparkClientProjects {
       .dependsOn(CelebornMaster.master % "test->test;compile->compile")
       .dependsOn(CelebornWorker.worker % "test->test;compile->compile")
       .dependsOn(sparkClient % "test->test;compile->compile")
+      .dependsOn(sparkClientUi % "test->test;test->compile")
       .settings (
         commonSettings,
         libraryDependencies ++= Seq(

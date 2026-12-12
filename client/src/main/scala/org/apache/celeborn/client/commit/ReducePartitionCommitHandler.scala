@@ -142,11 +142,14 @@ class ReducePartitionCommitHandler(
     stageEndShuffleSet.contains(shuffleId)
   }
 
+  override private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean =
+    dataLostShuffleSet.contains(shuffleId)
+
   override def isStageDataLost(shuffleId: Int): Boolean = {
     if (mockShuffleLost) {
       mockShuffleLostShuffle == shuffleId
     } else {
-      dataLostShuffleSet.contains(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
+      isFinalCommitDataLost(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
     }
   }
 
@@ -481,7 +484,28 @@ class ReducePartitionCommitHandler(
       context: RpcCallContext,
       shuffleId: Int,
       serdeVersion: SerdeVersion): Unit = {
-    if (isStageDataLost(shuffleId)) {
+    val info =
+      if (lifecycleManager.hasShuffleMappingListener) committedPartitionInfo.get(shuffleId)
+      else null
+    if (info == null) {
+      sendReducerFileGroupResponse(context, shuffleId, serdeVersion, isStageDataLost(shuffleId))
+    } else {
+      val (sequence, dataLost) = info.synchronized {
+        val dataLost = isStageDataLost(shuffleId)
+        info.reducerResponseSequence += 1
+        (info.reducerResponseSequence, dataLost)
+      }
+      sendReducerFileGroupResponse(context, shuffleId, serdeVersion, dataLost)
+      lifecycleManager.reportReducerFileGroupResponse(shuffleId, info, sequence, dataLost)
+    }
+  }
+
+  private def sendReducerFileGroupResponse(
+      context: RpcCallContext,
+      shuffleId: Int,
+      serdeVersion: SerdeVersion,
+      dataLost: Boolean): Unit = {
+    if (dataLost) {
       context.reply(
         GetReducerFileGroupResponse(
           StatusCode.SHUFFLE_DATA_LOST,
