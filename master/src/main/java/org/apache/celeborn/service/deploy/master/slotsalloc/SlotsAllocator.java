@@ -30,6 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.DiskStatus;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.StorageInfo;
@@ -37,6 +38,8 @@ import org.apache.celeborn.common.protocol.StorageInfo;
 public class SlotsAllocator {
   private static final Logger logger = LoggerFactory.getLogger(SlotsAllocator.class);
   private static final Random rand = new Random();
+  // Preference among remote storages when no slot budget picks one.
+  private static final List<StorageInfo.Type> REMOTE_STORAGE_ORDER = Arrays.asList(S3, OSS, HDFS);
 
   public static Map<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>>
       offerSlots(
@@ -91,23 +94,42 @@ public class SlotsAllocator {
                 selectedDiskInfo.mountPoint(),
                 selectedDiskInfo.storageType(),
                 availableStorageTypes);
-        workerDiskIndex.put(selectedWorker, (diskIndex + 1) % usableDiskInfos.size());
       }
+      // Advance past remote disks too, or every following slot would stay on the remote disk.
+      workerDiskIndex.put(selectedWorker, (diskIndex + 1) % usableDiskInfos.size());
     } else {
-      if (StorageInfo.localDiskAvailable(availableStorageTypes)) {
-        DiskInfo[] diskInfos =
-            selectedWorker.diskInfos().values().stream()
-                .filter(p -> !p.storageType().isDFS())
-                .collect(Collectors.toList())
-                .toArray(new DiskInfo[0]);
+      List<DiskInfo> localDisks =
+          selectedWorker.diskInfos().values().stream()
+              .filter(p -> !p.storageType().isDFS())
+              .collect(Collectors.toList());
+      List<DiskInfo> healthyLocalDisks =
+          localDisks.stream().filter(DiskInfo::isHealthy).collect(Collectors.toList());
+      Optional<DiskInfo> remoteDisk =
+          selectedWorker.diskInfos().values().stream()
+              .filter(
+                  p ->
+                      p.storageType().isDFS()
+                          && DiskStatus.HEALTHY.equals(p.status())
+                          && StorageInfo.isAvailable(p.storageType(), availableStorageTypes))
+              .min(Comparator.comparingInt(p -> REMOTE_STORAGE_ORDER.indexOf(p.storageType())));
+      boolean localDiskAvailable = StorageInfo.localDiskAvailable(availableStorageTypes);
+      if (localDiskAvailable
+          && !localDisks.isEmpty()
+          && healthyLocalDisks.isEmpty()
+          && remoteDisk.isPresent()) {
+        // Every local disk is unhealthy, e.g. full, so overflow to remote storage.
+        storageInfo = new StorageInfo("", remoteDisk.get().storageType(), availableStorageTypes);
+      } else if (localDiskAvailable) {
+        List<DiskInfo> diskInfos = healthyLocalDisks.isEmpty() ? localDisks : healthyLocalDisks;
         int diskIndex =
-            workerDiskIndex.computeIfAbsent(selectedWorker, v -> rand.nextInt(diskInfos.length));
+            workerDiskIndex.computeIfAbsent(selectedWorker, v -> rand.nextInt(diskInfos.size()))
+                % diskInfos.size();
         storageInfo =
             new StorageInfo(
-                diskInfos[diskIndex].mountPoint(),
-                diskInfos[diskIndex].storageType(),
+                diskInfos.get(diskIndex).mountPoint(),
+                diskInfos.get(diskIndex).storageType(),
                 availableStorageTypes);
-        workerDiskIndex.put(selectedWorker, (diskIndex + 1) % diskInfos.length);
+        workerDiskIndex.put(selectedWorker, (diskIndex + 1) % diskInfos.size());
       } else if (StorageInfo.S3Available(availableStorageTypes)) {
         storageInfo = new StorageInfo("", S3, availableStorageTypes);
       } else if (StorageInfo.OSSAvailable(availableStorageTypes)) {
@@ -222,6 +244,56 @@ public class SlotsAllocator {
         "Remaining number of partitionIds after budget-constrained allocation: {}",
         remainingPartitionIds.size());
 
+    // Then place the partitions that local disks can not take on remote storage, before relaxing
+    // the budgets puts them on local disks without available slots.
+    if (!remainingPartitionIds.isEmpty()) {
+      Map<WorkerInfo, List<UsableDiskInfo>> remoteBudgets =
+          computeRemoteBudgets(workersList, availableStorageTypes);
+      if (!remoteBudgets.isEmpty()) {
+        // A strategy may leave partitions unbudgeted while local disks still have room, e.g.
+        // LoadAware sizes budgets to the request and drops what its slowest group can not take.
+        // Fill local disks up to their available slots first, so those stay off remote storage.
+        Map<WorkerInfo, List<UsableDiskInfo>> localBudgets =
+            computeLocalBudgets(workersList, slots, availableStorageTypes);
+        if (!localBudgets.isEmpty()) {
+          remainingPartitionIds =
+              tryAllocateWithinBudgets(
+                  slots,
+                  remainingPartitionIds,
+                  overflowWorkers(
+                      localBudgets.keySet(),
+                      shouldReplicate,
+                      shouldRackAware,
+                      interruptionAware,
+                      interruptionAwareThreshold),
+                  localBudgets,
+                  shouldReplicate,
+                  shouldRackAware,
+                  availableStorageTypes);
+          logger.debug(
+              "Remaining number of partitionIds after local disk top-up allocation: {}",
+              remainingPartitionIds.size());
+        }
+        remainingPartitionIds =
+            tryAllocateWithinBudgets(
+                slots,
+                remainingPartitionIds,
+                overflowWorkers(
+                    remoteBudgets.keySet(),
+                    shouldReplicate,
+                    shouldRackAware,
+                    interruptionAware,
+                    interruptionAwareThreshold),
+                remoteBudgets,
+                shouldReplicate,
+                shouldRackAware,
+                availableStorageTypes);
+        logger.debug(
+            "Remaining number of partitionIds after remote storage allocation: {}",
+            remainingPartitionIds.size());
+      }
+    }
+
     // Relax strategy budgets while retaining the interruption-aware worker preference.
     if (interruptionAware && !remainingPartitionIds.isEmpty()) {
       remainingPartitionIds =
@@ -269,6 +341,81 @@ public class SlotsAllocator {
           remainingPartitionIds.size());
     }
     return slots;
+  }
+
+  /**
+   * Orders the workers of an overflow pass like the strategy budget pass: workers without an
+   * interruption notice only when interruption aware, and spread across racks when rack aware.
+   */
+  private static List<WorkerInfo> overflowWorkers(
+      Collection<WorkerInfo> workers,
+      boolean shouldReplicate,
+      boolean shouldRackAware,
+      boolean interruptionAware,
+      int interruptionAwareThreshold) {
+    List<WorkerInfo> overflowWorkers = new ArrayList<>(workers);
+    if (interruptionAware) {
+      return prioritizeWorkersBasedOnInterruptionNotice(
+              overflowWorkers, shouldReplicate, shouldRackAware, interruptionAwareThreshold)
+          ._1();
+    } else if (shouldReplicate && shouldRackAware) {
+      return generateRackAwareWorkers(overflowWorkers);
+    }
+    return overflowWorkers;
+  }
+
+  /**
+   * Budgets the available slots of the healthy local disks that the request allows, less the slots
+   * this request already placed on them, for the workers that have any left.
+   */
+  static Map<WorkerInfo, List<UsableDiskInfo>> computeLocalBudgets(
+      List<WorkerInfo> workers,
+      Map<WorkerInfo, Tuple2<List<PartitionLocation>, List<PartitionLocation>>> slots,
+      int availableStorageTypes) {
+    Map<WorkerInfo, Map<String, Integer>> allocatedSlots = slotsToDiskAllocations(slots);
+    Map<WorkerInfo, List<UsableDiskInfo>> localBudgets = new HashMap<>();
+    for (WorkerInfo worker : workers) {
+      Map<String, Integer> allocatedSlotsPerDisk =
+          allocatedSlots.getOrDefault(worker, Collections.emptyMap());
+      for (DiskInfo diskInfo : worker.diskInfos().values()) {
+        if (diskInfo.storageType().isDFS()
+            || !DiskStatus.HEALTHY.equals(diskInfo.status())
+            || !StorageInfo.isAvailable(diskInfo.storageType(), availableStorageTypes)) {
+          continue;
+        }
+        long usableSlots =
+            diskInfo.getAvailableSlots()
+                - allocatedSlotsPerDisk.getOrDefault(diskInfo.mountPoint(), 0);
+        if (usableSlots > 0) {
+          localBudgets
+              .computeIfAbsent(worker, v -> new ArrayList<>())
+              .add(new UsableDiskInfo(diskInfo, usableSlots));
+        }
+      }
+    }
+    return localBudgets;
+  }
+
+  /**
+   * Budgets the available slots of the healthy remote disks that the request allows, for the
+   * workers that have any.
+   */
+  static Map<WorkerInfo, List<UsableDiskInfo>> computeRemoteBudgets(
+      List<WorkerInfo> workers, int availableStorageTypes) {
+    Map<WorkerInfo, List<UsableDiskInfo>> remoteBudgets = new HashMap<>();
+    for (WorkerInfo worker : workers) {
+      for (DiskInfo diskInfo : worker.diskInfos().values()) {
+        if (diskInfo.storageType().isDFS()
+            && DiskStatus.HEALTHY.equals(diskInfo.status())
+            && StorageInfo.isAvailable(diskInfo.storageType(), availableStorageTypes)
+            && diskInfo.getAvailableSlots() > 0) {
+          remoteBudgets
+              .computeIfAbsent(worker, v -> new ArrayList<>())
+              .add(new UsableDiskInfo(diskInfo));
+        }
+      }
+    }
+    return remoteBudgets;
   }
 
   private static List<Integer> tryAllocateWithinBudgets(
