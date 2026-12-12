@@ -22,6 +22,7 @@ import java.util
 import java.util.{HashSet => JHashSet, Locale, Map => JMap, UUID}
 import java.util.concurrent._
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicIntegerArray}
+import java.util.function.LongSupplier
 
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
@@ -1096,11 +1097,19 @@ private[celeborn] class Worker(
 
   private[worker] def decommissionTimeoutMs: Long = effectiveDecommissionTimeoutMs
 
+  // Read once when the shutdown hook starts, so other hooks keep their own timeouts.
+  private[worker] def shutdownHookTimeoutMs: Long = workerStatusManager.synchronized {
+    if (workerStatusManager.exitEventType == WorkerEventType.Decommission) {
+      decommissionTimeoutMs
+    } else {
+      ShutdownHookManager.getShutdownTimeout(conf)
+    }
+  }
+
   // Called under the status manager's lock, only for an accepted decommission request.
   private[worker] def configureDecommissionTimeout(timeoutMs: Option[Long]): Unit = {
     val effectiveTimeoutMs = timeoutMs.getOrElse(conf.workerDecommissionForceExitTimeout)
     effectiveDecommissionTimeoutMs = effectiveTimeoutMs
-    ShutdownHookManager.get().updateTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
     logInfo(s"Worker decommission with forceExitTimeout=${effectiveTimeoutMs}ms " +
       s"(source=${if (timeoutMs.isDefined) "exit API" else "config"}).")
   }
@@ -1278,7 +1287,11 @@ private[celeborn] class Worker(
         }
       },
       "worker-shutdown-hook-thread"),
-    WORKER_SHUTDOWN_PRIORITY)
+    WORKER_SHUTDOWN_PRIORITY,
+    new LongSupplier {
+      override def getAsLong: Long = shutdownHookTimeoutMs
+    },
+    TimeUnit.MILLISECONDS)
 
   @VisibleForTesting
   def getPushFetchServerPort: (Int, Int) = (pushPort, fetchPort)

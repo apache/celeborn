@@ -28,6 +28,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -102,22 +103,40 @@ public final class ShutdownHookManager {
   static int executeShutdown() {
     int timeouts = 0;
     for (HookEntry entry : MGR.getShutdownHooksInOrder()) {
-      Future<?> future = EXECUTOR.submit(entry.getHook());
-      try {
-        LOG.info(
-            "timeout {}",
-            Utils.msDurationToString(
-                entry.getTimeUnit().convert(entry.getTimeout(), TimeUnit.MILLISECONDS)));
-        future.get(entry.getTimeout(), entry.getTimeUnit());
-      } catch (TimeoutException ex) {
+      if (!executeHook(entry)) {
         timeouts++;
-        future.cancel(true);
-        LOG.warn("ShutdownHook '{}' timeout", entry.getHook().getClass().getSimpleName(), ex);
-      } catch (Throwable ex) {
-        LOG.warn("ShutdownHook '{}' failed", entry.getHook().getClass().getSimpleName(), ex);
       }
     }
     return timeouts;
+  }
+
+  /**
+   * Runs one hook within its timeout. This is exposed purely for testing: do not invoke it.
+   *
+   * @return false if the hook timed out.
+   */
+  static boolean executeHook(HookEntry entry) {
+    String name = entry.getHook().getClass().getSimpleName();
+    long timeout;
+    TimeUnit unit = entry.getTimeUnit();
+    try {
+      timeout = entry.getTimeout();
+    } catch (Throwable ex) {
+      timeout = unit.convert(getShutdownTimeout(new CelebornConf()), TIME_UNIT_DEFAULT);
+      LOG.warn("ShutdownHook '{}' failed to supply its timeout, using the default", name, ex);
+    }
+    Future<?> future = EXECUTOR.submit(entry.getHook());
+    try {
+      LOG.info("timeout {}", Utils.msDurationToString(unit.toMillis(timeout)));
+      future.get(timeout, unit);
+    } catch (TimeoutException ex) {
+      future.cancel(true);
+      LOG.warn("ShutdownHook '{}' timeout", name, ex);
+      return false;
+    } catch (Throwable ex) {
+      LOG.warn("ShutdownHook '{}' failed", name, ex);
+    }
+    return true;
   }
 
   /**
@@ -146,7 +165,7 @@ public final class ShutdownHookManager {
     return MGR;
   }
 
-  static long getShutdownTimeout(CelebornConf conf) {
+  public static long getShutdownTimeout(CelebornConf conf) {
     long duration = conf.workerGracefulShutdownTimeoutMs();
     if (duration < TIMEOUT_MINIMUM) {
       duration = TIMEOUT_MINIMUM;
@@ -157,14 +176,18 @@ public final class ShutdownHookManager {
   static class HookEntry {
     private final Runnable hook;
     private final int priority;
-    private long timeout;
-    private TimeUnit unit;
+    private final LongSupplier timeout;
+    private final TimeUnit unit;
 
     HookEntry(Runnable hook, int priority) {
       this(hook, priority, getShutdownTimeout(new CelebornConf()), TIME_UNIT_DEFAULT);
     }
 
     HookEntry(Runnable hook, int priority, long timeout, TimeUnit unit) {
+      this(hook, priority, () -> timeout, unit);
+    }
+
+    HookEntry(Runnable hook, int priority, LongSupplier timeout, TimeUnit unit) {
       this.hook = hook;
       this.priority = priority;
       this.timeout = timeout;
@@ -196,12 +219,7 @@ public final class ShutdownHookManager {
     }
 
     long getTimeout() {
-      return timeout;
-    }
-
-    public void setTimeout(long timeout, TimeUnit unit) {
-      this.timeout = timeout;
-      this.unit = unit;
+      return timeout.getAsLong();
     }
 
     TimeUnit getTimeUnit() {
@@ -276,8 +294,24 @@ public final class ShutdownHookManager {
     hooks.add(new HookEntry(shutdownHook, priority, timeout, unit));
   }
 
-  public void updateTimeout(long timeout, TimeUnit unit) {
-    hooks.forEach(hook -> hook.setTimeout(timeout, unit));
+  /**
+   * Adds a shutdownHook with a priority and a timeout that is read once, right before the hook
+   * runs. Use it when the timeout depends on state the process reaches after registering the hook.
+   *
+   * @param shutdownHook shutdownHook <code>Runnable</code>
+   * @param priority priority of the shutdownHook
+   * @param timeout supplies the timeout of the shutdownHook when it starts
+   * @param unit unit of the timeout <code>TimeUnit</code>
+   */
+  public void addShutdownHook(
+      Runnable shutdownHook, int priority, LongSupplier timeout, TimeUnit unit) {
+    if (shutdownHook == null || timeout == null) {
+      throw new IllegalArgumentException("shutdownHook and timeout cannot be NULL");
+    }
+    if (shutdownInProgress.get()) {
+      throw new IllegalStateException("Shutdown in progress, cannot add a " + "shutdownHook");
+    }
+    hooks.add(new HookEntry(shutdownHook, priority, timeout, unit));
   }
 
   /**
