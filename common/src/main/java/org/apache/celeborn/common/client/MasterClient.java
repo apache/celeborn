@@ -110,7 +110,7 @@ public class MasterClient {
     oneWayMessageSender.submit(
         () -> {
           try {
-            sendMessageInner(message, null, OneWayMessageResponse$.class);
+            sendMessageInner(message, OneWayMessageResponse$.class);
           } catch (Throwable e) {
             LOG.warn("Exception occurs while send one-way message.", e);
           }
@@ -119,17 +119,11 @@ public class MasterClient {
   }
 
   public <T> T askSync(Message message, Class<T> clz) throws Throwable {
-    return sendMessageInner(message, null, clz);
-  }
-
-  /** Sends with a request id the caller drew from {@link #genRequestId()} earlier. */
-  public <T> T askSync(MasterRequestMessage message, String requestId, Class<T> clz)
-      throws Throwable {
-    return sendMessageInner(message, requestId, clz);
+    return sendMessageInner(message, clz);
   }
 
   public <T> T askSync(GeneratedMessageV3 message, Class<T> clz) throws Throwable {
-    return sendMessageInner(message, null, clz);
+    return sendMessageInner(message, clz);
   }
 
   public void close() {
@@ -137,13 +131,13 @@ public class MasterClient {
   }
 
   @SuppressWarnings("UnstableApiUsage")
-  private <T> T sendMessageInner(Object message, @Nullable String requestId, Class<T> clz)
-      throws Throwable {
+  private <T> T sendMessageInner(Object message, Class<T> clz) throws Throwable {
     Throwable throwable = null;
     int numTries = 0;
     boolean shouldRetry = true;
     if (message instanceof MasterRequestMessage) {
-      ((MasterRequestMessage) message).requestId_(requestId != null ? requestId : genRequestId());
+      ((MasterRequestMessage) message)
+          .requestId_(encodeRequestId(UUID.randomUUID().toString(), nextCallId()));
     }
 
     LOG.debug("Send rpc message {}", message);
