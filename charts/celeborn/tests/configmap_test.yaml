@@ -226,7 +226,7 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
 
-  - it: Should skip ConfigMap and Secret mounts without `readOnly` and pick a writable PVC volume
+  - it: Should skip ConfigMap and Secret mounts without `readOnly` and pick a writable per-ordinal PVC
     set:
       worker:
         recovery:
@@ -245,9 +245,15 @@ tests:
           - name: creds
             secret:
               secretName: worker-creds
-          - name: data
-            persistentVolumeClaim:
-              claimName: worker-data
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 100Gi
     asserts:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
@@ -293,7 +299,7 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
 
-  - it: Should skip inline CSI ephemeral volumes and select a writable PVC when deriving `recoverPath`
+  - it: Should skip inline CSI ephemeral volumes and select a writable per-ordinal PVC when deriving `recoverPath`
     set:
       worker:
         recovery:
@@ -307,13 +313,261 @@ tests:
           - name: secrets-store
             csi:
               driver: secrets-store.csi.k8s.io
-          - name: data
-            persistentVolumeClaim:
-              claimName: worker-data
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 100Gi
     asserts:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should fail when deriving `recoverPath` from a shared PVC without per-pod isolation across multiple replicas
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should fail when deriving `recoverPath` from a shared NFS volume without per-pod isolation across multiple replicas
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: shared-nfs
+            mountPath: /data
+        volumes:
+          - name: shared-nfs
+            nfs:
+              server: nfs.example.com
+              path: /exports/celeborn
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should fail when a shared PVC only sets a constant `subPath`
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPath: worker
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should fail when a shared PVC puts `$(POD_NAME)` in `subPath` instead of `subPathExpr`
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPath: $(POD_NAME)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should fail when a shared PVC uses `subPathExpr` without a `metadata.name` env var in the worker container
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should fail when a shared PVC `subPathExpr` references an env var not populated from `metadata.name`
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        drain:
+          enabled: true
+        env:
+          - name: POD_NAME
+            value: shared-worker
+          - name: POD_UID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)/$(POD_UID)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should fail when a shared PVC `subPathExpr` escapes the env var reference
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPathExpr: $$(POD_NAME)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage
+
+  - it: Should derive `recoverPath` from a shared PVC isolated per pod via `subPathExpr` and `metadata.name`
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should derive `recoverPath` from a shared NFS mount isolated via drain-injected `POD_NAME` `subPathExpr`
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        drain:
+          enabled: true
+        volumeMounts:
+          - name: shared-nfs
+            mountPath: /data
+            subPathExpr: workers/$(POD_NAME)
+        volumes:
+          - name: shared-nfs
+            nfs:
+              server: nfs.example.com
+              path: /exports/celeborn
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should skip an unisolated shared PVC and select a per-ordinal `volumeClaimTemplate` across multiple replicas
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: shared-data
+            mountPath: /mnt/shared
+          - name: worker-disk
+            mountPath: /mnt/worker-disk
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+        volumeClaimTemplates:
+          - metadata:
+              name: worker-disk
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 100Gi
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/worker-disk/recover$"
+
+  - it: Should allow an unisolated shared PVC when `worker.recovery` is disabled
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: false
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath="
 
   - it: Should fail when `worker.volumeMounts` only has an inline CSI ephemeral volume
     set:

@@ -1155,3 +1155,47 @@ tests:
       - equal:
           path: spec.podManagementPolicy
           value: Parallel
+
+  - it: Should render isolated shared PVC `subPathExpr` and `metadata.name` env var across multiple worker replicas with recovery enabled
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="celeborn")].env
+          content:
+            name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="celeborn")].volumeMounts
+          content:
+            name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="celeborn")].ports
+          content:
+            name: rpc
+            containerPort: 9091
+            protocol: TCP

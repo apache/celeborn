@@ -295,11 +295,18 @@ On Kubernetes two parts of that do not hold by default:
 `worker.recovery.ports`, declares them as named container ports on every worker statefulset and
 as ports on the worker service, and validates that every active worker port (including
 `celeborn.worker.http.port`) is a distinct integer in `1-65535`. It sets `recoverPath` to
-`worker.recovery.recoverPath`, or derives `recover` under the first writable storage mount in
-`worker.volumeMounts` (preferring persistent mounts such as `worker.volumeClaimTemplates`,
-`persistentVolumeClaim`, `hostPath` or `nfs`, and skipping read-only mounts, non-storage
-volumes such as `configMap` and `secret`, and inline `csi` ephemeral volumes; if no suitable
-mount is found, set `worker.recovery.recoverPath` explicitly). A port or `recoverPath` already
+`worker.recovery.recoverPath`, or derives `recover` under the first writable per-worker storage
+mount in `worker.volumeMounts` (preferring persistent mounts such as
+`worker.volumeClaimTemplates`, `hostPath`, or a shared `persistentVolumeClaim`/`nfs` volume
+isolated per pod via `volumeMounts[].subPathExpr` referencing an env var populated from
+`metadata.name`, and skipping read-only mounts, non-storage volumes such as `configMap` and
+`secret`, inline `csi` ephemeral volumes, and shared `persistentVolumeClaim`/`nfs` volumes
+without per-pod `subPathExpr` isolation). Because `celeborn-defaults.conf` is shared across all
+workers, do not point `recoverPath` at a shared PVC or NFS mount without per-pod isolation; use
+`worker.volumeClaimTemplates`, isolate the mount with `subPathExpr` (for example `$(POD_NAME)`
+with `POD_NAME` from `valueFrom.fieldRef.fieldPath: metadata.name` in `worker.env` or
+`worker.drain.enabled: true`), or set `worker.recovery.recoverPath` explicitly on per-worker
+storage. A port or `recoverPath` already
 set under `celeborn` is kept and takes precedence. It is off by default, so existing releases
 keep their current behaviour.
 

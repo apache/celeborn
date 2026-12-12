@@ -331,11 +331,13 @@ worker:
       # `celeborn.internal.port.enabled` is `true`.
       internal: 9095
     # -- Value for `celeborn.worker.graceful.shutdown.recoverPath`. Empty derives `recover` under
-    # the first writable storage mount in `worker.volumeMounts` (preferring persistent volumes
-    # such as `worker.volumeClaimTemplates`, `persistentVolumeClaim`, `hostPath` or `nfs`, and
-    # skipping read-only mounts, non-storage types such as `configMap` and `secret`, and inline
-    # `csi` ephemeral volumes). Set it explicitly if no suitable mount can be identified. It must
-    # be on a volume that outlives the container.
+    # the first writable per-worker storage mount in `worker.volumeMounts` (preferring persistent
+    # mounts such as `worker.volumeClaimTemplates`, `hostPath`, or a shared
+    # `persistentVolumeClaim`/`nfs` volume isolated per pod via `subPathExpr` referencing a
+    # `metadata.name` env var; skipping read-only mounts, non-storage types such as `configMap`
+    # and `secret`, inline `csi` ephemeral volumes, and unisolated shared `persistentVolumeClaim`
+    # or `nfs` volumes). Set it explicitly on per-worker storage if no suitable mount can be
+    # identified. It must be on a volume that outlives the container.
     recoverPath: ""
 
   # Ask a worker to drain before Kubernetes removes it. Deleting a pod only sends SIGTERM,
