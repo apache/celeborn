@@ -38,6 +38,14 @@ spark.plugins org.apache.spark.shuffle.celeborn.CelebornPlugin
 
 Once enabled, the Spark Web UI shows a **Celeborn** tab with a shuffle summary page. The summary covers overall shuffle write/read throughput and the share of task time spent on shuffle, followed by collapsible tables with details such as the effective `spark.celeborn.*` configuration (sensitive values are automatically redacted), shuffle slot assignments per shuffle and per worker, compression ratio, and the Celeborn client build information.
 
+The **Registered Shuffles** table shows mapper and partition counts for each Spark shuffle, including Spark fallback. Follow the producer Stage Attempt link to inspect the corresponding Spark stage. Where an attempt has a recorded Celeborn shuffle ID, the table also shows its available slot assignment details. Filter by Spark shuffle ID, sort by column, or use the page controls to browse retained records.
+
+With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. An invalidated ID stays **Unavailable** in **Fetch Status** for as long as its row is retained.
+
+**Celeborn Commit Infos** shows the final commit for each retained Celeborn reduce shuffle ID. **Commit Time** measures the final parallel file commit, including its retries. **Files (Total Size)** sums the file counts and sizes reported by workers for the shuffle. Workers count files at or above `celeborn.master.estimatedPartitionSize.minSize`, which defaults to 8 MiB. **Min Partition Epoch** and **Max Partition Epoch** summarize the latest successfully allocated primary location for each tracked partition. **Result** comes from the final data-loss check.
+
+The table retains up to `spark.ui.retainedStages` commit results and shows the most recently reported results first. Fields missing from older event logs are blank.
+
 ## Spark History Server
 
 The plugin also works with the Spark History Server. `CelebornHistoryServerPlugin` is registered through Spark's `AppHistoryServerPlugin` SPI, so finished applications are replayed with the same Celeborn tab. Make sure the shaded Celeborn client jar is on the History Server classpath.

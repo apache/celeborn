@@ -18,32 +18,131 @@
 package org.apache.celeborn.client.commit
 
 import java.nio.ByteBuffer
-import java.util.concurrent.{ScheduledExecutorService, ThreadPoolExecutor}
+import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, ThreadPoolExecutor}
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.Future
 
 import org.mockito.ArgumentCaptor
-import org.mockito.ArgumentMatchers.{any, anyInt, eq => eqTo}
-import org.mockito.Mockito.{mock, never, spy, times, verify, when}
+import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, eq => eqTo}
+import org.mockito.Mockito.{doAnswer, doCallRealMethod, mock, never, spy, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 
 import org.apache.celeborn.CelebornFunSuite
-import org.apache.celeborn.client.{LifecycleManager, WorkerStatusTracker}
+import org.apache.celeborn.client.{CommitManager, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
 import org.apache.celeborn.client.CommitManager.CommittedPartitionInfo
 import org.apache.celeborn.client.LifecycleManager.ShuffleAllocatedWorkers
+import org.apache.celeborn.client.listener.ShuffleCommitListener
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.meta.{ShufflePartitionLocationInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.RpcResponseCallback
 import org.apache.celeborn.common.network.protocol.{SerdeVersion, TransportMessage}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionType, StorageInfo}
 import org.apache.celeborn.common.protocol.message.ControlMessages
-import org.apache.celeborn.common.protocol.message.ControlMessages.GetReducerFileGroupResponse
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, GetReducerFileGroupResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RemoteNettyRpcCallContext}
-import org.apache.celeborn.common.util.JavaUtils
+import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils}
 
 class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
   private val shuffleId = 1
+
+  Seq(false, true).foreach { dataLost =>
+    val result = if (dataLost) "missing shuffle data" else "success"
+    test(s"report final commit result once for $result") {
+      val conf = new CelebornConf()
+        .set(CelebornConf.CLIENT_BATCH_HANDLE_COMMIT_PARTITION_ENABLED, false)
+        .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, false)
+      val lifecycleManager = mock(classOf[LifecycleManager])
+      val allocatedWorker = worker("allocated")
+      val locations = Seq(2, 5).zipWithIndex.map { case (epoch, partitionId) =>
+        new PartitionLocation(
+          partitionId,
+          epoch,
+          allocatedWorker.host,
+          allocatedWorker.rpcPort,
+          allocatedWorker.pushPort,
+          allocatedWorker.fetchPort,
+          allocatedWorker.replicatePort,
+          PartitionLocation.Mode.PRIMARY)
+      }
+      val allocation = new ShufflePartitionLocationInfo(allocatedWorker)
+      allocation.addPrimaryPartitions(locations.asJava)
+      val workers = JavaUtils.newConcurrentHashMap[String, ShufflePartitionLocationInfo]()
+      workers.put(allocatedWorker.toUniqueId, allocation)
+      val allocatedWorkers = new ShuffleAllocatedWorkers()
+      allocatedWorkers.put(shuffleId, workers)
+      val latest = JavaUtils.newConcurrentHashMap[Int, ConcurrentHashMap[Int, PartitionLocation]]()
+      val partitions = JavaUtils.newConcurrentHashMap[Int, PartitionLocation]()
+      locations.foreach(location => partitions.put(location.getId, location))
+      latest.put(shuffleId, partitions)
+      when(lifecycleManager.getPartitionType(shuffleId)).thenReturn(PartitionType.REDUCE)
+      when(lifecycleManager.shuffleAllocatedWorkers).thenReturn(allocatedWorkers)
+      when(lifecycleManager.latestPartitionLocation).thenReturn(latest)
+      doCallRealMethod().when(lifecycleManager).registerShuffleCommitListener(
+        any(classOf[ShuffleCommitListener]))
+      doCallRealMethod().when(lifecycleManager).reportShuffleCommit(
+        anyInt(),
+        anyLong(),
+        any(classOf[ShuffleCommittedInfo]),
+        anyBoolean())
+      val observations = ArrayBuffer.empty[(Int, Long, Long, Long, Int, Int, Boolean)]
+      lifecycleManager.registerShuffleCommitListener((id, elapsed, files, bytes, min, max, lost) =>
+        observations += ((id, elapsed, files, bytes, min, max, lost)))
+      val pool = ThreadUtils.newDaemonFixedThreadPool(1, "commit-info-test")
+      when(lifecycleManager.rpcSharedThreadPool).thenReturn(pool)
+      val commitManager = new CommitManager("test-app", conf, lifecycleManager)
+      commitManager.start()
+      try {
+        commitManager.registerShuffle(
+          shuffleId,
+          numMappers = 1,
+          isSegmentGranularityVisible = false,
+          numPartitions = locations.size)
+        val handler = spy[ReducePartitionCommitHandler](
+          commitManager.getCommitHandler(shuffleId).asInstanceOf[ReducePartitionCommitHandler])
+        val committed = if (dataLost) locations.take(1) else locations
+        val failed = if (dataLost) locations.drop(1) else Seq.empty
+        val fileSize = 16L * 1024 * 1024
+        val storage = committed.map { location =>
+          val info = new StorageInfo(StorageInfo.Type.HDD, true, s"/${location.getUniqueId}")
+          info.setFileSize(fileSize)
+          location.getUniqueId -> info
+        }.toMap
+        val status = if (dataLost) StatusCode.PARTIAL_SUCCESS else StatusCode.SUCCESS
+        val response = CommitFilesResponse(
+          status,
+          committed.map(_.getUniqueId).asJava,
+          Seq.empty[String].asJava,
+          failed.map(_.getUniqueId).asJava,
+          Seq.empty[String].asJava,
+          committedPrimaryStorageInfos = storage.asJava,
+          totalWritten = committed.size * fileSize,
+          fileCount = committed.size)
+        doAnswer(new Answer[Future[CommitFilesResponse]] {
+          override def answer(invocation: InvocationOnMock): Future[CommitFilesResponse] =
+            Future.successful(response)
+        }).when(handler).commitFiles(
+          eqTo(allocatedWorker),
+          any(classOf[CommitFiles]),
+          eqTo(false))
+
+        assert(handler.tryFinalCommit(shuffleId, _ => ()))
+        assert(handler.isStageDataLost(shuffleId) == dataLost)
+        assert(!handler.tryFinalCommit(shuffleId, _ => ()))
+        assert(observations.size == 1)
+        val (id, elapsed, files, bytes, min, max, lost) = observations.head
+        assert(elapsed >= 0L)
+        assert((id, files, bytes, min, max, lost) ==
+          ((shuffleId, committed.size.toLong, committed.size * fileSize, 2, 5, dataLost)))
+      } finally {
+        try commitManager.stop()
+        finally ThreadUtils.shutdown(pool)
+      }
+    }
+  }
 
   test("mark data lost when an allocated worker becomes unknown") {
     // Heartbeats may report a different WorkerInfo instance for the same worker identity.

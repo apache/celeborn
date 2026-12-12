@@ -20,7 +20,7 @@ package org.apache.spark.shuffle.celeborn.ui
 import scala.xml.Node
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.shuffle.celeborn.ShuffleAssignmentUIData
+import org.apache.spark.shuffle.celeborn.ShuffleCommitUIData
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
 import org.apache.spark.ui.{UIUtils, WebUIPage}
 import org.apache.spark.util.Utils
@@ -66,10 +66,12 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
   }
 
   private def renderBody(request: HttpServletRequest): Seq[Node] = {
+    val registeredParameters = CelebornPagedTable.requestParameters(request, "registered") ++
+      Option(request.getParameter("sparkShuffleId")).map("sparkShuffleId" -> _)
+    val commitParameters = CelebornPagedTable.requestParameters(request, "commits")
     val taskInfo = store.aggregatedTaskInfo()
     val properties = store.celebornProperties()
     val buildInfo = store.buildInfo()
-    val assignments = store.shuffleAssignments().sortBy(-_.shuffleId)
     val workerSlots = store.workerSlots()
     val workerRows = workerSlots.workerSlots.toSeq.map { case (worker, slots) =>
       (worker, workerSlots.workerShuffles.getOrElse(worker, 0), slots)
@@ -110,13 +112,6 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
           s"Hard Split: ${reviveRows.map(_.hardSplits.toLong).sum} | " +
           s"Push Failure: ${reviveRows.map(_.pushFailures.toLong).sum}"
       }
-    val assignmentsTitle =
-      if (workerSlots.shuffles > assignments.size) {
-        s"Shuffle Assignments (${workerSlots.shuffles}, only showing ${assignments.size})"
-      } else {
-        "Shuffle Assignments"
-      }
-
     // 0 when not reported, e.g. by old clients.
     def compressionRatio: String =
       if (uncompressedBytes <= 0 || compressedBytes <= 0) "N/A"
@@ -171,18 +166,6 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
       properties.info,
       fixedWidth = true,
       headerClasses = headerClasses)
-
-    val shuffleAssignmentTable = UIUtils.listingTable(
-      Seq(
-        "Shuffle ID",
-        "Celeborn Shuffle ID",
-        "Workers",
-        "Reserved Slots",
-        "Slots per Worker (Min / Avg / Max)"),
-      shuffleAssignmentRow,
-      assignments,
-      fixedWidth = true,
-      headerClasses = Seq.fill(5)("sorttable_numeric"))
 
     val workerSlotsTable = UIUtils.listingTable(
       Seq("Worker", "Shuffles", "Reserved Slots"),
@@ -258,17 +241,8 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
         <div class="aggregated-celebornProperties collapsible-table collapsed">
           {propertiesTable}
         </div>
-        <span class="collapse-aggregated-celebornShuffleAssignments collapse-table"
-            onClick="collapseTable('collapse-aggregated-celebornShuffleAssignments',
-            'aggregated-celebornShuffleAssignments')">
-          <h4>
-            <span class="collapse-table-arrow arrow-closed"></span>
-            <a>{assignmentsTitle}</a>
-          </h4>
-        </span>
-        <div class="aggregated-celebornShuffleAssignments collapsible-table collapsed">
-          {shuffleAssignmentTable}
-        </div>
+        {new RegisteredShufflesTable(parent, request, commitParameters).render()}
+        {new CommitInfosTable(parent, request, registeredParameters).render()}
         <span class="collapse-aggregated-celebornWorkerSlots collapse-table"
             onClick="collapseTable('collapse-aggregated-celebornWorkerSlots',
             'aggregated-celebornWorkerSlots')">
@@ -288,22 +262,6 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
 
   private def propertyHeader: Seq[String] = Seq("Name", "Value")
   private def headerClasses: Seq[String] = Seq("sorttable_alpha", "sorttable_alpha")
-
-  private def shuffleAssignmentRow(assignment: ShuffleAssignmentUIData): Seq[Node] = {
-    val perWorker =
-      if (assignment.workers == 0) "N/A"
-      else {
-        f"${assignment.minWorkerSlots} / ${assignment.slots.toDouble / assignment.workers}%.1f / " +
-          s"${assignment.maxWorkerSlots}"
-      }
-    <tr>
-      <td>{assignment.appShuffleId}</td>
-      <td>{assignment.shuffleId}</td>
-      <td>{assignment.workers}</td>
-      <td>{assignment.slots}</td>
-      <td sorttable_customkey={assignment.maxWorkerSlots.toString}>{perWorker}</td>
-    </tr>
-  }
 
   private def workerSlotsRow(row: (String, Int, Int)): Seq[Node] =
     <tr>
@@ -330,4 +288,48 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
       <td>{kv._1}</td>
       <td>{kv._2}</td>
     </tr>
+}
+
+private class CommitInfosTable(
+    parent: CelebornUITab,
+    request: HttpServletRequest,
+    registeredParameters: Seq[(String, String)])
+  extends CelebornPagedTable[ShuffleCommitUIData](
+    parent,
+    request,
+    "commits",
+    "aggregated-celebornCommitInfos",
+    registeredParameters) {
+
+  override protected val columns = Seq(
+    column("Shuffle ID")(_.shuffleId),
+    column("Commit Time")(_.commitFilesTimeMs),
+    column("Files (Total Size)")(commit => (commit.files, commit.bytes)),
+    column("Min Partition Epoch")(_.minEpoch),
+    column("Max Partition Epoch")(_.maxEpoch),
+    column("Result")(commit => !commit.dataLost))
+  override protected val visibleRows: Seq[ShuffleCommitUIData] = parent.store.shuffleCommits()
+
+  def render(): Seq[Node] =
+    if (visibleRows.isEmpty) Nil
+    else renderSection("Celeborn Commit Infos") {
+      <p>{s"Retained ${visibleRows.size} records."}</p> ++ renderPage()
+    }
+
+  override def row(commit: ShuffleCommitUIData): Seq[Node] = {
+    val files = for {
+      count <- commit.files
+      bytes <- commit.bytes
+    } yield s"$count (${Utils.bytesToString(bytes)})"
+    <tr>
+      <td>{commit.shuffleId}</td>
+      <td>{UIUtils.formatDuration(commit.commitFilesTimeMs)}</td>
+      <td>{files.getOrElse("")}</td>
+      <td>{commit.minEpoch.map(_.toString).getOrElse("")}</td>
+      <td>{commit.maxEpoch.map(_.toString).getOrElse("")}</td>
+      <td class={if (commit.dataLost) "text-danger" else "text-success"}>
+        {if (commit.dataLost) "Failed" else "Success"}
+      </td>
+    </tr>
+  }
 }

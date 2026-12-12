@@ -347,6 +347,49 @@ class CelebornListenerSuite {
   }
 
   @Test
+  def sameStageAttemptRetainsBothPhysicalShuffleIds(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, None))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true)))
+    listener.onOtherEvent(CelebornShuffleInvalidatedEvent(1, 7))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(8), Some(true)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, None))
+
+    assertEquals(
+      Seq((Some(8), Some(true)), (Some(7), Some(false))),
+      statusStore.registeredShuffles().flatMap(_.stage).map(s => (s.shuffleId, s.available)))
+  }
+
+  @Test
+  def invalidatedPhysicalShuffleStaysUnavailableAfterLateObservations(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val conf = new SparkConf().set(MAX_RETAINED_STAGES, 2)
+    val listener = new CelebornListener(store, conf)
+
+    val original = CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true))
+    listener.onOtherEvent(original)
+    listener.onOtherEvent(CelebornShuffleInvalidatedEvent(1, 7))
+    listener.onOtherEvent(original)
+    assertEquals(
+      Seq(Some(false)),
+      statusStore.registeredShuffles()
+        .flatMap(_.stage).map(_.available))
+
+    listener.onOtherEvent(CelebornShuffleStageEvent(2, 7, 0, Some(9), Some(true)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(3, 8, 0, Some(10), Some(true)))
+    assertFalse(statusStore.registeredShuffles().exists(_.shuffleId.contains(7)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 9, 0, Some(7), Some(true)))
+    assertEquals(
+      Seq(Some(false)),
+      statusStore.registeredShuffles()
+        .filter(_.shuffleId.contains(7)).flatMap(_.stage).map(_.available))
+  }
+
+  @Test
   def shuffleAssignmentPersistedFromPostedEvent(): Unit = {
     val store = new InMemoryStore()
     val statusStore = new CelebornStatusStore(store)

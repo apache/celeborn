@@ -20,10 +20,14 @@ package org.apache.spark.shuffle.celeborn
 import java.util
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
+import scala.util.Try
 
 import org.apache.spark.{SparkContext, SparkEnv}
 import org.apache.spark.api.plugin.{DriverPlugin, PluginContext, SparkPlugin}
 import org.apache.spark.internal.Logging
+import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
 import org.apache.spark.shuffle.celeborn.ui.CelebornUITab
 
 /**
@@ -71,6 +75,17 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
     // Not in init: Spark 4 initializes the shuffle manager after the driver plugins.
     SparkEnv.get.shuffleManager match {
       case manager: SparkShuffleManager =>
+        registerShuffleDetails(manager)
+        manager.registerShuffleCommitListener(
+          (shuffleId, commitFilesTimeMs, files, bytes, minEpoch, maxEpoch, dataLost) =>
+            sc.listenerBus.post(CelebornShuffleCommitEvent(
+              shuffleId,
+              commitFilesTimeMs,
+              dataLost,
+              Some(files),
+              Some(bytes),
+              Option(minEpoch).filter(_ >= 0),
+              Option(maxEpoch).filter(_ >= 0))))
         manager.registerShuffleAssignmentListener((shuffleId, appShuffleId, workerSlots) =>
           sc.listenerBus.post(CelebornShuffleAssignmentEvent(
             shuffleId,
@@ -91,4 +106,57 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
   }
 
   override def shutdown(): Unit = {}
+
+  private def registerShuffleDetails(manager: SparkShuffleManager): Unit = {
+    manager.registerShuffleRegistrationListener((id, mappers, partitions, fallback, stageRerun) =>
+      sc.listenerBus.post(CelebornRegisteredShuffleEvent(
+        id,
+        mappers,
+        partitions,
+        fallback,
+        stageRerun)))
+    sc.addSparkListener(new SparkListener {
+      override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
+        val stage = event.stageInfo
+        stage.shuffleDepId.foreach { shuffleId =>
+          sc.listenerBus.post(CelebornShuffleStageEvent(
+            shuffleId,
+            stage.stageId,
+            stage.attemptNumber(),
+            None))
+        }
+      }
+    })
+
+    val retainedStages = sc.conf.get(MAX_RETAINED_STAGES)
+    val mappings = mutable.LinkedHashMap.empty[(Int, Int, Int), Int]
+    manager.registerShuffleMappingListener((appId, identifier, shuffleId, available) => {
+      if (available) {
+        SparkCommonUtils.decodeAppShuffleIdentifier(identifier) match {
+          case Array(id, stage, attempt) if id == appId.toString =>
+            for {
+              stageId <- Try(stage.toInt).toOption
+              attemptId <- Try(attempt.toInt).toOption
+            } mappings.synchronized {
+              val key = (appId, stageId, attemptId)
+              if (!mappings.get(key).contains(shuffleId)) {
+                sc.listenerBus.post(CelebornShuffleStageEvent(
+                  appId,
+                  stageId,
+                  attemptId,
+                  Some(shuffleId),
+                  Some(true)))
+                mappings.update(key, shuffleId)
+                if (mappings.size > retainedStages) {
+                  mappings.remove(mappings.head._1)
+                }
+              }
+            }
+          case _ =>
+        }
+      } else {
+        sc.listenerBus.post(CelebornShuffleInvalidatedEvent(appId, shuffleId))
+      }
+    })
+  }
 }
