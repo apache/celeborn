@@ -579,8 +579,10 @@ Two authentication types are supported, and neither puts a secret in the ConfigM
   `fs.azure.account.oauth2.msi.tenant.<host>` and `fs.azure.account.oauth2.client.id.<host>`.
   Kubernetes workload identity needs hadoop-azure's `WorkloadIdentityTokenProvider`, which is not
   in the Hadoop version Celeborn ships.
-- `credentialProvider` sets `fs.azure.account.auth.type.<host>=SharedKey` and
-  `hadoop.security.credential.provider.path`. Store the account key in a Hadoop credential store
+- `credentialProvider` sets `fs.azure.account.auth.type.<host>=SharedKey` and ensures
+  `adls.auth.credentialProvider.path` is present in `hadoop.security.credential.provider.path`
+  (preserving any preexisting ordered comma-separated provider chain and appending only missing
+  entries without duplicates). Store the account key in a Hadoop credential store
   (`hadoop credential create fs.azure.account.key.<host> -provider <path>`), and mount it into
   masters and workers with `master.volumes`/`master.volumeMounts` and
   `worker.volumes`/`worker.volumeMounts`.

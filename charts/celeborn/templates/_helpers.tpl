@@ -185,9 +185,32 @@ an account key in the configuration.
 {{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth2.msi.tenant.%s" $host) $tenantId }}
 {{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth2.client.id.%s" $host) $clientId }}
 {{- else if eq $authType "credentialProvider" }}
-{{- $path := required "adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider" (($auth.credentialProvider | default dict).path | default "" | toString | trim) }}
+{{- $rawPath := ($auth.credentialProvider | default dict).path | default "" | toString }}
+{{- $adlsProviders := list }}
+{{- range splitList "," $rawPath }}
+{{- $entry := . | trim }}
+{{- if and $entry (not (has $entry $adlsProviders)) }}
+{{- $adlsProviders = append $adlsProviders $entry }}
+{{- end }}
+{{- end }}
+{{- if eq (len $adlsProviders) 0 }}
+{{- fail "adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider" }}
+{{- end }}
+{{- $providers := list }}
+{{- $existingPath := index $conf "celeborn.hadoop.hadoop.security.credential.provider.path" | default "" | toString }}
+{{- range splitList "," $existingPath }}
+{{- $entry := . | trim }}
+{{- if and $entry (not (has $entry $providers)) }}
+{{- $providers = append $providers $entry }}
+{{- end }}
+{{- end }}
+{{- range $adlsProviders }}
+{{- if not (has . $providers) }}
+{{- $providers = append $providers . }}
+{{- end }}
+{{- end }}
 {{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.auth.type.%s" $host) "SharedKey" }}
-{{- $_ := set $conf "celeborn.hadoop.hadoop.security.credential.provider.path" $path }}
+{{- $_ := set $conf "celeborn.hadoop.hadoop.security.credential.provider.path" (join "," $providers) }}
 {{- else }}
 {{- fail (printf "adls.auth.type %q must be managedIdentity or credentialProvider" $authType) }}
 {{- end }}

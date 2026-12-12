@@ -181,6 +181,72 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/celeborn/abfs/abfs\.jceks$'
 
+  - it: Should preserve preexisting credential provider chain and append missing ADLS path
+    set:
+      celeborn:
+        celeborn.hadoop.hadoop.security.credential.provider.path: jceks://file/etc/hadoop/first.jceks, jceks://file/etc/hadoop/second.jceks
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          type: credentialProvider
+          credentialProvider:
+            path: jceks://file/etc/celeborn/abfs/abfs.jceks
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.fs\.azure\.account\.auth\.type\.acct01\.dfs\.core\.windows\.net=SharedKey$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/hadoop/first\.jceks,jceks://file/etc/hadoop/second\.jceks,jceks://file/etc/celeborn/abfs/abfs\.jceks$'
+
+  - it: Should not duplicate ADLS path already present in credential provider chain and preserve precedence
+    set:
+      celeborn:
+        celeborn.hadoop.hadoop.security.credential.provider.path: jceks://file/etc/hadoop/first.jceks, jceks://file/etc/celeborn/abfs/abfs.jceks, jceks://file/etc/hadoop/last.jceks
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          type: credentialProvider
+          credentialProvider:
+            path: jceks://file/etc/celeborn/abfs/abfs.jceks
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/hadoop/first\.jceks,jceks://file/etc/celeborn/abfs/abfs\.jceks,jceks://file/etc/hadoop/last\.jceks$'
+
+  - it: Should append only missing entries when ADLS credentialProvider path is a comma-separated list
+    set:
+      celeborn:
+        celeborn.hadoop.hadoop.security.credential.provider.path: jceks://file/etc/hadoop/first.jceks,jceks://file/etc/hadoop/second.jceks
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          type: credentialProvider
+          credentialProvider:
+            path: jceks://file/etc/hadoop/first.jceks, jceks://file/etc/celeborn/abfs/abfs.jceks
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^\s*celeborn\.hadoop\.hadoop\.security\.credential\.provider\.path=jceks://file/etc/hadoop/first\.jceks,jceks://file/etc/hadoop/second\.jceks,jceks://file/etc/celeborn/abfs/abfs\.jceks$'
+
+  - it: Should fail when credentialProvider path contains only commas and whitespace
+    set:
+      celeborn:
+        celeborn.hadoop.hadoop.security.credential.provider.path: jceks://file/etc/hadoop/existing.jceks
+      adls:
+        enabled: true
+        dir: abfss://shuffle@acct01.dfs.core.windows.net/celeborn
+        auth:
+          type: credentialProvider
+          credentialProvider:
+            path: ' , , '
+    asserts:
+      - failedTemplate:
+          errorMessage: adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider
+
   - it: Should keep the configured storage types and not add HDFS twice
     set:
       celeborn:

@@ -635,9 +635,10 @@ adls:
       clientId: ""
     credentialProvider:
       # -- Hadoop credential provider path that holds `fs.azure.account.key.<account>.dfs.core.windows.net`,
-      # e.g. `jceks://file/etc/celeborn/abfs/abfs.jceks`. Selects `SharedKey` auth for the storage account.
-      # Mount the store into masters and workers with `master.volumes`/`master.volumeMounts` and
-      # `worker.volumes`/`worker.volumeMounts`.
+      # e.g. `jceks://file/etc/celeborn/abfs/abfs.jceks`. Selects `SharedKey` auth for the storage account
+      # and appends missing entries to any preexisting `hadoop.security.credential.provider.path` chain
+      # without duplicates. Mount the store into masters and workers with `master.volumes`/`master.volumeMounts`
+      # and `worker.volumes`/`worker.volumeMounts`.
       path: ""
 
 serviceAccount:
