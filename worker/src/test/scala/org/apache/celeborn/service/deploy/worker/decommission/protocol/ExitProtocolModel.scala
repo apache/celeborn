@@ -25,12 +25,13 @@ package org.apache.celeborn.service.deploy.worker.decommission.protocol
  * every step. Time is logical: a tick jumps the clock to the next pending deadline, so any running
  * step can also be arbitrarily delayed.
  *
- * `Variant` switches select the code at head or at the commit a review comment was made against,
- * so a scenario can show both that it reproduces the reported bug and whether head still has it.
+ * `Variant` switches select the code at head, at the PR before its exit decision was reworked, or
+ * at the commit a review comment was made against, so a scenario can show both that it reproduces
+ * the reported bug and whether head still has it.
  */
 object ExitProtocolModel {
 
-  // ---- worker states, WorkerStatusManager.scala:50-72 ----
+  // ---- worker states, WorkerStatusManager.scala ----
   sealed trait St
   case object Normal extends St
   case object InDTI extends St
@@ -80,22 +81,22 @@ object ExitProtocolModel {
   /** before ed664eec5: re-reads the timeout only when the old deadline passes. */
   case object RereadAtDeadline extends ShmWait
 
-  /** head: waits on the entry, setTimeout wakes it, deadline recomputed live. */
+  /** before H2: waits on the entry, setTimeout wakes it, deadline recomputed live. */
   case object LiveNotify extends ShmWait
 
-  /** proposal: SHM asks the hook for its timeout at submit, and that call claims the exit mode. */
+  /** head: SHM asks the hook for its timeout at submit, and that call claims the exit mode. */
   case object ClaimAtSubmit extends ShmWait
 
   sealed trait ShmUpdate
-  case object UpdateAll extends ShmUpdate // head and main: ShutdownHookManager.updateTimeout
+  case object UpdateAll extends ShmUpdate // main and before H2: ShutdownHookManager.updateTimeout
   case object UpdateWorkerOnly extends ShmUpdate // reverted 027 patch
-  case object UpdateNone extends ShmUpdate // proposal: the worker never mutates SHM
+  case object UpdateNone extends ShmUpdate // head: the worker never mutates SHM
 
   case class Variant(
       name: String,
       claimUnderLock: Boolean = true, // 4794575940, fixed by claimShutdownExit
       reportUnderLock: Boolean = false, // 4856331195, fixed by 767d35012
-      reportIdUnderLock: Boolean = true, // 3e7633ca5
+      reportIdUnderLock: Boolean = true, // 3e7633ca5, reverted
       shmWait: ShmWait = LiveNotify, // 4837048104, 4856331209
       msTruncation: Boolean = true, // 4896636109: HookEntry.getTimeoutMs truncates
       shmUpdate: ShmUpdate = UpdateAll, // 4896636111, 4780889809
@@ -106,22 +107,23 @@ object ExitProtocolModel {
       reasonAfterTrigger: Boolean = false, // 4794575951, 4837048115
       noOpByExactClass: Boolean = true, // 4794575922
       validateIntervalFirst: Boolean = true, // 4794575975
-      drainToHookDeadline: Boolean =
-        false, // proposal: drain until the hook's deadline, not D after the RPC
-      triggerUnderMonitorLock: Boolean =
-        false) // proposal: stopped check and trigger in one monitor step
+      drainToEntryDeadline: Boolean =
+        false, // head: drain to a deadline taken before the RPC, not D after it
+      triggerUnderLock: Boolean = false) // head: stopped check and trigger under triggerLock
 
-  val head: Variant = Variant("head 3e7633ca5")
+  /** The PR at 3e7633ca5, before the exit decision was reworked (H2). */
+  val previous: Variant = Variant("before H2, 3e7633ca5")
 
-  /** The proposal in root-cause.md: one decision, claimed when SHM reads the hook's timeout. */
-  val proposal: Variant = head.copy(
-    name = "proposal",
+  /** One decision, claimed when SHM reads the worker hook's timeout. */
+  val head: Variant = previous.copy(
+    name = "head",
+    reportIdUnderLock = false,
     shmWait = ClaimAtSubmit,
     msTruncation = false,
     shmUpdate = UpdateNone,
     attributionByReturn = true,
-    drainToHookDeadline = true,
-    triggerUnderMonitorLock = true)
+    drainToEntryDeadline = true,
+    triggerUnderLock = true)
 
   // ---- scenario environment ----
   sealed trait CheckerKind
@@ -185,6 +187,7 @@ object ExitProtocolModel {
       interrupted: Boolean = false,
       rpcEnd: Long = -1,
       drainEnd: Long = -1,
+      bodyAt: Long = -1,
       ret: String = "")
 
   case class Mon(
@@ -288,7 +291,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
       extStopPc = if (env.externalStop) "ms0" else "done")
   }
 
-  // DecommissionSignalMonitor.start, DecommissionSignalMonitor.scala:53-57
+  // DecommissionSignalMonitor.start, DecommissionSignalMonitor.scala
   private def polls: Boolean = env.checker match {
     case NoOpChecker => false
     case NoOpSubclassChecker => v.noOpByExactClass
@@ -305,7 +308,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
   private def drawId(w: World): (World, Long) =
     (w.copy(callCounter = w.callCounter + 1), w.callCounter)
 
-  // WorkerStatusManager.transitionState, WorkerStatusManager.scala:191-203
+  // WorkerStatusManager.transitionState, WorkerStatusManager.scala
   private def transitionState(w: World, s: St): World =
     if (allowed(w.st).contains(s)) {
       val w2 = w.copy(st = s, version = w.version + 1)
@@ -317,7 +320,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
   private def effTimeout(e: Entry): Long =
     if (v.msTruncation) (e.timeoutUs / 1000L) * 1000L else e.timeoutUs
 
-  // Worker.configureDecommissionTimeout, Worker.scala:1131-1137
+  // Worker.configureDecommissionTimeout, Worker.scala
   private def configureTimeout(w: World, t: Option[Long]): World = {
     val d = t.getOrElse(env.decomTimeout)
     val entries = v.shmUpdate match {
@@ -329,7 +332,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     w.copy(decomTimeout = d, entries = entries)
   }
 
-  // WorkerStatusManager.exit, WorkerStatusManager.scala:150-162, plus startDecommission and the
+  // WorkerStatusManager.exit, WorkerStatusManager.scala, plus startDecommission and the
   // exit thread.
   private def exit(w0: World, m: Mode): World = {
     val w = w0.copy(exitType = m)
@@ -348,7 +351,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     if (w.st == InDTI && w.shutdownFlag && env.dtiShufflesEmpty) transitionState(w, Idle) else w
 
   /**
-   * WorkerStatusManager.transition, WorkerStatusManager.scala:96-126. One atomic step under the
+   * WorkerStatusManager.transition, WorkerStatusManager.scala. One atomic step under the
    * status lock. Returns the world, whether the event moved the state, and the DTI report id.
    */
   private def transition(w0: World, ev: Ev): (World, Boolean, Option[Long]) = {
@@ -412,7 +415,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     case _ => env.gracefulTimeout
   }
 
-  // claimShutdownExit, WorkerStatusManager.scala:130-140
+  // claimShutdownExit, WorkerStatusManager.scala
   private def claim(w: World): (World, Mode) = {
     if (!exitStates.contains(w.st)) {
       if (w.exitType == Graceful) (transitionState(w, InGraceful), Graceful)
@@ -452,7 +455,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     out.toSeq
   }
 
-  // Worker.createDecommissionSignalMonitor, Worker.scala:630-635
+  // Worker.createDecommissionSignalMonitor, Worker.scala
   private def initSteps(w: World): Out = w.initPc match {
     case "init0" if v.validateIntervalFirst =>
       one(
@@ -498,7 +501,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     out.toSeq
   }
 
-  // REST exit, Worker.scala:1141-1178. The response always says "triggered".
+  // REST exit, Worker.scala. The response always says "triggered".
   private def restSteps(w: World): Out = w.rests.indices.flatMap { i =>
     if (w.rests(i) == "pending" && lockFree(w, s"rest$i")) {
       val (w2, accepted, _) = transition(w, env.rests(i).ev)
@@ -510,7 +513,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     } else Nil
   }
 
-  // worker-exit-thread, WorkerStatusManager.scala:178-189
+  // worker-exit-thread, WorkerStatusManager.scala
   private def extSteps(w: World): Out = w.extWakes.indices.flatMap { i =>
     if (w.clock >= w.extWakes(i)) {
       Seq((
@@ -520,7 +523,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     } else Nil
   }
 
-  // worker-decommission-reporter, WorkerStatusManager.scala:169-176
+  // worker-decommission-reporter, WorkerStatusManager.scala
   private def rptSteps(w: World): Out =
     if (w.rptPending > 0) {
       val (w2, id) = drawId(w)
@@ -528,7 +531,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
       one("reporter: ReportWorkerDecommission", w3.copy(rptPending = w.rptPending - 1), vs: _*)
     } else Nil
 
-  // Heartbeat thread, Worker.scala:568-626, WorkerStatusManager.doTransition :82-91
+  // Heartbeat thread, Worker.scala, WorkerStatusManager.doTransition
   private def hbSteps(w: World): Out = {
     val hb = w.hb
     hb.pc match {
@@ -536,7 +539,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
         one("hb: checkIfNeedTransitionStatus", checkIfNeed(w).copy(hb = hb.copy(pc = "b1")))
       case "b1" => // reads currentWorkerStatus for the message
         one("hb: read status", w.copy(hb = hb.copy(pc = "b1b", statusVersion = w.version)))
-      case "b1b" => // askSync draws the call id, MasterClient.java:146
+      case "b1b" => // askSync draws the call id, MasterClient.java
         val (w2, id) = drawId(w)
         val (w3, vs) = record(w2, "heartbeat", id, hb.statusVersion, w.episode)
         one("hb: send heartbeat", w3.copy(hb = hb.copy(pc = "b2")), vs: _*)
@@ -585,7 +588,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     }
   }
 
-  // Signal checker thread, DecommissionSignalMonitor.checkOnce, DecommissionSignalMonitor.scala:70-104
+  // Signal checker thread, DecommissionSignalMonitor.checkOnce, DecommissionSignalMonitor.scala
   private def chkSteps(w: World): Out = {
     val c = w.chk
     val m = w.mon
@@ -612,9 +615,10 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
           "chk: signal after stop, dropped",
           w.copy(chk =
             c.copy(pc = if (m.schedShut) "dead" else "idle", nextAt = w.clock + env.pollInterval)))
-      case "post+" if v.triggerUnderMonitorLock =>
-        // synchronized (monitor) { if (!stopped) trigger }: stop() can't run in between.
-        if (m.stopOwner.isDefined || !lockFree(w, "chk")) Nil
+      case "post+" if v.triggerUnderLock =>
+        // triggerLock.synchronized { if (!stopped) trigger }. stop() sets stopped under the same
+        // lock, so it can't land in between.
+        if (!lockFree(w, "chk")) Nil
         else if (m.stopped) {
           one(
             "chk: signal after stop, dropped",
@@ -626,13 +630,13 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
           val w3 = w2.copy(
             chk = c.copy(pc = "fin", accepted = accepted),
             mon = w2.mon.copy(triggered = accepted))
-          one("chk: under the monitor lock, exit(DECOMMISSION), triggered = accepted", w3)
+          one("chk: under triggerLock, doTransition(Decommission), triggered = accepted", w3)
         }
       case "post+" =>
         // `if (signaled && stopped)` and the trigger are separate steps.
         one("chk: stopped is false, trigger", w.copy(chk = c.copy(pc = "trig")))
       case "trig" if lockFree(w, "chk") =>
-        // exit("DECOMMISSION"), Worker.scala:646
+        // Before H2: exit("DECOMMISSION")
         val (w2, accepted, _) = transition(w, EvDecom(None))
         val vs =
           if (accepted && m.stopped)
@@ -650,7 +654,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
             vs))
         }
       case "read" =>
-        // Worker.scala:647 reads exitEventType after the lock is released.
+        // Before H2 the callback read exitEventType after the lock was released.
         val triggered = w.exitType == Decom
         val vs =
           if (triggered && !c.accepted) Seq(Violation(
@@ -695,7 +699,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     } else Nil
 
   /**
-   * DecommissionSignalMonitor.stop, DecommissionSignalMonitor.scala:111-150, run by `who` with its
+   * DecommissionSignalMonitor.stop, DecommissionSignalMonitor.scala, run by `who` with its
    * program counter `pc`. Returns the next pc and world, or None when stop() returned.
    */
   private def monStop(
@@ -703,7 +707,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
       who: String,
       pc: String): Seq[(String, World, Seq[Violation], String)] = {
     val m = w.mon
-    // stop() is synchronized: a second caller waits for the first to finish.
+    // stop() holds lifecycleLock: a second caller waits for the first to finish.
     def release(x: World): World = x.copy(mon = x.mon.copy(stopOwner = None))
     pc match {
       case "ms0" if m.stopOwner.exists(_ != who) => Nil
@@ -762,7 +766,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
       }
     } else Nil
 
-  // ---- ShutdownHookManager, ShutdownHookManager.java:65-177 ----
+  // ---- ShutdownHookManager, ShutdownHookManager.java ----
   private def shmSteps(w: World): Out = w.shmPc match {
     case "idle" if w.jvmShutdown =>
       one("jvm: shutdown starts", w.copy(shmPc = "submit", shmIdx = 0))
@@ -883,7 +887,7 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
     else Nil
   }
 
-  // Worker.runShutdownHook, Worker.scala:1299-1325, and the three bodies.
+  // Worker.runShutdownHook, Worker.scala, and the three bodies.
   private def hookSteps(w: World): Out = {
     val h = w.hook
     val i = w.entries.indexWhere(_.name == "worker")
@@ -919,18 +923,18 @@ class ExitProtocolModel(val v: ExitProtocolModel.Variant, val env: ExitProtocolM
         val (w4, vs) = record(w3, rpc, id, w2.version, w2.episode)
         one(
           s"hook: ${h.mode.get} body, send $rpc",
-          setHook(w4, h.copy(pc = "rpc", rpcEnd = w.clock + env.hookRpcLatency)),
+          setHook(w4, h.copy(pc = "rpc", rpcEnd = w.clock + env.hookRpcLatency, bodyAt = w.clock)),
           vs: _*)
       case "rpc" =>
         val next =
           if (h.mode.contains(Decom)) {
-            // Drain loop, Worker.scala:1249-1258: sleeps n times, n the first with n*i + i >= D.
+            // Drain loop: before H2 it sleeps n times, n the first with n*i + i >= D.
             val i = env.drainInterval
             val n =
-              if (v.drainToHookDeadline) {
-                // while (!empty && now + interval < deadline) sleep, with deadline fixed at the claim.
-                val remaining = w.entries(
-                  w.entries.indexWhere(_.name == "worker")).startAt + w.decomTimeout - w.clock
+              if (v.drainToEntryDeadline) {
+                // while (!empty && now + interval < deadline) sleep, with the deadline taken on
+                // entry to decommissionWorker, before the RPC.
+                val remaining = h.bodyAt + w.decomTimeout - w.clock
                 if (remaining <= 0) 0L else math.max(0L, (remaining + i - 1) / i - 1)
               } else math.max(0L, (w.decomTimeout + i - 1) / i - 1)
             setHook(w, h.copy(pc = "d5", drainEnd = w.clock + n * i))

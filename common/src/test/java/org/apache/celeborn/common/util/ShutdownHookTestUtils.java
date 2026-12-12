@@ -17,11 +17,6 @@
 
 package org.apache.celeborn.common.util;
 
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
-
 /** Runs a hook registered with the real {@link ShutdownHookManager}, without a JVM shutdown. */
 public final class ShutdownHookTestUtils {
 
@@ -32,19 +27,9 @@ public final class ShutdownHookTestUtils {
     return ShutdownHookManager.executeHook(entry(hook));
   }
 
-  public static void setTimeout(Runnable hook, long timeoutMs) {
-    entry(hook).setTimeout(timeoutMs, TimeUnit.MILLISECONDS);
-  }
-
-  /** {@link ShutdownHookManager#updateTimeout} is JVM-wide, so tests that trigger it restore it. */
-  public static AutoCloseable saveTimeouts() {
-    List<ShutdownHookManager.HookEntry> entries =
-        ShutdownHookManager.get().getShutdownHooksInOrder();
-    Map<ShutdownHookManager.HookEntry, Long> saved = new HashMap<>();
-    for (ShutdownHookManager.HookEntry e : entries) {
-      saved.put(e, e.getTimeoutMs());
-    }
-    return () -> saved.forEach((e, ms) -> e.setTimeout(ms, TimeUnit.MILLISECONDS));
+  public static long timeoutMs(Runnable hook) {
+    ShutdownHookManager.HookEntry e = entry(hook);
+    return e.getTimeUnit().toMillis(e.getTimeout());
   }
 
   private static ShutdownHookManager.HookEntry entry(Runnable hook) {

@@ -76,20 +76,22 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     storageManager = worker.storageManager
   }
 
-  def doTransition(eventType: WorkerEventType): Unit = doTransition(eventType, None)
+  def doTransition(eventType: WorkerEventType): Boolean = doTransition(eventType, None)
 
+  /** Returns whether this call changed the worker's state. */
   def doTransition(
       eventType: WorkerEventType,
-      decommissionTimeoutMs: Option[Long]): Unit = {
+      decommissionTimeoutMs: Option[Long]): Boolean = {
+    val accepted = transition(eventType, decommissionTimeoutMs)
     // The report to the master runs outside the lock, so a slow master can't block the shutdown
     // hook, which takes the lock to pick its exit mode.
-    if (transition(eventType, decommissionTimeoutMs)) {
+    if (accepted && eventType == WorkerEventType.DecommissionThenIdle) {
       worker.sendWorkerDecommissionToMaster()
       checkIfNeedTransitionStatus()
     }
+    accepted
   }
 
-  // Returns whether the worker entered DecommissionThenIdle and still has to tell the master.
   private def transition(
       eventType: WorkerEventType,
       decommissionTimeoutMs: Option[Long]): Boolean = this.synchronized {
@@ -108,13 +110,13 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
         case WorkerEventType.Recommission
             if currentState == State.InDecommissionThenIdle || currentState == State.Idle =>
           recommissionWorker()
-          false
+          true
         case WorkerEventType.Graceful | WorkerEventType.Immediately | WorkerEventType.Decommission =>
           if (eventType == WorkerEventType.Decommission) {
             worker.configureDecommissionTimeout(decommissionTimeoutMs)
           }
           exit(eventType)
-          false
+          true
         case _ =>
           logDebug(s"Worker receive event: $eventType, and has nothing to do ")
           false

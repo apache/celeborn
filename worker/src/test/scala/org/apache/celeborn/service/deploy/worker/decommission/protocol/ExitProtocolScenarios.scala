@@ -21,8 +21,8 @@ import ExitProtocolModel._
 
 /**
  * A named scenario. `before` is the code a review comment was made against, which must reproduce
- * `invariant`, so a scenario that passes at head is known to be able to fail. `atHead` and
- * `withProposal` record whether head and the proposal in root-cause.md violate it.
+ * `invariant`, so a scenario that passes at head is known to be able to fail. `atPrevious` and
+ * `atHead` record whether the PR before H2 and head violate it.
  */
 case class Scenario(
     name: String,
@@ -30,8 +30,8 @@ case class Scenario(
     invariant: String,
     env: Env,
     before: Option[Variant],
+    atPrevious: Boolean,
     atHead: Boolean,
-    withProposal: Boolean,
     note: String = "",
     maxStates: Int = 200000)
 
@@ -44,17 +44,17 @@ object ExitProtocolScenarios {
       Seq("4794575940"),
       "I1",
       Env(checker = PlainChecker, signal = true, polls = 1, sigterm = true),
-      Some(head.copy(name = "before claimShutdownExit", claimUnderLock = false)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(name = "before claimShutdownExit", claimUnderLock = false)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a timed-out drain skips checker cleanup",
       Seq("4794575949"),
       "I9",
       signalOnly.copy(hookRpcLatency = ms(3000), drainInterval = ms(1000), decomTimeout = ms(4000)),
-      Some(head.copy(name = "cleanup only in stop()", cleanupInFinally = false)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(name = "cleanup only in stop()", cleanupInFinally = false)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "getReason runs after stop closed the checker",
       Seq("4794575951", "4837048115"),
@@ -67,30 +67,30 @@ object ExitProtocolScenarios {
         heartbeats = 1,
         masterEvents = Seq(EvDTI),
         hbRpcLatency = ms(20000)),
-      Some(head.copy(
+      Some(previous.copy(
         name = "getReason after trigger, report under lock",
         reasonAfterTrigger = true,
         reportUnderLock = true)),
-      atHead = false,
-      withProposal = false),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "an invalid interval leaks a constructed checker",
       Seq("4794575975"),
       "I9",
       Env(checker = PlainChecker, invalidInterval = true),
-      Some(head.copy(
+      Some(previous.copy(
         name = "checker built before the interval check",
         validateIntervalFirst = false)),
-      atHead = false,
-      withProposal = false),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a NoOp subclass that signals is never polled",
       Seq("4779328722"),
       "I16",
       Env(checker = NoOpSubclassChecker, signal = true, polls = 1),
-      Some(head.copy(name = "isInstanceOf NoOp", noOpByExactClass = false)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(name = "isInstanceOf NoOp", noOpByExactClass = false)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "the hook wait keeps the graceful deadline after a decommission is accepted",
       Seq("4837048104"),
@@ -103,9 +103,11 @@ object ExitProtocolScenarios {
         gracefulTimeout = ms(2000),
         decomTimeout = ms(8000),
         shufflesDrainAt = Some(ms(7000))),
-      Some(head.copy(name = "main: Future.get with the submit-time timeout", shmWait = Captured)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(
+        name = "main: Future.get with the submit-time timeout",
+        shmWait = Captured)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a shorter decommission timeout isn't honored by a wait already running",
       Seq("4856331209"),
@@ -118,27 +120,27 @@ object ExitProtocolScenarios {
         gracefulTimeout = ms(2500),
         decomTimeout = ms(100),
         hookRpcLatency = ms(2000)),
-      Some(head.copy(
+      Some(previous.copy(
         name = "before ed664eec5: re-read at the old deadline",
         shmWait = RereadAtDeadline)),
-      atHead = false,
-      withProposal = false),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a close() that blocks holds monitor.stop forever",
       Seq("4856331171"),
       "I14",
       Env(checker = PlainChecker, sigterm = true, polls = 1, closeLatency = Never),
-      Some(head.copy(name = "close() inline", boundedClose = false)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(name = "close() inline", boundedClose = false)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a close() that throws a LinkageError escapes monitor.stop",
       Seq("4856331171"),
       "I14",
       Env(checker = PlainChecker, sigterm = true, polls = 1, closeThrows = true),
-      Some(head.copy(name = "close() inline", boundedClose = false)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(name = "close() inline", boundedClose = false)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a positive result after a direct stop() still triggers an exit",
       Seq("4856331186"),
@@ -150,11 +152,11 @@ object ExitProtocolScenarios {
         externalStop = true,
         checkLatency = ms(20000),
         checkIgnoresInterrupt = true),
-      Some(head.copy(name = "no stopped check", dropSignalAfterStop = false)),
-      atHead = true,
-      withProposal = false,
+      Some(previous.copy(name = "no stopped check", dropSignalAfterStop = false)),
+      atPrevious = true,
+      atHead = false,
       note =
-        "head narrows the window to the gap between `stopped` and the trigger, it doesn't close it"),
+        "before H2 the window was the gap between the `stopped` check and the trigger"),
     Scenario(
       "the hook can't reach cleanup while a DTI report holds the status lock",
       Seq("4856331195"),
@@ -166,17 +168,17 @@ object ExitProtocolScenarios {
         heartbeats = 1,
         masterEvents = Seq(EvDTI),
         hbRpcLatency = ms(60000)),
-      Some(head.copy(name = "report under the status lock", reportUnderLock = true)),
-      atHead = false,
-      withProposal = false),
+      Some(previous.copy(name = "report under the status lock", reportUnderLock = true)),
+      atPrevious = false,
+      atHead = false),
     Scenario(
       "a REST decommission is logged as checker-triggered",
       Seq("4896636106"),
       "I3",
       Env(checker = PlainChecker, signal = true, polls = 1, rests = Seq(Rest(EvDecom(None)))),
       None,
-      atHead = true,
-      withProposal = false),
+      atPrevious = true,
+      atHead = false),
     Scenario(
       "a sub-millisecond hook timeout is cut to zero",
       Seq("4896636109"),
@@ -185,8 +187,8 @@ object ExitProtocolScenarios {
         otherHook = Some(OtherHook(runsBeforeWorker = true, timeoutUs = 900L, durationUs = 500L)),
         sigterm = true),
       None,
-      atHead = true,
-      withProposal = false,
+      atPrevious = true,
+      atHead = false,
       note = "API level only: the worker passes whole milliseconds"),
     Scenario(
       "a decommission changes the deadline of another hook that is running",
@@ -200,8 +202,8 @@ object ExitProtocolScenarios {
         otherHook =
           Some(OtherHook(runsBeforeWorker = true, timeoutUs = ms(1000), durationUs = ms(5000)))),
       None,
-      atHead = true,
-      withProposal = false,
+      atPrevious = true,
+      atHead = false,
       note = "pre-existing on main: configureDecommissionTimeout calls the global updateTimeout"),
     Scenario(
       "a decommission changes the timeout of every registered hook",
@@ -214,8 +216,8 @@ object ExitProtocolScenarios {
         otherHook =
           Some(OtherHook(runsBeforeWorker = false, timeoutUs = ms(97000), durationUs = 0L))),
       None,
-      atHead = true,
-      withProposal = false,
+      atPrevious = true,
+      atHead = false,
       note = "pre-existing on main"),
     Scenario(
       "SIGKILL after the pod grace period ends an operator decommission",
@@ -230,8 +232,8 @@ object ExitProtocolScenarios {
         drainInterval = ms(10000),
         sigkillAfter = Some(ms(30000))),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
       note =
         "deployment invariant: holds only when terminationGracePeriodSeconds covers forceExitTimeout"),
     Scenario(
@@ -247,8 +249,8 @@ object ExitProtocolScenarios {
         drainInterval = ms(10000),
         sigkillAfter = Some(ms(90000))),
       None,
-      atHead = false,
-      withProposal = false))
+      atPrevious = false,
+      atHead = false))
 
   /** Scenarios no reviewer raised, aimed at each invariant. */
   val protocolCases: Seq[Scenario] = Seq(
@@ -258,9 +260,9 @@ object ExitProtocolScenarios {
       "I11",
       Env(checker = PlainChecker, polls = 3, sigterm = true),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
-      note = "docs say no new call starts once the worker begins stopping"),
+      note = "documented: no new call starts after the worker has stopped polling"),
     Scenario(
       "close() overlaps a check that ignores its interrupt",
       Nil,
@@ -273,8 +275,8 @@ object ExitProtocolScenarios {
         checkIgnoresInterrupt = true,
         gracefulTimeout = ms(30000)),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
       note = "accepted trade-off of a bounded stop"),
     Scenario(
       "the JVM halts before close() when the shutdown budget is under the stop bound",
@@ -288,9 +290,9 @@ object ExitProtocolScenarios {
         checkIgnoresInterrupt = true,
         gracefulTimeout = ms(2000)),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
-      note = "needs a graceful timeout under ~2.5s (default 600s); the await is a fixed 5s"),
+      note = "documented: needs a graceful timeout under 5s (default 600s), the stop wait is 5s"),
     Scenario(
       "SHM cancels a decommission drain before the drain's own budget ends",
       Nil,
@@ -303,28 +305,26 @@ object ExitProtocolScenarios {
         decomTimeout = ms(8000),
         drainInterval = ms(1000)),
       None,
-      atHead = true,
-      withProposal = false,
-      note = "pre-existing: the drain budget starts after the master report"),
+      atPrevious = true,
+      atHead = false,
+      note = "pre-existing on main: the drain budget started after the master report"),
     Scenario(
       "DTI report ids stay below later heartbeats without the id drawn under the lock",
       Nil,
       "I17",
       Env(heartbeats = 3, masterEvents = Seq(EvDTI, EvRecommission), dtiShufflesEmpty = true),
-      Some(head.copy(
-        name = "report sent from a second thread (hypothetical)",
-        reportIdUnderLock = false)),
+      None,
+      atPrevious = false,
       atHead = false,
-      withProposal = false,
-      note = "`before` here also holds, see the suite"),
+      note = "the report and the heartbeats share one thread, so the id needs no lock"),
     Scenario(
       "heartbeats read the status before drawing their call id",
       Nil,
       "I18",
       Env(heartbeats = 2, rests = Seq(Rest(EvDecom(None)))),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
       note = "informational for #3955: call ids don't order the states they report"),
     Scenario(
       "REST answers triggered for an exit it dropped",
@@ -332,8 +332,8 @@ object ExitProtocolScenarios {
       "I3-REST",
       Env(rests = Seq(Rest(EvGraceful), Rest(EvDecom(None)))),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
       note = "pre-existing on main"),
     Scenario(
       "a decommission accepted while another hook runs, then the worker hook",
@@ -349,8 +349,8 @@ object ExitProtocolScenarios {
         otherHook =
           Some(OtherHook(runsBeforeWorker = true, timeoutUs = ms(1000), durationUs = ms(500)))),
       None,
-      atHead = false,
-      withProposal = false))
+      atPrevious = false,
+      atHead = false))
 
   /** Several actors at once, explored with seeded random walks past the state budget. */
   val sweeps: Seq[Scenario] = Seq(
@@ -374,8 +374,8 @@ object ExitProtocolScenarios {
         otherHook =
           Some(OtherHook(runsBeforeWorker = true, timeoutUs = ms(1000), durationUs = ms(700)))),
       None,
-      atHead = true,
-      withProposal = true),
+      atPrevious = true,
+      atHead = true),
     Scenario(
       "sweep: graceful config, external stop, interrupt-ignoring check",
       Nil,
@@ -395,8 +395,8 @@ object ExitProtocolScenarios {
         masterEvents = Seq(EvDTI),
         dtiShufflesEmpty = true),
       None,
-      atHead = true,
-      withProposal = true),
+      atPrevious = true,
+      atHead = true),
     Scenario(
       "sweep: everything at once, seeded random walks past 50k states",
       Nil,
@@ -421,8 +421,8 @@ object ExitProtocolScenarios {
         otherHook =
           Some(OtherHook(runsBeforeWorker = true, timeoutUs = ms(1000), durationUs = ms(1200)))),
       None,
+      atPrevious = true,
       atHead = true,
-      withProposal = true,
       maxStates = 50000))
 
   val all: Seq[Scenario] = reviewerCases ++ protocolCases ++ sweeps

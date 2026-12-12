@@ -45,12 +45,17 @@ class DecommissionSignalMonitor(
   @volatile private[decommission] var scheduler: ScheduledExecutorService = _
   @volatile private var triggered = false
   @volatile private var stopped = false
+  // Held across the stopped check and the trigger, so stop() can't land between them.
+  private val triggerLock = new Object
+  // start() and stop() don't lock the monitor itself: a check holding triggerLock can need that
+  // lock (Scala lazy vals such as `log` initialize under it), and stop() takes triggerLock.
+  private val lifecycleLock = new Object
 
   private val checkerName = checker.getClass.getName
 
   private[worker] def isTriggered: Boolean = triggered
 
-  def start(): Unit = synchronized {
+  def start(): Unit = lifecycleLock.synchronized {
     // Exact class only: a subclass may override shouldDecommission and must still be polled.
     if (stopped || checker.getClass == classOf[NoOpDecommissionSignalChecker]) {
       return
@@ -79,25 +84,28 @@ class DecommissionSignalMonitor(
           logWarning(s"Decommission signal checker $checkerName failed; treating as no signal", e)
           false
       }
-    if (signaled && stopped) {
-      // stop() returns after a bounded wait, so a check that ignored the interrupt can still get
-      // here. Triggering now could start an exit while the worker is tearing itself down.
-      logInfo(s"Decommission signal from $checkerName arrived after the monitor stopped, ignored")
-    } else if (signaled) {
-      try {
-        if (triggerDecommission()) {
-          triggered = true
-          logInfo(s"Self-decommission triggered by decommission signal checker $checkerName")
-        } else {
-          logInfo(s"Decommission signal from $checkerName ignored, the worker is already exiting")
-        }
-      } catch {
-        case e: Throwable if isRecoverable(e) =>
-          logError("Self-decommission trigger failed and will not be retried", e)
-      } finally {
-        val s = scheduler
-        if (s != null) {
-          s.shutdown()
+    if (signaled) triggerLock.synchronized {
+      if (stopped) {
+        // stop() returns after a bounded wait, so a check that ignored the interrupt can still
+        // get here. Triggering now could start an exit while the worker is tearing itself down.
+        logInfo(s"Decommission signal from $checkerName arrived after the monitor stopped, ignored")
+      } else {
+        try {
+          if (triggerDecommission()) {
+            triggered = true
+            logInfo(s"Self-decommission triggered by decommission signal checker $checkerName")
+          } else {
+            logInfo(
+              s"Decommission signal from $checkerName ignored, the worker is already exiting")
+          }
+        } catch {
+          case e: Throwable if isRecoverable(e) =>
+            logError("Self-decommission trigger failed and will not be retried", e)
+        } finally {
+          val s = scheduler
+          if (s != null) {
+            s.shutdown()
+          }
         }
       }
     }
@@ -108,10 +116,13 @@ class DecommissionSignalMonitor(
    * once, waiting up to `stopTimeoutMs` again. A check or a close that ignores the interrupt can't
    * block the worker's stop for longer than that.
    */
-  def stop(): Unit = synchronized {
+  def stop(): Unit = lifecycleLock.synchronized {
     if (!stopped) {
-      // Set first, so a check that returns from here on is dropped instead of triggering.
-      stopped = true
+      // Under triggerLock, so a trigger already under way finishes before stop() goes on, and a
+      // check that returns from here on is dropped.
+      triggerLock.synchronized {
+        stopped = true
+      }
       if (scheduler != null) {
         scheduler.shutdownNow()
         // Uninterruptible: a shutdown hook that timed out calls this with its interrupt flag set.
