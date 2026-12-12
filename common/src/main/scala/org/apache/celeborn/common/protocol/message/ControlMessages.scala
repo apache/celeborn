@@ -130,7 +130,8 @@ object ControlMessages extends Logging {
   case class HeartbeatFromWorkerResponse(
       expiredShuffleKeys: util.HashSet[String],
       registered: Boolean,
-      workerEvent: WorkerEventType = WorkerEventType.None)
+      workerEvent: WorkerEventType = WorkerEventType.None,
+      eventGeneration: Long = 0L)
     extends MasterMessage
 
   case class RegisterShuffle(
@@ -420,8 +421,13 @@ object ControlMessages extends Logging {
       unavailable: util.List[WorkerInfo],
       override var requestId: String = ZERO_UUID) extends MasterRequestMessage
 
+  /**
+   * @param eventGeneration highest worker event generation the worker had processed when it
+   *                        started this drain. None from workers that predate generations.
+   */
   case class ReportWorkerDecommission(
       unavailable: util.List[WorkerInfo],
+      eventGeneration: Option[Long] = None,
       override var requestId: String = ZERO_UUID) extends MasterRequestMessage
 
   object CheckWorkersAvailable {
@@ -476,10 +482,14 @@ object ControlMessages extends Logging {
    *  ==========================================
    */
   object RegisterWorkerResponse {
-    def apply(success: Boolean, message: String): PbRegisterWorkerResponse =
+    def apply(
+        success: Boolean,
+        message: String,
+        eventGeneration: Long = 0L): PbRegisterWorkerResponse =
       PbRegisterWorkerResponse.newBuilder()
         .setSuccess(success)
         .setMessage(message)
+        .setEventGeneration(eventGeneration)
         .build()
   }
 
@@ -635,11 +645,16 @@ object ControlMessages extends Logging {
         .build().toByteArray
       new TransportMessage(MessageType.HEARTBEAT_FROM_WORKER, payload)
 
-    case HeartbeatFromWorkerResponse(expiredShuffleKeys, registered, workerEventType) =>
+    case HeartbeatFromWorkerResponse(
+          expiredShuffleKeys,
+          registered,
+          workerEventType,
+          eventGeneration) =>
       val payload = PbHeartbeatFromWorkerResponse.newBuilder()
         .addAllExpiredShuffleKeys(expiredShuffleKeys)
         .setRegistered(registered)
         .setWorkerEventType(workerEventType)
+        .setEventGeneration(eventGeneration)
         .build().toByteArray
       new TransportMessage(MessageType.HEARTBEAT_FROM_WORKER_RESPONSE, payload)
 
@@ -965,12 +980,14 @@ object ControlMessages extends Logging {
         .setRequestId(requestId).build().toByteArray
       new TransportMessage(MessageType.REPORT_WORKER_FAILURE, payload)
 
-    case ReportWorkerDecommission(workers, requestId) =>
-      val payload = PbReportWorkerDecommission.newBuilder()
+    case ReportWorkerDecommission(workers, eventGeneration, requestId) =>
+      val builder = PbReportWorkerDecommission.newBuilder()
         .addAllWorkers(workers.asScala.map { workerInfo =>
           PbSerDeUtils.toPbWorkerInfo(workerInfo, true, false)
         }.toList.asJava)
-        .setRequestId(requestId).build().toByteArray
+        .setRequestId(requestId)
+      eventGeneration.foreach(builder.setEventGeneration)
+      val payload = builder.build().toByteArray
       new TransportMessage(MessageType.REPORT_WORKER_DECOMMISSION, payload)
 
     case pb: PbRemoveWorkersUnavailableInfo =>
@@ -1160,7 +1177,8 @@ object ControlMessages extends Logging {
         HeartbeatFromWorkerResponse(
           expiredShuffleKeys,
           pbHeartbeatFromWorkerResponse.getRegistered,
-          pbHeartbeatFromWorkerResponse.getWorkerEventType)
+          pbHeartbeatFromWorkerResponse.getWorkerEventType,
+          pbHeartbeatFromWorkerResponse.getEventGeneration)
 
       case REGISTER_SHUFFLE_VALUE =>
         val pbRegisterShuffle = PbRegisterShuffle.parseFrom(message.getPayload)
@@ -1473,6 +1491,11 @@ object ControlMessages extends Logging {
         ReportWorkerDecommission(
           new util.ArrayList[WorkerInfo](pbReportWorkerDecommission.getWorkersList
             .asScala.map(PbSerDeUtils.fromPbWorkerInfo).toList.asJava),
+          if (pbReportWorkerDecommission.hasEventGeneration) {
+            Some(pbReportWorkerDecommission.getEventGeneration)
+          } else {
+            None
+          },
           pbReportWorkerDecommission.getRequestId)
 
       case REMOVE_WORKERS_UNAVAILABLE_INFO_VALUE =>

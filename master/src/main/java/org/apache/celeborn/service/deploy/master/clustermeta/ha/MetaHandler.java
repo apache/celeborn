@@ -103,6 +103,15 @@ public class MetaHandler {
 
   public org.apache.celeborn.common.protocol.PbMetaRequestResponse handleWriteRequest(
       PbMetaRequest request) {
+    return handleWriteRequest(request, 0L);
+  }
+
+  /**
+   * @param logIndex the raft log index of the entry, used as the generation of entries the leader
+   *     marked
+   */
+  public org.apache.celeborn.common.protocol.PbMetaRequestResponse handleWriteRequest(
+      PbMetaRequest request, long logIndex) {
     PbMetaRequestType metaRequestType = request.getMetaRequestType();
     org.apache.celeborn.common.protocol.PbMetaRequestResponse.Builder responseBuilder =
         getMasterMetaResponseBuilder(request);
@@ -239,7 +248,8 @@ public class MetaHandler {
               replicatePort,
               internalPort,
               networkLocation,
-              diskInfos);
+              diskInfos,
+              request.getRegisterWorkerRequest().getAssignGeneration() ? logIndex : 0L);
           break;
 
         case ReportWorkerUnavailable:
@@ -267,7 +277,9 @@ public class MetaHandler {
           List<WorkerInfo> workerInfoList =
               workerAddresses.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
           metaSystem.updateWorkerEventMeta(
-              request.getWorkerEventRequest().getWorkerEventType().getNumber(), workerInfoList);
+              request.getWorkerEventRequest().getWorkerEventType().getNumber(),
+              workerInfoList,
+              request.getWorkerEventRequest().getAssignGeneration() ? logIndex : 0L);
           break;
 
         case ApplicationMeta:
@@ -288,7 +300,12 @@ public class MetaHandler {
               request.getReportWorkerDecommissionRequest().getWorkersList();
           List<WorkerInfo> decommissionWorkers =
               decommissionList.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
-          metaSystem.updateMetaByReportWorkerDecommission(decommissionWorkers);
+          PbReportWorkerDecommission report = request.getReportWorkerDecommissionRequest();
+          metaSystem.updateMetaByReportWorkerDecommission(
+              decommissionWorkers,
+              report.hasEventGeneration()
+                  ? report.getEventGeneration()
+                  : WorkerStatus.UNKNOWN_EVENT_GENERATION);
           break;
 
         default:

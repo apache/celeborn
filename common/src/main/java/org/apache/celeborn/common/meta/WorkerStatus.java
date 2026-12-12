@@ -22,12 +22,23 @@ import java.util.Objects;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
 
 public class WorkerStatus {
+  /** The status came from a worker that does not track event generations. */
+  public static final long UNKNOWN_EVENT_GENERATION = -1L;
+
   private int stateValue;
   private long stateStartTime;
+  // Kept with the state in one immutable value so a heartbeat never pairs a state with the
+  // generation of a different moment.
+  private final long eventGeneration;
 
   public WorkerStatus(int stateValue, long stateStartTime) {
+    this(stateValue, stateStartTime, UNKNOWN_EVENT_GENERATION);
+  }
+
+  public WorkerStatus(int stateValue, long stateStartTime, long eventGeneration) {
     this.stateValue = stateValue;
     this.stateStartTime = stateStartTime;
+    this.eventGeneration = eventGeneration;
   }
 
   public int getStateValue() {
@@ -40,6 +51,19 @@ public class WorkerStatus {
 
   public long getStateStartTime() {
     return stateStartTime;
+  }
+
+  /** The highest worker event generation the worker had processed when it built this status. */
+  public long getEventGeneration() {
+    return eventGeneration;
+  }
+
+  public boolean hasEventGeneration() {
+    return eventGeneration != UNKNOWN_EVENT_GENERATION;
+  }
+
+  public WorkerStatus withEventGeneration(long generation) {
+    return new WorkerStatus(stateValue, stateStartTime, generation);
   }
 
   public static WorkerStatus normalWorkerStatus() {
@@ -56,12 +80,13 @@ public class WorkerStatus {
     }
     WorkerStatus that = (WorkerStatus) o;
     return getStateValue() == that.getStateValue()
-        && getStateStartTime() == that.getStateStartTime();
+        && getStateStartTime() == that.getStateStartTime()
+        && getEventGeneration() == that.getEventGeneration();
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(getStateValue(), getStateStartTime());
+    return Objects.hash(getStateValue(), getStateStartTime(), getEventGeneration());
   }
 
   @Override
@@ -69,6 +94,9 @@ public class WorkerStatus {
     final StringBuilder sb = new StringBuilder("WorkerStatus{");
     sb.append("state=").append(getState());
     sb.append(", stateStartTime=").append(stateStartTime);
+    if (hasEventGeneration()) {
+      sb.append(", eventGeneration=").append(eventGeneration);
+    }
     sb.append('}');
     return sb.toString();
   }

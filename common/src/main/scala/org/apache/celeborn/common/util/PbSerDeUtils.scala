@@ -25,7 +25,7 @@ import scala.collection.JavaConverters._
 import com.google.protobuf.InvalidProtocolBufferException
 
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{ApplicationInfo, ApplicationMeta, DeviceInfo, DiskFileInfo, DiskInfo, MapFileMeta, ReduceFileMeta, WorkerEventInfo, WorkerInfo, WorkerStatus}
+import org.apache.celeborn.common.meta.{ApplicationInfo, ApplicationMeta, DeviceInfo, DiskFileInfo, DiskInfo, MapFileMeta, ReduceFileMeta, WorkerDecommissionFence, WorkerEventInfo, WorkerInfo, WorkerStatus}
 import org.apache.celeborn.common.meta.MapFileMeta.SegmentIndex
 import org.apache.celeborn.common.metrics.WorkerStats
 import org.apache.celeborn.common.protocol._
@@ -473,7 +473,9 @@ object PbSerDeUtils {
       workerEventInfos: ConcurrentHashMap[WorkerInfo, WorkerEventInfo],
       applicationMetas: ConcurrentHashMap[String, ApplicationMeta],
       applicationInfos: ConcurrentHashMap[String, ApplicationInfo],
-      decommissionWorkers: java.util.Set[WorkerInfo]): PbSnapshotMetaInfo = {
+      decommissionWorkers: java.util.Set[WorkerInfo],
+      workerDecommissionFences: java.util.Map[WorkerInfo, WorkerDecommissionFence])
+      : PbSnapshotMetaInfo = {
     val builder = PbSnapshotMetaInfo.newBuilder()
       .setEstimatedPartitionSize(estimatedPartitionSize)
       .addAllRegisteredShuffle(registeredShuffle.asScala.flatMap { appIdAndShuffleId =>
@@ -502,6 +504,9 @@ object PbSerDeUtils {
       }.asJava)
       .addAllDecommissionWorkers(decommissionWorkers.asScala.map(
         toPbWorkerInfo(_, true, false)).asJava)
+      .putAllWorkerDecommissionFences(workerDecommissionFences.asScala.map {
+        case (worker, fence) => (worker.toUniqueId, toPbWorkerDecommissionFence(fence))
+      }.asJava)
 
     val pbApplicationMetas = applicationMetas.asScala.map {
       case (appId, applicationMeta) => (appId, toPbApplicationMeta(applicationMeta))
@@ -557,6 +562,9 @@ object PbSerDeUtils {
     val builder = PbWorkerStatus.newBuilder()
       .setState(workerStatus.getState)
       .setStateStartTime(workerStatus.getStateStartTime)
+    if (workerStatus.hasEventGeneration) {
+      builder.setEventGeneration(workerStatus.getEventGeneration)
+    }
     workerStats.foreach { stats =>
       builder.putAllStats(stats.metrics.map { case (name, value) =>
         name -> Double.box(value)
@@ -566,7 +574,14 @@ object PbSerDeUtils {
   }
 
   def fromPbWorkerStatus(pbWorkerStatus: PbWorkerStatus): WorkerStatus = {
-    new WorkerStatus(pbWorkerStatus.getState.getNumber, pbWorkerStatus.getStateStartTime)
+    // Presence, not value: a new worker that has processed no event sends 0.
+    val generation =
+      if (pbWorkerStatus.hasEventGeneration) pbWorkerStatus.getEventGeneration
+      else WorkerStatus.UNKNOWN_EVENT_GENERATION
+    new WorkerStatus(
+      pbWorkerStatus.getState.getNumber,
+      pbWorkerStatus.getStateStartTime,
+      generation)
   }
 
   def fromPbWorkerStats(pbWorkerStatus: PbWorkerStatus): Option[WorkerStats] = {
@@ -584,13 +599,26 @@ object PbSerDeUtils {
     PbWorkerEventInfo.newBuilder()
       .setEventStartTime(workerEventInfo.getEventStartTime)
       .setWorkerEventType(workerEventInfo.getEventType)
+      .setGeneration(workerEventInfo.getGeneration)
       .build()
   }
 
   def fromPbWorkerEventInfo(pbWorkerEventInfo: PbWorkerEventInfo): WorkerEventInfo = {
     new WorkerEventInfo(
       pbWorkerEventInfo.getWorkerEventType.getNumber,
-      pbWorkerEventInfo.getEventStartTime)
+      pbWorkerEventInfo.getEventStartTime,
+      pbWorkerEventInfo.getGeneration)
+  }
+
+  def toPbWorkerDecommissionFence(fence: WorkerDecommissionFence): PbWorkerDecommissionFence = {
+    PbWorkerDecommissionFence.newBuilder()
+      .setRecommissionGeneration(fence.getRecommissionGeneration)
+      .setFence(fence.getFence)
+      .build()
+  }
+
+  def fromPbWorkerDecommissionFence(pb: PbWorkerDecommissionFence): WorkerDecommissionFence = {
+    new WorkerDecommissionFence(pb.getRecommissionGeneration, pb.getFence)
   }
 
   private def toPackedPartitionLocation(

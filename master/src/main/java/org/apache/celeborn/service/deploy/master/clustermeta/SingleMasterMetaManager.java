@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.master.clustermeta;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,6 +37,9 @@ import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 
 public class SingleMasterMetaManager extends AbstractMetaManager {
   private static final Logger LOG = LoggerFactory.getLogger(SingleMasterMetaManager.class);
+
+  // Seeded from the clock so a restarted master never issues a generation a worker still echoes.
+  private final AtomicLong eventGeneration = new AtomicLong(System.currentTimeMillis());
 
   public SingleMasterMetaManager(RpcEnv rpcEnv, CelebornConf conf) {
     this(rpcEnv, conf, new CelebornRackResolver(conf));
@@ -179,8 +183,19 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
       String requestId) {
-    updateRegisterWorkerMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, internalPort, networkLocation, disks);
+    // Draw and apply under one lock, so generations apply in the order they are drawn.
+    synchronized (workersMap) {
+      updateRegisterWorkerMeta(
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          internalPort,
+          networkLocation,
+          disks,
+          eventGeneration.incrementAndGet());
+    }
     updateWorkerResourceConsumptions(
         host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
   }
@@ -193,7 +208,10 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
   @Override
   public void handleWorkerEvent(
       int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId) {
-    updateWorkerEventMeta(workerEventTypeValue, workerInfoList);
+    synchronized (workersMap) {
+      updateWorkerEventMeta(
+          workerEventTypeValue, workerInfoList, eventGeneration.incrementAndGet());
+    }
   }
 
   @Override
@@ -210,7 +228,8 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
-    updateMetaByReportWorkerDecommission(workers);
+  public void handleReportWorkerDecommission(
+      List<WorkerInfo> workers, long eventGeneration, String requestId) {
+    updateMetaByReportWorkerDecommission(workers, eventGeneration);
   }
 }

@@ -835,6 +835,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     get(HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_THRESHOLD)
   def haMasterRatisSnapshotRetentionFileNum: Int = get(HA_MASTER_RATIS_SNAPSHOT_RETENTION_FILE_NUM)
   def masterHaHeartbeatBatchEnabled: Boolean = get(MASTER_HA_HEARTBEAT_BATCH_ENABLED)
+  def masterHaWorkerEventGenerationEnabled: Boolean =
+    get(MASTER_HA_WORKER_EVENT_GENERATION_ENABLED)
   def masterHaHeartbeatBatchIntervalMs: Long = get(MASTER_HA_HEARTBEAT_BATCH_INTERVAL)
 
   def masterPersistWorkerNetworkLocation: Boolean = get(MASTER_PERSIST_WORKER_NETWORK_LOCATION)
@@ -3188,6 +3190,22 @@ object CelebornConf extends Logging {
           "timeouts (120s/300s by default).")
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("1s")
+
+  val MASTER_HA_WORKER_EVENT_GENERATION_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.master.ha.workerEvent.generation.enabled")
+      .categories("ha")
+      .version("1.0.0")
+      .doc(
+        "Whether the raft leader stamps worker events and registrations with a generation, " +
+          "which lets the masters order a worker's decommission reports and heartbeats " +
+          "against admin Recommission events and remove a recommissioned worker from the " +
+          "decommission list. Enable it only after every master in the Raft group runs a " +
+          "version with this config. A master on an older version applies stamped entries " +
+          "without recording generations, and would disagree with the other masters about " +
+          "those workers. While it is false, HA masters keep the decommission list as " +
+          "0.7 did.")
+      .booleanConf
+      .createWithDefault(false)
 
   val MASTER_PERSIST_WORKER_NETWORK_LOCATION: ConfigEntry[Boolean] =
     buildConf("celeborn.master.persist.workerNetworkLocation")

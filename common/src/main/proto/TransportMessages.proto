@@ -221,6 +221,7 @@ message PbMetaRegisterWorkerRequest {
   map<string, PbResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   string networkLocation = 9;
+  bool assignGeneration = 10;
 }
 
 message PbHeartbeatFromWorker {
@@ -266,23 +267,34 @@ message PbWorkerStatus {
   State state = 1;
   int64 stateStartTime = 2;
   map<string, double> stats = 3;
+  // Highest worker event generation the worker has processed. Unset for workers that predate it.
+  optional int64 eventGeneration = 4;
 }
 
 message PbHeartbeatFromWorkerResponse {
   repeated string expiredShuffleKeys = 1;
   bool registered = 2;
   WorkerEventType workerEventType = 3;
+  // Generation of the pending worker event, 0 if it has none.
+  int64 eventGeneration = 4;
 }
 
 message PbWorkerEventInfo {
   WorkerEventType workerEventType = 1;
   int64 eventStartTime = 2;
+  int64 generation = 3;
+}
+
+message PbWorkerDecommissionFence {
+  int64 recommissionGeneration = 1;
+  int64 fence = 2;
 }
 
 message PbWorkerEventRequest {
   repeated PbWorkerInfo workers = 1;
   WorkerEventType workerEventType = 2;
   string requestId = 3;
+  bool assignGeneration = 4;
 }
 
 message PbWorkerEventResponse {
@@ -582,6 +594,8 @@ message PbReportWorkerUnavailable {
 message PbRegisterWorkerResponse {
   bool success = 1;
   string message = 2;
+  // The worker's registration generation, 0 if the master assigns none.
+  int64 eventGeneration = 3;
 }
 
 message PbReserveSlots {
@@ -791,6 +805,7 @@ message PbSnapshotMetaInfo {
   int64 applicationTotalCount = 20;
   map<string, int64> applicationFallbackCounts = 21;
   map<string, PbApplicationInfo> applicationInfos = 22;
+  map<string, PbWorkerDecommissionFence> workerDecommissionFences = 23;
 }
 
 message PbOpenStream {
@@ -984,6 +999,8 @@ message PbPackedWorkerResource {
 message PbReportWorkerDecommission {
   repeated PbWorkerInfo workers = 1;
   string requestId = 2;
+  // Highest worker event generation the worker had processed when it started this drain.
+  optional int64 eventGeneration = 3;
 }
 
 message PbReviseLostShuffles{

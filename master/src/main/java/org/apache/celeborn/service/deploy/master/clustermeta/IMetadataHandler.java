@@ -129,5 +129,14 @@ public interface IMetadataHandler {
 
   void handleApplicationMeta(ApplicationMeta applicationMeta);
 
-  void handleReportWorkerDecommission(List<WorkerInfo> workers, String requestId);
+  /**
+   * @param eventGeneration highest worker event generation the worker had processed when it started
+   *     the drain, or {@link WorkerStatus#UNKNOWN_EVENT_GENERATION} for workers that predate it
+   */
+  void handleReportWorkerDecommission(
+      List<WorkerInfo> workers, long eventGeneration, String requestId);
+
+  default void handleReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
+    handleReportWorkerDecommission(workers, WorkerStatus.UNKNOWN_EVENT_GENERATION, requestId);
+  }
 }
