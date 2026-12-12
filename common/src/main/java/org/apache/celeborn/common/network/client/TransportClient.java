@@ -80,6 +80,7 @@ public class TransportClient implements Closeable {
   private final Channel channel;
   private final TransportResponseHandler handler;
   private volatile boolean timedOut;
+  private volatile boolean rejectedByFollower;
   @Nullable private String clientId;
 
   public TransportClient(Channel channel, TransportResponseHandler handler) {
@@ -346,6 +347,15 @@ public class TransportClient implements Closeable {
    */
   public void removeRpcRequest(long requestId) {
     handler.removeRpcRequest(requestId);
+  }
+
+  /** Marks that a follower master rejected this connection's registration bootstrap. */
+  public void setRejectedByFollower() {
+    this.rejectedByFollower = true;
+  }
+
+  public boolean isRejectedByFollower() {
+    return rejectedByFollower;
   }
 
   /** Mark this channel as having timed out. */
