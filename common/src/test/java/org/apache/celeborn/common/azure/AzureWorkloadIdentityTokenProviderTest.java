@@ -438,6 +438,46 @@ public class AzureWorkloadIdentityTokenProviderTest {
   }
 
   @Test
+  public void testJsonNestingLimit() {
+    int max = AzureWorkloadIdentityTokenProvider.MAX_JSON_DEPTH;
+    Map<String, Object> json = AzureWorkloadIdentityTokenProvider.parseJsonObject(nested(max));
+    assertTrue(json.containsKey("a"));
+    try {
+      AzureWorkloadIdentityTokenProvider.parseJsonObject(nested(max + 1));
+      fail("Expected a parse error for nesting deeper than " + max);
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("nesting deeper than " + max));
+      assertFalse(e.getMessage(), e.getMessage().contains("SYNTHETIC-MARKER"));
+    }
+  }
+
+  @Test
+  public void testTooDeeplyNestedResponseIsRejected() throws IOException {
+    int max = AzureWorkloadIdentityTokenProvider.MAX_JSON_DEPTH;
+    responses.add(new TokenResponse(200, nested(max + 1), null));
+    try {
+      newProvider().getAccessToken();
+      fail("Expected an IOException");
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("access_token"));
+      assertFalse(e.getMessage(), e.getMessage().contains("SYNTHETIC-MARKER"));
+    }
+  }
+
+  /** An object with {@code depth} levels of objects and arrays, ending in a marker string. */
+  private static String nested(int depth) {
+    StringBuilder sb = new StringBuilder("{\"a\":");
+    for (int i = 1; i < depth; i++) {
+      sb.append('[');
+    }
+    sb.append("\"SYNTHETIC-MARKER\"");
+    for (int i = 1; i < depth; i++) {
+      sb.append(']');
+    }
+    return sb.append('}').toString();
+  }
+
+  @Test
   public void testParseJsonObject() {
     Map<String, Object> json =
         AzureWorkloadIdentityTokenProvider.parseJsonObject(
