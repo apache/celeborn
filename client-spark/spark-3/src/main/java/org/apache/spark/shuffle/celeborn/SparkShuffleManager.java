@@ -320,11 +320,7 @@ public class SparkShuffleManager implements ShuffleManager {
     if (listener != null) {
       try {
         listener.onShuffleRegistered(
-            shuffleId,
-            dependency.rdd().getNumPartitions(),
-            dependency.partitioner().numPartitions(),
-            fallback,
-            celebornConf.clientStageRerunEnabled());
+            shuffleId, dependency, fallback, celebornConf.clientStageRerunEnabled());
       } catch (RuntimeException e) {
         logger.warn("Failed to report shuffle registration for {}", shuffleId, e);
       }
@@ -334,6 +330,14 @@ public class SparkShuffleManager implements ShuffleManager {
 
   @Override
   public boolean unregisterShuffle(int appShuffleId) {
+    ShuffleRegistrationListener listener = shuffleRegistrationListener;
+    if (listener != null) {
+      try {
+        listener.onShuffleUnregistered(appShuffleId);
+      } catch (RuntimeException e) {
+        logger.warn("Failed to report shuffle unregistration for {}", appShuffleId, e);
+      }
+    }
     if (sortShuffleIds.remove(appShuffleId)) {
       return sortShuffleManager().unregisterShuffle(appShuffleId);
     }
@@ -639,9 +643,13 @@ public class SparkShuffleManager implements ShuffleManager {
     return this.failedShuffleCleaner;
   }
 
-  @FunctionalInterface
   interface ShuffleRegistrationListener {
     void onShuffleRegistered(
-        int appShuffleId, int mappers, int partitions, boolean fallback, boolean stageRerun);
+        int appShuffleId,
+        ShuffleDependency<?, ?, ?> dependency,
+        boolean fallback,
+        boolean stageRerun);
+
+    void onShuffleUnregistered(int appShuffleId);
   }
 }

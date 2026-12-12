@@ -114,15 +114,7 @@ private[celeborn] class CelebornListener(
         mayUpdate()
       }
     case e: CelebornRegisteredShuffleEvent if pluginEnabled =>
-      kvstore.write(RegisteredShuffleUIData(
-        e.appShuffleId,
-        e.mappers,
-        e.partitions,
-        e.fallback,
-        e.stageRerun))
-      if (!e.fallback && !e.stageRerun) {
-        unreferencedShuffleStatuses.remove((e.appShuffleId, e.appShuffleId))
-      }
+      writeRegistration(e)
       if (!hasRegistrationReference(e.appShuffleId)) {
         unreferencedRegistrations.add(e.appShuffleId)
         if (unreferencedRegistrations.size > retainedShuffles) {
@@ -217,7 +209,21 @@ private[celeborn] class CelebornListener(
     }.toMap))
   }
 
+  private def writeRegistration(e: CelebornRegisteredShuffleEvent): Unit = {
+    kvstore.write(RegisteredShuffleUIData(
+      e.appShuffleId,
+      e.mappers,
+      e.partitions,
+      e.fallback,
+      e.stageRerun))
+    if (!e.fallback && !e.stageRerun) {
+      unreferencedShuffleStatuses.remove((e.appShuffleId, e.appShuffleId))
+    }
+  }
+
   private def onShuffleStage(event: CelebornShuffleStageEvent): Unit = {
+    // A physical mapping may have already created the row before the producer event.
+    event.registration.filter(_.appShuffleId == event.appShuffleId).foreach(writeRegistration)
     val row = ShuffleStageUIData(event.appShuffleId, event.stageId, event.attempt, event.shuffleId)
     val rowClass = classOf[ShuffleStageUIData]
     if (row.shuffleId.isDefined || !hasShuffleStage(row)) {

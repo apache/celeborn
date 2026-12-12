@@ -28,13 +28,22 @@ private[celeborn] case class CelebornRegisteredShuffleEvent(
     fallback: Boolean,
     stageRerun: Boolean) extends SparkListenerEvent
 
+// Replay uses the stage snapshot. Only the driver's queues need to release registrations.
+private[celeborn] case class CelebornShuffleRegistrationsRemoved(
+    appShuffleIds: List[Int],
+    onlyIfPending: Boolean)
+  extends SparkListenerEvent {
+  override protected[spark] def logEvent: Boolean = false
+}
+
 private[celeborn] case class CelebornShuffleStageEvent(
     appShuffleId: Int,
     stageId: Int,
     attempt: Int,
     shuffleId: Option[Int],
     available: Option[Boolean] = None,
-    fetchStatus: Option[FetchStatus] = None) extends SparkListenerEvent
+    fetchStatus: Option[FetchStatus] = None,
+    registration: Option[CelebornRegisteredShuffleEvent] = None) extends SparkListenerEvent
 
 private[celeborn] case class CelebornShuffleFetchStatusEvent(
     appShuffleId: Int,

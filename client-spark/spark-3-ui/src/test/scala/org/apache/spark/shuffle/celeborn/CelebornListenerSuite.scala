@@ -439,6 +439,25 @@ class CelebornListenerSuite {
   }
 
   @Test
+  def producerRestoresRegistrationWhenMappingArrivesFirst(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf())
+    val registration = CelebornRegisteredShuffleEvent(1, 3, 4, false, true)
+    listener.onOtherEvent(CelebornShuffleStageEvent(1, 6, 0, Some(7), fetchStatus = Some(PENDING)))
+    listener.onOtherEvent(CelebornShuffleStageEvent(
+      1,
+      6,
+      0,
+      None,
+      registration = Some(registration)))
+
+    val rows = new CelebornStatusStore(store).registeredShuffles()
+    assertEquals(Seq(Some(7)), rows.map(_.shuffleId))
+    assertEquals(Some(PENDING), rows.head.fetchStatus)
+    assertEquals(Some(RegisteredShuffleUIData(1, 3, 4, false, true)), rows.head.registration)
+  }
+
+  @Test
   def fallbackRegistrationSurvivesWhileItsProducerStageIsRetained(): Unit = {
     val store = new InMemoryStore()
     val statusStore = new CelebornStatusStore(store)

@@ -17,17 +17,19 @@
 
 package org.apache.spark.shuffle.celeborn
 
+import java.lang.ref.WeakReference
 import java.util
+import java.util.concurrent.TimeUnit
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.Try
 
-import org.apache.spark.{SparkContext, SparkEnv}
+import org.apache.spark.{ShuffleDependency, SparkContext, SparkEnv}
 import org.apache.spark.api.plugin.{DriverPlugin, PluginContext, SparkPlugin}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
-import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageSubmitted}
 import org.apache.spark.shuffle.celeborn.ui.CelebornUITab
 
 import org.apache.celeborn.client.listener.ShuffleMappingListener
@@ -102,33 +104,44 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
   override def shutdown(): Unit = {}
 
   private def registerShuffleDetails(manager: SparkShuffleManager): Unit = {
-    manager.registerShuffleRegistrationListener((id, mappers, partitions, fallback, stageRerun) => {
-      sc.listenerBus.post(CelebornRegisteredShuffleEvent(
-        id,
-        mappers,
-        partitions,
-        fallback,
-        stageRerun))
-      if (!fallback && !stageRerun) {
-        val status = if (mappers == 0) FetchStatus.AVAILABLE else FetchStatus.PENDING
-        sc.listenerBus.post(CelebornShuffleFetchStatusEvent(id, id, status))
-      }
-    })
-
-    def stageListener(record: CelebornShuffleStageEvent => Unit): SparkListener =
-      new SparkListener {
-        override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
-          val stage = event.stageInfo
-          stage.shuffleDepId.foreach { shuffleId =>
-            record(CelebornShuffleStageEvent(shuffleId, stage.stageId, stage.attemptNumber(), None))
+    val timeouts = new ShuffleRegistrationTimeouts()
+    manager.registerShuffleRegistrationListener(
+      new SparkShuffleManager.ShuffleRegistrationListener {
+        override def onShuffleRegistered(
+            id: Int,
+            dependency: ShuffleDependency[_, _, _],
+            fallback: Boolean,
+            stageRerun: Boolean): Unit = {
+          val mappers = dependency.rdd.getNumPartitions
+          val expired = timeouts.register(id, new WeakReference(dependency))
+          if (expired.nonEmpty) {
+            sc.listenerBus.post(CelebornShuffleRegistrationsRemoved(expired, onlyIfPending = true))
+          }
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(
+            id,
+            mappers,
+            dependency.partitioner.numPartitions,
+            fallback,
+            stageRerun))
+          if (!fallback && !stageRerun) {
+            val status = if (mappers == 0) FetchStatus.AVAILABLE else FetchStatus.PENDING
+            sc.listenerBus.post(CelebornShuffleFetchStatusEvent(id, id, status))
           }
         }
-      }
-    sc.addSparkListener(stageListener(listener.onOtherEvent))
+
+        override def onShuffleUnregistered(id: Int): Unit = {
+          timeouts.remove(id)
+          sc.listenerBus.post(CelebornShuffleRegistrationsRemoved(List(id), onlyIfPending = false))
+        }
+      })
+
+    sc.addSparkListener(new CelebornShuffleStageListener(timeouts, listener.onOtherEvent))
     // LiveListenerBus rejects new posts during shutdown. Record the association on the
     // event logger's own queue as it drains the original stage submission.
     sc.eventLogger.foreach(logger =>
-      sc.listenerBus.addToEventLogQueue(stageListener(logger.onOtherEvent)))
+      sc.listenerBus.addToEventLogQueue(new CelebornShuffleStageListener(
+        timeouts,
+        logger.onOtherEvent)))
 
     val retainedStages = sc.conf.get(MAX_RETAINED_STAGES)
     val mappings = mutable.LinkedHashMap.empty[(Int, Int, Int), (Int, FetchStatus)]
@@ -183,5 +196,73 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
         }
       }
     })
+  }
+}
+
+// Spark can skip unregister for dependencies abandoned before scheduling. Give them a week
+// before checking for collection, and recheck live dependencies a week later. Decide once on
+// the driver so a slow listener queue cannot observe a later clock or garbage collection.
+private[celeborn] class ShuffleRegistrationTimeouts(
+    nanoTime: () => Long = () => System.nanoTime()) {
+  private val pending = mutable.LinkedHashMap.empty[Int, (Long, WeakReference[AnyRef])]
+  private val timeout = TimeUnit.DAYS.toNanos(7)
+
+  def register(id: Int, dependency: WeakReference[AnyRef]): List[Int] = synchronized {
+    val now = nanoTime()
+    var expired = List.empty[Int]
+    while (pending.headOption.exists { case (_, (since, _)) => now - since >= timeout }) {
+      val (shuffleId, (_, ref)) = pending.head
+      pending.remove(shuffleId)
+      if (ref.get() == null) {
+        expired = shuffleId :: expired
+      } else {
+        pending(shuffleId) = (now, ref)
+      }
+    }
+    pending(id) = (now, dependency)
+    expired
+  }
+
+  def remove(id: Int): Unit = synchronized {
+    pending.remove(id)
+  }
+}
+
+private[celeborn] class CelebornShuffleStageListener(
+    timeouts: ShuffleRegistrationTimeouts,
+    record: CelebornShuffleStageEvent => Unit) extends SparkListener {
+
+  // A producer submission may be queued ahead of a timeout. Apply both in queue order.
+  private val pending = mutable.HashMap.empty[Int, CelebornRegisteredShuffleEvent]
+  private val started = mutable.HashMap.empty[Int, CelebornRegisteredShuffleEvent]
+
+  override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+    case e: CelebornRegisteredShuffleEvent => pending(e.appShuffleId) = e
+    case CelebornShuffleRegistrationsRemoved(ids, onlyIfPending) =>
+      ids.foreach { id =>
+        pending.remove(id)
+        if (!onlyIfPending) started.remove(id)
+      }
+    case _ =>
+  }
+
+  override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
+    val stage = event.stageInfo
+    stage.shuffleDepId.foreach { id =>
+      record(CelebornShuffleStageEvent(
+        id,
+        stage.stageId,
+        stage.attemptNumber(),
+        None,
+        registration = startProducer(id)))
+    }
+  }
+
+  def startProducer(id: Int): Option[CelebornRegisteredShuffleEvent] = {
+    pending.remove(id).foreach { registration =>
+      timeouts.remove(id)
+      started(id) = registration
+    }
+    started.get(id)
   }
 }

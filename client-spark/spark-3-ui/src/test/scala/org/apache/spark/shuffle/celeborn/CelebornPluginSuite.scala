@@ -17,6 +17,7 @@
  */
 package org.apache.spark.shuffle.celeborn
 
+import java.lang.ref.WeakReference
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,7 +29,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.spark.{HashPartitioner, SecurityManager, ShuffleDependency, SparkConf, SparkContext, SparkEnv}
 import org.apache.spark.deploy.history.CelebornHistoryServerTestUtils
-import org.apache.spark.scheduler.{JobSucceeded, ReplayListenerBus, SparkListener, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd}
+import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
+import org.apache.spark.scheduler.{JobSucceeded, ReplayListenerBus, SparkListener, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd, SparkListenerJobStart}
 import org.apache.spark.shuffle.celeborn.ui.CelebornUITab
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
 import org.apache.spark.status.ElementTrackingStore
@@ -200,6 +202,7 @@ class CelebornPluginSuite {
       val legacyMapping = mapper.valueToTree[ObjectNode](
         CelebornShuffleStageEvent(10, 10, 0, Some(13), available = Some(true)))
       legacyMapping.remove("fetchStatus")
+      legacyMapping.remove("registration")
       assertTrue(replayBus.replay(
         Iterator(
           mapper.writeValueAsString(CelebornShuffleInvalidatedEvent(9, 11)),
@@ -366,6 +369,100 @@ class CelebornPluginSuite {
   }
 
   @Test
+  def onlyCollectedDependenciesExpireAfterAWeek(): Unit = {
+    var now = 0L
+    val timeouts = new ShuffleRegistrationTimeouts(() => now)
+    val live = new WeakReference[AnyRef](this)
+    val abandoned = new WeakReference[AnyRef](this)
+    timeouts.register(1, live)
+    timeouts.register(2, abandoned)
+    timeouts.register(3, abandoned)
+    timeouts.remove(3)
+    abandoned.clear()
+
+    now = TimeUnit.DAYS.toNanos(7) - 1
+    assertTrue(timeouts.register(4, abandoned).isEmpty)
+    now += 1
+    assertEquals(List(2), timeouts.register(5, live))
+    live.clear()
+    now += TimeUnit.DAYS.toNanos(7)
+    assertEquals(Set(1, 4, 5), timeouts.register(6, live).toSet)
+  }
+
+  @Test
+  def queuedProducerKeepsItsSnapshotUntilUnregister(): Unit = {
+    val timeouts = new ShuffleRegistrationTimeouts()
+    val listener = new CelebornShuffleStageListener(timeouts, _ => ())
+    val registration = CelebornRegisteredShuffleEvent(1, 2, 3, true, true)
+    listener.onOtherEvent(registration)
+    listener.onOtherEvent(registration.copy(appShuffleId = 2))
+    assertEquals(Some(registration), listener.startProducer(1))
+    listener.onOtherEvent(CelebornShuffleRegistrationsRemoved(List(1, 2), onlyIfPending = true))
+    assertEquals(None, listener.startProducer(2))
+    assertEquals(Some(registration), listener.startProducer(1))
+
+    listener.onOtherEvent(registration.copy(appShuffleId = 3))
+    listener.onOtherEvent(CelebornShuffleRegistrationsRemoved(List(1, 3), onlyIfPending = false))
+    assertEquals(None, listener.startProducer(1))
+    assertEquals(None, listener.startProducer(3))
+  }
+
+  private def fallbackWithEvictedRegistration(sc: SparkContext) = {
+    val shuffled = sc.parallelize(Seq(1 -> 2), 2).partitionBy(new HashPartitioner(3))
+    val id = shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+    // Fill the default history with lightweight registrations before running the producer.
+    val limit = sc.conf.get(MAX_RETAINED_STAGES)
+    (1 to limit).foreach { offset =>
+      sc.listenerBus.post(CelebornRegisteredShuffleEvent(id + offset, 1, 1, true, true))
+    }
+    sc.listenerBus.waitUntilEmpty()
+    val store = new CelebornStatusStore(sc.statusStore.store)
+    val rows = store.registeredShuffles()
+    assertEquals(limit, rows.size)
+    assertFalse(rows.exists(_.appShuffleId == id))
+    (shuffled, id)
+  }
+
+  @Test
+  def liveAndHistoryRestoreEvictedRegistrationWhenProducerStarts(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.celeborn.client.spark.shuffle.fallback.policy", "ALWAYS")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      def checkProducer(ui: SparkUI, id: Int): Unit = {
+        val rows = new CelebornStatusStore(ui.store.store).registeredShuffles()
+        val producer = rows.find(row => row.appShuffleId == id && row.stage.isDefined)
+        assertEquals(
+          Some((2, 3)),
+          producer.flatMap(_.registration).map(r =>
+            (r.mappers, r.partitions)))
+        assertTrue(page(ui, Map("sparkShuffleId" -> id.toString)).contains("Spark fallback"))
+      }
+      val shuffleId =
+        try {
+          val (shuffled, id) = fallbackWithEvictedRegistration(sc)
+          assertEquals(1L, shuffled.count())
+          SparkEnv.get.shuffleManager.unregisterShuffle(id)
+          sc.listenerBus.waitUntilEmpty()
+          val ui = createUI(sc)
+          new CelebornUITab(new CelebornStatusStore(sc.statusStore.store), ui)
+          checkProducer(ui, id)
+          id
+        } finally {
+          sc.stop()
+        }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId)(checkProducer(_, shuffleId))
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
   def historyReplaysProducerStageQueuedDuringShutdown(): Unit = {
     val logs = Utils.createTempDir()
     try {
@@ -383,20 +480,20 @@ class CelebornPluginSuite {
         field.setAccessible(true)
         val stopped = field.get(bus).asInstanceOf[AtomicBoolean]
         val holdStages = new SparkListener {
-          override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-            case _: CelebornRegisteredShuffleEvent =>
-              // Keep the subsequent StageSubmitted queued until posts are disabled.
-              val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-              while (!stopped.get() && System.nanoTime() < deadline) {
-                Thread.sleep(10)
-              }
-              if (stopped.get()) queuesDrainedAfterStop.countDown()
-            case _ =>
+          override def onJobStart(event: SparkListenerJobStart): Unit = {
+            // Keep the subsequent StageSubmitted queued until posts are disabled.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (!stopped.get() && System.nanoTime() < deadline) {
+              Thread.sleep(10)
+            }
+            if (stopped.get()) queuesDrainedAfterStop.countDown()
           }
         }
+        val (shuffled, id) = fallbackWithEvictedRegistration(sc)
         sc.addSparkListener(holdStages)
         bus.addToEventLogQueue(holdStages)
-        assertEquals(2L, sc.parallelize(1 to 2, 2).repartition(1).count())
+        assertEquals(1L, shuffled.count())
+        SparkEnv.get.shuffleManager.unregisterShuffle(id)
       } finally {
         sc.stop()
       }
