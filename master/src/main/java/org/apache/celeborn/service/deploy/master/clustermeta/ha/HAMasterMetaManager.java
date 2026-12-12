@@ -505,6 +505,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
                       .setInternalPort(internalPort)
                       .setNetworkLocation(networkLocation)
                       .putAllDisks(MetaUtil.toPbDiskInfos(disks))
+                      .setAssignGeneration(conf.masterHaWorkerEventGenerationEnabled())
                       .build())
               .build();
       if (heartbeatAggregator != null) {
@@ -566,6 +567,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
                       .setWorkerEventType(
                           ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue))
                       .addAllWorkerAddress(addrs)
+                      .setAssignGeneration(conf.masterHaWorkerEventGenerationEnabled())
                       .build())
               .build());
     } catch (CelebornRuntimeException e) {
@@ -576,18 +578,21 @@ public class HAMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
-  public void handleReportWorkerDecommission(List<WorkerInfo> workers, String requestId) {
+  public void handleReportWorkerDecommission(
+      List<WorkerInfo> workers, long eventGeneration, String requestId) {
     try {
       List<ResourceProtos.WorkerAddress> addrs =
           workers.stream().map(MetaUtil::infoToAddr).collect(Collectors.toList());
+      ResourceProtos.ReportWorkerDecommissionRequest.Builder report =
+          ResourceProtos.ReportWorkerDecommissionRequest.newBuilder().addAllWorkers(addrs);
+      if (eventGeneration != WorkerStatus.UNKNOWN_EVENT_GENERATION) {
+        report.setEventGeneration(eventGeneration);
+      }
       ratisServer.submitRequest(
           ResourceRequest.newBuilder()
               .setCmdType(Type.ReportWorkerDecommission)
               .setRequestId(MasterClient.genRequestId())
-              .setReportWorkerDecommissionRequest(
-                  ResourceProtos.ReportWorkerDecommissionRequest.newBuilder()
-                      .addAllWorkers(addrs)
-                      .build())
+              .setReportWorkerDecommissionRequest(report.build())
               .build());
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle worker decommission failed!", e);

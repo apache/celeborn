@@ -685,10 +685,13 @@ private[celeborn] class Master(
         context,
         handleReportNodeUnavailable(context, failedWorkers, requestId))
 
-    case ReportWorkerDecommission(workers: util.List[WorkerInfo], requestId: String) =>
+    case ReportWorkerDecommission(
+          workers: util.List[WorkerInfo],
+          eventGeneration: Option[Long],
+          requestId: String) =>
       executeWithLeaderChecker(
         context,
-        handleWorkerDecommission(context, workers, requestId))
+        handleWorkerDecommission(context, workers, eventGeneration, requestId))
 
     case pb: PbReviseLostShuffles =>
       checkAuth(context, pb.getAppId)
@@ -880,7 +883,8 @@ private[celeborn] class Master(
         expiredShuffleKeys,
         current,
         event.map(_.getEventType).getOrElse(WorkerEventType.None),
-        registrationId)
+        registrationId,
+        event.map(_.getGeneration).getOrElse(0L))
     }
     context.reply(response)
   }
@@ -996,7 +1000,10 @@ private[celeborn] class Master(
 
     val previous = Option(statusSystem.workersMap.get(workerToRegister.toUniqueId))
     if (registrationId.nonEmpty && previous.exists(_.registrationId == registrationId)) {
-      context.reply(RegisterWorkerResponse(true, ""))
+      context.reply(RegisterWorkerResponse(
+        true,
+        "",
+        statusSystem.getRegistrationGeneration(workerToRegister)))
       return
     }
 
@@ -1024,7 +1031,10 @@ private[celeborn] class Master(
       registrationId,
       requestId)
     logInfo(s"Registered worker $workerToRegister.")
-    context.reply(RegisterWorkerResponse(true, message))
+    context.reply(RegisterWorkerResponse(
+      true,
+      message,
+      statusSystem.getRegistrationGeneration(workerToRegister)))
   }
 
   @VisibleForTesting
@@ -1309,10 +1319,14 @@ private[celeborn] class Master(
   private def handleWorkerDecommission(
       context: RpcCallContext,
       workers: util.List[WorkerInfo],
+      eventGeneration: Option[Long],
       requestId: String): Unit = {
-    logInfo(s"Receive ReportWorkerDecommission $workers, current decommission workers" +
-      s"${statusSystem.excludedWorkers}")
-    statusSystem.handleReportWorkerDecommission(workers, requestId)
+    logInfo(s"Receive ReportWorkerDecommission $workers with event generation" +
+      s" $eventGeneration, current decommission workers ${statusSystem.decommissionWorkers}")
+    statusSystem.handleReportWorkerDecommission(
+      workers,
+      eventGeneration.getOrElse(WorkerStatus.UNKNOWN_EVENT_GENERATION),
+      requestId)
     context.reply(OneWayMessageResponse)
   }
 

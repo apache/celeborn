@@ -210,18 +210,32 @@ public class MetaUtil {
   }
 
   public static ResourceProtos.WorkerStatus toPbWorkerStatus(WorkerStatus workerStatus) {
-    return ResourceProtos.WorkerStatus.newBuilder()
-        .setState(ResourceProtos.WorkerStatus.State.forNumber(workerStatus.getStateValue()))
-        .setStateStartTime(workerStatus.getStateStartTime())
-        .build();
+    ResourceProtos.WorkerStatus.Builder builder =
+        ResourceProtos.WorkerStatus.newBuilder()
+            .setState(ResourceProtos.WorkerStatus.State.forNumber(workerStatus.getStateValue()))
+            .setStateStartTime(workerStatus.getStateStartTime());
+    if (workerStatus.hasEventGeneration()) {
+      builder.setEventGeneration(workerStatus.getEventGeneration());
+    }
+    return builder.build();
   }
 
   public static WorkerStatus fromPbWorkerStatus(ResourceProtos.WorkerStatus workerStatus) {
-    return new WorkerStatus(workerStatus.getState().getNumber(), workerStatus.getStateStartTime());
+    return new WorkerStatus(
+        workerStatus.getState().getNumber(),
+        workerStatus.getStateStartTime(),
+        workerStatus.hasEventGeneration()
+            ? workerStatus.getEventGeneration()
+            : WorkerStatus.UNKNOWN_EVENT_GENERATION);
   }
 
   public static WorkerStatus fromPbWorkerStatus(PbWorkerStatus pbWorkerStatus) {
+    // Presence, not value: a new worker that has processed no event sends 0.
     return new WorkerStatus(
-        pbWorkerStatus.getState().getNumber(), pbWorkerStatus.getStateStartTime());
+        pbWorkerStatus.getState().getNumber(),
+        pbWorkerStatus.getStateStartTime(),
+        pbWorkerStatus.hasEventGeneration()
+            ? pbWorkerStatus.getEventGeneration()
+            : WorkerStatus.UNKNOWN_EVENT_GENERATION);
   }
 }
