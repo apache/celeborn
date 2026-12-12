@@ -197,8 +197,36 @@ absent.
 {{- end -}}
 {{- end -}}
 {{- $nonDirHostPaths := list "File" "FileOrCreate" "Socket" "CharDevice" "BlockDevice" -}}
+{{- $podNameEnvVars := dict -}}
+{{- $drain := $worker.drain | default dict -}}
+{{- if and (kindIs "map" $drain) (eq (toString ($drain.enabled | default false) | trim | lower) "true") -}}
+{{- $_ := set $podNameEnvVars "POD_NAME" true -}}
+{{- end -}}
+{{- range $env := ($worker.env | default list) -}}
+{{- if kindIs "map" $env -}}
+{{- $envName := $env.name | default "" | toString | trim -}}
+{{- if $envName -}}
+{{- $hasValue := and (hasKey $env "value") (not (kindIs "invalid" $env.value)) (ne (toString $env.value) "") -}}
+{{- $vf := $env.valueFrom | default dict -}}
+{{- $isMetadataName := false -}}
+{{- if and (not $hasValue) (kindIs "map" $vf) (hasKey $vf "fieldRef") (kindIs "map" $vf.fieldRef) -}}
+{{- if and (not (hasKey $vf "configMapKeyRef")) (not (hasKey $vf "secretKeyRef")) (not (hasKey $vf "resourceFieldRef")) -}}
+{{- if eq ($vf.fieldRef.fieldPath | default "" | toString | trim) "metadata.name" -}}
+{{- $isMetadataName = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $isMetadataName -}}
+{{- $_ := set $podNameEnvVars $envName true -}}
+{{- else -}}
+{{- $_ := unset $podNameEnvVars $envName -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $durableMount := "" -}}
 {{- $ephemeralMount := "" -}}
+{{- $sawSharedMount := false -}}
 {{- range $mount := ($worker.volumeMounts | default list) -}}
 {{- if and (kindIs "map" $mount) (not $durableMount) -}}
 {{- $mountName := $mount.name | default "" | toString -}}
@@ -218,17 +246,36 @@ absent.
 {{- end -}}
 {{- else if hasKey $volByName $mountName -}}
 {{- $vol := get $volByName $mountName -}}
+{{- if or (and (hasKey $vol "persistentVolumeClaim") (kindIs "map" $vol.persistentVolumeClaim)) (and (hasKey $vol "nfs") (kindIs "map" $vol.nfs)) -}}
+{{- $volReadOnly := false -}}
 {{- if and (hasKey $vol "persistentVolumeClaim") (kindIs "map" $vol.persistentVolumeClaim) -}}
-{{- if ne (toString ($vol.persistentVolumeClaim.readOnly | default false) | trim | lower) "true" -}}
+{{- $volReadOnly = eq (toString ($vol.persistentVolumeClaim.readOnly | default false) | trim | lower) "true" -}}
+{{- else -}}
+{{- $volReadOnly = eq (toString ($vol.nfs.readOnly | default false) | trim | lower) "true" -}}
+{{- end -}}
+{{- if not $volReadOnly -}}
+{{- $hasSubPath := and (hasKey $mount "subPath") (not (kindIs "invalid" $mount.subPath)) (ne (toString $mount.subPath | trim) "") -}}
+{{- $subPathExpr := $mount.subPathExpr | default "" | toString | trim -}}
+{{- $isolated := false -}}
+{{- if and (not $hasSubPath) $subPathExpr (not (hasPrefix "/" $subPathExpr)) (not (regexMatch `(^|/)\.\.(/|$)` $subPathExpr)) -}}
+{{- range $envName, $_ := $podNameEnvVars -}}
+{{- if not $isolated -}}
+{{- $pattern := printf `(^|[^$])(\$\$)*\$\(%s\)` (regexQuoteMeta $envName) -}}
+{{- if regexMatch $pattern $subPathExpr -}}
+{{- $isolated = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $isolated -}}
 {{- $durableMount = $mountPath -}}
+{{- else -}}
+{{- $sawSharedMount = true -}}
+{{- end -}}
 {{- end -}}
 {{- else if and (hasKey $vol "hostPath") (kindIs "map" $vol.hostPath) -}}
 {{- $hpType := $vol.hostPath.type | default "" | toString -}}
 {{- if not (has $hpType $nonDirHostPaths) -}}
-{{- $durableMount = $mountPath -}}
-{{- end -}}
-{{- else if and (hasKey $vol "nfs") (kindIs "map" $vol.nfs) -}}
-{{- if ne (toString ($vol.nfs.readOnly | default false) | trim | lower) "true" -}}
 {{- $durableMount = $mountPath -}}
 {{- end -}}
 {{- else if and (not $ephemeralMount) (hasKey $vol "emptyDir") (kindIs "map" $vol.emptyDir) -}}
@@ -253,6 +300,9 @@ absent.
 {{- end -}}
 {{- $selectedMount := $durableMount | default $ephemeralMount -}}
 {{- if not $selectedMount -}}
+{{- if $sawSharedMount -}}
+{{- fail "worker.recovery cannot derive recoverPath from a shared persistentVolumeClaim or nfs volume without per-pod isolation; use worker.volumeClaimTemplates, set volumeMounts[].subPathExpr using an env var from metadata.name, or set worker.recovery.recoverPath on per-worker storage" -}}
+{{- end -}}
 {{- fail "worker.recovery needs worker.recovery.recoverPath, or a writable worker.volumeMounts entry backed by a storage volume or volumeClaimTemplate" -}}
 {{- end -}}
 {{- $path = printf "%s/recover" (trimSuffix "/" $selectedMount) -}}
