@@ -18,10 +18,15 @@
 #pragma once
 
 #include <fmt/chrono.h>
+#include <folly/SocketAddress.h>
+#include <folly/futures/Future.h>
 #include <folly/io/IOBuf.h>
 #include <wangle/bootstrap/ClientBootstrap.h>
 #include <wangle/channel/EventBaseHandler.h>
 #include <wangle/service/ClientDispatcher.h>
+#include <chrono>
+#include <mutex>
+#include <optional>
 
 #include "celeborn/conf/CelebornConf.h"
 #include "celeborn/network/Message.h"
@@ -31,6 +36,7 @@
 
 namespace celeborn {
 namespace network {
+
 /**
  * MessageSerializeHandler serializes Message into folly::IOBuf when write(),
  * and deserializes folly::IOBuf into Message when read().
@@ -74,13 +80,28 @@ class TransportClient {
   TransportClient(
       std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
       std::unique_ptr<MessageDispatcher> dispatcher,
-      Timeout defaultTimeout);
+      Timeout defaultTimeout,
+      std::shared_ptr<folly::IOThreadPoolExecutor> clientExecutor = nullptr,
+      std::optional<folly::SocketAddress> peerAddress = std::nullopt);
+
+  TransportClient(const TransportClient&) = delete;
+  TransportClient& operator=(const TransportClient&) = delete;
 
   virtual RpcResponse sendRpcRequestSync(const RpcRequest& request) {
     return sendRpcRequestSync(request, defaultTimeout_);
   }
 
   virtual RpcResponse sendRpcRequestSync(
+      const RpcRequest& request,
+      Timeout timeout);
+
+  // Queue a bounded RPC after earlier work on the socket's EventBase. Return
+  // nullopt if the connection retired before submission. Call from a read
+  // thread, since it waits for the RPC response.
+  std::optional<RpcResponse> sendRpcRequestSyncIfActive(
+      const RpcRequest& request);
+
+  std::optional<RpcResponse> sendRpcRequestSyncIfActive(
       const RpcRequest& request,
       Timeout timeout);
 
@@ -103,16 +124,36 @@ class TransportClient {
       FetchChunkSuccessCallback onSuccess,
       FetchChunkFailureCallback onFailure);
 
-  bool active() const {
-    return dispatcher_->isAvailable();
+  // Report socket write success or failure, inline or on the transport thread.
+  virtual void sendRpcRequestWithoutResponse(
+      const RpcRequest& request,
+      std::function<void(bool)> onWriteComplete);
+
+  // Submit a best-effort close on the socket's EventBase, without waiting
+  // for that EventBase. Later RPCs from the same caller preserve write order.
+  void submitStreamClose(
+      RpcRequest request,
+      std::chrono::steady_clock::time_point deadline,
+      std::function<void(bool)> onWriteComplete);
+
+  // A reader switching replicas must be able to drop its client even when
+  // the old socket's EventBase is stalled.
+  void deferConnectionTeardown() noexcept;
+
+  bool active() const;
+
+  const std::optional<folly::SocketAddress>& peerAddress() const {
+    return peerAddress_;
   }
 
-  ~TransportClient() = default;
+  ~TransportClient();
 
  private:
-  std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client_;
-  std::unique_ptr<MessageDispatcher> dispatcher_;
+  struct Connection;
+
+  std::shared_ptr<Connection> connection_;
   Timeout defaultTimeout_;
+  const std::optional<folly::SocketAddress> peerAddress_;
 };
 
 class MessagePipelineFactory
@@ -121,6 +162,12 @@ class MessagePipelineFactory
   SerializePipeline::Ptr newPipeline(
       std::shared_ptr<folly::AsyncTransport> sock) override;
 };
+
+// Opens a private client on the calling EventBase. Use and release the result
+// on that same EventBase.
+folly::Future<std::unique_ptr<TransportClient>> connectForStreamCleanup(
+    const folly::SocketAddress& address,
+    std::chrono::steady_clock::time_point deadline);
 
 class TransportClientFactory {
  public:

@@ -18,16 +18,22 @@
 package org.apache.celeborn.service.deploy.cluster
 
 import java.io.File
-import java.nio.file.Files
+import java.nio.channels.FileChannel
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths, StandardCopyOption, StandardOpenOption}
 import java.util
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
+import scala.collection.JavaConverters._
 import scala.io.Source
 import scala.util.Random
 
 import org.junit.Assert
 import org.scalatest.BeforeAndAfterAll
+import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.SpanSugar._
 
 import org.apache.celeborn.client.{LifecycleManager, ShuffleClientImpl}
 import org.apache.celeborn.client.read.MetricsCallback
@@ -37,11 +43,15 @@ import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.protocol.CompressionCodec
 import org.apache.celeborn.common.util.Utils.runCommand
 import org.apache.celeborn.service.deploy.MiniClusterFeature
+import org.apache.celeborn.service.deploy.worker.WorkerSource
 
 trait JavaCppHybridReadWriteTestBase extends AnyFunSuite
   with Logging with MiniClusterFeature with BeforeAndAfterAll {
 
   var masterPort = 0
+
+  private def cppReaderExecutable: String =
+    new File("cpp/build/celeborn/tests/cppDataSumWithReaderClient").getAbsolutePath
 
   override def beforeAll(): Unit = {
     logInfo("test initialized, setup Celeborn mini cluster")
@@ -126,14 +136,10 @@ trait JavaCppHybridReadWriteTestBase extends AnyFunSuite
       // Launch cpp reader to read data, calculate result and write to specific result file.
       val lifecycleManagerHost = lifecycleManager.getHost
       val lifecycleManagerPort = lifecycleManager.getPort
-      val projectDirectory = new File(new File(".").getAbsolutePath)
-      val cppBinRelativeDirectory = "cpp/build/celeborn/tests/"
-      val cppBinFileName = "cppDataSumWithReaderClient"
-      val cppBinFilePath = s"$projectDirectory/$cppBinRelativeDirectory/$cppBinFileName"
       val cppCodec = codec.name()
       // Execution command: $exec lifecycleManagerHost lifecycleManagerPort appUniqueId shuffleId attemptId numPartitions cppResultFile cppCodec
       val command = Seq(
-        cppBinFilePath,
+        cppReaderExecutable,
         lifecycleManagerHost,
         lifecycleManagerPort.toString,
         appUniqueId,
@@ -163,6 +169,174 @@ trait JavaCppHybridReadWriteTestBase extends AnyFunSuite
       lifecycleManager.stop()
       shuffleClient.shutdown()
       Files.deleteIfExists(cppResultFile)
+    }
+  }
+
+  def testJavaWriteCppLocalRead(): Unit = {
+    runJavaWriteCppLocalRead(None, failLocalRead = false)
+  }
+
+  def testJavaWriteCppLocalReadAfterDisconnect(failLocalRead: Boolean): Unit = {
+    val probe = new LocalReadDisconnectBootstrap.Probe
+    try {
+      runJavaWriteCppLocalRead(Some(probe), failLocalRead)
+    } finally {
+      probe.close()
+    }
+  }
+
+  private def runJavaWriteCppLocalRead(
+      disconnect: Option[LocalReadDisconnectBootstrap.Probe],
+      failLocalRead: Boolean): Unit = {
+    val workerConf = disconnect.map(_.workerConf).getOrElse(Map.empty[String, String])
+    val (master, workers) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 1)
+    try {
+      val worker = workers.head
+      val appUniqueId = s"test-app-${UUID.randomUUID()}"
+      val shuffleId = 0
+      val attemptId = 0
+      val numPartitions = 1
+      val mapData =
+        if (disconnect.isDefined) {
+          // Each map in [1, 3) becomes a separate chunk with the test Worker's chunk size.
+          Seq(0, 1, 2).map(id => Array.fill[Byte](32 * 1024)(id.toByte))
+        } else {
+          Seq("from-map-0", "from-map-1").map(_.getBytes(UTF_8))
+        }
+      val startMapIndex = 1
+      val endMapIndex = mapData.size
+      val clientConf = new CelebornConf()
+        .set(CelebornConf.MASTER_ENDPOINTS.key, s"localhost:${master.conf.masterPort}")
+        .set(CelebornConf.SHUFFLE_COMPRESSION_CODEC.key, CompressionCodec.NONE.name())
+        .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, false)
+      val lifecycleManager = new LifecycleManager(appUniqueId, clientConf)
+      val shuffleClient =
+        new ShuffleClientImpl(appUniqueId, clientConf, UserIdentifier("mock", "mock"))
+      val cppResultFile = Files.createTempFile("celeborn-cpp-local-result-", ".bin")
+      try {
+        shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
+        for ((data, mapId) <- mapData.zipWithIndex) {
+          shuffleClient.pushOrMergeData(
+            shuffleId,
+            mapId,
+            attemptId,
+            0,
+            data,
+            0,
+            data.length,
+            mapData.size,
+            numPartitions,
+            false,
+            false)
+          shuffleClient.pushMergedData(shuffleId, mapId, attemptId)
+          shuffleClient.mapperEnd(shuffleId, mapId, attemptId, mapData.size, numPartitions)
+        }
+
+        val command = Seq(
+          cppReaderExecutable,
+          lifecycleManager.getHost,
+          lifecycleManager.getPort.toString,
+          appUniqueId,
+          shuffleId.toString,
+          attemptId.toString,
+          numPartitions.toString,
+          cppResultFile.toString,
+          CompressionCodec.NONE.name(),
+          startMapIndex.toString,
+          endMapIndex.toString) ++ disconnect.toSeq.flatMap { _ =>
+          Seq(worker.workerInfo.host, worker.workerInfo.fetchPort.toString)
+        }
+        val builder = new ProcessBuilder(command: _*).inheritIO()
+        builder.environment().put("CELEBORN_LOCAL_HOSTNAME", worker.workerInfo.host)
+        val process = builder.start()
+        val streams = worker.fetchHandler.chunkStreamManager
+        try {
+          val original = disconnect.map { probe =>
+            val local = probe.localStream.get(30, TimeUnit.SECONDS)
+            assert(local.handler.getNumChunks >= 2)
+            eventually(timeout(15.seconds), interval(20.millis)) {
+              assert(Files.size(cppResultFile) == 1)
+            }
+            assert(streams.getStreamState(local.handler.getStreamId) != null)
+            assert(local.channel.isActive)
+            if (failLocalRead) {
+              invalidateOpenLocalFile(local.handler.getFullPath)
+            }
+            assert(local.channel.close().await(10, TimeUnit.SECONDS))
+            assert(!local.channel.isActive)
+            (probe, local)
+          }
+
+          assert(process.waitFor(60, TimeUnit.SECONDS), "C++ local reader timed out")
+          assert(process.exitValue() == 0, "C++ local reader failed")
+
+          original.foreach { case (probe, local) =>
+            val streamId = local.handler.getStreamId
+            eventually(timeout(10.seconds), interval(100.millis)) {
+              val closes = probe.streamEnds.iterator().asScala.filter(_.streamId == streamId)
+                .toList
+              assert(closes.size == 1, s"Expected one close for original stream $streamId")
+              val close = closes.head
+              assert(close.channel != local.channel.id(), "Expected a replacement fetch channel")
+              assert(close.wasRegistered, s"Original stream $streamId was already released")
+              assert(streams.getStreamState(streamId) == null)
+              if (failLocalRead) {
+                assert(probe.networkOpens.iterator().asScala.toList == List(close.channel))
+                assert(probe.chunkFetches.get() > 0)
+              } else {
+                assert(probe.networkOpens.isEmpty)
+                assert(probe.chunkFetches.get() == 0)
+              }
+            }
+          }
+        } finally {
+          if (process.isAlive) {
+            process.destroyForcibly()
+          }
+        }
+
+        val expected = mapData.slice(startMapIndex, endMapIndex).flatten.toArray
+        Assert.assertArrayEquals(expected, Files.readAllBytes(cppResultFile))
+        assert(worker.workerSource.getCounterCount(WorkerSource.OPEN_STREAM_SUCCESS_COUNT) > 0)
+        // BUFFER_STREAM_END is one-way, so the worker may process it after the reader exits.
+        eventually(timeout(10.seconds), interval(100.millis)) {
+          assert(streams.getStreamsCount == 0)
+        }
+        val chunkFetchCounters = Seq(
+          WorkerSource.FETCH_LOCAL_CHUNK_SUCCESS_COUNT,
+          WorkerSource.FETCH_LOCAL_CHUNK_FAIL_COUNT,
+          WorkerSource.FETCH_MEMORY_CHUNK_SUCCESS_COUNT,
+          WorkerSource.FETCH_MEMORY_CHUNK_FAIL_COUNT)
+        if (!failLocalRead) {
+          chunkFetchCounters.foreach { counter =>
+            assert(worker.workerSource.getCounterCount(counter) == 0, counter)
+          }
+        }
+      } finally {
+        lifecycleManager.stop()
+        shuffleClient.shutdown()
+        Files.deleteIfExists(cppResultFile)
+      }
+    } finally {
+      afterAll()
+    }
+  }
+
+  private def invalidateOpenLocalFile(fileName: String): Unit = {
+    val path = Paths.get(fileName)
+    val replacement = Files.createTempFile(path.getParent, "celeborn-local-read-", ".tmp")
+    try {
+      Files.copy(path, replacement, StandardCopyOption.REPLACE_EXISTING)
+      val original = FileChannel.open(path, StandardOpenOption.WRITE)
+      try {
+        // Worker network reads reopen the intact path. C++ still holds the old file open.
+        Files.move(replacement, path, StandardCopyOption.ATOMIC_MOVE)
+        original.truncate(0)
+      } finally {
+        original.close()
+      }
+    } finally {
+      Files.deleteIfExists(replacement)
     }
   }
 

@@ -99,6 +99,20 @@ jobs:
             test-compile exec:java \
             -Dexec.classpathScope="test" \
             -Dexec.mainClass="org.apache.celeborn.service.deploy.cluster.JavaWriteCppReadTestWithNONE"
+      - name: Run Java-Write Cpp Local-Read Hybrid Integration Test
+        run: |
+          MAVEN_OPTS="-XX:MaxDirectMemorySize=2G" build/mvn -pl worker \
+            test-compile exec:java \
+            -Dexec.classpathScope="test" \
+            -Dexec.mainClass="org.apache.celeborn.service.deploy.cluster.JavaWriteCppReadTestWithNONE" \
+            -Dexec.args="--local"
+      - name: Run Cpp Local-Read Disconnect Integration Tests
+        run: |
+          MAVEN_OPTS="-XX:MaxDirectMemorySize=2G" build/mvn -pl worker \
+            test-compile exec:java \
+            -Dexec.classpathScope="test" \
+            -Dexec.mainClass="org.apache.celeborn.service.deploy.cluster.JavaWriteCppReadTestWithNONE" \
+            -Dexec.args="--local-disconnect"
       - name: Run Java-Write Cpp-Read Hybrid Integration Test (LZ4 Decompression)
         run: |
           MAVEN_OPTS="-XX:MaxDirectMemorySize=2G" build/mvn -pl worker \

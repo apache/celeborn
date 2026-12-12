@@ -15,10 +15,17 @@
  * limitations under the License.
  */
 
+#include <folly/File.h>
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
+#include <sys/socket.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
 
 #include "celeborn/network/TransportClient.h"
+#include "celeborn/network/internal/TransportClientAddress.h"
 
 using namespace celeborn;
 using namespace celeborn::network;
@@ -169,6 +176,127 @@ class TransportClientTest : public testing::Test {
 
 std::unique_ptr<folly::Init> TransportClientTest::follyInit_ = {};
 std::mutex TransportClientTest::initMutex_ = {};
+
+TEST_F(TransportClientTest, resolvesWorkerSocketAddresses) {
+  const uint16_t port = 7338;
+  for (const auto* host : {"[::1]", "::1"}) {
+    SCOPED_TRACE(host);
+    EXPECT_EQ(
+        network::detail::resolveAddress(host, port),
+        folly::SocketAddress("::1", port));
+  }
+  EXPECT_EQ(
+      network::detail::resolveAddress("127.0.0.1", port),
+      folly::SocketAddress("127.0.0.1", port));
+}
+
+namespace {
+void exerciseSynchronousCloseWriteFailure() {
+  class FailCloseWriteSocket : public folly::AsyncSocket {
+   public:
+    FailCloseWriteSocket(folly::EventBase* loop, folly::NetworkSocket fd)
+        : folly::AsyncSocket(loop, fd) {}
+
+   protected:
+    WriteResult performWrite(
+        const iovec* iov,
+        uint32_t count,
+        folly::WriteFlags flags,
+        uint32_t* countWritten,
+        uint32_t* partialWritten,
+        WriteRequestTag tag) override {
+      if (++writes_ == 2) {
+        errno = EPIPE;
+        return WriteResult(-1);
+      }
+      return folly::AsyncSocket::performWrite(
+          iov, count, flags, countWritten, partialWritten, tag);
+    }
+
+   private:
+    int writes_{0};
+  };
+
+  auto executor = std::make_shared<folly::IOThreadPoolExecutor>(1);
+  auto* loop = executor->getEventBase();
+  int sockets[2];
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+    std::_Exit(EXIT_FAILURE);
+  }
+  folly::File peer(sockets[1], true);
+  std::unique_ptr<TransportClient> client;
+  std::promise<void> ioStopped;
+  auto stopped = ioStopped.get_future();
+  loop->runInEventBaseThreadAndWait([&] {
+    loop->runOnDestruction([&] { ioStopped.set_value(); });
+    folly::AsyncSocket::UniquePtr socket(new FailCloseWriteSocket(
+        loop, folly::NetworkSocket::fromFd(sockets[0])));
+    auto bootstrap =
+        std::make_unique<wangle::ClientBootstrap<SerializePipeline>>();
+    bootstrap->group(executor);
+    bootstrap->pipelineFactory(std::make_shared<MessagePipelineFactory>());
+    bootstrap->makePipeline(std::move(socket));
+    auto* pipeline = bootstrap->getPipeline();
+    pipeline->transportActive();
+    auto dispatcher = std::make_unique<MessageDispatcher>();
+    dispatcher->setPipeline(pipeline);
+    client = std::make_unique<TransportClient>(
+        std::move(bootstrap), std::move(dispatcher), MS(100), executor);
+  });
+  // Leave the transport as the only owner of the I/O executor.
+  executor.reset();
+
+  protocol::StreamChunkSlice slice{42, 0, 0, 1024};
+  protocol::ChunkFetchRequest fetch;
+  fetch.streamChunkSlice = slice;
+  std::promise<void> ioProgress;
+  auto progressed = ioProgress.get_future();
+  client->fetchChunkAsync(
+      slice,
+      RpcRequest(
+          Message::nextRequestId(),
+          fetch.toTransportMessage().toReadOnlyByteBuffer()),
+      [](auto&&, auto&&) {},
+      [&](auto&&, auto&&) {
+        // The socket reports readErr synchronously from the close write.
+        // Release the last transport owner in the resulting callback.
+        client.reset();
+        loop->runInEventBaseThreadAlwaysEnqueue(
+            [&] { ioProgress.set_value(); });
+      });
+
+  protocol::BufferStreamEnd close;
+  close.streamId = 42;
+  std::promise<bool> writeResult;
+  auto written = writeResult.get_future();
+  client->submitStreamClose(
+      RpcRequest(
+          Message::nextRequestId(),
+          close.toTransportMessage().toReadOnlyByteBuffer()),
+      std::chrono::steady_clock::now() + MS(3000),
+      [&](bool success) { writeResult.set_value(success); });
+
+  const auto deadline = std::chrono::steady_clock::now() + MS(3000);
+  if (progressed.wait_until(deadline) != std::future_status::ready ||
+      written.wait_until(deadline) != std::future_status::ready ||
+      written.get() ||
+      stopped.wait_until(deadline) != std::future_status::ready) {
+    std::fputs(
+        "Close failure did not finish and release its I/O loop\n", stderr);
+    std::_Exit(EXIT_FAILURE);
+  }
+  std::_Exit(EXIT_SUCCESS);
+}
+} // namespace
+
+TEST(TransportClientDeathTest, closeWriteCanFailWhileFetchReleasesClient) {
+  // A regression can stall both the I/O thread and its teardown.
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  ASSERT_EXIT(
+      exerciseSynchronousCloseWriteFailure(),
+      ::testing::ExitedWithCode(EXIT_SUCCESS),
+      "");
+}
 
 TEST_F(TransportClientTest, sendRpcRequestSync) {
   auto mockDispatcher = std::make_unique<MockDispatcher>();
