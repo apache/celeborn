@@ -99,7 +99,7 @@ public class SecureLocalFileOperationsSuiteJ {
   @Test
   public void shuffleDirectoryInheritsSetgidFromItsApplication() throws IOException {
     Path root = temp.newFolder("disk").toPath();
-    assumeTrue(LinuxLocalDirectory.isSupported(root));
+    assumeTrue("Linux".equals(System.getProperty("os.name")));
     Files.setAttribute(root, "unix:mode", 0700);
     Path app = Files.createDirectory(root.resolve("app"));
     Files.setAttribute(app, "unix:mode", 02750);
@@ -117,7 +117,7 @@ public class SecureLocalFileOperationsSuiteJ {
   @Test
   public void createReopenAndDeleteWithoutDirectoryReadPermission() throws IOException {
     Path root = temp.newFolder("disk").toPath();
-    assumeTrue(LinuxLocalDirectory.isSupported(root));
+    assumeTrue(root.getFileSystem().supportedFileAttributeViews().contains("posix"));
     Path app = Files.createDirectory(root.resolve("app"));
     Path shuffle = app.resolve("0");
     Path data = shuffle.resolve("data");
@@ -158,6 +158,10 @@ public class SecureLocalFileOperationsSuiteJ {
     assertThrows(IOException.class, () -> SecureLocalFileOperations.deleteFile(root, indirect));
     Path fileAlias = Files.createSymbolicLink(data.resolveSibling("alias"), data);
     assertThrows(IOException.class, () -> SecureLocalFileOperations.openDataFile(root, fileAlias));
+    assertThrows(
+        IOException.class, () -> SecureLocalFileOperations.createIndexFile(root, fileAlias));
+    assertThrows(IOException.class, () -> SecureLocalFileOperations.deleteFile(root, fileAlias));
+    assertTrue(Files.isSymbolicLink(fileAlias));
     assertTrue(Files.isRegularFile(data));
   }
 }

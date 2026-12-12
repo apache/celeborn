@@ -100,6 +100,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
     DeviceInfo.getDeviceAndDiskInfos(workingDirInfos, conf)
   }
+  val mountPoints = new util.HashSet[String](diskInfos.keySet())
 
   val remoteDiskInfos: Option[Set[DiskInfo]] = remoteStorageDirs.flatMap { dirs =>
     val diskInfoSet = dirs.map { case (storageInfoType, _) =>
@@ -370,10 +371,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           val shuffleKey = parseDbShuffleKey(key)
           try {
             if (Utils.parseShuffleKeyForCleanup(shuffleKey).isDefined) {
-              val files = PbSerDeUtils.fromPbFileInfoMap(
-                entry.getValue,
-                cache,
-                (path: String) => DeviceInfo.getMountPoint(path, diskInfos))
+              val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
               logDebug(s"Reload DB: $shuffleKey -> $files")
               diskFileInfos.put(shuffleKey, files)
               committedFileInfos.put(shuffleKey, files)
@@ -652,19 +650,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
-  private def deleteDiscardedFilesOfShuffle(shuffleKey: String): Unit = {
+  private def retryDiscardedFiles(shouldRetry: String => Boolean): Unit = {
     undeletedDiscardedFiles.asScala.foreach { case (path, entry) =>
-      if (entry.shuffleKey == shuffleKey) {
+      if (shouldRetry(entry.shuffleKey)) {
         undeletedDiscardedFiles.computeIfPresent(
           path,
-          (_, current) => {
-            if (current ne entry) current
-            else {
-              if (!current.delete())
-                logWarning(s"Failed to delete discarded file $path of expired shuffle $shuffleKey.")
-              null
-            }
-          })
+          (_, current) => if ((current eq entry) && current.delete()) null else current)
       }
     }
   }
@@ -833,7 +824,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
     } {
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
-      deleteDiscardedFilesOfShuffle(shuffleKey)
+      retryDiscardedFiles(_ == shuffleKey)
       if (diskFileInfos.containsKey(shuffleKey)) {
         val removedFileInfos = diskFileInfos.remove(shuffleKey)
         val expireStorageTypes = mutable.Set[StorageInfo.Type]()
@@ -910,6 +901,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     TimeUnit.MINUTES)
 
   private[storage] def cleanupExpiredAppDirs(expireDuration: Long): Unit = {
+    // Expired shuffles are no longer reported in heartbeats. Retry their failed rollbacks here.
+    retryDiscardedFiles(key => !diskFileInfos.containsKey(key))
     val candidates = localDisksSnapshot()
       .filter(diskInfo =>
         diskInfo.status == DiskStatus.HEALTHY
@@ -1429,7 +1422,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         startApplicationFileCreation(appId)
         try {
           val dir = availableLocalWorkingDir(appId, suggestedMountPoint, dirs)
-          val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, diskInfos)
+          val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, mountPoints)
           val file = new File(new File(dir, s"$appId/$shuffleId"), fileName)
           val filePath = file.getAbsolutePath
           try {
