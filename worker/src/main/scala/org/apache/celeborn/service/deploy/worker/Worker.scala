@@ -796,7 +796,8 @@ private[celeborn] class Worker(
       if (null != resp && resp.getSuccess) {
         registered.set(true)
         registeredInMasterView.set(true)
-        logInfo(s"Register worker successfully with event generation ${resp.getEventGeneration}.")
+        // kubernetes-it DeploySuite waits for "Register worker successfully." in the log.
+        logInfo(s"Register worker successfully. Event generation: ${resp.getEventGeneration}.")
         workerStatusManager.onRegistered(resp.getEventGeneration).foreach { generation =>
           logInfo("Worker is draining, report decommission again after registering.")
           sendWorkerDecommissionToMaster(generation)
