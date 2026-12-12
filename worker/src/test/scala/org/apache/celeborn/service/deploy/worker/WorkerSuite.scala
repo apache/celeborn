@@ -21,10 +21,12 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
 
+import io.netty.util.{HashedWheelTimer, Timeout, TimerTask}
 import org.junit.Assert
 import org.mockito.{ArgumentCaptor, ArgumentMatchers, MockedConstruction, Mockito}
 import org.mockito.MockedConstruction.MockInitializer
@@ -32,6 +34,7 @@ import org.mockito.Mockito.mockConstruction
 import org.mockito.MockitoSugar._
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
+import org.roaringbitmap.RoaringBitmap
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
@@ -42,7 +45,7 @@ import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, WorkerInfo}
 import org.apache.celeborn.common.protocol._
-import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFiles, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
@@ -290,16 +293,12 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     val startWaitTime = System.currentTimeMillis()
 
     // update an INPROCESS commitInfo
-    val response0 = CommitFilesResponse(
-      null,
-      List.empty.asJava,
-      List.empty.asJava,
-      primaryIds.asJava,
-      replicaIds.asJava)
-    epochCommitMap.putIfAbsent(epoch0, new CommitInfo(response0, CommitInfo.COMMIT_INPROCESS))
+    epochCommitMap.putIfAbsent(epoch0, new CommitInfo(primaryIds.asJava, replicaIds.asJava))
 
     val commitInfo0 = epochCommitMap.get(epoch0)
     commitInfo0.synchronized {
+      commitInfo0.progress = new CommitFilesProgress
+      commitInfo0.status = CommitInfo.COMMIT_INPROCESS
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
         JavaUtils.newConcurrentHashMap[Long, (Long, RpcCallContext)]())
@@ -311,16 +310,12 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     assert(epochCommitMap.get(epoch0).status == CommitInfo.COMMIT_INPROCESS)
 
     // update an INPROCESS commitInfo
-    val response1 = CommitFilesResponse(
-      null,
-      List.empty.asJava,
-      List.empty.asJava,
-      primaryIds.asJava,
-      replicaIds.asJava)
-    epochCommitMap.putIfAbsent(epoch1, new CommitInfo(response1, CommitInfo.COMMIT_INPROCESS))
+    epochCommitMap.putIfAbsent(epoch1, new CommitInfo(primaryIds.asJava, replicaIds.asJava))
 
     val commitInfo1 = epochCommitMap.get(epoch1)
     commitInfo1.synchronized {
+      commitInfo1.progress = new CommitFilesProgress
+      commitInfo1.status = CommitInfo.COMMIT_INPROCESS
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
         JavaUtils.newConcurrentHashMap[Long, (Long, RpcCallContext)]())
@@ -338,10 +333,12 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       replicaIds.asJava,
       List.empty.asJava,
       List.empty.asJava)
-    epochCommitMap.put(epoch2, new CommitInfo(response2, CommitInfo.COMMIT_FINISHED))
+    epochCommitMap.put(epoch2, new CommitInfo(primaryIds.asJava, replicaIds.asJava))
 
     val commitInfo2 = epochCommitMap.get(epoch2)
     commitInfo2.synchronized {
+      commitInfo2.response = response2
+      commitInfo2.status = CommitInfo.COMMIT_FINISHED
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
         JavaUtils.newConcurrentHashMap[Long, (Long, RpcCallContext)]())
@@ -368,7 +365,11 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     assert(!shuffleCommitInfos.get(shuffleKey).containsKey(epoch3))
 
     // update status of epoch1 to FINISHED
-    epochCommitMap.get(epoch1).status = CommitInfo.COMMIT_FINISHED
+    commitInfo1.synchronized {
+      commitInfo1.response = response2
+      commitInfo1.status = CommitInfo.COMMIT_FINISHED
+      commitInfo1.progress = null
+    }
     assert(epochCommitMap.get(epoch1).status == CommitInfo.COMMIT_FINISHED)
 
     // first timeout check
@@ -391,8 +392,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
 
     // remove epoch0 in shuffleCommitTime when timeout
     assert(shuffleCommitTime.get(shuffleKey).get(epoch0) == null)
-    assert(epochCommitMap.get(epoch0).status == CommitInfo.COMMIT_FINISHED)
-    assert(epochCommitMap.get(epoch0).response.status == StatusCode.COMMIT_FILE_EXCEPTION)
+    assert(epochCommitMap.get(epoch0).status == CommitInfo.COMMIT_INPROCESS)
+    assert(epochCommitMap.get(epoch0).response == null)
 
     // timeout but SUCCESS epoch2 can reply
     assert(shuffleCommitTime.get(shuffleKey).get(epoch2) == null)
@@ -524,5 +525,197 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     } finally {
       mockedMasterClient.close()
     }
+  }
+
+  test("commit failure replies and releases slots before retry") {
+    val workerConf = new CelebornConf().set(CelebornConf.WORKER_STORAGE_DIRS.key, "/tmp")
+    worker = new Worker(workerConf, new WorkerArguments(Array(), workerConf))
+    val controller = worker.controller
+    controller.init(worker)
+    val shuffleKey = "app-1"
+    val mountPoint = worker.workerInfo.diskInfos.values().asScala.head.mountPoint
+    val fileWriter = mock[PartitionDataWriter]
+    when(fileWriter.getLocalMountPoint).thenReturn(mountPoint)
+    when(fileWriter.close()).thenThrow(new IllegalStateException("commit failed"))
+    val locations: Seq[PartitionLocation] =
+      Seq(PartitionLocation.Mode.PRIMARY, PartitionLocation.Mode.REPLICA).map { mode =>
+        val location = new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, mode)
+        location.getStorageInfo.setMountPoint(mountPoint)
+        new WorkingPartition(location, fileWriter)
+      }
+    controller.partitionLocationInfo.addPrimaryPartitions(shuffleKey, List(locations.head).asJava)
+    controller.partitionLocationInfo.addReplicaPartitions(shuffleKey, List(locations.last).asJava)
+    worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(2)).asJava)
+    assert(worker.workerInfo.usedSlots() == 2)
+
+    val ids = List("0-0").asJava
+    val request = CommitFiles("app", 1, ids, ids, Array(0), 0L)
+    val context = mock[RpcCallContext]
+    controller.receiveAndReply(context)(request)
+
+    val responseCaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+    verify(context, timeout(5000)).reply(responseCaptor.capture())
+    val response = responseCaptor.getValue
+    assert(response.status == StatusCode.COMMIT_FILE_EXCEPTION)
+    assert(response.failedPrimaryIds == ids)
+    assert(response.failedReplicaIds == ids)
+    assert(controller.partitionLocationInfo.isEmpty)
+    assert(worker.workerInfo.usedSlots() == 0)
+
+    val retryContext = mock[RpcCallContext]
+    controller.receiveAndReply(retryContext)(request)
+    verify(retryContext).reply(response)
+    assert(worker.workerInfo.usedSlots() == 0)
+    verify(fileWriter, times(2)).close()
+  }
+
+  test("commit timeout preserves progress for waiting and completed retries") {
+    val workerConf = new CelebornConf()
+      .set(CelebornConf.WORKER_STORAGE_DIRS.key, "/tmp")
+      .set(CelebornConf.WORKER_COMMIT_THREADS.key, "1")
+      .set(CelebornConf.ESTIMATED_PARTITION_SIZE_MIN_SIZE.key, "1b")
+    worker = new Worker(workerConf, new WorkerArguments(Array(), workerConf))
+    val controller = worker.controller
+    controller.init(worker)
+    ThreadUtils.shutdown(controller.commitFinishedChecker)
+    controller.timer = mock[HashedWheelTimer]
+    val commitTimeout = mock[Timeout]
+    doReturn(commitTimeout).when(controller.timer).newTimeout(
+      ArgumentMatchers.any(classOf[TimerTask]),
+      ArgumentMatchers.anyLong(),
+      ArgumentMatchers.any(classOf[TimeUnit]))
+
+    val shuffleKey = "app-1"
+    val mountPoint = worker.workerInfo.diskInfos.values().asScala.head.mountPoint
+    val writers = Seq.fill(5)(mock[PartitionDataWriter])
+    val locations: Seq[PartitionLocation] = writers.zipWithIndex.map { case (writer, id) =>
+      val mode = if (id < 2) PartitionLocation.Mode.PRIMARY else PartitionLocation.Mode.REPLICA
+      val location = new PartitionLocation(id, 0, "localhost", 0, 0, 0, 0, mode)
+      location.getStorageInfo.setMountPoint(mountPoint)
+      when(writer.getLocalMountPoint).thenReturn(mountPoint)
+      when(writer.getStorageInfo).thenReturn(location.getStorageInfo)
+      new WorkingPartition(location, writer)
+    }
+    when(writers(0).close()).thenReturn(10L)
+    when(writers(2).close()).thenReturn(20L)
+    val bitmap = RoaringBitmap.bitmapOf(0)
+    when(writers(0).getMapIdBitMap).thenReturn(bitmap)
+    val closing = new CountDownLatch(1)
+    val unblock = new CountDownLatch(1)
+    Mockito.doAnswer(new Answer[java.lang.Long] {
+      override def answer(invocation: InvocationOnMock): java.lang.Long = {
+        closing.countDown()
+        assert(unblock.await(30, TimeUnit.SECONDS))
+        30L
+      }
+    }).when(writers(3)).close()
+    controller.partitionLocationInfo.addPrimaryPartitions(shuffleKey, locations.take(2).asJava)
+    controller.partitionLocationInfo.addReplicaPartitions(shuffleKey, locations.drop(2).asJava)
+    worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(5)).asJava)
+    val primaryIds = List("0-0", "1-0").asJava
+    val replicaIds = List("2-0", "3-0", "4-0").asJava
+    val request = CommitFiles("app", 1, primaryIds, replicaIds, Array(0), 0L)
+    val context = mock[RpcCallContext]
+
+    try {
+      controller.receiveAndReply(context)(request)
+      // The single commit thread has committed 0/2 and closed 1 empty before blocking on 3;
+      // partition 4 remains queued. No wall-clock race is needed to trigger either timeout.
+      assert(closing.await(5, TimeUnit.SECONDS))
+      assert(controller.commitThreadPool.getQueue.size() == 1)
+      val waitingContext = mock[RpcCallContext]
+      controller.receiveAndReply(waitingContext)(request)
+      controller.shuffleCommitTime.get(shuffleKey).put(
+        0L,
+        (System.currentTimeMillis() - controller.shuffleCommitTimeout, waitingContext))
+      controller.checkCommitTimeout(controller.shuffleCommitTime)
+      val captor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      verify(waitingContext).reply(captor.capture())
+      val response = captor.getValue
+      assert(response.status == StatusCode.COMMIT_FILE_EXCEPTION)
+      assert(response.committedPrimaryIds == List("0-0").asJava)
+      assert(response.committedReplicaIds == List("2-0").asJava)
+      assert(response.failedPrimaryIds.isEmpty)
+      assert(response.failedReplicaIds == List("3-0", "4-0").asJava)
+      assert(response.committedPrimaryStorageInfos.get("0-0") == locations(0).getStorageInfo)
+      assert(response.committedReplicaStorageInfos.get("2-0") == locations(2).getStorageInfo)
+      assert(response.committedMapIdBitMap.get("0-0") == bitmap)
+      assert(response.totalWritten == 30L && response.fileCount == 2)
+      val commitInfo = controller.shuffleCommitInfos.get(shuffleKey).get(0L)
+      assert(commitInfo.status == CommitInfo.COMMIT_INPROCESS)
+      assert(commitInfo.requestedPrimaryIds == primaryIds)
+      assert(commitInfo.requestedReplicaIds == replicaIds)
+      assert(commitInfo.response == null)
+      assert(worker.workerInfo.usedSlots() == 5)
+      verify(context, never).reply(ArgumentMatchers.any())
+
+      val timerTask = ArgumentCaptor.forClass(classOf[TimerTask])
+      verify(controller.timer).newTimeout(
+        timerTask.capture(),
+        ArgumentMatchers.eq(controller.shuffleCommitTimeout),
+        ArgumentMatchers.eq(TimeUnit.MILLISECONDS))
+      timerTask.getValue.run(commitTimeout)
+      verify(context, timeout(5000)).reply(response)
+      assert(controller.commitThreadPool.getQueue.isEmpty)
+      verify(commitTimeout).cancel()
+      assert(controller.partitionLocationInfo.isEmpty)
+      assert(worker.workerInfo.usedSlots() == 0)
+      assert(commitInfo.status == CommitInfo.COMMIT_FINISHED)
+      assert(commitInfo.response == response)
+      assert(commitInfo.progress == null)
+
+      // A late close must not mutate the cached response or execute a queued commit.
+      unblock.countDown()
+      ThreadUtils.shutdown(controller.commitThreadPool)
+      val retryContext = mock[RpcCallContext]
+      controller.receiveAndReply(retryContext)(request)
+      verify(retryContext).reply(response)
+      assert(response.committedReplicaIds == List("2-0").asJava)
+      assert(response.totalWritten == 30L && response.fileCount == 2)
+      verify(writers(4), never).close()
+    } finally {
+      unblock.countDown()
+    }
+  }
+
+  Seq(
+    ("no progress", Nil, Nil, List("0", "1")),
+    ("empty and unfinished", Nil, List("0"), List("1")),
+    ("committed and unfinished", List("0"), Nil, List("1")),
+    ("all empty", Nil, List("0", "1"), Nil),
+    ("all committed", List("0", "1"), Nil, Nil),
+    ("committed and empty", List("0"), List("1"), Nil)).foreach {
+    case (name, committed, empty, failed) =>
+      test(s"cancelled commit response: $name") {
+        val progress = new CommitFilesProgress
+        progress.committedPrimaryIds.addAll(committed.asJava)
+        progress.committedReplicaIds.addAll(committed.asJava)
+        progress.emptyFilePrimaryIds.addAll(empty.asJava)
+        progress.emptyFileReplicaIds.addAll(empty.asJava)
+        val requested = List("0", "1").asJava
+        val response =
+          progress.buildResponse(requested, requested, StatusCode.COMMIT_FILE_EXCEPTION)
+        val expectedStatus =
+          if (failed.isEmpty) StatusCode.SUCCESS else StatusCode.COMMIT_FILE_EXCEPTION
+        assert(response.status == expectedStatus)
+        assert(response.committedPrimaryIds.asScala.toSet == committed.toSet)
+        assert(response.committedReplicaIds.asScala.toSet == committed.toSet)
+        assert(response.failedPrimaryIds == failed.asJava)
+        assert(response.failedReplicaIds == failed.asJava)
+      }
+  }
+
+  test("completed commits retain partial-success status for file failures") {
+    val progress = new CommitFilesProgress
+    progress.committedPrimaryIds.add("0")
+    progress.failedPrimaryIds.add("1")
+    val response = progress.buildResponse(
+      List("0", "1").asJava,
+      List.empty[String].asJava,
+      StatusCode.PARTIAL_SUCCESS)
+    assert(response.status == StatusCode.PARTIAL_SUCCESS)
+    assert(response.committedPrimaryIds == List("0").asJava)
+    assert(response.failedPrimaryIds == List("1").asJava)
+    assert(response.failedReplicaIds.isEmpty)
   }
 }
