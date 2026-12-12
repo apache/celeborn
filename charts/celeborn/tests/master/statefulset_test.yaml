@@ -102,6 +102,83 @@ tests:
           path: spec.replicas
           value: 10
 
+  - it: Should default the master timezone to UTC
+    template: master/statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TZ
+            value: UTC
+
+  - it: Should not set JDK 8-only JVM options for the master by default
+    template: master/statefulset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_MASTER_JAVA_OPTS
+          any: true
+
+  - it: Should run the master in the foreground by default
+    template: master/statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "true"
+
+  - it: Should keep CELEBORN_NO_DAEMONIZE when `master.env` is overridden
+    template: master/statefulset.yaml
+    set:
+      master:
+        env:
+          - name: TZ
+            value: Europe/Berlin
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TZ
+            value: Europe/Berlin
+
+  - it: Should not duplicate CELEBORN_NO_DAEMONIZE when `master.env` sets it
+    template: master/statefulset.yaml
+    set:
+      master:
+        env:
+          - name: CELEBORN_NO_DAEMONIZE
+            value: "false"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "false"
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CELEBORN_NO_DAEMONIZE
+            value: "true"
+
+  - it: Should render an env list when `master.env` is empty
+    template: master/statefulset.yaml
+    set:
+      master:
+        env: []
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: CELEBORN_NO_DAEMONIZE
+              value: "true"
+
   - it: Should add environment variables if `master.env` is set
     template: master/statefulset.yaml
     set:
