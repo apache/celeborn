@@ -52,10 +52,11 @@ The response body reports the reason when the service is not able to serve:
 
 The check differs by role:
 
-- **Master**: healthy once its HTTP service is available. The check is deliberately shallow and
-  does not depend on Ratis quorum or leadership, since a follower master is a healthy replica and
-  a quorum-aware check would report every master as unhealthy during a cold start. Use
-  `/api/v1/ratis` and `/api/v1/masters` to monitor quorum and leadership.
+- **Master**: healthy once its HTTP service is available, unless in HA mode this node is the
+  active Raft leader and its Raft submissions are detected as stalled beyond
+  `celeborn.master.ha.ratis.leader.progress.stall.threshold` (in which case it returns `503`).
+  Followers and cold-starting masters remain healthy so peer discovery and quorum formation are
+  unaffected. Use `/api/v1/ratis` and `/api/v1/masters` to monitor quorum and leadership.
 - **Worker**: healthy only when it is registered with the master and its state is `Normal`. This
   matches the master's own definition of an available worker, so a worker that is idle,
   decommissioning or exiting is reported as not able to serve, consistent with the fact that the

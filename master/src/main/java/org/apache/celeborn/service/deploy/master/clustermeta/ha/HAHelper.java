@@ -20,6 +20,7 @@ package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 import java.io.File;
 import java.io.IOException;
 import java.util.Optional;
+import java.util.concurrent.TimeoutException;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.commons.lang3.function.FailableConsumer;
@@ -69,6 +70,10 @@ public class HAHelper {
 
     if (failureHandler != null) {
       if (ratisServer != null) {
+        if (isSubmitTimeout(cause) && ratisServer.isLeader()) {
+          failureHandler.accept(new CelebornIOException(cause.getMessage(), cause));
+          return;
+        }
         Optional<HARaftServer.LeaderPeerEndpoints> leaderPeer =
             ratisServer.getCachedLeaderPeerRpcEndpoint();
         if (leaderPeer.isPresent()) {
@@ -90,6 +95,17 @@ public class HAHelper {
         failureHandler.accept(new CelebornIOException(cause.getMessage(), cause));
       }
     }
+  }
+
+  private static boolean isSubmitTimeout(Throwable cause) {
+    Throwable current = cause;
+    while (current != null) {
+      if (current instanceof TimeoutException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
   }
 
   public static long getWorkerTimeoutDeadline(AbstractMetaManager masterStatusSystem) {
