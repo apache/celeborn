@@ -77,15 +77,174 @@ executors to separate pools and add the Spot toleration only to executors (see
 
 How local disks show up depends on the VM size:
 
-- **Temporary SSD** (VM sizes with a `d` in the name, for example `Standard_D16ds_v5`): AKS formats it and mounts it
-  at `/mnt` on the node before kubelet starts. You can use a subdirectory under `/mnt` (such as `/mnt/celeborn`)
-  directly as a `hostPath` volume.
+- **Temporary SSD** (VM sizes with a `d` in the name, for example `Standard_D16ds_v5`): AKS can mount a local temporary
+  disk at `/mnt`, **unless** the node pool's ephemeral OS disk consumes the temporary storage
+  ([AKS OS disk placement](https://learn.microsoft.com/en-us/azure/aks/concepts-storage#ephemeral-os-disk),
+  [Azure temporary disk capacity](https://learn.microsoft.com/en-us/azure/virtual-machines/ephemeral-os-disks)). Always
+  verify the backing device, mount, and usable space at `/mnt` on every worker node before using it
+  (see [Verify the Temporary SSD Mount and Capacity](#verify-the-temporary-ssd-mount-and-capacity)).
 - **Local NVMe** (for example the Lsv3 / Lasv3 series or v6 NVMe VMs): the disks are attached as raw block devices and
   are not formatted or mounted. You need to format and mount them yourself, for example with a DaemonSet that runs on
   the `celeborn` nodes and marks each node ready only after the expected mounts are verified.
 
 Both kinds of disk are ephemeral: their contents are lost when the VM is deallocated, resized or re-imaged, which is
 acceptable for shuffle data.
+
+### Verify the Temporary SSD Mount and Capacity
+
+Skip this subsection if your `celeborn` pool uses raw local NVMe disks.
+
+On AKS node pools that support ephemeral OS disks, omitting OS disk sizing lets AKS place an ephemeral OS disk on the
+VM's temporary storage—potentially leaving only reduced scratch space or consuming the temporary disk entirely. Distinguish
+two separate risks:
+
+- **Sharing the OS filesystem (`/`)**: when `/mnt` is not an independent mount, it sits on the root OS filesystem, so a
+  `hostPath` with `type: DirectoryOrCreate` on `/mnt/celeborn` or `/mnt/abfs-buffer` succeeds while writing shuffle data
+  or ABFS buffers directly into the OS filesystem until the node hits `DiskPressure`.
+- **Distinct partitions sharing the OS block device**: two partitions on the same block device have separate filesystems,
+  but still share the OS disk's I/O path and do not represent a dedicated `/dev/disk/azure/resource` disk. This guide
+  enforces the conservative restriction that `/mnt` must be backed by a **separate temporary resource block device**
+  (neither the OS filesystem nor another partition on the OS disk).
+
+To keep a dedicated temporary SSD cleanly isolated from the OS disk on a `d`-series pool, create the pool with
+`--node-osdisk-type Managed` (or choose a local NVMe VM size and follow the NVMe setup below). If you use an ephemeral
+OS disk with a smaller `--node-osdisk-size`, Azure exposes a separate remaining resource disk at
+`/dev/disk/azure/resource` only when the VM SKU and OS disk size leave unallocated temporary storage (and the OS disk
+still shares underlying host temporary SSD IOPS with `/mnt`); shrinking the OS disk does not waive the separate-device
+requirement below.
+
+Before enabling any temporary-SSD Helm values, run the following **read-only**, fail-closed check on **every** node in
+the `celeborn` pool (list them with `kubectl get nodes -l pool=celeborn -o name`, inspect each node via
+`kubectl debug node/<node> -it --image=ubuntu:24.04` and `chroot /host`, then delete the debug pod when done):
+
+```shell
+set -euo pipefail
+
+# Set MIN_AVAIL_GIB to the usable space required for Celeborn shuffle data,
+# any ABFS staging buffers, and filesystem headroom.
+MIN_AVAIL_GIB=<required-gib>
+# Optional: set only if /dev/disk/azure/resource is unavailable on your node image
+# and you have positively verified the exact temporary-disk device/partition for /mnt.
+EXPECTED_MNT_DEV=""
+
+if ! [[ "$MIN_AVAIL_GIB" =~ ^[1-9][0-9]*$ ]]; then
+  echo "STOP: MIN_AVAIL_GIB must be a positive integer (got '${MIN_AVAIL_GIB}')." >&2
+  exit 1
+fi
+
+top_disk() {
+  local d="$1" t pk
+  while true; do
+    t="$(lsblk -dnro TYPE "$d")" || return 1
+    [ -n "$t" ] || return 1
+    pk="$(lsblk -dnro PKNAME "$d")" || return 1
+    if [ -z "$pk" ]; then
+      [ "$t" = "disk" ] || return 1
+      echo "$d"
+      return 0
+    fi
+    d="$(readlink -f "/dev/$pk")" || return 1
+    test -b "$d" || return 1
+  done
+}
+
+root_src="$(findmnt -n -o SOURCE --mountpoint /)" || { echo "STOP: cannot determine / mount source." >&2; exit 1; }
+mnt_src="$(findmnt -n -o SOURCE --mountpoint /mnt)" || { echo "STOP: /mnt is not an independent mount point." >&2; exit 1; }
+if [ -z "$root_src" ] || [ -z "$mnt_src" ] || [[ "$mnt_src" == *"["* ]]; then
+  echo "STOP: /mnt is not an independent block-device mount (source=${mnt_src:-none})." >&2
+  exit 1
+fi
+
+root_fs="$(stat -c '%d' /)" || { echo "STOP: cannot stat /." >&2; exit 1; }
+mnt_fs="$(stat -c '%d' /mnt)" || { echo "STOP: cannot stat /mnt." >&2; exit 1; }
+if [ -z "$root_fs" ] || [ -z "$mnt_fs" ] || [ "$mnt_fs" = "$root_fs" ]; then
+  echo "STOP: /mnt shares the root OS filesystem (/) (dev=${mnt_fs:-unknown})." >&2
+  exit 1
+fi
+
+root_dev="$(readlink -f "${root_src%%\[*}")" || { echo "STOP: cannot resolve / source ($root_src)." >&2; exit 1; }
+mnt_dev="$(readlink -f "$mnt_src")" || { echo "STOP: cannot resolve /mnt source ($mnt_src)." >&2; exit 1; }
+if ! test -b "$root_dev" || ! test -b "$mnt_dev"; then
+  echo "STOP: mount source is not a block device (/=${root_dev:-none}, /mnt=${mnt_dev:-none})." >&2
+  exit 1
+fi
+if [ "$mnt_dev" = "$root_dev" ]; then
+  echo "STOP: /mnt ($mnt_dev) uses the same block device as / ($root_dev)." >&2
+  exit 1
+fi
+
+root_disk="$(top_disk "$root_dev")" || { echo "STOP: cannot identify backing disk for / ($root_dev)." >&2; exit 1; }
+mnt_disk="$(top_disk "$mnt_dev")" || { echo "STOP: cannot identify backing disk for /mnt ($mnt_dev)." >&2; exit 1; }
+if [ "$mnt_disk" = "$root_disk" ]; then
+  echo "STOP: /mnt ($mnt_dev) is a partition on the OS disk ($root_disk); this guide requires a separate temporary resource disk." >&2
+  exit 1
+fi
+
+# Positively verify /mnt matches the Azure temporary resource disk (or operator-verified EXPECTED_MNT_DEV).
+if [ -n "$EXPECTED_MNT_DEV" ]; then
+  exp_dev="$(readlink -f "$EXPECTED_MNT_DEV")" || { echo "STOP: cannot resolve EXPECTED_MNT_DEV ($EXPECTED_MNT_DEV)." >&2; exit 1; }
+  if ! test -b "$exp_dev" || [ "$mnt_dev" != "$exp_dev" ]; then
+    echo "STOP: /mnt ($mnt_dev) does not match EXPECTED_MNT_DEV ($EXPECTED_MNT_DEV -> ${exp_dev:-none})." >&2
+    exit 1
+  fi
+  expected_desc="$EXPECTED_MNT_DEV -> $exp_dev"
+else
+  res_alias="/dev/disk/azure/resource"
+  if ! test -e "$res_alias"; then
+    echo "STOP: $res_alias not found; cannot positively identify temporary resource disk (inspect lsblk and set EXPECTED_MNT_DEV only if verified)." >&2
+    exit 1
+  fi
+  res_disk="$(readlink -f "$res_alias")" || { echo "STOP: cannot resolve $res_alias." >&2; exit 1; }
+  if ! test -b "$res_disk" || [ "$mnt_disk" != "$res_disk" ]; then
+    echo "STOP: /mnt ($mnt_dev on $mnt_disk) does not match $res_alias ($res_disk); refusing unrelated disk." >&2
+    exit 1
+  fi
+  expected_desc="$res_alias -> $res_disk"
+fi
+
+avail_bytes="$(df -B1 --output=avail /mnt | tail -n1 | tr -d ' ')"
+if ! [[ "$avail_bytes" =~ ^[0-9]+$ ]]; then
+  echo "STOP: unable to read usable space for /mnt (got '${avail_bytes:-empty}')." >&2
+  exit 1
+fi
+avail_gib=$(( avail_bytes / 1073741824 ))
+
+echo "verified /mnt: $mnt_dev (disk $mnt_disk, matched $expected_desc)"
+findmnt -o SOURCE,TARGET,FSTYPE,OPTIONS --mountpoint /mnt
+lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT "$mnt_dev"
+df -h --output=source,fstype,size,used,avail,pcent,target / /mnt
+echo "measured /mnt usable space: ${avail_gib} GiB (required >= ${MIN_AVAIL_GIB} GiB)"
+if [ "$avail_gib" -lt "$MIN_AVAIL_GIB" ]; then
+  echo "STOP: /mnt has only ${avail_gib} GiB available (< ${MIN_AVAIL_GIB} GiB required)." >&2
+  exit 1
+fi
+```
+
+**Stop conditions**—the check fails closed, and you must **not** proceed with the temporary-SSD `DirectoryOrCreate`
+Helm values if any `celeborn` worker node fails because:
+
+- the mount source for `/` or `/mnt`, the backing disk identity, the expected resource device, or the usable capacity
+  cannot be determined,
+- `/mnt` is unmounted, is a bind mount, shares the `/` OS filesystem, or is a partition sharing the OS physical block
+  device,
+- `/mnt` does not match `/dev/disk/azure/resource` (or your positively verified `EXPECTED_MNT_DEV` when that alias is
+  absent), which prevents accidentally using an unrelated attached data disk, or
+- the measured usable space (`avail_gib`) is below your workload requirement.
+
+If a stop condition triggers, recreate the `celeborn` node pool with `--node-osdisk-type Managed` (or select a larger
+temporary-SSD VM size, or switch to a local NVMe VM size and follow the NVMe setup below), then re-run this check on
+every worker node.
+
+**Sizing from measured capacity**:
+
+- Base `capacity=<size>Gi` in `celeborn.worker.storage.dirs` on the **smallest** measured `avail_gib` across all
+  `celeborn` worker nodes—not on the VM SKU's advertised raw temporary disk size.
+- Keep at least 15–20% headroom below measured `avail_gib` for filesystem overhead, concurrent write bursts, and any
+  other `/mnt` consumers (such as `/mnt/celeborn_ratis` if masters share the `celeborn` pool).
+- If ADLS Gen2 also places `fs.azure.buffer.dir` under `/mnt`, subtract its staging buffer budget (roughly
+  `celeborn.worker.flusher.hdfs.threads` × `celeborn.worker.flusher.hdfs.buffer.size` plus in-flight upload blocks) and
+  safety headroom from the measured `avail_gib` before setting `celeborn.worker.storage.dirs` capacity (or confirm that
+  measured `avail_gib` exceeds that buffer budget with headroom for ADLS-only deployments).
 
 ### Identify Target NVMe Devices First
 
@@ -451,9 +610,13 @@ worker:
       path: /mnt/disk1/celeborn
 ```
 
-For the temporary SSD (already mounted by AKS at `/mnt`), omit `celeborn.apache.org/local-disk-ready` from
-`worker.nodeSelector`, set `celeborn.worker.storage.dirs` to `/mnt/celeborn:disktype=SSD:capacity=<size>Gi`, and mount
-`/mnt/celeborn` with `type: DirectoryOrCreate` instead.
+For the temporary SSD variant, first complete
+[Verify the Temporary SSD Mount and Capacity](#verify-the-temporary-ssd-mount-and-capacity) on every worker node in the
+`celeborn` pool. Only if every node passes with a verified temporary resource disk mount and sufficient usable space,
+omit `celeborn.apache.org/local-disk-ready` from `worker.nodeSelector`, set `celeborn.worker.storage.dirs` to
+`/mnt/celeborn:disktype=SSD:capacity=<measured-size>Gi` (sized from the smallest measured `avail_gib` across worker
+nodes minus headroom, and minus the ABFS buffer budget when sharing `/mnt` with ADLS), and mount `/mnt/celeborn` with
+`type: DirectoryOrCreate`.
 
 ```shell
 helm install celeborn ./charts/celeborn -n celeborn --create-namespace -f values-aks.yaml
@@ -508,9 +671,10 @@ az role assignment create \
   --scope "$STORAGE_ID"
 ```
 
-2. Configure the ABFS connector in Celeborn's Helm values. On Hadoop 3.3.6, `MsiTokenProvider` requires **both** the
-   account-scoped tenant ID (`fs.azure.account.oauth2.msi.tenant`) and client ID (`fs.azure.account.oauth2.client.id`);
-   omitting either fails filesystem initialization before the first token request:
+2. Configure the ABFS connector in Celeborn's Helm values. On Hadoop 3.3.x (including 3.3.6 bundled by Celeborn's
+   `-Pazure` profile and 3.3.4 in `apache/spark:3.5.3`), `MsiTokenProvider` requires **both** the account-scoped tenant
+   ID (`fs.azure.account.oauth2.msi.tenant`) and client ID (`fs.azure.account.oauth2.client.id`); omitting either fails
+   filesystem initialization before the first token request:
 
 ```yaml
 celeborn:
@@ -575,12 +739,17 @@ worker:
       path: /mnt/disk1/abfs-buffer
 ```
 
-- On **temporary SSD** nodes (where AKS mounts the temporary SSD at `/mnt`), `/mnt/abfs-buffer` is already under the
-  temporary SSD mount, so you can omit `celeborn.apache.org/local-disk-ready` and use `path: /mnt/abfs-buffer` with
-  `type: DirectoryOrCreate`.
+- On **temporary SSD** nodes, complete
+  [Verify the Temporary SSD Mount and Capacity](#verify-the-temporary-ssd-mount-and-capacity) on every worker node first
+  to confirm `/mnt` is mounted on the verified temporary resource disk (not the OS filesystem/disk or an unrelated disk)
+  with sufficient usable space for ABFS staging buffers (and shuffle data if mixed storage is enabled). Only when every
+  worker node passes can you omit `celeborn.apache.org/local-disk-ready` and use `path: /mnt/abfs-buffer` with
+  `type: DirectoryOrCreate`; otherwise stop and fix the node pool disk layout before deploying so buffers are never
+  written to the OS disk or an unintended volume.
 - For **mixed storage** (for example `celeborn.storage.availableTypes: SSD,HDFS`), Helm replaces `worker.volumeMounts`
   and `worker.volumes` rather than merging them, so combine both the local shuffle volume(s) and the ABFS scratch
-  volume in the same lists (and leave capacity headroom in `celeborn.worker.storage.dirs` when both share a disk):
+  volume in the same lists, and size `celeborn.worker.storage.dirs` (`capacity=<size>Gi`) from the measured usable space
+  on the shared mount minus both the ABFS buffer budget and safety headroom:
 
 ```yaml
 celeborn:
@@ -634,29 +803,41 @@ Install the matching shaded Celeborn Spark client JAR—built with the profile f
 [README](https://github.com/apache/celeborn/blob/main/README.md#build))—into `$SPARK_HOME/jars/` (`/opt/spark/jars/`
 in official `apache/spark` images) so both the Spark driver and executors load it at startup.
 
-When using **ADLS Gen2**, both the driver and executors also need `org.apache.hadoop:hadoop-azure` matching Spark's
-Hadoop version (for example `3.3.6` for Spark 3.5) **together with its required runtime dependencies**. Copying
-`hadoop-azure` alone fails with `ClassNotFoundException: com.microsoft.azure.storage.StorageErrorCode`
-([Hadoop ABFS troubleshooting](https://hadoop.apache.org/docs/r3.3.6/hadoop-azure/abfs.html#Troubleshooting)). For
-Hadoop 3.3.6, the required dependency set is:
+When using **ADLS Gen2**, both the driver and executors also need `org.apache.hadoop:hadoop-azure` matching the
+**Spark image's** Hadoop client version—not Celeborn's default Hadoop 3.3.6—**together with its required runtime
+dependencies**. Official `apache/spark:3.5.3` ships Hadoop `3.3.4` (see
+[Spark 3.5.3 `pom.xml`](https://github.com/apache/spark/blob/v3.5.3/pom.xml#L118-L121), `/opt/spark/RELEASE`, and
+`/opt/spark/jars/hadoop-client-runtime-3.3.4.jar`). Resolving `hadoop-azure:3.3.6` while keeping Spark's
+`hadoop-client-runtime-3.3.4.jar` mixes Hadoop versions on the driver and executor classpaths. Copying `hadoop-azure`
+alone also fails with `ClassNotFoundException: com.microsoft.azure.storage.StorageErrorCode`
+([Hadoop ABFS troubleshooting](https://hadoop.apache.org/docs/r3.3.4/hadoop-azure/abfs.html#Troubleshooting)). For
+Hadoop 3.3.4 (as shipped in `apache/spark:3.5.3`), the required runtime dependency set is:
 
-- `org.apache.hadoop:hadoop-azure`
+- `org.apache.hadoop:hadoop-azure` (version matching the Spark image's `hadoop-client-runtime`, `3.3.4` for `apache/spark:3.5.3`)
 - `com.microsoft.azure:azure-storage`
 - `com.microsoft.azure:azure-keyvault-core`
-- `org.eclipse.jetty:jetty-util-ajax`
+- `org.eclipse.jetty:jetty-util-ajax` and `org.eclipse.jetty:jetty-util`
 - `org.wildfly.openssl:wildfly-openssl`
 - plus `org.apache.hadoop.thirdparty:hadoop-shaded-guava`, `org.apache.httpcomponents:httpclient`,
-  `org.apache.httpcomponents:httpcore`, and `commons-codec:commons-codec` if not already present in `/opt/spark/jars/`.
+  `org.apache.httpcomponents:httpcore`, `commons-codec:commons-codec`, `org.codehaus.jackson:jackson-core-asl`, and
+  `org.codehaus.jackson:jackson-mapper-asl` if not already present in `/opt/spark/jars/`.
 
-The most reliable way on AKS is to bake both the shaded Celeborn Spark client and the ABFS dependency set into a
-custom Spark image and use it for `spark.kubernetes.container.image` (which Kubernetes uses for both driver and
-executor pods by default; if you configure separate driver and executor images, include these JARs in both):
+The most reliable way on AKS is to derive the Hadoop version directly from the base Spark image's
+`hadoop-client-runtime` JAR, resolve `hadoop-azure` and its runtime dependencies for that exact version, and bake both
+the shaded Celeborn Spark client and the ABFS dependency set into a custom Spark image used for
+`spark.kubernetes.container.image` (which Kubernetes uses for both driver and executor pods by default; if you configure
+separate driver and executor images, include these JARs in both):
 
 ```shell
-# Resolve hadoop-azure and its runtime dependencies matching Spark's Hadoop version
-# (for example 3.3.6 for Spark 3.5).
-mkdir -p abfs-jars
-cat <<'EOF' > abfs-pom.xml
+SPARK_IMAGE=apache/spark:3.5.3
+# Derive the exact Hadoop client version shipped in the Spark image (3.3.4 for apache/spark:3.5.3).
+SPARK_HADOOP_VERSION=$(docker run --rm --entrypoint sh "$SPARK_IMAGE" -c \
+  'ls /opt/spark/jars/hadoop-client-runtime-*.jar | head -n1 | sed -E "s|.*/hadoop-client-runtime-([0-9.]+)\.jar$|\1|"')
+test -n "$SPARK_HADOOP_VERSION"
+echo "Resolved Spark Hadoop version: $SPARK_HADOOP_VERSION"
+
+rm -rf abfs-jars && mkdir -p abfs-jars
+cat <<EOF > abfs-pom.xml
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.example</groupId>
@@ -666,7 +847,7 @@ cat <<'EOF' > abfs-pom.xml
     <dependency>
       <groupId>org.apache.hadoop</groupId>
       <artifactId>hadoop-azure</artifactId>
-      <version>3.3.6</version>
+      <version>${SPARK_HADOOP_VERSION}</version>
     </dependency>
   </dependencies>
 </project>
@@ -680,19 +861,25 @@ FROM apache/spark:3.5.3
 USER root
 # Copy the matching shaded Celeborn Spark client from $CELEBORN_HOME/spark/.
 COPY celeborn-client-spark-3-shaded_2.12-<celeborn-version>.jar /opt/spark/jars/
-# Copy the resolved ABFS dependency set without replacing jars already in the Spark image.
+# Copy the resolved ABFS dependency set without replacing jars already in the Spark image,
+# after verifying that hadoop-azure matches the image's hadoop-client-runtime version.
 COPY abfs-jars/ /tmp/abfs-jars/
-RUN for f in /tmp/abfs-jars/*.jar; do \
+RUN set -eu; \
+    spark_hadoop=$(ls /opt/spark/jars/hadoop-client-runtime-*.jar | head -n1 | sed -E 's|.*/hadoop-client-runtime-([0-9.]+)\.jar$|\1|'); \
+    test -f "/tmp/abfs-jars/hadoop-azure-${spark_hadoop}.jar"; \
+    for f in /tmp/abfs-jars/*.jar; do \
       base=$(basename "$f"); \
       artifact=$(echo "$base" | sed -E 's/-[0-9].*\.jar$//'); \
       ls /opt/spark/jars/"${artifact}"-[0-9]*.jar >/dev/null 2>&1 || cp "$f" /opt/spark/jars/; \
-    done && rm -rf /tmp/abfs-jars
+    done; \
+    rm -rf /tmp/abfs-jars
 USER spark
 ```
 
 Push the image to ACR (for example `<registry>.azurecr.io/spark-celeborn:<tag>`). If you instead supply ABFS
-dependencies at submit time (for example with `--packages org.apache.hadoop:hadoop-azure:<spark-hadoop-version>` and
-`spark.kubernetes.file.upload.path`), verify that the resolved jars are distributed to both the driver and executors.
+dependencies at submit time (for example with `--packages org.apache.hadoop:hadoop-azure:${SPARK_HADOOP_VERSION}` and
+`spark.kubernetes.file.upload.path`), keep the connector pinned to the Spark image's Hadoop version (`3.3.4` for
+`apache/spark:3.5.3`) and verify that the resolved jars are distributed to both the driver and executors.
 
 ### Spark Properties
 
@@ -725,8 +912,9 @@ make test results misleading. Check the driver log for `Fallback to vanilla Spar
 `AUTO`.
 
 For ADLS Gen2, add the storage and managed-identity properties below (Celeborn applies `spark.celeborn.hadoop.*` on
-both the Spark driver and executors, and Hadoop 3.3.6 requires both `msi.tenant` and `client.id`; use
-`SSD,HDFS` for `spark.celeborn.storage.availableTypes` when running mixed storage):
+both the Spark driver and executors, and Hadoop 3.3.x—including 3.3.4 in `apache/spark:3.5.3` and 3.3.6 in
+Celeborn—requires both `msi.tenant` and `client.id`; use `SSD,HDFS` for `spark.celeborn.storage.availableTypes` when
+running mixed storage):
 
 ```properties
 spark.celeborn.storage.availableTypes HDFS
