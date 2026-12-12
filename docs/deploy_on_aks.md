@@ -624,10 +624,11 @@ helm install celeborn ./charts/celeborn -n celeborn --create-namespace -f values
 
 Things to watch out for:
 
-- Helm replaces lists instead of merging them. If you override `master.env`, `worker.env`, `worker.volumeMounts`, or
-  `worker.volumes`, copy every entry you still need from the chart's default `values.yaml`. In particular, without
-  `CELEBORN_NO_DAEMONIZE=true` the start script runs the server in the background, the container exits with code 0 and
-  the pod ends up in `CrashLoopBackOff`. Check the chart's `values.yaml` for your version, as its defaults may change.
+- Helm replaces lists instead of merging them. If you override `master.env`, `worker.env`, `master.volumeMounts`,
+  `master.volumes`, `worker.volumeMounts`, or `worker.volumes`, copy every entry you still need from the chart's default
+  `values.yaml`. In particular, without `CELEBORN_NO_DAEMONIZE=true` the start script runs the server in the background,
+  the container exits with code 0 and the pod ends up in `CrashLoopBackOff`. Check the chart's `values.yaml` for your
+  version, as its defaults may change.
 - The masters keep their Ratis state on a `hostPath` (`/mnt/celeborn_ratis` by default). After uninstalling and
   reinstalling the release on the same nodes, the masters reload that state and may briefly advertise workers that no
   longer exist. Wait until the masters have elected a leader and the new workers have registered (a couple of minutes)
@@ -708,9 +709,75 @@ kubectl exec -n <spark-namespace> <spark-pod> -- \
 
 Because the kubelet identity is shared across all nodes in the cluster, restrict storage RBAC to the dedicated shuffle
 storage account or container (and use network policies to limit IMDS access if untrusted workloads share the cluster).
-If you have to use a shared key, keep it in a Hadoop credential provider file mounted from a Kubernetes Secret and set
-`celeborn.hadoop.hadoop.security.credential.provider.path`. Do not put `fs.azure.account.key.*` in the configuration,
-as the default redaction rules do not mask it.
+
+If you have to use a shared key instead of managed identity, do not put `fs.azure.account.key.*` directly in Celeborn
+or Spark configuration, as the default redaction rules do not mask it. Store the key in a Hadoop JCEKS credential
+provider file, put that file in a Kubernetes Secret, and mount it read-only at the same path (`/etc/celeborn/abfs`,
+exposing `/etc/celeborn/abfs/abfs.jceks`) on Celeborn masters (which clean up expired shuffle directories on ADLS),
+Celeborn workers, and Spark driver and executor pods (since Spark shuffle readers open ADLS directly):
+
+```shell
+hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net \
+  -provider localjceks://file/tmp/abfs.jceks
+
+kubectl create secret generic celeborn-abfs-cred \
+  --from-file=abfs.jceks=/tmp/abfs.jceks -n celeborn
+# Kubernetes Secrets are namespace-scoped; create the same Secret in <spark-namespace>
+# if Spark pods run in a different namespace.
+kubectl create secret generic celeborn-abfs-cred \
+  --from-file=abfs.jceks=/tmp/abfs.jceks -n <spark-namespace>
+rm -f /tmp/abfs.jceks
+```
+
+Configure Celeborn's Helm values to read that credential store instead of the `OAuth` / `MsiTokenProvider` properties
+above (because Helm replaces list fields, keep `celeborn-ratis` on masters and any existing shuffle or `abfs-buffer`
+volumes on workers):
+
+```yaml
+celeborn:
+  celeborn.storage.availableTypes: HDFS
+  celeborn.storage.hdfs.dir: abfss://<container>@<account>.dfs.core.windows.net/celeborn
+  celeborn.worker.storage.dirs: null
+  celeborn.hadoop.hadoop.security.credential.provider.path: jceks://file/etc/celeborn/abfs/abfs.jceks
+
+master:
+  volumeMounts:
+  - name: celeborn-ratis
+    mountPath: /mnt/celeborn_ratis
+  - name: abfs-cred
+    mountPath: /etc/celeborn/abfs
+    readOnly: true
+  volumes:
+  - name: celeborn-ratis
+    hostPath:
+      type: DirectoryOrCreate
+      path: /mnt/celeborn_ratis
+  - name: abfs-cred
+    secret:
+      secretName: celeborn-abfs-cred
+      defaultMode: 0444
+
+worker:
+  # Combine with your existing local shuffle and/or abfs-buffer mounts and volumes.
+  volumeMounts:
+  - name: abfs-buffer
+    mountPath: /mnt/disk1/abfs-buffer
+  - name: abfs-cred
+    mountPath: /etc/celeborn/abfs
+    readOnly: true
+  volumes:
+  - name: abfs-buffer
+    hostPath:
+      type: Directory
+      path: /mnt/disk1/abfs-buffer
+  - name: abfs-cred
+    secret:
+      secretName: celeborn-abfs-cred
+      defaultMode: 0444
+```
+
+Also configure the matching `spark.celeborn.hadoop.hadoop.security.credential.provider.path` and Secret mounts on the
+Spark driver and executor pods (see [Spark Properties](#spark-properties)).
 
 ### Local Scratch Space
 
@@ -924,6 +991,24 @@ spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.wi
 spark.celeborn.hadoop.fs.azure.account.oauth2.msi.tenant.<account>.dfs.core.windows.net <tenant-id>
 spark.celeborn.hadoop.fs.azure.account.oauth2.client.id.<account>.dfs.core.windows.net <kubelet-client-id>
 ```
+
+If you use the shared-key Hadoop credential provider Secret (`celeborn-abfs-cred`) from
+[Authentication](#authentication) instead of managed identity, replace the `OAuth` / `MsiTokenProvider` properties
+above with the provider path and mount the same Secret at `/etc/celeborn/abfs` on **both** the Spark driver and
+executor pods (Kubernetes mounts `Secret` volumes read-only):
+
+```properties
+spark.celeborn.storage.availableTypes HDFS
+spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/celeborn
+spark.celeborn.hadoop.hadoop.security.credential.provider.path jceks://file/etc/celeborn/abfs/abfs.jceks
+spark.kubernetes.driver.secrets.celeborn-abfs-cred /etc/celeborn/abfs
+spark.kubernetes.executor.secrets.celeborn-abfs-cred /etc/celeborn/abfs
+```
+
+If a cluster admission policy also requires `readOnly: true` explicitly on the `volumeMounts` entry in the Pod spec
+(Spark's `spark.kubernetes.{driver,executor}.secrets.*` omits that field and relies on Kubernetes mounting `Secret`
+volumes read-only), mount `celeborn-abfs-cred` at `/etc/celeborn/abfs` with `readOnly: true` and `defaultMode: 0444` in
+both `spark.kubernetes.driver.podTemplateFile` and `spark.kubernetes.executor.podTemplateFile` instead.
 
 To allow executors to schedule on the Spot `sparkexec` pool, add the matching toleration in an executor pod template
 (`spark.kubernetes.executor.podTemplateFile`):
