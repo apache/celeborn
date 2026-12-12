@@ -817,6 +817,120 @@ tests:
       - notExists:
           path: spec.template.spec.containers[0].lifecycle
 
+  - it: Should only declare the metrics container port by default
+    template: worker/statefulset.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 1
+
+  - it: Should render without error when `worker.recovery` is absent (previous release values)
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        recovery: null
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 1
+
+  - it: Should declare the fixed worker ports when `worker.recovery` is enabled
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 5
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9091
+            name: rpc
+            protocol: TCP
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9092
+            name: fetch
+            protocol: TCP
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9093
+            name: push
+            protocol: TCP
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9094
+            name: replicate
+            protocol: TCP
+
+  - it: Should declare the internal container port when `celeborn.internal.port.enabled` is true
+    template: worker/statefulset.yaml
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 6
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9095
+            name: internal
+            protocol: TCP
+
+  - it: Should declare the port set under `celeborn` when `worker.recovery` is enabled
+    template: worker/statefulset.yaml
+    set:
+      celeborn:
+        celeborn.worker.fetch.port: 9100
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9100
+            name: fetch
+            protocol: TCP
+
+  - it: Should declare the fixed worker ports on every zone statefulset
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        zoneAwareReplication:
+          enabled: true
+          zones:
+            - name: us-east-1a
+            - name: us-east-1b
+        recovery:
+          enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9092
+            name: fetch
+            protocol: TCP
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9092
+            name: fetch
+            protocol: TCP
+        documentIndex: 1
+
   - it: Should not inject POD_NAME when the drain is disabled
     template: worker/statefulset.yaml
     asserts:
@@ -1041,3 +1155,47 @@ tests:
       - equal:
           path: spec.podManagementPolicy
           value: Parallel
+
+  - it: Should render isolated shared PVC `subPathExpr` and `metadata.name` env var across multiple worker replicas with recovery enabled
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        replicas: 3
+        recovery:
+          enabled: true
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+          - name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)
+        volumes:
+          - name: shared-data
+            persistentVolumeClaim:
+              claimName: worker-shared-data
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="celeborn")].env
+          content:
+            name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="celeborn")].volumeMounts
+          content:
+            name: shared-data
+            mountPath: /data
+            subPathExpr: $(POD_NAME)
+      - contains:
+          path: spec.template.spec.containers[?(@.name=="celeborn")].ports
+          content:
+            name: rpc
+            containerPort: 9091
+            protocol: TCP

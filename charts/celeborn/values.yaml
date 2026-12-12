@@ -314,8 +314,46 @@ worker:
 
   # -- Value for terminationGracePeriodSeconds for worker pods. Raise it above
   # `celeborn.worker.decommission.forceExitTimeout` when `worker.drain` is enabled, otherwise
-  # kubelet kills a draining worker before it finishes. See README.md.
+  # kubelet kills a draining worker before it finishes. With
+  # `celeborn.worker.graceful.shutdown.enabled`, raise it above
+  # `celeborn.worker.graceful.shutdown.timeout` (600s by default) as well, otherwise kubelet kills
+  # the worker part-way through its graceful shutdown and there is nothing to recover from.
   terminationGracePeriodSeconds: 30
+
+  # Let a restarted worker come back as the same worker, so graceful shutdown can recover it and
+  # clients can keep reading the shuffle data it holds. A worker is identified by its host and its
+  # rpc, push, fetch and replicate ports, and all four ports default to a random free port, which
+  # changes on every restart. Graceful shutdown also keeps its recovery database under
+  # `java.io.tmpdir` by default, which does not outlive the container. See README.md.
+  recovery:
+    # -- Whether to pin the worker ports and keep the recovery database on a worker volume.
+    # Pair it with `celeborn.worker.graceful.shutdown.enabled: true`. A port or
+    # `celeborn.worker.graceful.shutdown.recoverPath` set under `celeborn` takes precedence.
+    enabled: false
+    # Fixed worker ports, also declared as container ports and on the worker service. Every
+    # active worker port (including `celeborn.worker.http.port`) must be a unique integer in
+    # 1-65535.
+    ports:
+      # -- Port for `celeborn.worker.rpc.port`.
+      rpc: 9091
+      # -- Port for `celeborn.worker.fetch.port`.
+      fetch: 9092
+      # -- Port for `celeborn.worker.push.port`.
+      push: 9093
+      # -- Port for `celeborn.worker.replicate.port`.
+      replicate: 9094
+      # -- Port for `celeborn.worker.internal.port`. Used only when
+      # `celeborn.internal.port.enabled` is `true`.
+      internal: 9095
+    # -- Value for `celeborn.worker.graceful.shutdown.recoverPath`. Empty derives `recover` under
+    # the first writable per-worker storage mount in `worker.volumeMounts` (preferring persistent
+    # mounts such as `worker.volumeClaimTemplates`, `hostPath`, or a shared
+    # `persistentVolumeClaim`/`nfs` volume isolated per pod via `subPathExpr` referencing a
+    # `metadata.name` env var; skipping read-only mounts, non-storage types such as `configMap`
+    # and `secret`, inline `csi` ephemeral volumes, and unisolated shared `persistentVolumeClaim`
+    # or `nfs` volumes). Set it explicitly on per-worker storage if no suitable mount can be
+    # identified. It must be on a volume that outlives the container.
+    recoverPath: ""
 
   # Ask a worker to drain before Kubernetes removes it. Deleting a pod only sends SIGTERM,
   # which never reaches Celeborn's decommission path, so the worker would leave with its

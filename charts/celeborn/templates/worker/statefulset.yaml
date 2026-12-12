@@ -170,6 +170,11 @@ spec:
         - containerPort: {{ get .Values.celeborn "celeborn.worker.http.port" | default 9096 }}
           name: metrics
           protocol: TCP
+        {{- range $name, $port := include "celeborn.worker.recovery.ports" . | fromYaml }}
+        - containerPort: {{ $port }}
+          name: {{ $name }}
+          protocol: TCP
+        {{- end }}
         {{- $drain := $drainMount }}
         {{- if or $drain $zoneMetricLabels .Values.worker.env }}
         env:
