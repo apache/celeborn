@@ -29,7 +29,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
 import org.apache.celeborn.common.protocol.WorkerEventType
-import org.apache.celeborn.common.util.ShutdownHookManager
+import org.apache.celeborn.common.util.{ShutdownHookManager, ShutdownHookTestUtils}
 import org.apache.celeborn.service.deploy.worker.storage.StorageManager
 
 class WorkerExitSuite extends AnyFunSuite {
@@ -57,6 +57,7 @@ class WorkerExitSuite extends AnyFunSuite {
     Mockito.doCallRealMethod().when(worker).exit(any[String](), any[String]())
     Mockito.doCallRealMethod().when(worker).configureDecommissionTimeout(any[Option[Long]]())
     Mockito.doCallRealMethod().when(worker).decommissionTimeoutMs
+    Mockito.doCallRealMethod().when(worker).shutdownHookTimeoutMs
     statusManager.init(worker)
 
     def withShutdownHooks(body: => Unit): Unit = {
@@ -80,8 +81,9 @@ class WorkerExitSuite extends AnyFunSuite {
       // The timeout is installed before the exit thread can start.
       assert(exitTimeouts.size() == 1)
       assert(exitTimeouts.peek() == expected)
-      verify(shutdownHooks).updateTimeout(expected, TimeUnit.MILLISECONDS)
-      verifyNoMoreInteractions(shutdownHooks)
+      assert(worker.shutdownHookTimeoutMs == expected)
+      // Only the worker hook's own timeout changes, never the JVM-wide hook manager.
+      Mockito.verifyNoInteractions(shutdownHooks)
     }
   }
 
@@ -143,6 +145,8 @@ class WorkerExitSuite extends AnyFunSuite {
       assert(fixture.exitTimeouts.size() == 1)
       verify(fixture.worker, never).configureDecommissionTimeout(any[Option[Long]]())
       Mockito.verifyNoInteractions(fixture.shutdownHooks)
+      assert(fixture.worker.shutdownHookTimeoutMs ==
+        ShutdownHookManager.getShutdownTimeout(fixture.conf))
     }
   }
 
@@ -163,5 +167,18 @@ class WorkerExitSuite extends AnyFunSuite {
       fixture.statusManager.doTransition(WorkerEventType.Graceful)
     }
     fixture.assertDecommissionTimeout(requestedTimeoutMs)
+  }
+
+  test("decommission leaves the timeouts of other shutdown hooks alone") {
+    val fixture = new ExitFixture
+    val other = new Runnable { override def run(): Unit = {} }
+    ShutdownHookManager.get().addShutdownHook(other, 0, 1000, TimeUnit.MILLISECONDS)
+    try {
+      fixture.worker.exit("DECOMMISSION", "30m")
+      assert(fixture.statusManager.getWorkerState() == State.InDecommission)
+      assert(ShutdownHookTestUtils.timeoutMs(other) == 1000)
+    } finally {
+      ShutdownHookManager.get().removeShutdownHook(other)
+    }
   }
 }

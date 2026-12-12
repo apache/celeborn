@@ -17,9 +17,10 @@
 
 package org.apache.celeborn.service.deploy.worker.decommission
 
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
+import scala.collection.JavaConverters._
 import scala.concurrent.duration._
 
 import com.google.common.collect.{Maps, Sets}
@@ -165,6 +166,47 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
     assert(triggerCount.get == 0)
     assert(!m.isTriggered)
     assert(statusManager.getWorkerState() == State.Normal)
+  }
+
+  test("a signal that passed the stop check can't trigger after stop returns") {
+    val decided = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val events = new ConcurrentLinkedQueue[String]()
+    val m = new DecommissionSignalMonitor(
+      new AlwaysDecommissionSignalChecker(conf),
+      60000,
+      () => {
+        // checkOnce has already decided the monitor is still running.
+        decided.countDown()
+        Uninterruptibles.awaitUninterruptibly(release)
+        events.add("triggered")
+        true
+      },
+      200)
+    monitor = m
+    val check = startThread(m.checkOnce())
+    assert(decided.await(30, TimeUnit.SECONDS))
+    val stopper = startThread {
+      m.stop()
+      events.add("stopped")
+    }
+    // A stop that waits for the trigger blocks here. One that doesn't returns.
+    eventually(timeout(30.seconds), interval(10.millis)) {
+      assert(stopper.getState == Thread.State.BLOCKED || !stopper.isAlive)
+    }
+    release.countDown()
+    stopper.join(30000)
+    check.join(30000)
+    assert(events.asScala.toList == List("triggered", "stopped"))
+  }
+
+  private def startThread(body: => Unit): Thread = {
+    val t = new Thread(new Runnable {
+      override def run(): Unit = body
+    })
+    t.setDaemon(true)
+    t.start()
+    t
   }
 
   test("stop does not wait forever on a checker close that blocks") {

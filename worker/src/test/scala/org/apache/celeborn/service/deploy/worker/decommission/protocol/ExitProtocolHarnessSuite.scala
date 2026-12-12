@@ -28,7 +28,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 /**
  * Explores every scenario in [[ExitProtocolScenarios]] against the code a review comment was made
- * against, head, and the proposal, and writes every violation with its shortest-found trace to
+ * against, the PR before H2, and head, and writes every violation with its shortest-found trace to
  * target/exit-protocol-report.md.
  */
 class ExitProtocolHarnessSuite extends AnyFunSuite with BeforeAndAfterAll {
@@ -62,9 +62,9 @@ class ExitProtocolHarnessSuite extends AnyFunSuite with BeforeAndAfterAll {
           mismatches += s"${v.name}: expected ${s.invariant} violated=$want, found ${e.ids.mkString(",")}"
         }
       }
-      s.before.foreach(expect(_, s.invariant != "I17"))
+      s.before.foreach(expect(_, true))
+      expect(previous, s.atPrevious)
       expect(head, s.atHead)
-      expect(proposal, s.withProposal)
       assert(mismatches.isEmpty, mismatches.mkString("\n"))
     }
   }

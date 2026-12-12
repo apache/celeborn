@@ -168,8 +168,11 @@ Implementations must follow these rules:
   that blocks forever means the signal is never acted on. A `close` still running after 5s is
   left behind on a daemon thread, and an exception from it is only logged.
 - `close` can run while a `shouldDecommission` call is still in flight, if that call ignored the
-  interrupt and outlived the 5s wait. No new call starts once the worker begins stopping. So
-  `close` must be thread-safe against that call and must not wait for it.
+  interrupt and outlived the 5s wait. No new call starts after the worker has stopped polling.
+  So `close` must be thread-safe against that call and must not wait for it.
+- `close` isn't guaranteed to run. If a check ignores the interrupt and
+  `celeborn.worker.graceful.shutdown.timeout` is under 5s (600s by default), the JVM can exit
+  during the 5s wait, before `close` is called.
 
 ```java
 import org.apache.celeborn.common.CelebornConf;
