@@ -282,18 +282,26 @@ host and fetch port.
 On Kubernetes two parts of that do not hold by default:
 
 - `celeborn.worker.rpc.port`, `celeborn.worker.push.port`, `celeborn.worker.fetch.port` and
-  `celeborn.worker.replicate.port` all default to `0`, a random free port. A restarted worker
-  registers with four new ports, its recovered state is orphaned, and clients keep
-  reconnecting to the old fetch port until they give up.
+  `celeborn.worker.replicate.port` all default to `0`, a random free port (and so does
+  `celeborn.worker.internal.port` when `celeborn.internal.port.enabled` is `true`, which
+  `Worker` also requires to be non-zero under graceful shutdown). A restarted worker registers
+  with new ports, its recovered state is orphaned, and clients keep reconnecting to the old
+  fetch port until they give up.
 - `celeborn.worker.graceful.shutdown.recoverPath` defaults to `<tmp>/recover`, under
   `java.io.tmpdir` in the container, which is gone after the restart it was written for.
 
-`worker.recovery.enabled: true` fixes both. It sets the four ports to `worker.recovery.ports`,
-declares them as named container ports on every worker statefulset and as ports on the worker
-service, and sets `recoverPath` to `worker.recovery.recoverPath`, or to `recover` under the
-first `worker.volumeMounts` entry when that is empty. A port or `recoverPath` already set under
-`celeborn` is kept and takes precedence. It is off by default, so existing releases keep their
-current behaviour.
+`worker.recovery.enabled: true` fixes both. It pins the four worker ports (plus
+`celeborn.worker.internal.port` when `celeborn.internal.port.enabled` is `true`) from
+`worker.recovery.ports`, declares them as named container ports on every worker statefulset and
+as ports on the worker service, and validates that every active worker port (including
+`celeborn.worker.http.port`) is a distinct integer in `1-65535`. It sets `recoverPath` to
+`worker.recovery.recoverPath`, or derives `recover` under the first writable storage mount in
+`worker.volumeMounts` (preferring persistent mounts such as `worker.volumeClaimTemplates`,
+`persistentVolumeClaim`, `hostPath` or `nfs`, and skipping read-only mounts, non-storage
+volumes such as `configMap` and `secret`, and inline `csi` ephemeral volumes; if no suitable
+mount is found, set `worker.recovery.recoverPath` explicitly). A port or `recoverPath` already
+set under `celeborn` is kept and takes precedence. It is off by default, so existing releases
+keep their current behaviour.
 
 ```yaml
 celeborn:

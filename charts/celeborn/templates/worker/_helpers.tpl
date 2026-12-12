@@ -81,23 +81,79 @@ ports:
 {{- end }}
 
 {{/*
+Validate a single effective worker port for `worker.recovery`. Accepts an integer (or base-10
+integer string without leading zeros) in 1-65535 and returns its canonical decimal value.
+*/}}
+{{- define "celeborn.worker.recovery.validatePort" -}}
+{{- $raw := .value -}}
+{{- $portNum := 0 -}}
+{{- $valid := false -}}
+{{- if or (kindIs "int" $raw) (kindIs "int64" $raw) (kindIs "float64" $raw) -}}
+{{- if and (ge (float64 $raw) (float64 1)) (le (float64 $raw) (float64 65535)) (eq (float64 $raw) (floor $raw)) -}}
+{{- $portNum = int $raw -}}
+{{- $valid = true -}}
+{{- end -}}
+{{- else if kindIs "string" $raw -}}
+{{- $rawStr := trim $raw -}}
+{{- if regexMatch "^[1-9][0-9]*$" $rawStr -}}
+{{- $parsed := atoi $rawStr -}}
+{{- if and (ge $parsed 1) (le $parsed 65535) (eq (toString $parsed) $rawStr) -}}
+{{- $portNum = $parsed -}}
+{{- $valid = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $valid -}}
+{{- fail (printf "worker.recovery requires %s to be an integer between 1 and 65535, got %v" .key $raw) -}}
+{{- end -}}
+{{- $portNum -}}
+{{- end -}}
+
+{{/*
 Fixed worker ports when `worker.recovery` is enabled, as YAML keyed by the port's short name
-(rpc, push, fetch, replicate). A port set under `celeborn` wins over `worker.recovery.ports`.
-Empty when `worker.recovery` is disabled.
+(rpc, fetch, push, replicate, and internal when `celeborn.internal.port.enabled` is true).
+A port set under `celeborn` wins over `worker.recovery.ports`. Validates that every effective
+active worker port (including `celeborn.worker.http.port`) is an integer in 1-65535 and that no
+two active worker ports collide.
+Empty when `worker.recovery` is disabled or absent.
 */}}
 {{- define "celeborn.worker.recovery.ports" -}}
 {{- $ports := dict -}}
-{{- if .Values.worker.recovery.enabled -}}
-{{- range $name := list "rpc" "push" "fetch" "replicate" -}}
+{{- $worker := .Values.worker | default dict -}}
+{{- $recovery := $worker.recovery | default dict -}}
+{{- if $recovery.enabled -}}
+{{- $recoveryPorts := $recovery.ports | default dict -}}
+{{- $celeborn := .Values.celeborn | default dict -}}
+{{- $defaults := dict "rpc" 9091 "fetch" 9092 "push" 9093 "replicate" 9094 "internal" 9095 -}}
+{{- $portNames := list "rpc" "fetch" "push" "replicate" -}}
+{{- $internalEnabled := eq (get $celeborn "celeborn.internal.port.enabled" | default "" | toString | trim | lower) "true" -}}
+{{- if $internalEnabled -}}
+{{- $portNames = append $portNames "internal" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- $httpKey := "celeborn.worker.http.port" -}}
+{{- $httpRaw := 9096 -}}
+{{- if hasKey $celeborn $httpKey -}}
+{{- $httpRaw = get $celeborn $httpKey -}}
+{{- end -}}
+{{- $httpPort := include "celeborn.worker.recovery.validatePort" (dict "key" $httpKey "value" $httpRaw) | atoi -}}
+{{- $_ := set $seen (toString $httpPort) $httpKey -}}
+{{- range $name := $portNames -}}
 {{- $key := printf "celeborn.worker.%s.port" $name -}}
-{{- $port := get $.Values.worker.recovery.ports $name -}}
-{{- if hasKey $.Values.celeborn $key -}}
-{{- $port = get $.Values.celeborn $key -}}
+{{- $raw := get $defaults $name -}}
+{{- if hasKey $recoveryPorts $name -}}
+{{- $raw = get $recoveryPorts $name -}}
 {{- end -}}
-{{- if not (gt ($port | int) 0) -}}
-{{- fail (printf "worker.recovery needs a fixed %s, got %v" $key $port) -}}
+{{- if hasKey $celeborn $key -}}
+{{- $raw = get $celeborn $key -}}
 {{- end -}}
-{{- $_ := set $ports $name ($port | int) -}}
+{{- $portNum := include "celeborn.worker.recovery.validatePort" (dict "key" $key "value" $raw) | atoi -}}
+{{- $portKey := toString $portNum -}}
+{{- if hasKey $seen $portKey -}}
+{{- fail (printf "worker.recovery has duplicate port %d for %s and %s" $portNum (get $seen $portKey) $key) -}}
+{{- end -}}
+{{- $_ := set $seen $portKey $key -}}
+{{- $_ := set $ports $name $portNum -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $ports -}}
@@ -106,25 +162,100 @@ Empty when `worker.recovery` is disabled.
 {{/*
 Celeborn configuration that `worker.recovery` adds, as YAML: the fixed worker ports and
 `celeborn.worker.graceful.shutdown.recoverPath`. Keys already set under `celeborn` are left out,
-so the user's value is the one in the config file. Empty when `worker.recovery` is disabled.
+so the user's value is the one in the config file. Empty when `worker.recovery` is disabled or
+absent.
 */}}
 {{- define "celeborn.worker.recovery.conf" -}}
 {{- $conf := dict -}}
-{{- if .Values.worker.recovery.enabled -}}
+{{- $worker := .Values.worker | default dict -}}
+{{- $recovery := $worker.recovery | default dict -}}
+{{- $celeborn := .Values.celeborn | default dict -}}
+{{- if $recovery.enabled -}}
 {{- range $name, $port := include "celeborn.worker.recovery.ports" . | fromYaml -}}
 {{- $key := printf "celeborn.worker.%s.port" $name -}}
-{{- if not (hasKey $.Values.celeborn $key) -}}
+{{- if not (hasKey $celeborn $key) -}}
 {{- $_ := set $conf $key ($port | int) -}}
 {{- end -}}
 {{- end -}}
 {{- $recoverKey := "celeborn.worker.graceful.shutdown.recoverPath" -}}
-{{- if not (hasKey .Values.celeborn $recoverKey) -}}
-{{- $path := .Values.worker.recovery.recoverPath -}}
+{{- if not (hasKey $celeborn $recoverKey) -}}
+{{- $path := $recovery.recoverPath | default "" | toString | trim -}}
 {{- if not $path -}}
-{{- if not .Values.worker.volumeMounts -}}
-{{- fail "worker.recovery needs worker.recovery.recoverPath, or a worker.volumeMounts entry to keep the recovery database on" -}}
+{{- $vctByName := dict -}}
+{{- range $vct := ($worker.volumeClaimTemplates | default list) -}}
+{{- if kindIs "map" $vct -}}
+{{- $meta := $vct.metadata | default dict -}}
+{{- if and (kindIs "map" $meta) $meta.name -}}
+{{- $_ := set $vctByName (toString $meta.name) $vct -}}
 {{- end -}}
-{{- $path = printf "%s/recover" (trimSuffix "/" (first .Values.worker.volumeMounts).mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- $volByName := dict -}}
+{{- range $vol := ($worker.volumes | default list) -}}
+{{- if and (kindIs "map" $vol) $vol.name -}}
+{{- $_ := set $volByName (toString $vol.name) $vol -}}
+{{- end -}}
+{{- end -}}
+{{- $nonDirHostPaths := list "File" "FileOrCreate" "Socket" "CharDevice" "BlockDevice" -}}
+{{- $durableMount := "" -}}
+{{- $ephemeralMount := "" -}}
+{{- range $mount := ($worker.volumeMounts | default list) -}}
+{{- if and (kindIs "map" $mount) (not $durableMount) -}}
+{{- $mountName := $mount.name | default "" | toString -}}
+{{- $mountPath := $mount.mountPath | default "" | toString | trim -}}
+{{- $readOnly := eq (toString ($mount.readOnly | default false) | trim | lower) "true" -}}
+{{- if and $mountName $mountPath (not $readOnly) -}}
+{{- if hasKey $vctByName $mountName -}}
+{{- $vct := get $vctByName $mountName -}}
+{{- $spec := $vct.spec | default dict -}}
+{{- $modes := list -}}
+{{- if kindIs "map" $spec -}}
+{{- $modes = $spec.accessModes | default list -}}
+{{- end -}}
+{{- $onlyReadOnly := and (eq (len $modes) 1) (has "ReadOnlyMany" $modes) -}}
+{{- if not $onlyReadOnly -}}
+{{- $durableMount = $mountPath -}}
+{{- end -}}
+{{- else if hasKey $volByName $mountName -}}
+{{- $vol := get $volByName $mountName -}}
+{{- if and (hasKey $vol "persistentVolumeClaim") (kindIs "map" $vol.persistentVolumeClaim) -}}
+{{- if ne (toString ($vol.persistentVolumeClaim.readOnly | default false) | trim | lower) "true" -}}
+{{- $durableMount = $mountPath -}}
+{{- end -}}
+{{- else if and (hasKey $vol "hostPath") (kindIs "map" $vol.hostPath) -}}
+{{- $hpType := $vol.hostPath.type | default "" | toString -}}
+{{- if not (has $hpType $nonDirHostPaths) -}}
+{{- $durableMount = $mountPath -}}
+{{- end -}}
+{{- else if and (hasKey $vol "nfs") (kindIs "map" $vol.nfs) -}}
+{{- if ne (toString ($vol.nfs.readOnly | default false) | trim | lower) "true" -}}
+{{- $durableMount = $mountPath -}}
+{{- end -}}
+{{- else if and (not $ephemeralMount) (hasKey $vol "emptyDir") (kindIs "map" $vol.emptyDir) -}}
+{{- $ephemeralMount = $mountPath -}}
+{{- else if and (not $ephemeralMount) (hasKey $vol "ephemeral") (kindIs "map" $vol.ephemeral) -}}
+{{- $ephemVct := $vol.ephemeral.volumeClaimTemplate | default dict -}}
+{{- $ephemSpec := dict -}}
+{{- if kindIs "map" $ephemVct -}}
+{{- $ephemSpec = $ephemVct.spec | default dict -}}
+{{- end -}}
+{{- $ephemModes := list -}}
+{{- if kindIs "map" $ephemSpec -}}
+{{- $ephemModes = $ephemSpec.accessModes | default list -}}
+{{- end -}}
+{{- if not (and (eq (len $ephemModes) 1) (has "ReadOnlyMany" $ephemModes)) -}}
+{{- $ephemeralMount = $mountPath -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $selectedMount := $durableMount | default $ephemeralMount -}}
+{{- if not $selectedMount -}}
+{{- fail "worker.recovery needs worker.recovery.recoverPath, or a writable worker.volumeMounts entry backed by a storage volume or volumeClaimTemplate" -}}
+{{- end -}}
+{{- $path = printf "%s/recover" (trimSuffix "/" $selectedMount) -}}
 {{- end -}}
 {{- $_ := set $conf $recoverKey $path -}}
 {{- end -}}

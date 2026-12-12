@@ -311,11 +311,13 @@ worker:
   # changes on every restart. Graceful shutdown also keeps its recovery database under
   # `java.io.tmpdir` by default, which does not outlive the container. See README.md.
   recovery:
-    # -- Whether to pin the four worker ports and keep the recovery database on a worker volume.
+    # -- Whether to pin the worker ports and keep the recovery database on a worker volume.
     # Pair it with `celeborn.worker.graceful.shutdown.enabled: true`. A port or
     # `celeborn.worker.graceful.shutdown.recoverPath` set under `celeborn` takes precedence.
     enabled: false
-    # Fixed worker ports, also declared as container ports and on the worker service.
+    # Fixed worker ports, also declared as container ports and on the worker service. Every
+    # active worker port (including `celeborn.worker.http.port`) must be a unique integer in
+    # 1-65535.
     ports:
       # -- Port for `celeborn.worker.rpc.port`.
       rpc: 9091
@@ -325,8 +327,15 @@ worker:
       push: 9093
       # -- Port for `celeborn.worker.replicate.port`.
       replicate: 9094
-    # -- Value for `celeborn.worker.graceful.shutdown.recoverPath`. Empty means `recover` under
-    # the first `worker.volumeMounts` entry. It must be on a volume that outlives the container.
+      # -- Port for `celeborn.worker.internal.port`. Used only when
+      # `celeborn.internal.port.enabled` is `true`.
+      internal: 9095
+    # -- Value for `celeborn.worker.graceful.shutdown.recoverPath`. Empty derives `recover` under
+    # the first writable storage mount in `worker.volumeMounts` (preferring persistent volumes
+    # such as `worker.volumeClaimTemplates`, `persistentVolumeClaim`, `hostPath` or `nfs`, and
+    # skipping read-only mounts, non-storage types such as `configMap` and `secret`, and inline
+    # `csi` ephemeral volumes). Set it explicitly if no suitable mount can be identified. It must
+    # be on a volume that outlives the container.
     recoverPath: ""
 
   # Ask a worker to drain before Kubernetes removes it. Deleting a pod only sends SIGTERM,

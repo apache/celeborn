@@ -84,12 +84,27 @@ tests:
           path: spec.ports[0].name
           value: celeborn-worker-http
 
+  - it: Should render without error when `worker.recovery` is absent (previous release values)
+    set:
+      worker:
+        recovery: null
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 1
+      - equal:
+          path: spec.ports[0].name
+          value: celeborn-worker-http
+
   - it: Should expose the fixed worker ports when `worker.recovery` is enabled
     set:
       worker:
         recovery:
           enabled: true
     asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 5
       - contains:
           path: spec.ports
           content:
@@ -118,6 +133,25 @@ tests:
             targetPort: replicate
             protocol: TCP
             name: celeborn-worker-replicate
+
+  - it: Should expose the internal RPC port on the worker service when `celeborn.internal.port.enabled` is true
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 6
+      - contains:
+          path: spec.ports
+          content:
+            port: 9095
+            targetPort: internal
+            protocol: TCP
+            name: celeborn-worker-internal
 
   - it: Should expose the fixed worker ports even when metrics are disabled
     set:

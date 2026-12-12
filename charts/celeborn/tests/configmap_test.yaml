@@ -62,7 +62,19 @@ tests:
     asserts:
       - notMatchRegex:
           path: data["celeborn-defaults.conf"]
-          pattern: "(?m)^\\s*celeborn\\.worker\\.(rpc|push|fetch|replicate)\\.port="
+          pattern: "(?m)^\\s*celeborn\\.worker\\.(rpc|push|fetch|replicate|internal)\\.port="
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath="
+
+  - it: Should render without error when `worker.recovery` is absent (previous release values)
+    set:
+      worker:
+        recovery: null
+    asserts:
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.(rpc|push|fetch|replicate|internal)\\.port="
       - notMatchRegex:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath="
@@ -85,9 +97,72 @@ tests:
       - matchRegex:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.replicate\\.port=9094$"
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.internal\\.port="
       - matchRegex:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/disk1/recover$"
+
+  - it: Should pin `celeborn.worker.internal.port` when `celeborn.internal.port.enabled` is true
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.internal\\.port=9095$"
+
+  - it: Should keep `celeborn.worker.internal.port` set under `celeborn` when internal port is enabled
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: "true"
+        celeborn.worker.internal.port: 9195
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.internal\\.port=9195$"
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.internal\\.port=9095$"
+
+  - it: Should fail when `celeborn.internal.port.enabled` is true and `celeborn.worker.internal.port` is 0
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+        celeborn.worker.internal.port: 0
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.internal.port to be an integer between 1 and 65535, got 0
+
+  - it: Should use default recovery ports when `worker.recovery.ports` is absent
+    set:
+      worker:
+        recovery:
+          enabled: true
+          ports: null
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.rpc\\.port=9091$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.fetch\\.port=9092$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.push\\.port=9093$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.replicate\\.port=9094$"
 
   - it: Should use `worker.recovery.recoverPath` when it is set
     set:
@@ -122,6 +197,156 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/disk1/recover$"
 
+  - it: Should skip read-only ConfigMap mounts and derive `recoverPath` from a writable PVC
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: addons
+            mountPath: /etc/addons
+            readOnly: true
+          - name: data
+            mountPath: /data
+        volumes:
+          - name: addons
+            configMap:
+              name: worker-addons
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 100Gi
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should skip ConfigMap and Secret mounts without `readOnly` and pick a writable PVC volume
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: addons
+            mountPath: /etc/addons
+          - name: creds
+            mountPath: /etc/creds
+          - name: data
+            mountPath: /data
+        volumes:
+          - name: addons
+            configMap:
+              name: worker-addons
+          - name: creds
+            secret:
+              secretName: worker-creds
+          - name: data
+            persistentVolumeClaim:
+              claimName: worker-data
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should skip read-only mounts even on writable storage volumes
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: disk1
+            mountPath: /mnt/disk1
+            readOnly: true
+          - name: disk2
+            mountPath: /mnt/disk2
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/disk2/recover$"
+
+  - it: Should prefer a persistent PVC over an emptyDir mount when deriving `recoverPath`
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: scratch
+            mountPath: /tmp/scratch
+          - name: data
+            mountPath: /data
+        volumes:
+          - name: scratch
+            emptyDir: {}
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes:
+                - ReadWriteOnce
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should skip inline CSI ephemeral volumes and select a writable PVC when deriving `recoverPath`
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: secrets-store
+            mountPath: /mnt/secrets
+          - name: data
+            mountPath: /data
+        volumes:
+          - name: secrets-store
+            csi:
+              driver: secrets-store.csi.k8s.io
+          - name: data
+            persistentVolumeClaim:
+              claimName: worker-data
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/data/recover$"
+
+  - it: Should fail when `worker.volumeMounts` only has an inline CSI ephemeral volume
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: inline-csi
+            mountPath: /mnt/inline-csi
+        volumes:
+          - name: inline-csi
+            csi:
+              driver: example.csi.k8s.io
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery needs worker.recovery.recoverPath, or a writable worker.volumeMounts entry backed by a storage volume or volumeClaimTemplate
+
+  - it: Should derive `recoverPath` from an emptyDir mount when no persistent volume is mounted
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: disk1
+            mountPath: /mnt/disk1
+        volumes:
+          - name: disk1
+            emptyDir: {}
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/mnt/disk1/recover$"
+
   - it: Should fail when `worker.recovery` has no volume for the recover path
     set:
       worker:
@@ -130,7 +355,61 @@ tests:
           enabled: true
     asserts:
       - failedTemplate:
-          errorMessage: worker.recovery needs worker.recovery.recoverPath, or a worker.volumeMounts entry to keep the recovery database on
+          errorMessage: worker.recovery needs worker.recovery.recoverPath, or a writable worker.volumeMounts entry backed by a storage volume or volumeClaimTemplate
+
+  - it: Should fail when `worker.volumeMounts` has only read-only, ConfigMap or Secret mounts
+    set:
+      worker:
+        recovery:
+          enabled: true
+        volumeMounts:
+          - name: addons
+            mountPath: /etc/addons
+          - name: creds
+            mountPath: /etc/creds
+          - name: ro-pvc
+            mountPath: /ro-data
+          - name: ro-vct
+            mountPath: /ro-vct
+        volumes:
+          - name: addons
+            configMap:
+              name: worker-addons
+          - name: creds
+            secret:
+              secretName: worker-creds
+          - name: ro-pvc
+            persistentVolumeClaim:
+              claimName: worker-ro
+              readOnly: true
+        volumeClaimTemplates:
+          - metadata:
+              name: ro-vct
+            spec:
+              accessModes:
+                - ReadOnlyMany
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery needs worker.recovery.recoverPath, or a writable worker.volumeMounts entry backed by a storage volume or volumeClaimTemplate
+
+  - it: Should allow an explicit `recoverPath` when `worker.volumeMounts` only has non-storage mounts
+    set:
+      worker:
+        recovery:
+          enabled: true
+          recoverPath: /custom/recover
+        volumeMounts:
+          - name: addons
+            mountPath: /etc/addons
+            readOnly: true
+        volumes:
+          - name: addons
+            configMap:
+              name: worker-addons
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.graceful\\.shutdown\\.recoverPath=/custom/recover$"
 
   - it: Should fail when `worker.recovery` is given a dynamic port
     set:
@@ -141,7 +420,129 @@ tests:
             fetch: 0
     asserts:
       - failedTemplate:
-          errorMessage: worker.recovery needs a fixed celeborn.worker.fetch.port, got 0
+          errorMessage: worker.recovery requires celeborn.worker.fetch.port to be an integer between 1 and 65535, got 0
+
+  - it: Should fail when a worker recovery port exceeds 65535
+    set:
+      celeborn:
+        celeborn.worker.push.port: 65536
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.push.port to be an integer between 1 and 65535, got 65536
+
+  - it: Should fail when a worker recovery port is negative or non-integer
+    set:
+      worker:
+        recovery:
+          enabled: true
+          ports:
+            rpc: -1
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.rpc.port to be an integer between 1 and 65535, got -1
+
+  - it: Should fail when a worker recovery port is a non-numeric string
+    set:
+      celeborn:
+        celeborn.worker.replicate.port: "not-a-port"
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.replicate.port to be an integer between 1 and 65535, got not-a-port
+
+  - it: Should fail when effective worker ports collide after applying `celeborn` overrides
+    set:
+      celeborn:
+        celeborn.worker.rpc.port: 9092
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery has duplicate port 9092 for celeborn.worker.rpc.port and celeborn.worker.fetch.port
+
+  - it: Should fail when `celeborn.worker.http.port` is invalid while `worker.recovery` is enabled
+    set:
+      celeborn:
+        celeborn.worker.http.port: "not-a-port"
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1 and 65535, got not-a-port
+
+  - it: Should fail when `celeborn.worker.http.port` is out of range while `worker.recovery` is enabled
+    set:
+      celeborn:
+        celeborn.worker.http.port: 70000
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1 and 65535, got 70000
+
+  - it: Should fail when a worker recovery port collides with `celeborn.worker.http.port`
+    set:
+      celeborn:
+        celeborn.worker.rpc.port: 9096
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery has duplicate port 9096 for celeborn.worker.http.port and celeborn.worker.rpc.port
+
+  - it: Should fail when `celeborn.worker.internal.port` collides with another active worker port
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+        celeborn.worker.internal.port: 9094
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery has duplicate port 9094 for celeborn.worker.replicate.port and celeborn.worker.internal.port
+
+  - it: Should allow port 9095 for another worker port when `celeborn.internal.port.enabled` is false
+    set:
+      worker:
+        recovery:
+          enabled: true
+          ports:
+            rpc: 9095
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.rpc\\.port=9095$"
+
+  - it: Should not validate worker recovery or HTTP ports when `worker.recovery` is disabled
+    set:
+      celeborn:
+        celeborn.worker.http.port: 0
+        celeborn.worker.rpc.port: 9092
+      worker:
+        recovery:
+          enabled: false
+          ports:
+            fetch: 0
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.http\\.port=0$"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.rpc\\.port=9092$"
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "(?m)^\\s*celeborn\\.worker\\.fetch\\.port="
 
   - it: Should not ship the worker drain script as default
     asserts:

@@ -824,6 +824,16 @@ tests:
           path: spec.template.spec.containers[0].ports
           count: 1
 
+  - it: Should render without error when `worker.recovery` is absent (previous release values)
+    template: worker/statefulset.yaml
+    set:
+      worker:
+        recovery: null
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 1
+
   - it: Should declare the fixed worker ports when `worker.recovery` is enabled
     template: worker/statefulset.yaml
     set:
@@ -831,6 +841,9 @@ tests:
         recovery:
           enabled: true
     asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 5
       - contains:
           path: spec.template.spec.containers[0].ports
           content:
@@ -854,6 +867,25 @@ tests:
           content:
             containerPort: 9094
             name: replicate
+            protocol: TCP
+
+  - it: Should declare the internal container port when `celeborn.internal.port.enabled` is true
+    template: worker/statefulset.yaml
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 6
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9095
+            name: internal
             protocol: TCP
 
   - it: Should declare the port set under `celeborn` when `worker.recovery` is enabled
