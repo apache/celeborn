@@ -38,6 +38,17 @@ spark.plugins org.apache.spark.shuffle.celeborn.CelebornPlugin
 
 Once enabled, the Spark Web UI shows a **Celeborn** tab with a shuffle summary page. The summary covers overall shuffle write/read throughput and the share of task time spent on shuffle, followed by collapsible tables with details such as the effective `spark.celeborn.*` configuration (sensitive values are automatically redacted), shuffle slot assignments per shuffle and per worker, compression ratio, and the Celeborn client build information.
 
+The **Registered Shuffles** table shows mapper and partition counts for each Spark shuffle, including Spark fallback. The producer Stage Attempt links to its Spark details while Spark retains them and appears as plain text after eviction. Where an attempt has a recorded Celeborn shuffle ID, the table also shows its available slot assignment details. Filter by Spark shuffle ID, sort by column, or use the page controls to browse retained records.
+
+With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. Attempts that reuse the same ID share its **Fetch Status**. With Stage Rerun disabled, the Spark shuffle ID identifies the physical shuffle. The status also appears on an assignment row after its stage attempts are evicted.
+
+- **Pending** means the physical shuffle is awaiting final commit. This includes the interval after the last mapper finishes while workers are committing files.
+- **Available** means the final commit completed successfully, or the shuffle completed with no files to commit.
+- **Shuffle data lost** means the final commit lost data or a reducer file-group request returned `SHUFFLE_DATA_LOST`. If a worker was temporarily unavailable, a later successful file-group response restores **Available**.
+- **Unavailable** means Celeborn invalidated or unregistered the physical shuffle. This status is final while its records are retained.
+
+**Spark fallback** takes precedence over the Celeborn fetch status. The cell is blank when there is no recorded status and the shuffle did not fall back to Spark.
+
 ## Spark History Server
 
 The plugin also works with the Spark History Server. `CelebornHistoryServerPlugin` is registered through Spark's `AppHistoryServerPlugin` SPI, so finished applications are replayed with the same Celeborn tab. Make sure the shaded Celeborn client jar is on the History Server classpath.

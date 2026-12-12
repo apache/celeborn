@@ -95,6 +95,8 @@ abstract class CommitHandler(
 
   def isStageDataLost(shuffleId: Int): Boolean = false
 
+  private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean = false
+
   def setStageEnd(shuffleId: Int): Unit = {
     throw new UnsupportedOperationException(
       "Failed when do setStageEnd Operation, MapPartition shuffleType don't " +
