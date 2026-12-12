@@ -1,0 +1,16 @@
+client-spark/spark-3-shaded/pom.xml
+  h_c2741d62aa4e6d 214-223
+client-spark/spark-4-shaded/pom.xml
+  h_c2741d62aa4e6d 162-194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "65a20e5135d77172c25589eca196625fc93e53f0",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  }
+}
