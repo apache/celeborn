@@ -266,6 +266,7 @@ io.swagger.core.v3:swagger-integration
 io.swagger.core.v3:swagger-jaxrs2
 io.swagger.core.v3:swagger-models
 me.bechberger:ap-loader-all
+net.java.dev.jna:jna
 org.apache.commons:commons-crypto
 org.apache.commons:commons-lang3
 org.apache.hadoop:hadoop-aws
@@ -346,6 +347,8 @@ See licenses/LICENSE-ClassGraph.txt for details.
 io.github.classgraph:classgraph
 See licenses/LICENSE-jdktools.txt for details.
 com.github.olivergondza:maven-jdk-tools-wrapper
+See licenses/LICENSE-libffi.txt for details.
+libffi (bundled with net.java.dev.jna:jna)
 See licenses/LICENSE-slf4j.txt for details.
 org.slf4j:jul-to-slf4j
 org.slf4j:slf4j-api

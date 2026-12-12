@@ -19,7 +19,9 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.{File, IOException}
-import java.nio.file.{FileAlreadyExistsException, Files}
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.file.{FileAlreadyExistsException, Files, Paths}
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
@@ -27,6 +29,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
+import scala.util.Try
 
 import io.netty.util.HashedWheelTimer
 import org.apache.commons.io.FileUtils
@@ -429,6 +432,111 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("disk writer destinations require one component per application and file name") {
+    withDiskFile(gracefulShutdown = false) { (manager, _, _) =>
+      val location = genPartitionLocation(0, Array(0L))
+      for {
+        storage <- Seq(
+          StorageInfo.Type.HDD,
+          StorageInfo.Type.HDFS,
+          StorageInfo.Type.S3,
+          StorageInfo.Type.OSS)
+        (app, file) <- Seq(("app/child", "part"), ("app", "part/child"), ("app", "scheme:part"))
+      } {
+        intercept[IllegalArgumentException] {
+          manager.createDiskFile(
+            location,
+            app,
+            1,
+            file,
+            UserIdentifier("tenant", "user"),
+            PartitionType.REDUCE,
+            partitionSplitEnabled = false,
+            overrideStorageType = storage)
+        }
+      }
+      intercept[IllegalArgumentException](manager.ensureS3DirectoryForShuffleKey("app/child", 1))
+    }
+  }
+
+  test("a configured alias can store shuffle files under a legacy directory name") {
+    assume(System.getProperty("os.name") == "Linux")
+    val root = Files.createTempDirectory("worker-storage-alias")
+    try {
+      val target = Paths.get(URI.create(root.toUri.toASCIIString + "legacy-%E9"))
+      assume(
+        !Try(target.toFile.toPath).toOption.contains(target),
+        "the test requires a non-decodable directory name")
+      Files.createDirectory(target)
+      val alias = Files.createSymbolicLink(root.resolve("data"), target)
+      val conf = new CelebornConf()
+        .set(WORKER_STORAGE_DIRS, Seq(alias.toString))
+        .set(WORKER_DISK_MONITOR_ENABLED, false)
+        .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, false)
+        .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        val workingDir = alias.resolve(conf.workerWorkingDir)
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        val (_, info, dir) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          "app-legacy",
+          0,
+          "0-0-0",
+          UserIdentifier("tenant", "user"),
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        assert(dir.toPath == workingDir)
+        val expected = target.resolve(conf.workerWorkingDir).resolve("app-legacy/0/0-0-0")
+        val channel = SecureLocalFileOperations.openDataFile(dir.toPath, info.getFile.toPath)
+        try channel.write(ByteBuffer.wrap(Array[Byte](1, 2, 3)))
+        finally channel.close()
+        assert(Files.readAllBytes(expected).sameElements(Array[Byte](1, 2, 3)))
+        manager.discardCreatedDiskFile("app-legacy-0", "0-0-0", info, dir, createdIndex = false)
+        assert(!Files.exists(expected))
+      } finally {
+        manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      }
+    } finally {
+      val files = Files.walk(root)
+      try files.iterator().asScala.toList.reverse.foreach(Files.delete)
+      finally files.close()
+    }
+  }
+
+  test("an existing MAP index survives writer initialization failure") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, info, _) =>
+      val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
+      val location = genPartitionLocation(0, Array(0L))
+      location.getStorageInfo.availableStorageTypes = StorageInfo.LOCAL_DISK_MASK
+      for (segment <- Seq(false, true)) {
+        val app = s"map-$segment"
+        val shuffleDir = Files.createDirectories(root.resolve(app).resolve("1"))
+        val data = shuffleDir.resolve(location.getFileName)
+        val index = shuffleDir.resolve(Utils.getIndexFilePath(location.getFileName))
+        val original = Array[Byte](3, 4, 5)
+        Files.write(index, original)
+        val error = intercept[IOException] {
+          manager.createPartitionDataWriter(
+            app,
+            1,
+            location,
+            Long.MaxValue,
+            PartitionSplitMode.HARD,
+            PartitionType.MAP,
+            rangeReadFilter = false,
+            UserIdentifier("tenant", "user"),
+            partitionSplitEnabled = false,
+            isSegmentGranularityVisible = segment)
+        }
+        assert(error.getCause.isInstanceOf[FileAlreadyExistsException])
+        assert(!Files.exists(data))
+        assert(Files.readAllBytes(index).sameElements(original))
+        assert(manager.getFileInfo(Utils.makeShuffleKey(app, 1), location.getFileName) == null)
+      }
+    }
+  }
+
   test("a discarded file that could not be deleted is deleted again before its path is reused") {
     withDiskFile(gracefulShutdown = false) { (storageManager, fileInfo, _) =>
       def createFile(): DiskFileInfo = storageManager.createDiskFile(
@@ -441,11 +549,19 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         partitionSplitEnabled = false)._2
 
       val shuffleDir = fileInfo.getFile.getParentFile
+      val index = new File(fileInfo.getIndexPath).toPath
+      val original = Array[Byte](1, 2, 3)
+      Files.write(index, original)
       assert(shuffleDir.setWritable(false))
       try {
         assume(!shuffleDir.canWrite, "files can still be deleted from a read-only dir")
         intercept[IOException](
-          storageManager.discardCreatedDiskFile("app-1-0", "0-0-0", fileInfo))
+          storageManager.discardCreatedDiskFile(
+            "app-1-0",
+            "0-0-0",
+            fileInfo,
+            shuffleDir.getParentFile.getParentFile,
+            createdIndex = false))
         assert(storageManager.getFileInfo("app-1-0", "0-0-0") == null)
         // Still undeletable, so it still blocks its path.
         intercept[FileAlreadyExistsException](createFile())
@@ -455,6 +571,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
       val recreated = createFile()
       assert(recreated.getFilePath === fileInfo.getFilePath)
+      assert(Files.readAllBytes(index).sameElements(original))
     }
   }
 

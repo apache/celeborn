@@ -17,11 +17,15 @@
 
 package org.apache.celeborn.common.meta
 
-import java.io.File
+import java.io.{File, IOException}
+import java.nio.file.{NoSuchFileException, Path}
 import java.util
 
+import scala.annotation.tailrec
 import scala.collection.JavaConverters._
+import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
+import scala.util.{Failure, Success, Try}
 
 import org.slf4j.LoggerFactory
 
@@ -222,6 +226,21 @@ class DeviceInfo(val name: String) extends Serializable {
 object DeviceInfo {
   val logger = LoggerFactory.getLogger(classOf[DeviceInfo])
 
+  private def resolveWorkingDirectory(path: Path): Option[Path] = {
+    @tailrec
+    def resolve(prefix: Path): Option[Path] = Try(prefix.toRealPath()) match {
+      case Success(real) if prefix == path => Some(real)
+      case Success(real) =>
+        // The Worker creates its working directory after discovering its device.
+        Some(real.resolve(path.subpath(prefix.getNameCount, path.getNameCount)).normalize())
+      case Failure(_: NoSuchFileException) if prefix.getParent != null =>
+        resolve(prefix.getParent)
+      case Failure(_: IOException) => None
+      case Failure(error) => throw error
+    }
+    resolve(path)
+  }
+
   /**
    * @param workingDirs array of (workingDir, max usable space, flush thread count, storage type)
    * @return it will return two maps
@@ -285,20 +304,31 @@ object DeviceInfo {
     val retDeviceInfos = JavaUtils.newConcurrentHashMap[String, DeviceInfo]()
     val retDiskInfos = JavaUtils.newConcurrentHashMap[String, DiskInfo]()
 
-    workingDirs.groupBy { case (dir, _, _, _) =>
-      getMountPoint(dir.getCanonicalPath, mountPointToDeviceInfo.keySet())
-    }.foreach {
+    val aliases = mutable.Map.empty[Path, File]
+    val resolvedDirs = workingDirs.map { case (dir, maxSpace, threads, storageType) =>
+      val configured = dir.getAbsoluteFile
+      val real = resolveWorkingDirectory(configured.toPath)
+      // Preserve the existing discovery behavior for unavailable working directories.
+      val canonical = real.fold(configured.getCanonicalFile)(_.toFile)
+      val usableDir = real match {
+        // A configured alias remains usable when the real path contains non-decodable bytes.
+        case Some(path) if !Try(canonical.toPath).toOption.contains(path) =>
+          aliases.getOrElseUpdate(path, configured)
+        case _ => canonical
+      }
+      val mountPoint = getMountPoint(canonical.getPath, mountPointToDeviceInfo.keySet())
+      (mountPoint, usableDir, maxSpace, threads, storageType)
+    }
+    resolvedDirs.groupBy(_._1).foreach {
       case (mountPoint, dirs) =>
         if (mountPoint.nonEmpty) {
           val deviceInfo = mountPointToDeviceInfo.get(mountPoint)
           val diskInfo = new DiskInfo(
             mountPoint,
-            dirs.map { workingDir =>
-              new File(workingDir._1.getCanonicalPath)
-            }.toList,
+            dirs.map(_._2).toList,
             deviceInfo,
             conf)
-          val (_, maxUsableSpace, threadCount, storageType) = dirs(0)
+          val (_, _, maxUsableSpace, threadCount, storageType) = dirs.head
           diskInfo.configuredUsableSpace = maxUsableSpace
           diskInfo.totalSpace = maxUsableSpace
           diskInfo.threadCount = threadCount
@@ -307,7 +337,7 @@ object DeviceInfo {
           retDiskInfos.put(mountPoint, diskInfo)
         } else {
           logger.warn(
-            s"Can't find mount point for ${dirs.map(_._1.getCanonicalPath).mkString(",")}")
+            s"Can't find mount point for ${dirs.map(_._2).mkString(",")}")
         }
     }
     deviceNameToDeviceInfo.asScala.foreach {
@@ -323,24 +353,35 @@ object DeviceInfo {
     (retDeviceInfos, retDiskInfos)
   }
 
+  private def containsPath(directory: String, path: String): Boolean = {
+    path.startsWith(directory) &&
+    (path.length == directory.length || directory == "/" || path.charAt(directory.length) == '/')
+  }
+
   def getMountPoint(absPath: String, mountPoints: util.Set[String]): String = {
     var curMax = -1
     var curMount = ""
     mountPoints.asScala.foreach(mount => {
-      if (absPath.startsWith(mount) && mount.length > curMax) {
-        if (absPath.length == mount.length) {
-          return mount
-        } else if (absPath.length > mount.length &&
-          (mount == "/" || absPath.substring(mount.length, mount.length + 1) == "/")) {
-          curMax = mount.length
-          curMount = mount
-        }
+      if (mount.length > curMax && containsPath(mount, absPath)) {
+        curMax = mount.length
+        curMount = mount
       }
     })
     curMount
   }
 
   def getMountPoint(absPath: String, diskInfos: util.Map[String, DiskInfo]): String = {
-    getMountPoint(absPath, diskInfos.keySet())
+    var mountPoint = getMountPoint(absPath, diskInfos.keySet())
+    var longestPrefix = mountPoint.length
+    diskInfos.values().asScala.foreach { diskInfo =>
+      diskInfo.dirs.foreach { dir =>
+        val prefix = dir.getPath
+        if (prefix.length > longestPrefix && containsPath(prefix, absPath)) {
+          longestPrefix = prefix.length
+          mountPoint = diskInfo.mountPoint
+        }
+      }
+    }
+    mountPoint
   }
 }

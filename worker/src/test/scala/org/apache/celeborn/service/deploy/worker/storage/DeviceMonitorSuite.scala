@@ -18,6 +18,7 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.File
+import java.nio.file.Files
 import java.util.{ArrayList => jArrayList}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -32,7 +33,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DISK_MONITOR_CHECK_INTERVAL
 import org.apache.celeborn.common.meta.{DeviceInfo, DiskInfo, DiskStatus}
 import org.apache.celeborn.common.protocol.StorageInfo
-import org.apache.celeborn.common.util.{ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 
 class DeviceMonitorSuite extends AnyFunSuite {
@@ -171,6 +172,36 @@ class DeviceMonitorSuite extends AnyFunSuite {
 
   val vdaDeviceInfo = new DeviceInfo("vda")
   val vdbDeviceInfo = new DeviceInfo("vdb")
+
+  test("a working directory alias resolves to its registered mount point") {
+    val disks = new java.util.HashMap[String, DiskInfo]()
+    val directory = new File("/mnt/disk1/data/working")
+    disks.put("/mnt/disk1", new DiskInfo("/mnt/disk1", List.empty, vdaDeviceInfo, conf))
+    disks.put("/mnt/disk2", new DiskInfo("/mnt/disk2", List(directory), vdbDeviceInfo, conf))
+
+    assert(DeviceInfo.getMountPoint("/mnt/disk1/data/working/app/0/file", disks) == "/mnt/disk2")
+    assert(DeviceInfo.getMountPoint("/mnt/disk1/data/working-other/file", disks) == "/mnt/disk1")
+  }
+
+  test("device discovery keeps usable directories when a configured path is unavailable") {
+    val root = Files.createTempDirectory("worker-disk-discovery")
+    try {
+      val usable = Files.createDirectory(root.resolve("usable")).toFile
+      val unavailable = Files.createFile(root.resolve("unavailable")).resolve("working").toFile
+      val workingDirs = Seq(usable, unavailable).map { dir =>
+        (dir, Long.MaxValue, 1, StorageInfo.Type.HDD)
+      }
+      withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
+        when(Utils.runCommand(dfCmd)) thenReturn dfOut
+        when(Utils.runCommand(lsCmd)) thenReturn lsOut
+        val (_, disks) = DeviceInfo.getDeviceAndDiskInfos(workingDirs, conf)
+        val dirs = disks.values().asScala.flatMap(_.dirs).toSet
+        assert(dirs == Set(usable.getCanonicalFile, unavailable.getCanonicalFile))
+      }
+    } finally {
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
 
   test("init") {
     withObjectMocked[org.apache.celeborn.common.util.Utils.type] {

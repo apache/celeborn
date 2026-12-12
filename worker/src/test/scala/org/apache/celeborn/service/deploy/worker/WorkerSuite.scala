@@ -48,7 +48,7 @@ import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
-import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
+import org.apache.celeborn.service.deploy.worker.storage.{PartitionDataWriter, StorageManager}
 
 class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFeature {
   private var worker: Worker = _
@@ -78,7 +78,11 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       val workingDir = Files.createDirectories(storage.healthyLocalWorkingDirs().head.toPath)
       def pendingFile(key: String): java.nio.file.Path = {
         val file = Files.createTempFile(workingDir, "partition-", ".data")
-        storage.keepUndeletedDiscardedFile(key, new DiskFileInfo(file.toFile, user, conf))
+        storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(
+          key,
+          new DiskFileInfo(file.toFile, user, conf),
+          workingDir.toFile,
+          createdIndex = false))
         file
       }
 
