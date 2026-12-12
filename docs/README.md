@@ -62,7 +62,7 @@ cd $CELEBORN_HOME
 You should see the following message in Worker's log:
 ```log
 INFO [main] MasterClient: connect to master 192.168.2.109:9097.
-INFO [main] Worker: Register worker successfully.
+INFO [main] Worker: Register worker successfully. Event generation: 0.
 INFO [main] Worker: Worker started.
 ```
 And also the following message in Master's log:

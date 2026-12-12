@@ -37,6 +37,14 @@ license: |
   The upgraded Master omits those keys from cleanup replies. If any remain, a 0.7 Worker can
   spend up to `celeborn.worker.decommission.forceExitTimeout` (6 hours by default) waiting to exit.
 
+- Since 1.0.0, Masters can stamp worker events and registrations with a generation, and use it to
+  remove a recommissioned Worker from the decommission list. A single Master always does. HA
+  Masters do it only when `celeborn.master.ha.workerEvent.generation.enabled` is `true`, which is
+  off by default because Masters older than 1.0 don't record the generation, and while they share
+  a Raft group with upgraded Masters the replicas would disagree. After every Master runs 1.0, set
+  it to `true` and restart the Masters one at a time. While it is `false`, and for Workers older
+  than 1.0, Masters keep the decommission list as 0.7 did.
+
 - Since 1.0.0, `celeborn.master.slot.assign.policy` supports custom strategy names registered through
   the `SlotsAssignStrategyProvider` SPI and can be updated through system-level dynamic
   configuration. Existing `ROUNDROBIN` and `LOADAWARE` values remain supported and require no
