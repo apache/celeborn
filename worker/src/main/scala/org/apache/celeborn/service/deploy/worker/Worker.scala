@@ -606,8 +606,7 @@ private[celeborn] class Worker(
       }
     }
 
-    val workerEvent = response.workerEvent
-    workerStatusManager.doTransition(workerEvent)
+    workerStatusManager.handleMasterEvent(response.workerEvent, response.eventGeneration)
     if (!response.registered) {
       logError("Worker not registered in master, clean expired shuffle data and register again.")
       registeredInMasterView.set(false)
@@ -797,7 +796,12 @@ private[celeborn] class Worker(
       if (null != resp && resp.getSuccess) {
         registered.set(true)
         registeredInMasterView.set(true)
-        logInfo("Register worker successfully.")
+        // kubernetes-it DeploySuite waits for "Register worker successfully." in the log.
+        logInfo(s"Register worker successfully. Event generation: ${resp.getEventGeneration}.")
+        workerStatusManager.onRegistered(resp.getEventGeneration).foreach { generation =>
+          logInfo("Worker is draining, report decommission again after registering.")
+          sendWorkerDecommissionToMaster(generation)
+        }
         return
       }
       // Register failed, sleep and retry
@@ -1186,10 +1190,14 @@ private[celeborn] class Worker(
     workerStatusManager.transitionState(State.Exit)
   }
 
-  def sendWorkerDecommissionToMaster(): Unit = {
+  /**
+   * @param eventGeneration the event generation echo read together with the drain state, so the
+   *     master can drop the report if the worker recommissioned after it was built
+   */
+  def sendWorkerDecommissionToMaster(eventGeneration: Long): Unit = {
     try {
       masterClient.askSync(
-        ReportWorkerDecommission(List(workerInfo).asJava),
+        ReportWorkerDecommission(List(workerInfo).asJava, Some(eventGeneration)),
         OneWayMessageResponse.getClass)
     } catch {
       case e: Throwable =>
@@ -1207,7 +1215,7 @@ private[celeborn] class Worker(
     }
     // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
-    sendWorkerDecommissionToMaster()
+    sendWorkerDecommissionToMaster(workerStatusManager.currentEventGeneration)
     val interval = conf.workerDecommissionCheckInterval
     val timeout = decommissionTimeoutMs
     var waitTimes = 0

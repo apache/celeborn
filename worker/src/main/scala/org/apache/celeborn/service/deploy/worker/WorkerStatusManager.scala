@@ -36,7 +36,10 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
 
   // Written under this manager's monitor but read without it, for example by the /healthz
   // endpoint on an HTTP thread, so it is published volatile.
-  @volatile var currentWorkerStatus = WorkerStatus.normalWorkerStatus()
+  // Also carries the event generation echo, so a heartbeat always pairs a state with the
+  // generation that state was reached under.
+  @volatile var currentWorkerStatus =
+    new WorkerStatus(State.Normal.getNumber, System.currentTimeMillis(), 0L)
   var exitEventType = WorkerEventType.Immediately
   private var worker: Worker = _
   private var shutdown: AtomicBoolean = _
@@ -77,6 +80,42 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
   }
 
   def doTransition(eventType: WorkerEventType): Unit = doTransition(eventType, None)
+
+  /**
+   * Handles an event from a heartbeat reply. A generation of 0 comes from a master that does not
+   * assign generations, or means no event.
+   */
+  def handleMasterEvent(eventType: WorkerEventType, generation: Long): Unit = this.synchronized {
+    val echo = currentWorkerStatus.getEventGeneration
+    if (generation > 0 && generation < echo) {
+      // A reply from a master that has not applied an event this worker already processed.
+      logInfo(s"Ignore worker event $eventType with generation $generation, " +
+        s"already processed generation $echo.")
+    } else {
+      if (generation > echo) {
+        // Raised even when the worker is exiting and ignores the event, so the master can
+        // complete it.
+        setStatus(currentWorkerStatus.withEventGeneration(generation))
+      }
+      doTransition(eventType)
+    }
+  }
+
+  /**
+   * Starts the echo from the registration's generation. Returns the echo if the worker is draining,
+   * since the registration removed it from the master's decommission list.
+   */
+  def onRegistered(generation: Long): Option[Long] = this.synchronized {
+    // Set, not raised: a master whose generations restarted lower must not be ignored forever.
+    setStatus(currentWorkerStatus.withEventGeneration(generation))
+    currentWorkerStatus.getState match {
+      case State.InDecommissionThenIdle | State.Idle | State.InDecommission =>
+        Some(generation)
+      case _ => None
+    }
+  }
+
+  def currentEventGeneration: Long = currentWorkerStatus.getEventGeneration
 
   def doTransition(
       eventType: WorkerEventType,
@@ -130,9 +169,10 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
   // hook that only starts after the exit delay. The hook reports to the master again.
   private def startDecommission(): Unit = {
     shutdown.set(true)
+    val eventGeneration = currentEventGeneration
     ThreadUtils.newDaemonThread(
       new Runnable {
-        override def run(): Unit = worker.sendWorkerDecommissionToMaster()
+        override def run(): Unit = worker.sendWorkerDecommissionToMaster(eventGeneration)
       },
       "worker-decommission-reporter").start()
   }
@@ -154,13 +194,20 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     val allowStates = transitionStateMap.get(currentWorkerStatus.getState)
     if (allowStates != null && allowStates.contains(state)) {
       logInfo(s"Worker transition status from ${currentWorkerStatus.getState} to $state.")
-      currentWorkerStatus = new WorkerStatus(state.getNumber, System.currentTimeMillis())
-      if (worker != null && worker.workerInfo != null) {
-        worker.workerInfo.setWorkerStatus(currentWorkerStatus)
-      }
+      setStatus(new WorkerStatus(
+        state.getNumber,
+        System.currentTimeMillis(),
+        currentWorkerStatus.getEventGeneration))
     } else {
       logWarning(
         s"Worker transition status from ${currentWorkerStatus.getState} to $state is not allowed.")
+    }
+  }
+
+  private def setStatus(status: WorkerStatus): Unit = this.synchronized {
+    currentWorkerStatus = status
+    if (worker != null && worker.workerInfo != null) {
+      worker.workerInfo.setWorkerStatus(currentWorkerStatus)
     }
   }
 
@@ -172,7 +219,7 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
   private def decommissionWorkerThenIdle(): Unit = this.synchronized {
     shutdown.set(true)
     transitionState(State.InDecommissionThenIdle)
-    worker.sendWorkerDecommissionToMaster()
+    worker.sendWorkerDecommissionToMaster(currentEventGeneration)
     checkIfNeedTransitionStatus()
   }
 

@@ -26,10 +26,18 @@ public class WorkerEventInfo implements Serializable {
   private static final long serialVersionUID = 5681914909039445235L;
   private int eventTypeValue;
   private long eventStartTime;
+  // Log index (HA) or counter value (single master) of the admin request that created the event.
+  // 0 for events written by a master that assigns none, which keep the generation-free rules.
+  private long generation;
 
   public WorkerEventInfo(int eventTypeValue, long eventStartTime) {
+    this(eventTypeValue, eventStartTime, 0L);
+  }
+
+  public WorkerEventInfo(int eventTypeValue, long eventStartTime, long generation) {
     this.eventTypeValue = eventTypeValue;
     this.eventStartTime = eventStartTime;
+    this.generation = generation;
   }
 
   public boolean isSameEvent(int eventTypeValue) {
@@ -48,6 +56,10 @@ public class WorkerEventInfo implements Serializable {
     this.eventStartTime = eventStartTime;
   }
 
+  public long getGeneration() {
+    return generation;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -57,12 +69,14 @@ public class WorkerEventInfo implements Serializable {
       return false;
     }
     WorkerEventInfo that = (WorkerEventInfo) o;
-    return eventTypeValue == that.eventTypeValue && getEventStartTime() == that.getEventStartTime();
+    return eventTypeValue == that.eventTypeValue
+        && getEventStartTime() == that.getEventStartTime()
+        && generation == that.generation;
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(eventTypeValue, getEventStartTime());
+    return Objects.hash(eventTypeValue, getEventStartTime(), generation);
   }
 
   @Override
@@ -70,6 +84,7 @@ public class WorkerEventInfo implements Serializable {
     final StringBuilder sb = new StringBuilder("WorkerEventInfo{");
     sb.append("eventType=").append(getEventType());
     sb.append(", eventStartTime=").append(eventStartTime);
+    sb.append(", generation=").append(generation);
     sb.append('}');
     return sb.toString();
   }
