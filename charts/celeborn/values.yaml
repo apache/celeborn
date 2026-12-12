@@ -25,6 +25,9 @@ nameOverride: ""
 # -- String to override the default generated fullname
 fullnameOverride: ""
 
+# -- Additional labels for chart resources and pod templates, never selectors. See README.md for reserved keys.
+commonLabels: {}
+
 # Specifies the Celeborn image to use
 image:
   # -- Image registry
@@ -106,6 +109,9 @@ master:
   annotations:
     # key1: value1
     # key2: value2
+
+  # -- Labels for master pod templates only. These override non-reserved keys in commonLabels.
+  podLabels: {}
 
   # -- Environment variables for Celeborn master containers.
   env:
@@ -396,6 +402,9 @@ worker:
   annotations:
     # key1: value1
     # key2: value2
+
+  # -- Labels for worker pod templates in every zone. These override non-reserved keys in commonLabels.
+  podLabels: {}
 
   # -- Environment variables for Celeborn worker containers.
   env:

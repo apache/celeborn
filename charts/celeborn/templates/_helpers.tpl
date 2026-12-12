@@ -57,6 +57,23 @@ helm.sh/chart: {{ include "celeborn.chart" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- with include "celeborn.customLabels" (dict "common" .Values.commonLabels) }}
+{{ . }}
+{{- end }}
+{{- end }}
+
+{{/*
+Merge metadata labels into a fresh map; pod labels win over common labels.
+Reserve chart labels even where absent (e.g. zone on a cluster-wide service)
+and the StatefulSet controller's pod-index label used by per-replica services.
+*/}}
+{{- define "celeborn.customLabels" -}}
+{{- $labels := mergeOverwrite (dict) (.common | default dict) (.pod | default dict) -}}
+{{- with omit $labels "helm.sh/chart" "app.kubernetes.io/name" "app.kubernetes.io/instance"
+    "app.kubernetes.io/version" "app.kubernetes.io/managed-by" "app.kubernetes.io/role"
+    "app.kubernetes.io/tag" "celeborn.apache.org/zone" "apps.kubernetes.io/pod-index" -}}
+{{ toYaml . }}
+{{- end }}
 {{- end }}
 
 {{/*
