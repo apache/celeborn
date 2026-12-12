@@ -18,7 +18,7 @@
 package org.apache.celeborn.common.meta
 
 import java.io.{File, IOException}
-import java.nio.charset.StandardCharsets
+import java.nio.charset.Charset
 import java.nio.file.{Files, Path, Paths}
 import java.util
 
@@ -227,7 +227,17 @@ object DeviceInfo {
   val logger = LoggerFactory.getLogger(classOf[DeviceInfo])
 
   private val MOUNT_INFO_PATH = "/proc/self/mountinfo"
-  private val SYS_DEV_BLOCK_DIR = "/sys/dev/block"
+
+  // mountinfo stores the raw path bytes; decode them with the charset the JVM
+  // uses for file paths so mount points compare equal to File.getCanonicalPath.
+  private val fileSystemCharset: Charset =
+    try {
+      Option(System.getProperty("sun.jnu.encoding"))
+        .map(Charset.forName)
+        .getOrElse(Charset.defaultCharset())
+    } catch {
+      case _: IllegalArgumentException => Charset.defaultCharset()
+    }
 
   /**
    * @param workingDirs array of (workingDir, max usable space, flush thread count, storage type)
@@ -242,14 +252,14 @@ object DeviceInfo {
       workingDirs,
       conf,
       mountInfoPath = Paths.get(MOUNT_INFO_PATH),
-      sysDevBlockDir = Paths.get(SYS_DEV_BLOCK_DIR))
+      pathCharset = fileSystemCharset)
   }
 
   private[celeborn] def getDeviceAndDiskInfos(
       workingDirs: Seq[(File, Long, Int, StorageInfo.Type)],
       conf: CelebornConf,
       mountInfoPath: Path,
-      sysDevBlockDir: Path): (util.Map[String, DeviceInfo], util.Map[String, DiskInfo]) = {
+      pathCharset: Charset): (util.Map[String, DeviceInfo], util.Map[String, DiskInfo]) = {
     val deviceNameToDeviceInfo = new util.HashMap[String, DeviceInfo]()
     val mountPointToDeviceInfo = new util.HashMap[String, DeviceInfo]()
 
@@ -271,14 +281,17 @@ object DeviceInfo {
     }
 
     // (vda, vdb)
-    val lsBlockResult = runCommand("ls /sys/block/").trim
-    logger.info(s"ls block\n$lsBlockResult")
-    val blocks = lsBlockResult.split("[ \n\r\t]+")
+    val sysBlockDir = conf.workerDiskMonitorSysBlockDir
+    val blocks = Option(new File(sysBlockDir).list()).getOrElse(Array.empty[String])
+    logger.info(s"ls block\n${blocks.mkString(" ")}")
+    val sysDevBlockDir =
+      Option(Paths.get(sysBlockDir).getParent).map(_.resolve("dev").resolve("block"))
+    val blockSet = blocks.toSet
 
-    val mountInfos = readMountInfos(mountInfoPath)
+    val mountInfos = readMountInfos(mountInfoPath, pathCharset)
 
-    // working dir -> (mount point, device name)
-    def resolveMount(workingDir: File): Option[(String, String)] = {
+    // working dir -> (mount point, device name, resolved through sysfs)
+    def resolveMount(workingDir: File): Option[(String, String, Boolean)] = {
       val path = workingDir.getCanonicalPath
       getVisibleMount(path, mountInfos) match {
         case Some(mount) =>
@@ -286,13 +299,22 @@ object DeviceInfo {
           // e.g. /dev/mapper/vg0-lv0 or /dev/vg0/lv0 for LVM, which need not match
           // the kernel name (dm-0) listed in /sys/block. The mount's major:minor
           // identifies the block device regardless of the alias used.
-          val deviceName = getKernelName(sysDevBlockDir, mount.majorMinor)
-            .getOrElse(lastPathSegment(mount.source))
-          Some(mount.mountPoint -> deviceName)
+          getKernelNames(sysDevBlockDir, mount.majorMinor) match {
+            case Some(deviceNames) =>
+              // A sysfs-resolved name must match a listed block device exactly;
+              // when none does, the link target name is used but the device is
+              // reported as not found rather than attributed to another disk.
+              Some((
+                mount.mountPoint,
+                deviceNames.find(blockSet.contains).getOrElse(deviceNames.head),
+                true))
+            case None =>
+              Some((mount.mountPoint, lastPathSegment(mount.source), false))
+          }
         case None =>
           val mountPoint = getMountPoint(path, dfMounts.keySet.asJava)
           if (mountPoint.isEmpty) None
-          else Some(mountPoint -> lastPathSegment(dfMounts(mountPoint)))
+          else Some((mountPoint, lastPathSegment(dfMounts(mountPoint)), false))
       }
     }
 
@@ -300,35 +322,40 @@ object DeviceInfo {
       workingDir -> resolveMount(dir)
     }
 
-    workingDirToMount.flatMap(_._2).distinct.foreach { case (mountPoint, deviceName) =>
-      var index = -1
-      var maxLength = -1
-      blocks.zipWithIndex.foreach(block => {
-        if (deviceName.startsWith(block._1) && block._1.length > maxLength) {
-          index = block._2
-          maxLength = block._1.length
-        }
-      })
-
-      val newDeviceInfoFunc =
-        new util.function.Function[String, DeviceInfo]() {
-          override def apply(s: String): DeviceInfo = {
-            val deviceInfo = new DeviceInfo(s)
-            if (index < 0) {
-              // device not found in /sys/block/
-              deviceInfo.deviceStatAvailable = false
-            }
-            deviceInfo
-          }
-        }
-
-      val deviceInfo =
-        if (index >= 0) {
-          deviceNameToDeviceInfo.computeIfAbsent(blocks(index), newDeviceInfoFunc)
+    workingDirToMount.flatMap(_._2).distinct.foreach {
+      case (mountPoint, deviceName, sysfsResolved) =>
+        var index = -1
+        var maxLength = -1
+        if (sysfsResolved) {
+          index = blocks.indexOf(deviceName)
         } else {
-          deviceNameToDeviceInfo.computeIfAbsent(deviceName, newDeviceInfoFunc)
+          blocks.zipWithIndex.foreach(block => {
+            if (deviceName.startsWith(block._1) && block._1.length > maxLength) {
+              index = block._2
+              maxLength = block._1.length
+            }
+          })
         }
-      mountPointToDeviceInfo.putIfAbsent(mountPoint, deviceInfo)
+
+        val newDeviceInfoFunc =
+          new util.function.Function[String, DeviceInfo]() {
+            override def apply(s: String): DeviceInfo = {
+              val deviceInfo = new DeviceInfo(s)
+              if (index < 0) {
+                // device not found in /sys/block/
+                deviceInfo.deviceStatAvailable = false
+              }
+              deviceInfo
+            }
+          }
+
+        val deviceInfo =
+          if (index >= 0) {
+            deviceNameToDeviceInfo.computeIfAbsent(blocks(index), newDeviceInfoFunc)
+          } else {
+            deviceNameToDeviceInfo.computeIfAbsent(deviceName, newDeviceInfoFunc)
+          }
+        mountPointToDeviceInfo.putIfAbsent(mountPoint, deviceInfo)
     }
 
     val retDeviceInfos = JavaUtils.newConcurrentHashMap[String, DeviceInfo]()
@@ -381,10 +408,10 @@ object DeviceInfo {
 
   private val MOUNT_INFO_ESCAPE = """\\([0-7]{3})""".r
 
-  private def readMountInfos(mountInfoPath: Path): Seq[MountInfo] = {
+  private[meta] def readMountInfos(mountInfoPath: Path, charset: Charset): Seq[MountInfo] = {
     try {
       // Decoding with new String replaces malformed bytes instead of failing the whole read.
-      new String(Files.readAllBytes(mountInfoPath), StandardCharsets.UTF_8)
+      new String(Files.readAllBytes(mountInfoPath), charset)
         .split("\n")
         .flatMap(parseMountInfo)
         .toSeq
@@ -463,24 +490,35 @@ object DeviceInfo {
   }
 
   /**
-   * Resolves /sys/dev/block/<major:minor> rather than anything under /dev, so it
-   * also works in containers that do not expose the device aliases.
+   * Resolves dev/block/<major:minor> under the sysfs root rather than anything
+   * under /dev, so it also works in containers that do not expose the device
+   * aliases.
    *
-   * @return kernel block device name, e.g. dm-0 for 253:0 or sda1 for 8:1; None for
-   *         devices without a block device, such as tmpfs, overlay or btrfs subvolumes
+   * @return the candidate kernel block device names from the link target, the
+   *         target's file name first then its parent's, e.g. Seq(vdb1, vdb) for
+   *         a partition of vdb; None for devices without a block device, such as
+   *         tmpfs, overlay or btrfs subvolumes
    */
-  private def getKernelName(sysDevBlockDir: Path, majorMinor: String): Option[String] = {
-    val link = sysDevBlockDir.resolve(majorMinor)
-    if (!majorMinor.matches("\\d+:\\d+") || !Files.isSymbolicLink(link)) {
-      None
-    } else {
-      try {
-        // 253:0 -> ../../devices/virtual/block/dm-0
-        Option(Files.readSymbolicLink(link).getFileName).map(_.toString)
-      } catch {
-        case e: IOException =>
-          logger.warn(s"Failed to resolve $link, falling back to the mount source name.", e)
-          None
+  private def getKernelNames(
+      sysDevBlockDir: Option[Path],
+      majorMinor: String): Option[Seq[String]] = {
+    sysDevBlockDir.flatMap { dir =>
+      val link = dir.resolve(majorMinor)
+      if (!Files.isSymbolicLink(link)) {
+        None
+      } else {
+        try {
+          // 253:0 -> ../../devices/virtual/block/dm-0
+          val target = Files.readSymbolicLink(link)
+          Option(target.getFileName).map { name =>
+            name.toString +:
+              Option(target.getParent).flatMap(p => Option(p.getFileName)).map(_.toString).toSeq
+          }
+        } catch {
+          case e: IOException =>
+            logger.warn(s"Failed to resolve $link, falling back to the mount source name.", e)
+            None
+        }
       }
     }
   }

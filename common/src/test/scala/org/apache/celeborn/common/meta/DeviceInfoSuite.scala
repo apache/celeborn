@@ -17,6 +17,8 @@
 
 package org.apache.celeborn.common.meta
 
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util
 
 import org.apache.celeborn.CelebornFunSuite
@@ -67,5 +69,27 @@ class DeviceInfoSuite extends CelebornFunSuite {
     // A mount whose parent is not listed, e.g. outside a container root, is a tree root.
     assert(DeviceInfo.getVisibleMount("/mnt/disk1/data", Seq(disk1)) === Some(disk1))
     assert(DeviceInfo.getVisibleMount("/mnt/disk2", Seq(disk1)) === None)
+  }
+
+  test("mountinfo decodes mount points with the filesystem charset") {
+    // The kernel writes raw path bytes; /mnt/café in ISO-8859-1 is 0xE9, which is
+    // not valid UTF-8. Decoding with UTF-8 would produce a replacement character
+    // and the mount would never match the working directory's canonical path.
+    val mountInfoPath = Files.createTempFile("mountinfo", null)
+    try {
+      val bytes = "22 1 252:1 / / rw,relatime - ext4 /dev/vda1 rw\n".getBytes(
+        StandardCharsets.ISO_8859_1) ++
+        "30 22 253:0 / /mnt/caf".getBytes(StandardCharsets.ISO_8859_1) ++
+        Array[Byte](0xE9.toByte) ++
+        " rw,relatime - xfs /dev/mapper/vg0-lv0 rw\n".getBytes(StandardCharsets.ISO_8859_1)
+      Files.write(mountInfoPath, bytes)
+      val mounts =
+        DeviceInfo.readMountInfos(mountInfoPath, StandardCharsets.ISO_8859_1)
+      val cafe = mounts.find(_.mountPoint == "/mnt/café")
+      assert(cafe.isDefined, s"/mnt/café not in $mounts")
+      assert(DeviceInfo.getVisibleMount("/mnt/café/shuffle", mounts) === cafe)
+    } finally {
+      Files.delete(mountInfoPath)
+    }
   }
 }

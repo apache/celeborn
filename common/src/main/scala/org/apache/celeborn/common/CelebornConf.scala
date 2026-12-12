@@ -4323,7 +4323,9 @@ object CelebornConf extends Logging {
     buildConf("celeborn.worker.monitor.disk.sys.block.dir")
       .categories("worker")
       .version("0.2.0")
-      .doc("The directory where linux file block information is stored.")
+      .doc("The directory where linux file block information is stored. " +
+        "Its parent directory is used as the sysfs root to resolve block devices " +
+        "via dev/block/<major:minor>.")
       .stringConf
       .createWithDefault("/sys/block")
 
