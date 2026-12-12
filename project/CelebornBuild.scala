@@ -1140,7 +1140,7 @@ trait SparkClientProjects {
         commonSettings,
         libraryDependencies ++= Seq(
           "org.apache.spark" %% "spark-core" % sparkVersion % "provided",
-          "org.apache.spark" %% "spark-sql" % sparkVersion % "test",
+          "org.apache.spark" %% "spark-sql" % sparkVersion % "provided",
           Dependencies.javaxServletApi % "provided",
           Dependencies.jakartaServletApi % "provided"
         ) ++ commonUnitTestDependencies,
