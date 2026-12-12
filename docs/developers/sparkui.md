@@ -38,7 +38,7 @@ spark.plugins org.apache.spark.shuffle.celeborn.CelebornPlugin
 
 Once enabled, the Spark Web UI shows a **Celeborn** tab with a shuffle summary page. The summary covers overall shuffle write/read throughput and the share of task time spent on shuffle, followed by collapsible tables with details such as the effective `spark.celeborn.*` configuration (sensitive values are automatically redacted), shuffle slot assignments per shuffle and per worker, compression ratio, and the Celeborn client build information.
 
-The **Registered Shuffles** table shows mapper and partition counts for each Spark shuffle, including Spark fallback. Follow the producer Stage Attempt link to inspect the corresponding Spark stage. Where an attempt has a recorded Celeborn shuffle ID, the table also shows its available slot assignment details. Filter by Spark shuffle ID, sort by column, or use the page controls to browse retained records.
+The **Registered Shuffles** table shows mapper and partition counts for each Spark shuffle, including Spark fallback. The producer Stage Attempt links to its Spark details while Spark retains them and appears as plain text after eviction. Where an attempt has a recorded Celeborn shuffle ID, the table also shows its available slot assignment details. Filter by Spark shuffle ID, sort by column, or use the page controls to browse retained records.
 
 With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle IDs. Attempts that reuse the same ID share its **Fetch Status**. With Stage Rerun disabled, the Spark shuffle ID identifies the physical shuffle. The status also appears on an assignment row after its stage attempts are evicted.
 

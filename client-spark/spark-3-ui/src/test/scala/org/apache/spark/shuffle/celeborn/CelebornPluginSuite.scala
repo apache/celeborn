@@ -29,7 +29,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.spark.{HashPartitioner, SecurityManager, ShuffleDependency, SparkConf, SparkContext, SparkEnv}
 import org.apache.spark.deploy.history.CelebornHistoryServerTestUtils
-import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
+import org.apache.spark.internal.config.Status.{ASYNC_TRACKING_ENABLED, MAX_RETAINED_STAGES}
 import org.apache.spark.scheduler.{JobSucceeded, ReplayListenerBus, SparkListener, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd, SparkListenerJobStart}
 import org.apache.spark.shuffle.celeborn.ui.CelebornUITab
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
@@ -149,8 +149,8 @@ class CelebornPluginSuite {
       assertEquals(Seq(AVAILABLE, AVAILABLE), rows(1).flatMap(_.fetchStatus))
       val first = page(ui, params)
       val second = page(ui, params + ("registered.page" -> "2"))
-      assertTrue(first.contains("/stages/stage/?id=6&amp;attempt=1"))
-      assertTrue(second.contains("/stages/stage/?id=6&amp;attempt=0"))
+      assertTrue(first.contains("<td>6-1</td>"))
+      assertTrue(second.contains("<td>6-0</td>"))
       assertTrue(first.contains("2 Pages. Jump to"))
       assertTrue(first.contains("sparkShuffleId=1"))
       assertTrue("""class="text-success">\s*Available\s*</td>""".r.findFirstIn(first).isDefined)
@@ -166,8 +166,8 @@ class CelebornPluginSuite {
       assertTrue(page(ui, Map("sparkShuffleId" -> "99")).contains("No matching shuffles."))
 
       val sorted = page(ui, params + ("registered.sort" -> "Stage Id - Attempt Number"))
-      assertTrue(sorted.contains("/stages/stage/?id=6&amp;attempt=0"))
-      assertFalse(sorted.contains("/stages/stage/?id=6&amp;attempt=1"))
+      assertTrue(sorted.contains("<td>6-0</td>"))
+      assertFalse(sorted.contains("<td>6-1</td>"))
 
       assertTrue(replayBus.replay(
         Iterator(mapper.writeValueAsString(CelebornShuffleFetchStatusEvent(1, 7, UNAVAILABLE))),
@@ -463,6 +463,62 @@ class CelebornPluginSuite {
   }
 
   @Test
+  def liveAndHistoryKeepTheProducerLabelAfterSparkEvictsTheStage(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set(MAX_RETAINED_STAGES, 2)
+        .set(ASYNC_TRACKING_ENABLED, false)
+        .set("spark.celeborn.client.spark.shuffle.fallback.policy", "ALWAYS")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      def checkEvicted(ui: SparkUI, stage: ShuffleStageUIData): Unit = {
+        assertTrue(ui.store.asOption(ui.store.stageAttempt(stage.stageId, stage.attempt)).isEmpty)
+        val html = page(ui)
+        assertTrue(html.contains(s"<td>${stage.stageId}-${stage.attempt}</td>"))
+        assertTrue(html.contains("Spark fallback"))
+      }
+
+      val producer =
+        try {
+          val input = sc.parallelize(Seq(1 -> 2), 1)
+          input.partitionBy(new HashPartitioner(1)).count()
+          sc.listenerBus.waitUntilEmpty()
+          val ui = createUI(sc)
+          val store = new CelebornStatusStore(sc.statusStore.store)
+          new CelebornUITab(store, ui)
+          val stage = store.registeredShuffles().head.stage.get
+          // A different attempt of the same stage has no details in Spark.
+          val retry = stage.attempt + 1
+          sc.listenerBus.post(CelebornShuffleStageEvent(
+            stage.appShuffleId,
+            stage.stageId,
+            retry,
+            None))
+          sc.listenerBus.waitUntilEmpty()
+          val html = page(ui)
+          assertTrue(
+            html.contains(s"/stages/stage/?id=${stage.stageId}&amp;attempt=${stage.attempt}"))
+          assertTrue(html.contains(s"<td>${stage.stageId}-$retry</td>"))
+
+          // This result stage evicts the producer from Spark without adding a Celeborn shuffle.
+          input.count()
+          sc.listenerBus.waitUntilEmpty()
+          checkEvicted(ui, stage)
+          stage
+        } finally {
+          sc.stop()
+        }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId)(checkEvicted(_, producer))
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
   def historyReplaysProducerStageQueuedDuringShutdown(): Unit = {
     val logs = Utils.createTempDir()
     try {
@@ -549,8 +605,7 @@ class CelebornPluginSuite {
         assertEquals(Some(PENDING), retry.fetchStatus)
         assertEquals(Some(2), retry.assignment.map(_.slots))
         assertEquals(Some(RegisteredShuffleUIData(1, 3, 4, false, true)), retry.registration)
-        assertTrue(
-          page(ui, Map("sparkShuffleId" -> "1")).contains("/stages/stage/?id=6&amp;attempt=1"))
+        assertTrue(page(ui, Map("sparkShuffleId" -> "1")).contains("<td>6-1</td>"))
       }
     } finally {
       Utils.deleteRecursively(diskStore)

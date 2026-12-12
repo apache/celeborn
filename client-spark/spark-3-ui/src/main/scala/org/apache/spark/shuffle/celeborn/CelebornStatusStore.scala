@@ -21,6 +21,7 @@ import scala.annotation.meta.getter
 import scala.collection.JavaConverters._
 
 import com.fasterxml.jackson.annotation.JsonIgnore
+import org.apache.spark.status.StageDataWrapper
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 
@@ -191,6 +192,16 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
       store.read(kClass, kClass.getName)
     } catch {
       case _: NoSuchElementException => new CelebornBuildInfoUIData(Seq.empty)
+    }
+  }
+
+  def hasStageAttempt(stageId: Int, attempt: Int): Boolean = {
+    // Spark also retains result stages, so it can evict a producer before Celeborn does.
+    try {
+      store.read(classOf[StageDataWrapper], Array(stageId, attempt))
+      true
+    } catch {
+      case _: NoSuchElementException => false
     }
   }
 

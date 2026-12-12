@@ -142,9 +142,12 @@ private[ui] class RegisteredShufflesTable(parent: CelebornUITab, request: HttpSe
 
   override def row(value: RegisteredShuffleRow): Seq[Node] = {
     val stage = value.stage.map { s =>
-      <a href={s"$stagePath?id=${s.stageId}&attempt=${s.attempt}"}>{
-        s"${s.stageId}-${s.attempt}"
-      }</a>
+      val label = Text(s"${s.stageId}-${s.attempt}")
+      if (parent.store.hasStageAttempt(s.stageId, s.attempt)) {
+        <a href={s"$stagePath?id=${s.stageId}&attempt=${s.attempt}"}>{label}</a>
+      } else {
+        label
+      }
     }.getOrElse[Node](Text(""))
     val slots = value.assignment.filter(_.workers > 0).map { a =>
       f"${a.minWorkerSlots} / ${a.slots.toDouble / a.workers}%.1f / ${a.maxWorkerSlots}"
