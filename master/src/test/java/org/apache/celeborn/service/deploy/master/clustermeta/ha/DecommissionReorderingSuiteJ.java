@@ -94,6 +94,9 @@ public class DecommissionReorderingSuiteJ {
   private static final int WALK_LENGTH = Integer.getInteger("reordering.walkLength", 28);
   private static final long SEED = Long.getLong("reordering.seed", 20261212L);
   private static final RpcEnv RPC_ENV = Mockito.mock(RpcEnv.class);
+  // Each resolver starts a refresher thread. Exploration builds thousands of masters, so share one.
+  private static final CelebornRackResolver RACK_RESOLVER =
+      new CelebornRackResolver(new CelebornConf());
 
   private static final Map<String, Report> REPORTS = new TreeMap<>();
 
@@ -300,7 +303,8 @@ public class DecommissionReorderingSuiteJ {
 
   /** The real single-master code. Master.scala's registration check is replayed here. */
   static final class RealSingle implements Master {
-    final SingleMasterMetaManager meta = new SingleMasterMetaManager(RPC_ENV, new CelebornConf());
+    final SingleMasterMetaManager meta =
+        new SingleMasterMetaManager(RPC_ENV, new CelebornConf(), RACK_RESOLVER);
     final Set<Integer> applied = new HashSet<>();
 
     @Override
@@ -456,10 +460,7 @@ public class DecommissionReorderingSuiteJ {
         }
         metas[i] =
             new HAMasterMetaManager(
-                null,
-                confs[i],
-                new CelebornRackResolver(confs[i]),
-                Mockito.mock(ApplicationMetricsSource.class));
+                null, confs[i], RACK_RESOLVER, Mockito.mock(ApplicationMetricsSource.class));
         handlers[i] = new MetaHandler(metas[i]);
         HARaftServer raft = Mockito.mock(HARaftServer.class, Mockito.withSettings().stubOnly());
         Mockito.when(raft.isLeader()).thenAnswer(inv -> leader == replica);
