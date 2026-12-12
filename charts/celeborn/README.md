@@ -68,6 +68,62 @@ The defaults set no JVM options. GC logging flags differ between JDK 8 and JDK 9
 ones that match your image to `CELEBORN_MASTER_JAVA_OPTS` or `CELEBORN_WORKER_JAVA_OPTS`, for
 example `-Xlog:gc*:file=gc-worker.out` on JDK 9+. `TZ` defaults to `UTC`.
 
+### Upgrading an existing release
+
+Do not pass `--reuse-values` when upgrading from a chart release that still defaulted
+`CELEBORN_MASTER_JAVA_OPTS` and `CELEBORN_WORKER_JAVA_OPTS`. Helm's `--reuse-values` carries
+forward the previous release's computed values (including its old chart defaults), so both
+StatefulSets keep `-XX:+PrintGCTimeStamps` and `-XX:+PrintGCDateStamps` (which JDK 9+ rejects
+at startup) as well as `TZ: Asia/Shanghai`.
+
+Pass `--reset-values` together with your cleaned overrides file during the upgrade. Without
+`--reset-values`, Helm still copies the previous release's stored user overrides whenever the
+supplied values file is empty — for example, if an old `master.env` or `worker.env` list was
+your only override and you remove it to adopt the new chart defaults.
+
+1. Export only the release's user-supplied overrides (omit `--all` / `-a`, which would include
+   the old computed defaults):
+
+   ```shell
+   helm get values <release> -n <namespace> -o yaml > release-values.yaml
+   ```
+
+2. Inspect `release-values.yaml`:
+   - If `master.env` and `worker.env` are not present, no edit is needed; upgrading with
+     `--reset-values` applies the new chart defaults together with your remaining overrides.
+   - If `master.env` or `worker.env` is present because you previously copied the default list
+     to customize memory, `TZ`, or other variables, keep your unrelated overrides (and any
+     memory or `TZ` entries you still want, since Helm replaces `env` lists as a whole), and
+     remove obsolete JDK 8 GC options (`-XX:+PrintGCTimeStamps`, `-XX:+PrintGCDateStamps`,
+     `-XX:-PrintGC`, `-XX:+PrintGCDetails`, `-Xloggc:...`) from `CELEBORN_MASTER_JAVA_OPTS`
+     or `CELEBORN_WORKER_JAVA_OPTS` — either replacing them with JDK 9+ flags such as
+     `-Xlog:gc*:file=gc-worker.out`, removing the `JAVA_OPTS` entry, or removing the whole
+     `env` key to use the new defaults verbatim. You can also drop `CELEBORN_NO_DAEMONIZE`
+     unless you need a non-default value. For example:
+
+     ```yaml
+     worker:
+       env:
+       - name: CELEBORN_WORKER_MEMORY
+         value: 4g
+       - name: CELEBORN_WORKER_OFFHEAP_MEMORY
+         value: 24g
+       - name: CELEBORN_WORKER_JAVA_OPTS
+         value: -Xlog:gc*:file=gc-worker.out
+       - name: CUSTOM_FLAG
+         value: enabled
+     ```
+
+3. Preview the rendered StatefulSet environment variables with `helm template`, then run
+   `helm upgrade --reset-values` with `release-values.yaml` so Helm starts from the new chart
+   defaults and merges only the cleaned overrides (even when `release-values.yaml` is empty):
+
+   ```shell
+   helm template <release> <chart> -n <namespace> -f release-values.yaml \
+     -s templates/master/statefulset.yaml -s templates/worker/statefulset.yaml
+   helm upgrade --reset-values <release> <chart> -n <namespace> -f release-values.yaml
+   ```
+
 ## Zone-aware worker replication
 
 By default the chart deploys all workers in a single statefulset, and which zone a worker
