@@ -70,6 +70,7 @@ nav:
   - Deployment:
       - Overview: deploy.md
       - Kubernetes: deploy_on_k8s.md
+      - Azure Kubernetes Service: deploy_on_aks.md
       - Monitoring:
         - Overview: monitoring.md
         - Rest API: restapi.md
