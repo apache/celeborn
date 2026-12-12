@@ -23,77 +23,71 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
-import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.azurebfs.oauth2.AzureADToken;
 import org.apache.hadoop.fs.azurebfs.oauth2.CustomTokenProviderAdapter;
-import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import org.apache.celeborn.common.azure.AzureWorkloadIdentityTokenProvider.ResponseTooLargeException;
+import org.apache.celeborn.common.azure.AzureWorkloadIdentityTokenProvider.TokenResponse;
+
+/** Uses an in-memory token transport and clock: no network, TLS or real sleeps. */
 public class AzureWorkloadIdentityTokenProviderTest {
 
   private static final String ACCOUNT = "celebornacct.dfs.core.windows.net";
   private static final String TENANT = "00000000-0000-0000-0000-000000000001";
   private static final String CLIENT = "00000000-0000-0000-0000-000000000002";
+  private static final String AUTHORITY = "https://login.example.test/";
+  private static final String OK_BODY =
+      "{\"token_type\":\"Bearer\",\"expires_in\":3599,\"access_token\":\"access-token-1\"}";
 
   @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
-  private HttpServer server;
-  private final List<Map<String, String>> requests =
-      Collections.synchronizedList(new ArrayList<>());
-  private final List<String> paths = Collections.synchronizedList(new ArrayList<>());
-  private volatile int responseStatus = 200;
-  private volatile String responseBody =
-      "{\"token_type\":\"Bearer\",\"expires_in\":3599,\"ext_expires_in\":3599,"
-          + "\"access_token\":\"access-token-1\"}";
+  private final List<String> endpoints = new ArrayList<>();
+  private final List<Map<String, String>> requests = new ArrayList<>();
+  private final Deque<Object> responses = new ArrayDeque<>();
+  private final AtomicLong now = new AtomicLong(System.currentTimeMillis() / 1000L * 1000L);
+  private final List<Long> sleeps = new ArrayList<>();
   private File tokenFile;
 
   @Before
   public void setUp() throws IOException {
-    server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-    server.createContext(
-        "/",
-        exchange -> {
-          paths.add(exchange.getRequestURI().getPath());
-          requests.add(parseForm(readAll(exchange.getRequestBody())));
-          byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
-          exchange.getResponseHeaders().add("Content-Type", "application/json");
-          exchange.sendResponseHeaders(responseStatus, body.length);
-          try (OutputStream out = exchange.getResponseBody()) {
-            out.write(body);
-          }
-        });
-    server.start();
     tokenFile = tmp.newFile("azure-identity-token");
     writeToken("federated-token-1\n");
   }
 
-  @After
-  public void tearDown() {
-    server.stop(0);
-  }
-
-  private String authority() {
-    return "http://127.0.0.1:" + server.getAddress().getPort() + "/";
+  private AzureWorkloadIdentityTokenProvider.TokenTransport transport() {
+    return (endpoint, body, connectTimeoutMs, readTimeoutMs) -> {
+      endpoints.add(endpoint);
+      requests.add(parseForm(body));
+      Object next = responses.isEmpty() ? new TokenResponse(200, OK_BODY, null) : responses.poll();
+      if (next instanceof IOException) {
+        throw (IOException) next;
+      }
+      return (TokenResponse) next;
+    };
   }
 
   private Map<String, String> webhookEnv() {
@@ -101,27 +95,35 @@ public class AzureWorkloadIdentityTokenProviderTest {
     env.put("AZURE_CLIENT_ID", CLIENT);
     env.put("AZURE_TENANT_ID", TENANT);
     env.put("AZURE_FEDERATED_TOKEN_FILE", tokenFile.getAbsolutePath());
-    env.put("AZURE_AUTHORITY_HOST", authority());
+    env.put("AZURE_AUTHORITY_HOST", AUTHORITY);
     return env;
   }
 
   private AzureWorkloadIdentityTokenProvider newProvider(
       Map<String, String> env, Configuration conf) throws IOException {
-    AzureWorkloadIdentityTokenProvider provider = new AzureWorkloadIdentityTokenProvider(env);
+    AzureWorkloadIdentityTokenProvider provider =
+        new AzureWorkloadIdentityTokenProvider(
+            env,
+            transport(),
+            now::get,
+            millis -> {
+              sleeps.add(millis);
+              now.addAndGet(millis);
+            });
     provider.initialize(conf, ACCOUNT);
     return provider;
   }
 
+  private AzureWorkloadIdentityTokenProvider newProvider() throws IOException {
+    return newProvider(webhookEnv(), new Configuration(false));
+  }
+
   @Test
   public void testExchangesFederatedTokenForAccessToken() throws IOException {
-    AzureWorkloadIdentityTokenProvider provider =
-        newProvider(webhookEnv(), new Configuration(false));
-    long before = System.currentTimeMillis();
+    AzureWorkloadIdentityTokenProvider provider = newProvider();
     assertEquals("access-token-1", provider.getAccessToken());
-    long after = System.currentTimeMillis();
 
-    assertEquals(1, requests.size());
-    assertEquals("/" + TENANT + "/oauth2/v2.0/token", paths.get(0));
+    assertEquals(Collections.singletonList(AUTHORITY + TENANT + "/oauth2/v2.0/token"), endpoints);
     Map<String, String> form = requests.get(0);
     assertEquals("client_credentials", form.get("grant_type"));
     assertEquals(CLIENT, form.get("client_id"));
@@ -130,38 +132,40 @@ public class AzureWorkloadIdentityTokenProviderTest {
         "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
         form.get("client_assertion_type"));
     assertEquals("federated-token-1", form.get("client_assertion"));
+    assertEquals(now.get() + 3599_000L, provider.getExpiryTime().getTime());
+    assertTrue(sleeps.isEmpty());
+  }
 
-    long expiry = provider.getExpiryTime().getTime();
-    assertTrue(expiry >= before + 3599_000L && expiry <= after + 3599_000L);
+  @Test
+  public void testDefaultAuthority() throws IOException {
+    Map<String, String> env = webhookEnv();
+    env.remove("AZURE_AUTHORITY_HOST");
+    newProvider(env, new Configuration(false)).getAccessToken();
+    assertEquals(
+        "https://login.microsoftonline.com/" + TENANT + "/oauth2/v2.0/token", endpoints.get(0));
   }
 
   @Test
   public void testRereadsRotatedTokenFile() throws IOException {
-    AzureWorkloadIdentityTokenProvider provider =
-        newProvider(webhookEnv(), new Configuration(false));
+    AzureWorkloadIdentityTokenProvider provider = newProvider();
     provider.getAccessToken();
     writeToken("federated-token-2");
     provider.getAccessToken();
-    assertEquals(2, requests.size());
     assertEquals("federated-token-1", requests.get(0).get("client_assertion"));
     assertEquals("federated-token-2", requests.get(1).get("client_assertion"));
   }
 
   @Test
   public void testConfigurationOverridesEnvironment() throws IOException {
-    Map<String, String> env = webhookEnv();
-    env.put("AZURE_AUTHORITY_HOST", "http://127.0.0.1:1/");
     Configuration conf = new Configuration(false);
     conf.set(AzureWorkloadIdentityTokenProvider.CLIENT_ID_KEY, "generic-client");
     conf.set(AzureWorkloadIdentityTokenProvider.CLIENT_ID_KEY + "." + ACCOUNT, "account-client");
     conf.set(AzureWorkloadIdentityTokenProvider.TENANT_ID_KEY, "other-tenant");
     // Without a trailing slash, as AZURE_AUTHORITY_HOST is sometimes set.
-    conf.set(
-        AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY,
-        "http://127.0.0.1:" + server.getAddress().getPort());
+    conf.set(AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY, "https://login.other.test");
 
-    newProvider(env, conf).getAccessToken();
-    assertEquals("/other-tenant/oauth2/v2.0/token", paths.get(0));
+    newProvider(webhookEnv(), conf).getAccessToken();
+    assertEquals("https://login.other.test/other-tenant/oauth2/v2.0/token", endpoints.get(0));
     assertEquals("account-client", requests.get(0).get("client_id"));
   }
 
@@ -171,7 +175,7 @@ public class AzureWorkloadIdentityTokenProviderTest {
     conf.set(AzureWorkloadIdentityTokenProvider.CLIENT_ID_KEY, CLIENT);
     conf.set(AzureWorkloadIdentityTokenProvider.TENANT_ID_KEY, TENANT);
     conf.set(AzureWorkloadIdentityTokenProvider.TOKEN_FILE_KEY, tokenFile.getAbsolutePath());
-    conf.set(AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY, authority());
+    conf.set(AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY, AUTHORITY);
     assertEquals(
         "access-token-1",
         newProvider(Collections.<String, String>emptyMap(), conf).getAccessToken());
@@ -192,16 +196,78 @@ public class AzureWorkloadIdentityTokenProviderTest {
   }
 
   @Test
-  public void testEntraErrorIsReported() throws IOException {
-    responseStatus = 401;
-    responseBody =
-        "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS700213: No matching "
-            + "federated identity record found for presented assertion subject.\","
-            + "\"error_codes\":[700213],\"timestamp\":\"2026-12-10 09:00:00Z\"}";
-    AzureWorkloadIdentityTokenProvider provider =
-        newProvider(webhookEnv(), new Configuration(false));
+  public void testRequiresHttpsAuthorityFromEnvironmentAndConfiguration() {
+    for (String bad :
+        Arrays.asList(
+            "http://login.example.test/",
+            "login.example.test",
+            "https://user@login.example.test/",
+            "https://login.example.test/?x=1",
+            "https:///",
+            "ftp://login.example.test/")) {
+      Map<String, String> env = webhookEnv();
+      env.put("AZURE_AUTHORITY_HOST", bad);
+      assertRejected(env, new Configuration(false));
+
+      Configuration conf = new Configuration(false);
+      conf.set(AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY + "." + ACCOUNT, bad);
+      assertRejected(webhookEnv(), conf);
+    }
+    assertTrue("no request may be sent to a rejected authority", requests.isEmpty());
+  }
+
+  @Test
+  public void testRejectedAuthorityIsNotEchoed() {
+    String marker = "SYNTHETIC-MARKER";
+    List<String> bad =
+        Arrays.asList(
+            "https://login.example.test/ bad path?key=" + marker,
+            "https://" + marker + ":pw@login.example.test/",
+            "https://login.example.test/?code=" + marker,
+            "https://login.example.test/#" + marker,
+            "http://" + marker + ".example.test/");
+    for (String authority : bad) {
+      Configuration conf = new Configuration(false);
+      conf.set(AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY, authority);
+      Map<String, String> env = webhookEnv();
+      env.put("AZURE_AUTHORITY_HOST", authority);
+      for (Configuration c : Arrays.asList(conf, new Configuration(false))) {
+        try {
+          newProvider(env, c);
+          fail("Expected an IOException for " + authority);
+        } catch (IOException e) {
+          String source =
+              c == conf ? AzureWorkloadIdentityTokenProvider.AUTHORITY_KEY : "AZURE_AUTHORITY_HOST";
+          assertTrue(e.getMessage(), e.getMessage().contains("from " + source + " "));
+          for (Throwable t = e; t != null; t = t.getCause()) {
+            assertFalse(String.valueOf(t), String.valueOf(t).contains(marker));
+          }
+        }
+      }
+    }
+    assertTrue(requests.isEmpty());
+  }
+
+  private void assertRejected(Map<String, String> env, Configuration conf) {
     try {
-      provider.getAccessToken();
+      newProvider(env, conf);
+      fail("Expected an IOException");
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("must be an https URL"));
+    }
+  }
+
+  @Test
+  public void testEntraErrorIsReported() throws IOException {
+    responses.add(
+        new TokenResponse(
+            401,
+            "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS700213: No matching "
+                + "federated identity record found for presented assertion subject.\","
+                + "\"error_codes\":[700213]}",
+            null));
+    try {
+      newProvider().getAccessToken();
       fail("Expected an IOException");
     } catch (IOException e) {
       String msg = e.getMessage();
@@ -210,26 +276,54 @@ public class AzureWorkloadIdentityTokenProviderTest {
       assertTrue(msg, msg.contains("AADSTS700213"));
       assertTrue(msg, msg.contains(CLIENT));
       assertFalse(msg, msg.contains("federated-token-1"));
+      assertFalse(msg, msg.contains("throttled"));
     }
   }
 
   @Test
   public void testNonJsonErrorIsReported() throws IOException {
-    responseStatus = 503;
-    responseBody = "<html>Service Unavailable</html>";
+    responses.add(new TokenResponse(502, "<html>Bad Gateway</html>", null));
     try {
-      newProvider(webhookEnv(), new Configuration(false)).getAccessToken();
+      newProvider().getAccessToken();
       fail("Expected an IOException");
     } catch (IOException e) {
-      assertTrue(e.getMessage(), e.getMessage().contains("HTTP 503"));
+      assertTrue(e.getMessage(), e.getMessage().contains("HTTP 502"));
+      assertFalse(e.getMessage(), e.getMessage().contains("Bad Gateway"));
+    }
+  }
+
+  @Test
+  public void testOversizedResponseIsRejectedWithStatus() throws IOException {
+    responses.add(new ResponseTooLargeException("HTTP 502, body larger than 65536 bytes"));
+    try {
+      newProvider().getAccessToken();
+      fail("Expected an IOException");
+    } catch (IOException e) {
+      String msg = e.getMessage();
+      assertTrue(msg, msg.contains("HTTP 502"));
+      assertTrue(msg, msg.contains("65536"));
+      assertFalse(msg, msg.contains("federated-token-1"));
+    }
+  }
+
+  @Test
+  public void testReadBounded() throws IOException {
+    int max = AzureWorkloadIdentityTokenProvider.MAX_RESPONSE_BYTES;
+    assertEquals("", AzureWorkloadIdentityTokenProvider.readBounded(null, max));
+    assertEquals(max, AzureWorkloadIdentityTokenProvider.readBounded(stream(max), max).length());
+    try {
+      AzureWorkloadIdentityTokenProvider.readBounded(stream(max + 1), max);
+      fail("Expected a ResponseTooLargeException");
+    } catch (ResponseTooLargeException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains(String.valueOf(max)));
     }
   }
 
   @Test
   public void testResponseWithoutAccessToken() throws IOException {
-    responseBody = "{\"token_type\":\"Bearer\",\"expires_in\":3599}";
+    responses.add(new TokenResponse(200, "{\"token_type\":\"Bearer\",\"expires_in\":3599}", null));
     try {
-      newProvider(webhookEnv(), new Configuration(false)).getAccessToken();
+      newProvider().getAccessToken();
       fail("Expected an IOException");
     } catch (IOException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("access_token"));
@@ -240,7 +334,7 @@ public class AzureWorkloadIdentityTokenProviderTest {
   public void testEmptyTokenFile() throws IOException {
     writeToken("  \n");
     try {
-      newProvider(webhookEnv(), new Configuration(false)).getAccessToken();
+      newProvider().getAccessToken();
       fail("Expected an IOException");
     } catch (IOException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("is empty"));
@@ -250,14 +344,97 @@ public class AzureWorkloadIdentityTokenProviderTest {
 
   @Test
   public void testWorksThroughAbfsCustomTokenProviderAdapter() throws IOException {
-    CustomTokenProviderAdapter adapter =
-        new CustomTokenProviderAdapter(newProvider(webhookEnv(), new Configuration(false)), 0);
+    CustomTokenProviderAdapter adapter = new CustomTokenProviderAdapter(newProvider(), 3);
     AzureADToken token = adapter.getToken();
     assertEquals("access-token-1", token.getAccessToken());
     assertNotNull(token.getExpiry());
-    // A token that is far from expiry is cached by ABFS.
     adapter.getToken();
-    assertEquals(1, requests.size());
+    assertEquals("a token far from expiry is cached by ABFS", 1, requests.size());
+  }
+
+  @Test
+  public void testThrottledThenSucceedsThroughAdapter() throws IOException {
+    responses.add(new TokenResponse(429, "{\"error\":\"temporarily_unavailable\"}", "2"));
+    // Hadoop 3.3.6 default fs.azure.custom.token.fetch.retry.count is 3.
+    CustomTokenProviderAdapter adapter = new CustomTokenProviderAdapter(newProvider(), 3);
+    assertEquals("access-token-1", adapter.getToken().getAccessToken());
+    assertEquals(2, requests.size());
+    assertEquals(Collections.singletonList(2000L), sleeps);
+  }
+
+  @Test
+  public void testThrottlingAddsNoAttemptsAndCapsTheWait() throws IOException {
+    for (int i = 0; i < 4; i++) {
+      responses.add(new TokenResponse(429, "", "3600"));
+    }
+    CustomTokenProviderAdapter adapter = new CustomTokenProviderAdapter(newProvider(), 3);
+    try {
+      adapter.getToken();
+      fail("Expected an IOException");
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("HTTP 429"));
+    }
+    assertEquals("1 attempt + 3 adapter retries", 4, requests.size());
+    long cap = AzureWorkloadIdentityTokenProvider.DEFAULT_MAX_RETRY_AFTER_MS;
+    assertEquals(Arrays.asList(cap, cap, cap), sleeps);
+  }
+
+  @Test
+  public void testHugeRetryAfterIsCapped() throws IOException {
+    long cap = AzureWorkloadIdentityTokenProvider.DEFAULT_MAX_RETRY_AFTER_MS;
+    AzureWorkloadIdentityTokenProvider provider = newProvider();
+    // 9223372036854776 * 1000 wraps a long; Long.MAX_VALUE is the largest valid value.
+    assertEquals(cap, provider.throttleDelayMillis("9223372036854776"));
+    assertEquals(cap, provider.throttleDelayMillis(String.valueOf(Long.MAX_VALUE)));
+
+    responses.add(new TokenResponse(429, "", "9223372036854776"));
+    CustomTokenProviderAdapter adapter = new CustomTokenProviderAdapter(provider, 3);
+    assertEquals("access-token-1", adapter.getToken().getAccessToken());
+    assertEquals(2, requests.size());
+    assertEquals(Collections.singletonList(cap), sleeps);
+  }
+
+  @Test
+  public void testRetryAfterDeadlineSaturates() throws IOException {
+    Configuration conf = new Configuration(false);
+    conf.setLong(AzureWorkloadIdentityTokenProvider.MAX_RETRY_AFTER_KEY, Long.MAX_VALUE);
+    AzureWorkloadIdentityTokenProvider provider = newProvider(webhookEnv(), conf);
+    responses.add(new TokenResponse(429, "", String.valueOf(Long.MAX_VALUE)));
+    try {
+      provider.getAccessToken();
+      fail("Expected an IOException");
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("HTTP 429"));
+    }
+    provider.getAccessToken();
+    assertEquals(1, sleeps.size());
+    assertTrue(String.valueOf(sleeps), sleeps.get(0) > 0L);
+  }
+
+  @Test
+  public void testRetryAfterFormats() throws IOException {
+    Configuration conf = new Configuration(false);
+    conf.setLong(AzureWorkloadIdentityTokenProvider.MAX_RETRY_AFTER_KEY, 5000L);
+    AzureWorkloadIdentityTokenProvider provider = newProvider(webhookEnv(), conf);
+    String inThreeSeconds =
+        DateTimeFormatter.RFC_1123_DATE_TIME.format(
+            Instant.ofEpochMilli(now.get() + 3000L).atZone(ZoneOffset.UTC));
+    assertEquals(3000L, provider.throttleDelayMillis(inThreeSeconds));
+    assertEquals(4000L, provider.throttleDelayMillis(" 4 "));
+    assertEquals(5000L, provider.throttleDelayMillis("120"));
+    assertEquals(0L, provider.throttleDelayMillis("-1"));
+    long fallback = AzureWorkloadIdentityTokenProvider.DEFAULT_THROTTLE_BACKOFF_MS;
+    assertEquals(fallback, provider.throttleDelayMillis(null));
+    assertEquals(fallback, provider.throttleDelayMillis("soon"));
+  }
+
+  @Test
+  public void testUnavailableWithoutRetryAfterIsNotThrottled() throws IOException {
+    responses.add(new TokenResponse(503, "", null));
+    CustomTokenProviderAdapter adapter = new CustomTokenProviderAdapter(newProvider(), 3);
+    adapter.getToken();
+    assertEquals(2, requests.size());
+    assertTrue(sleeps.isEmpty());
   }
 
   @Test
@@ -279,18 +456,14 @@ public class AzureWorkloadIdentityTokenProviderTest {
     }
   }
 
-  private void writeToken(String token) throws IOException {
-    Files.write(tokenFile.toPath(), token.getBytes(StandardCharsets.UTF_8));
+  private static ByteArrayInputStream stream(int size) {
+    byte[] bytes = new byte[size];
+    Arrays.fill(bytes, (byte) 'a');
+    return new ByteArrayInputStream(bytes);
   }
 
-  private static String readAll(InputStream in) throws IOException {
-    ByteArrayOutputStream out = new ByteArrayOutputStream();
-    byte[] buffer = new byte[4096];
-    int n;
-    while ((n = in.read(buffer)) != -1) {
-      out.write(buffer, 0, n);
-    }
-    return new String(out.toByteArray(), StandardCharsets.UTF_8);
+  private void writeToken(String token) throws IOException {
+    Files.write(tokenFile.toPath(), token.getBytes(StandardCharsets.UTF_8));
   }
 
   private static Map<String, String> parseForm(String body) throws IOException {

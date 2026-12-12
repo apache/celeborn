@@ -308,9 +308,23 @@ Notes for ADLS Gen2:
   `Storage Blob Data Contributor` role on the storage account. The provider reads `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
   `AZURE_FEDERATED_TOKEN_FILE` and `AZURE_AUTHORITY_HOST`, which the webhook injects; each can be overridden with
   `fs.azure.account.oauth2.client.id`, `fs.azure.account.oauth2.msi.tenant`, `fs.azure.account.oauth2.token.file` and
-  `fs.azure.account.oauth2.msi.authority` (optionally suffixed with `.<account>.dfs.core.windows.net`). hadoop-azure has
-  its own `org.apache.hadoop.fs.azurebfs.oauth2.WorkloadIdentityTokenProvider` since Hadoop 3.4.1 (HADOOP-18610), with
-  the same keys; Celeborn's provider brings it to Hadoop 3.3.x.
+  `fs.azure.account.oauth2.msi.authority` (optionally suffixed with `.<account>.dfs.core.windows.net`). The authority
+  must be an `https` URL. Token responses larger than 64 KiB are rejected. When Microsoft Entra ID throttles token
+  requests, the next attempt waits for its `Retry-After` interval, capped by
+  `fs.azure.account.oauth2.workload.identity.max.retry.after.ms` (default `10000`); ABFS makes the attempts
+  (`fs.azure.custom.token.fetch.retry.count`, default `3` retries). Connect and read timeouts are set with
+  `fs.azure.account.oauth2.workload.identity.connect.timeout.ms` (default `10000`) and
+  `fs.azure.account.oauth2.workload.identity.read.timeout.ms` (default `30000`).
+- hadoop-azure 3.4.1 and later has its own `org.apache.hadoop.fs.azurebfs.oauth2.WorkloadIdentityTokenProvider`
+  (HADOOP-18610). Switching to it also changes the auth type to `OAuth`, and it requires the tenant and client IDs as
+  Hadoop properties instead of reading the webhook's environment variables, for example:
+  ```properties
+  celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+  celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.WorkloadIdentityTokenProvider
+  celeborn.hadoop.fs.azure.account.oauth2.msi.tenant ${env.AZURE_TENANT_ID}
+  celeborn.hadoop.fs.azure.account.oauth2.client.id ${env.AZURE_CLIENT_ID}
+  celeborn.hadoop.fs.azure.account.oauth2.token.file ${env.AZURE_FEDERATED_TOKEN_FILE}
+  ```
 - Only `abfs://` / `abfss://` are supported. `wasb://` / `wasbs://` paths are accepted by the configuration, but the
   legacy WASB connector does not support `append` unless `fs.azure.enable.append.support` is set, so flushes fail.
 - hadoop-azure buffers writes on local disk by default (`fs.azure.data.blocks.buffer=disk`, directory set by
