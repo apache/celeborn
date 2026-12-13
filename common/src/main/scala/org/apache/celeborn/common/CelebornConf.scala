@@ -6897,7 +6897,13 @@ object CelebornConf extends Logging {
     buildConf("celeborn.client.readLocalShuffleFile.enabled")
       .categories("client")
       .version("0.3.1")
-      .doc("Enable read local shuffle file for clusters that co-deployed with yarn node manager.")
+      .doc("Enable local shuffle reads for workers co-located with YARN NodeManagers. " +
+        "C++ requires an exact match between the advertised worker host and the client hostname " +
+        "(overridable with CELEBORN_LOCAL_HOSTNAME). Both processes must see the same shuffle " +
+        "files at identical absolute paths. Use network reads through proxies or port forwarding, " +
+        "even if the host matches. If the C++ client cannot open a local file, it uses network " +
+        "reads for that worker (host and fetch port) for the rest of the client's lifetime. " +
+        "Invalid chunk offsets, seek failures and read errors affect only the current stream.")
       .booleanConf
       .createWithDefault(false)
 
