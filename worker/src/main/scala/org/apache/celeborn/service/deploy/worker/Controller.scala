@@ -518,29 +518,49 @@ private[deploy] class Controller(
     }
   }
 
+  private class CommitTask(commit: Runnable, cleanup: () => Unit)
+    extends CompletableFuture[Void] with Runnable {
+    // Claim the task either for committing or for cleanup, never both.
+    private val claimed = new AtomicBoolean(false)
+
+    override def run(): Unit = {
+      if (claimed.compareAndSet(false, true)) {
+        try {
+          commit.run()
+          complete(null)
+        } catch {
+          case t: Throwable => completeExceptionally(t)
+        }
+      }
+    }
+
+    def cancelCommit(): Unit = {
+      val neverStarted = claimed.compareAndSet(false, true)
+      cancel(false)
+      if (neverStarted) cleanup()
+    }
+  }
+
   private def commitFiles(
       shuffleKey: String,
       uniqueIds: jList[String],
       committedPartitions: ConcurrentHashMap[String, CommittedPartition],
       emptyFileIds: jSet[String],
       failedIds: jSet[String],
-      executor: Executor,
-      isPrimary: Boolean = true)
-      : (CompletableFuture[Void], ArrayBuffer[CompletableFuture[Void]]) = {
-    val tasks = ArrayBuffer[CompletableFuture[Void]]()
+      isPrimary: Boolean = true): (CompletableFuture[Void], ArrayBuffer[CommitTask]) = {
+    val tasks = ArrayBuffer[CommitTask]()
     if (uniqueIds != null) {
       uniqueIds.asScala.foreach { uniqueId =>
-        val task = CompletableFuture.runAsync(
+        val location =
+          if (isPrimary) {
+            partitionLocationInfo.getPrimaryLocation(shuffleKey, uniqueId)
+          } else {
+            partitionLocationInfo.getReplicaLocation(shuffleKey, uniqueId)
+          }
+        val task = new CommitTask(
           new Runnable {
             override def run(): Unit = {
               try {
-                val location =
-                  if (isPrimary) {
-                    partitionLocationInfo.getPrimaryLocation(shuffleKey, uniqueId)
-                  } else {
-                    partitionLocationInfo.getReplicaLocation(shuffleKey, uniqueId)
-                  }
-
                 if (location == null) {
                   logError(s"Get Partition Location for $shuffleKey $uniqueId but didn't exist, treat as failed.")
                   failedIds.add(uniqueId)
@@ -577,7 +597,10 @@ private[deploy] class Controller(
               }
             }
           },
-          executor)
+          () => {
+            if (location != null) rollbackWriter(shuffleKey, location)
+          })
+        commitThreadPool.execute(task)
         tasks.append(task)
       }
     }
@@ -684,27 +707,19 @@ private[deploy] class Controller(
     shuffleMapperAttempts.putIfAbsent(shuffleKey, new AtomicIntegerArray(mapAttempts))
     updateShuffleMapperAttempts(mapAttempts, shuffleMapperAttempts.get(shuffleKey))
 
-    // Keep the queued Runnables: cancelling their futures does not remove them from the pool.
-    val submittedTasks = ArrayBuffer.empty[Runnable]
-    val commitExecutor: Executor = (task: Runnable) => {
-      submittedTasks += task
-      commitThreadPool.execute(task)
-    }
     val (primaryFuture, primaryTasks) =
       commitFiles(
         shuffleKey,
         primaryIds,
         progress.committedPrimaryPartitions,
         progress.emptyFilePrimaryIds,
-        progress.failedPrimaryIds,
-        commitExecutor)
+        progress.failedPrimaryIds)
     val (replicaFuture, replicaTasks) = commitFiles(
       shuffleKey,
       replicaIds,
       progress.committedReplicaPartitions,
       progress.emptyFileReplicaIds,
       progress.failedReplicaIds,
-      commitExecutor,
       false)
 
     val future =
@@ -784,8 +799,9 @@ private[deploy] class Controller(
           override def apply(v: Void, t: Throwable): Unit = {
             timeout.cancel()
             if (null != t) {
-              tasks.foreach(_.cancel(true))
-              submittedTasks.foreach(commitThreadPool.remove)
+              tasks.foreach(_.cancelCommit())
+              // CommitTasks are also Futures, so purge removes cancellations in one queue pass.
+              commitThreadPool.purge()
               val errMsg = s"Exception while handling commitFiles for shuffleId: $shuffleKey"
               t match {
                 case _: CancellationException =>

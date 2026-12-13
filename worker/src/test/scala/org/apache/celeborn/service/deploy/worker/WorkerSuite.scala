@@ -17,11 +17,11 @@
 
 package org.apache.celeborn.service.deploy.worker
 
-import java.io.File
+import java.io.{File, IOException}
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
@@ -594,6 +594,15 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       location.getStorageInfo.setMountPoint(mountPoint)
       when(writer.getLocalMountPoint).thenReturn(mountPoint)
       when(writer.getStorageInfo).thenReturn(location.getStorageInfo)
+      val fileInfo = worker.storageManager.createMemoryFileInfo(
+        "app",
+        1,
+        location.getFileName,
+        UserIdentifier("tenant", "user"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)
+      when(writer.getCurrentFileInfo).thenReturn(fileInfo)
+      worker.storageManager.registerMemoryPartitionWriter(writer, fileInfo)
       new WorkingPartition(location, writer)
     }
     when(writers(0).close()).thenReturn(10L)
@@ -624,6 +633,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       // Partitions 0/2 are committed, 1 is empty and 4 remains queued.
       assert(publishing.await(5, TimeUnit.SECONDS))
       assert(controller.commitThreadPool.getQueue.size() == 1)
+      val otherTask = new FutureTask[Unit](() => ())
+      controller.commitThreadPool.execute(otherTask)
       val waitingContext = mock[RpcCallContext]
       controller.receiveAndReply(waitingContext)(request)
       controller.shuffleCommitTime.get(shuffleKey).put(
@@ -659,7 +670,12 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         ArgumentMatchers.eq(TimeUnit.MILLISECONDS))
       timerTask.getValue.run(commitTimeout)
       verify(context, timeout(5000)).reply(response)
-      assert(controller.commitThreadPool.getQueue.isEmpty)
+      assert(controller.commitThreadPool.getQueue.asScala.toList == List(otherTask))
+      verify(writers(4)).destroy(ArgumentMatchers.any(classOf[IOException]))
+      assert(worker.storageManager.getFileInfo(shuffleKey, locations(4).getFileName) == null)
+      writers.take(4).foreach { writer =>
+        verify(writer, never).destroy(ArgumentMatchers.any(classOf[IOException]))
+      }
       verify(commitTimeout).cancel()
       assert(controller.partitionLocationInfo.isEmpty)
       assert(worker.workerInfo.usedSlots() == 0)
@@ -669,6 +685,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
 
       // A late completion must not mutate the cached response or execute a queued commit.
       unblock.countDown()
+      otherTask.get(5, TimeUnit.SECONDS)
       ThreadUtils.shutdown(controller.commitThreadPool)
       val retryContext = mock[RpcCallContext]
       controller.receiveAndReply(retryContext)(request)

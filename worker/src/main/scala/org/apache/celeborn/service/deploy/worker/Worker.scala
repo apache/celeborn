@@ -378,8 +378,20 @@ private[celeborn] class Worker(
 
   val replicateThreadPool: ThreadPoolExecutor =
     ThreadUtils.newDaemonCachedThreadPool("worker-data-replicator", conf.workerReplicateThreads)
-  val commitThreadPool: ThreadPoolExecutor =
-    ThreadUtils.newDaemonCachedThreadPool("worker-files-committer", conf.workerCommitThreads)
+  val commitThreadPool: ThreadPoolExecutor = {
+    val prefix = "worker-files-committer"
+    val pool = new ThreadPoolExecutor(
+      conf.workerCommitThreads,
+      conf.workerCommitThreads,
+      60L,
+      TimeUnit.SECONDS,
+      // Unlike LinkedBlockingQueue, iterator removal is constant-time even on Java 8.
+      new LinkedBlockingDeque[Runnable],
+      ThreadUtils.namedThreadFactory(prefix))
+    pool.allowCoreThreadTimeOut(true)
+    ThreadPoolSource.registerSource(prefix, pool)
+    pool
+  }
   val commitFinishedChecker: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-commit-checker")
   val cleanThreadPool: ThreadPoolExecutor =
