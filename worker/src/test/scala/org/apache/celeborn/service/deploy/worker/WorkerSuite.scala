@@ -297,7 +297,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
 
     val commitInfo0 = epochCommitMap.get(epoch0)
     commitInfo0.synchronized {
-      commitInfo0.progress = new CommitFilesProgress
+      commitInfo0.progress = new CommitFilesProgress(1L)
       commitInfo0.status = CommitInfo.COMMIT_INPROCESS
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
@@ -314,7 +314,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
 
     val commitInfo1 = epochCommitMap.get(epoch1)
     commitInfo1.synchronized {
-      commitInfo1.progress = new CommitFilesProgress
+      commitInfo1.progress = new CommitFilesProgress(1L)
       commitInfo1.status = CommitInfo.COMMIT_INPROCESS
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
@@ -600,15 +600,16 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     when(writers(2).close()).thenReturn(20L)
     val bitmap = RoaringBitmap.bitmapOf(0)
     when(writers(0).getMapIdBitMap).thenReturn(bitmap)
-    val closing = new CountDownLatch(1)
+    when(writers(3).close()).thenReturn(30L)
+    val publishing = new CountDownLatch(1)
     val unblock = new CountDownLatch(1)
-    Mockito.doAnswer(new Answer[java.lang.Long] {
-      override def answer(invocation: InvocationOnMock): java.lang.Long = {
-        closing.countDown()
+    Mockito.doAnswer(new Answer[RoaringBitmap] {
+      override def answer(invocation: InvocationOnMock): RoaringBitmap = {
+        publishing.countDown()
         assert(unblock.await(30, TimeUnit.SECONDS))
-        30L
+        bitmap
       }
-    }).when(writers(3)).close()
+    }).when(writers(3)).getMapIdBitMap
     controller.partitionLocationInfo.addPrimaryPartitions(shuffleKey, locations.take(2).asJava)
     controller.partitionLocationInfo.addReplicaPartitions(shuffleKey, locations.drop(2).asJava)
     worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(5)).asJava)
@@ -619,9 +620,9 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
 
     try {
       controller.receiveAndReply(context)(request)
-      // The single commit thread has committed 0/2 and closed 1 empty before blocking on 3;
-      // partition 4 remains queued. No wall-clock race is needed to trigger either timeout.
-      assert(closing.await(5, TimeUnit.SECONDS))
+      // Pause 3 between reading its storage info and publishing its complete result.
+      // Partitions 0/2 are committed, 1 is empty and 4 remains queued.
+      assert(publishing.await(5, TimeUnit.SECONDS))
       assert(controller.commitThreadPool.getQueue.size() == 1)
       val waitingContext = mock[RpcCallContext]
       controller.receiveAndReply(waitingContext)(request)
@@ -637,6 +638,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(response.committedReplicaIds == List("2-0").asJava)
       assert(response.failedPrimaryIds.isEmpty)
       assert(response.failedReplicaIds == List("3-0", "4-0").asJava)
+      assert(response.committedPrimaryStorageInfos.keySet() == Set("0-0").asJava)
+      assert(response.committedReplicaStorageInfos.keySet() == Set("2-0").asJava)
       assert(response.committedPrimaryStorageInfos.get("0-0") == locations(0).getStorageInfo)
       assert(response.committedReplicaStorageInfos.get("2-0") == locations(2).getStorageInfo)
       assert(response.committedMapIdBitMap.get("0-0") == bitmap)
@@ -664,7 +667,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(commitInfo.response == response)
       assert(commitInfo.progress == null)
 
-      // A late close must not mutate the cached response or execute a queued commit.
+      // A late completion must not mutate the cached response or execute a queued commit.
       unblock.countDown()
       ThreadUtils.shutdown(controller.commitThreadPool)
       val retryContext = mock[RpcCallContext]
@@ -687,9 +690,12 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     ("committed and empty", List("0"), List("1"), Nil)).foreach {
     case (name, committed, empty, failed) =>
       test(s"cancelled commit response: $name") {
-        val progress = new CommitFilesProgress
-        progress.committedPrimaryIds.addAll(committed.asJava)
-        progress.committedReplicaIds.addAll(committed.asJava)
+        val progress = new CommitFilesProgress(1L)
+        committed.foreach { id =>
+          val partition = CommittedPartition(new StorageInfo(), RoaringBitmap.bitmapOf(0), 10L)
+          progress.committedPrimaryPartitions.put(id, partition)
+          progress.committedReplicaPartitions.put(id, partition)
+        }
         progress.emptyFilePrimaryIds.addAll(empty.asJava)
         progress.emptyFileReplicaIds.addAll(empty.asJava)
         val requested = List("0", "1").asJava
@@ -702,12 +708,17 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         assert(response.committedReplicaIds.asScala.toSet == committed.toSet)
         assert(response.failedPrimaryIds == failed.asJava)
         assert(response.failedReplicaIds == failed.asJava)
+        assert(response.committedPrimaryStorageInfos.keySet() == committed.toSet.asJava)
+        assert(response.committedReplicaStorageInfos.keySet() == committed.toSet.asJava)
+        assert(response.committedMapIdBitMap.keySet() == committed.toSet.asJava)
+        assert(response.totalWritten == committed.size * 20L)
+        assert(response.fileCount == committed.size * 2)
       }
   }
 
   test("completed commits retain partial-success status for file failures") {
-    val progress = new CommitFilesProgress
-    progress.committedPrimaryIds.add("0")
+    val progress = new CommitFilesProgress(1L)
+    progress.committedPrimaryPartitions.put("0", CommittedPartition(new StorageInfo(), null, 1L))
     progress.failedPrimaryIds.add("1")
     val response = progress.buildResponse(
       List("0", "1").asJava,

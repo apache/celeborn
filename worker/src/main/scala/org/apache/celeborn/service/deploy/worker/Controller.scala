@@ -29,14 +29,13 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
 import io.netty.util.{HashedWheelTimer, Timeout, TimerTask}
-import org.roaringbitmap.RoaringBitmap
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.MetricsSystem
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType}
 import org.apache.celeborn.common.protocol.message.ControlMessages._
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc._
@@ -522,12 +521,9 @@ private[deploy] class Controller(
   private def commitFiles(
       shuffleKey: String,
       uniqueIds: jList[String],
-      committedIds: jSet[String],
+      committedPartitions: ConcurrentHashMap[String, CommittedPartition],
       emptyFileIds: jSet[String],
       failedIds: jSet[String],
-      committedStorageInfos: ConcurrentHashMap[String, StorageInfo],
-      committedMapIdBitMap: ConcurrentHashMap[String, RoaringBitmap],
-      partitionSizeList: LinkedBlockingQueue[Long],
       executor: Executor,
       isPrimary: Boolean = true)
       : (CompletableFuture[Void], ArrayBuffer[CompletableFuture[Void]]) = {
@@ -557,20 +553,15 @@ private[deploy] class Controller(
                 if (bytes > 0L) {
                   logDebug(
                     s"Commit file $shuffleKey $uniqueId ${fileWriter.getFilePath} success fileSize: $bytes")
-                  if (fileWriter.getStorageInfo == null) {
+                  val storageInfo = fileWriter.getStorageInfo
+                  if (storageInfo == null) {
                     // A non-empty file must be reported, or the client cannot detect its loss.
                     logError(s"Location $uniqueId has no storage info, treat as failed.")
                     failedIds.add(uniqueId)
                   } else {
-                    val storageInfo = fileWriter.getStorageInfo
-                    committedStorageInfos.put(uniqueId, storageInfo)
-                    if (fileWriter.getMapIdBitMap != null) {
-                      committedMapIdBitMap.put(uniqueId, fileWriter.getMapIdBitMap)
-                    }
-                    if (bytes >= minPartitionSizeToEstimate) {
-                      partitionSizeList.add(bytes)
-                    }
-                    committedIds.add(uniqueId)
+                    committedPartitions.put(
+                      uniqueId,
+                      CommittedPartition(storageInfo, fileWriter.getMapIdBitMap, bytes))
                   }
                 } else {
                   emptyFileIds.add(uniqueId)
@@ -682,7 +673,7 @@ private[deploy] class Controller(
         logInfo(
           s"Start commitFiles for ${shuffleKey}, primaryIds : ${primaryIds.asScala.mkString(",")}, "
             + s"replicaIds : ${replicaIds.asScala.mkString(",")}")
-        commitInfo.progress = new CommitFilesProgress
+        commitInfo.progress = new CommitFilesProgress(minPartitionSizeToEstimate)
         commitInfo.status = CommitInfo.COMMIT_INPROCESS
         workerSource.startTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
         commitInfo.progress
@@ -703,22 +694,16 @@ private[deploy] class Controller(
       commitFiles(
         shuffleKey,
         primaryIds,
-        progress.committedPrimaryIds,
+        progress.committedPrimaryPartitions,
         progress.emptyFilePrimaryIds,
         progress.failedPrimaryIds,
-        progress.committedPrimaryStorageInfos,
-        progress.committedMapIdBitMap,
-        progress.partitionSizeList,
         commitExecutor)
     val (replicaFuture, replicaTasks) = commitFiles(
       shuffleKey,
       replicaIds,
-      progress.committedReplicaIds,
+      progress.committedReplicaPartitions,
       progress.emptyFileReplicaIds,
       progress.failedReplicaIds,
-      progress.committedReplicaStorageInfos,
-      progress.committedMapIdBitMap,
-      progress.partitionSizeList,
       commitExecutor,
       false)
 
@@ -746,10 +731,9 @@ private[deploy] class Controller(
         releasePrimaryLocations._2 + releaseReplicaLocations._2
       }
       logDebug(s"$shuffleKey remove slots count $releasedSlots")
-      logDebug(s"CommitFiles result" +
-        s" ${progress.committedPrimaryStorageInfos} ${progress.committedReplicaStorageInfos}")
-
       val response = progress.buildResponse(primaryIds, replicaIds, failureStatus)
+      logDebug(s"CommitFiles result" +
+        s" ${response.committedPrimaryStorageInfos} ${response.committedReplicaStorageInfos}")
       if (response.status == StatusCode.SUCCESS) {
         logInfo(
           s"CommitFiles for $shuffleKey success with " +

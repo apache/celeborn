@@ -17,8 +17,8 @@
 
 package org.apache.celeborn.service.deploy.worker
 
-import java.util.{ArrayList => jArrayList, HashMap => jHashMap, HashSet => jHashSet, List => jList}
-import java.util.concurrent.{ConcurrentHashMap, LinkedBlockingQueue}
+import java.util.{ArrayList => jArrayList, HashMap => jHashMap, List => jList}
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.JavaConverters._
 
@@ -45,26 +45,27 @@ object CommitInfo {
   val COMMIT_FINISHED: Int = 2
 }
 
-private[worker] class CommitFilesProgress {
-  val committedPrimaryIds = ConcurrentHashMap.newKeySet[String]()
-  val committedReplicaIds = ConcurrentHashMap.newKeySet[String]()
+private[worker] case class CommittedPartition(
+    storageInfo: StorageInfo,
+    mapIdBitMap: RoaringBitmap,
+    bytes: Long)
+
+private[worker] class CommitFilesProgress(minPartitionSizeToEstimate: Long) {
+  val committedPrimaryPartitions = JavaUtils.newConcurrentHashMap[String, CommittedPartition]()
+  val committedReplicaPartitions = JavaUtils.newConcurrentHashMap[String, CommittedPartition]()
   val emptyFilePrimaryIds = ConcurrentHashMap.newKeySet[String]()
   val emptyFileReplicaIds = ConcurrentHashMap.newKeySet[String]()
   val failedPrimaryIds = ConcurrentHashMap.newKeySet[String]()
   val failedReplicaIds = ConcurrentHashMap.newKeySet[String]()
-  val committedPrimaryStorageInfos = JavaUtils.newConcurrentHashMap[String, StorageInfo]()
-  val committedReplicaStorageInfos = JavaUtils.newConcurrentHashMap[String, StorageInfo]()
-  val committedMapIdBitMap = JavaUtils.newConcurrentHashMap[String, RoaringBitmap]()
-  val partitionSizeList = new LinkedBlockingQueue[Long]()
 
   def buildResponse(
       primaryIds: jList[String],
       replicaIds: jList[String],
       failureStatus: StatusCode): CommitFilesResponse = {
-    // Cancellation does not interrupt running CompletableFutures. Derive failed IDs from the
-    // same committed snapshots returned below, so an in-flight partition cannot go unreported.
-    val committedPrimaries = new jHashSet[String](committedPrimaryIds)
-    val committedReplicas = new jHashSet[String](committedReplicaIds)
+    // A running commit can still finish after cancellation. Snapshot complete records once,
+    // so IDs, metadata and size estimates always describe the same committed partitions.
+    val committedPrimaries = committedPrimaryPartitions.asScala.toMap
+    val committedReplicas = committedReplicaPartitions.asScala.toMap
     val failedPrimaries =
       if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
         primaryIds.asScala.filterNot { id =>
@@ -88,16 +89,24 @@ private[worker] class CommitFilesProgress {
       } else {
         failureStatus
       }
-    val partitionSizes = partitionSizeList.asScala.toVector
+    val committedPartitions = committedPrimaries.toVector ++ committedReplicas.toVector
+    val partitionSizes = committedPartitions.map(_._2.bytes).filter(_ >= minPartitionSizeToEstimate)
+    val mapIdBitMaps = committedPartitions.flatMap { case (id, partition) =>
+      Option(partition.mapIdBitMap).map(id -> _)
+    }.toMap
     CommitFilesResponse(
       status,
-      new jArrayList[String](committedPrimaries),
-      new jArrayList[String](committedReplicas),
+      new jArrayList[String](committedPrimaries.keySet.asJava),
+      new jArrayList[String](committedReplicas.keySet.asJava),
       failedPrimaries,
       failedReplicas,
-      new jHashMap[String, StorageInfo](committedPrimaryStorageInfos),
-      new jHashMap[String, StorageInfo](committedReplicaStorageInfos),
-      new jHashMap[String, RoaringBitmap](committedMapIdBitMap),
+      new jHashMap[String, StorageInfo](committedPrimaries.map { case (id, p) =>
+        id -> p.storageInfo
+      }.asJava),
+      new jHashMap[String, StorageInfo](committedReplicas.map { case (id, p) =>
+        id -> p.storageInfo
+      }.asJava),
+      new jHashMap[String, RoaringBitmap](mapIdBitMaps.asJava),
       partitionSizes.sum,
       partitionSizes.size)
   }
