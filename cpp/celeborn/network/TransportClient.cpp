@@ -17,6 +17,7 @@
 
 #include "celeborn/network/TransportClient.h"
 
+#include <folly/Indestructible.h>
 #include <folly/ScopeGuard.h>
 #include <folly/Try.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -174,7 +175,11 @@ struct TransportClient::Connection {
     // The bootstrap also holds the pool. Keep it alive until after both
     // Wangle components have been destroyed.
     auto executor = std::move(connection->executor);
+    // The pool may have replaced a retired client while a local reader still
+    // held it. Releasing that last reference must not wait for the old I/O
+    // loop.
     if (executor && !connection->deferTeardown.load() &&
+        connection->dispatcher->isAvailable() &&
         !eventBase->isInEventBaseThread() &&
         !executor->getEventBaseManager()->getExistingEventBase()) {
       // An off-I/O caller can release its executor reference directly.
@@ -192,10 +197,12 @@ struct TransportClient::Connection {
          executor = std::move(executor)]() mutable {
           connection.reset();
           if (executor) {
-            // Dropping the last pool reference on one of its own threads
-            // would join that thread. This handoff is only for teardown.
-            static folly::CPUThreadPoolExecutor releaseExecutor{1};
-            releaseExecutor.add([executor = std::move(executor)]() mutable {
+            // Release the I/O pool off its own threads to avoid a self-join.
+            // A process-wide factory can still trigger this callback during
+            // static destruction, so the release executor must outlive it.
+            static folly::Indestructible<folly::CPUThreadPoolExecutor>
+                releaseExecutor{1};
+            releaseExecutor->add([executor = std::move(executor)]() mutable {
               executor.reset();
             });
           }
@@ -281,6 +288,8 @@ std::optional<RpcResponse> TransportClient::sendRpcRequestSyncIfActive(
   try {
     folly::Promise<std::optional<ReplyFuture>> submitted;
     auto submission = submitted.getSemiFuture();
+    // TODO: Bound queued OPEN_STREAM requests separately from stream closes.
+    // Timed-out submissions stay queued until the EventBase runs again.
     eventBase->runInEventBaseThreadAlwaysEnqueue(
         [connection = std::weak_ptr<Connection>(connection_),
          requestMsg = std::make_unique<RpcRequest>(request),

@@ -20,7 +20,7 @@
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <optional>
 #include "celeborn/client/ShuffleClient.h"
-#include "celeborn/client/reader/LocalPartitionReader.h"
+#include "celeborn/client/reader/StreamCleanup.h"
 
 namespace celeborn {
 namespace client {
@@ -67,7 +67,7 @@ std::shared_ptr<WorkerPartitionReader> WorkerPartitionReader::create(
     int32_t startMapIndex,
     int32_t endMapIndex,
     std::shared_ptr<network::TransportClient> client,
-    bool skipIfInactiveBeforeOpen) {
+    ReadMode mode) {
   CELEBORN_CHECK_NOT_NULL(client.get());
   auto reader =
       std::shared_ptr<WorkerPartitionReader>(new WorkerPartitionReader(
@@ -76,8 +76,9 @@ std::shared_ptr<WorkerPartitionReader> WorkerPartitionReader::create(
           location,
           startMapIndex,
           endMapIndex,
-          std::move(client)));
-  if (!reader->openStream(skipIfInactiveBeforeOpen)) {
+          std::move(client),
+          mode));
+  if (!reader->openStream()) {
     return nullptr;
   }
   return reader;
@@ -89,18 +90,20 @@ WorkerPartitionReader::WorkerPartitionReader(
     const protocol::PartitionLocation& location,
     int32_t startMapIndex,
     int32_t endMapIndex,
-    std::shared_ptr<network::TransportClient> client)
+    std::shared_ptr<network::TransportClient> client,
+    ReadMode mode)
     : shuffleKey_(shuffleKey),
       location_(location),
       client_(std::move(client)),
       startMapIndex_(startMapIndex),
       endMapIndex_(endMapIndex),
+      mode_(mode),
       fetchingChunkId_(0),
       toConsumeChunkId_(0),
       maxFetchChunksInFlight_(conf->clientFetchMaxReqsInFlight()),
       fetchTimeout_(conf->clientFetchTimeout()) {}
 
-bool WorkerPartitionReader::openStream(bool skipIfInactiveBeforeOpen) {
+bool WorkerPartitionReader::openStream() {
   protocol::OpenStream openStream(
       shuffleKey_, location_.filename(), startMapIndex_, endMapIndex_);
 
@@ -108,9 +111,9 @@ bool WorkerPartitionReader::openStream(bool skipIfInactiveBeforeOpen) {
       network::Message::nextRequestId(),
       openStream.toTransportMessage().toReadOnlyByteBuffer());
 
-  auto response = skipIfInactiveBeforeOpen
-      ? client_->sendRpcRequestSyncIfActive(request)
-      : std::optional{client_->sendRpcRequestSync(request)};
+  auto response = mode_ == ReadMode::Normal
+      ? std::optional{client_->sendRpcRequestSync(request)}
+      : client_->sendRpcRequestSyncIfActive(request);
   if (!response) {
     return false;
   }
@@ -126,19 +129,17 @@ WorkerPartitionReader::~WorkerPartitionReader() {
   if (!streamHandler_) {
     return;
   }
+  if (mode_ == ReadMode::LocalFallback) {
+    client_->deferConnectionTeardown();
+    StreamCleanup::sendStreamEnd(*client_, location_, streamHandler_->streamId);
+    return;
+  }
   protocol::BufferStreamEnd bufferStreamEnd;
   bufferStreamEnd.streamId = streamHandler_->streamId;
   network::RpcRequest request(
       network::Message::nextRequestId(),
       bufferStreamEnd.toTransportMessage().toReadOnlyByteBuffer());
   client_->sendRpcRequestWithoutResponse(request);
-}
-
-void WorkerPartitionReader::closeForReplicaRetry() noexcept {
-  client_->deferConnectionTeardown();
-  if (auto handler = std::move(streamHandler_)) {
-    LocalPartitionReader::sendStreamEnd(*client_, location_, handler->streamId);
-  }
 }
 
 const protocol::PartitionLocation& WorkerPartitionReader::getLocation() const {

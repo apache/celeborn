@@ -87,6 +87,10 @@ class CelebornInputStream {
 
   bool tryRecoverLocalRead(const std::exception& error);
 
+  bool tryRecoverDecodeFailure(const std::exception& error);
+
+  bool isLocalReadFallback(const protocol::PartitionLocation& location) const;
+
   void verifyChunk(const std::unique_ptr<memory::ReadOnlyByteBuffer>& chunk);
 
   void moveToNextReader();
@@ -100,6 +104,12 @@ class CelebornInputStream {
       const protocol::PartitionLocation& location,
       std::shared_ptr<network::TransportClient> networkClient,
       LocalReadFallback* fallback);
+
+  // Returns nullptr only if the connection retired before OpenStream.
+  std::shared_ptr<PartitionReader> tryOpenReader(
+      const protocol::PartitionLocation& location,
+      std::shared_ptr<network::TransportClient> client,
+      bool localReadCandidate);
 
   bool isExcluded(const protocol::PartitionLocation& location);
 
@@ -146,10 +156,11 @@ class CelebornInputStream {
   size_t currBatchPos_;
   size_t currBatchSize_;
   std::shared_ptr<PartitionReader> currReader_;
-  bool replayingLocalRead_{false};
-  // Keep network opens bounded through every retry of a local-read fallback.
+  // After a local candidate, bound later OpenStream RPCs in this stream.
   bool useBoundedNetworkOpen_{false};
-  std::unordered_set<std::string> networkOnlyLocations_;
+  // Only locations that failed a local open or read in this input stream.
+  // A worker disabled by another stream does not need local replay recovery.
+  std::unordered_set<std::string> localReadFailures_;
   std::vector<std::unique_ptr<std::unordered_set<int>>> batchRecords_;
 
   int fetchChunkRetryCnt_;

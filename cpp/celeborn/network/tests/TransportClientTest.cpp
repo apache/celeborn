@@ -17,8 +17,10 @@
 
 #include <folly/File.h>
 #include <folly/init/Init.h>
+#include <folly/io/async/EventBaseManager.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -287,6 +289,70 @@ void exerciseSynchronousCloseWriteFailure() {
   }
   std::_Exit(EXIT_SUCCESS);
 }
+
+void exerciseRetiredClientAtProcessExit() {
+  // Bound the whole child, including a stalled connect or static destructor.
+  ::alarm(15);
+  std::promise<void> ioStopped;
+  static auto stopped = ioStopped.get_future();
+  // Register before the factory so this runs after its destructor. Wait for
+  // the queued teardown instead of letting process exit mask a late failure.
+  ASSERT_EQ(
+      std::atexit([] {
+        if (stopped.wait_for(MS(3000)) != std::future_status::ready) {
+          std::_Exit(EXIT_FAILURE);
+        }
+        stopped.get();
+        std::fputs("Retired client released at exit\n", stderr);
+      }),
+      0);
+
+  auto conf = std::make_shared<conf::CelebornConf>();
+  conf->registerProperty(conf::CelebornConf::kNetworkIoClientThreads, "1");
+  conf->registerProperty(
+      conf::CelebornConf::kNetworkIoNumConnectionsPerPeer, "1");
+  static TransportClientFactory factory(conf);
+  folly::File listener(::socket(AF_INET, SOCK_STREAM, 0), true);
+  sockaddr_storage address;
+  const auto size = folly::SocketAddress("127.0.0.1", 0).getAddress(&address);
+  ASSERT_EQ(
+      ::bind(listener.fd(), reinterpret_cast<sockaddr*>(&address), size), 0);
+  ASSERT_EQ(::listen(listener.fd(), 1), 0);
+  folly::SocketAddress bound;
+  bound.setFromLocalAddress(folly::NetworkSocket::fromFd(listener.fd()));
+
+  // Replacing the first retired client initializes the release executor
+  // after the factory. Leave the second retired client in the pool at exit.
+  folly::EventBase* loop = nullptr;
+  for (int i = 0; i < 2; ++i) {
+    auto client = factory.createClient("127.0.0.1", bound.getPort());
+    folly::File peer(::accept(listener.fd(), nullptr, nullptr), true);
+    auto retired = std::make_shared<std::promise<folly::EventBase*>>();
+    auto failed = retired->get_future();
+    protocol::ChunkFetchRequest fetch;
+    fetch.streamChunkSlice = {42, 0, 0, 1024};
+    client->fetchChunkAsync(
+        fetch.streamChunkSlice,
+        RpcRequest(
+            Message::nextRequestId(),
+            fetch.toTransportMessage().toReadOnlyByteBuffer()),
+        [](auto&&, auto&&) { std::_Exit(EXIT_FAILURE); },
+        [retired](auto&&, auto&&) {
+          retired->set_value(
+              folly::EventBaseManager::get()->getExistingEventBase());
+        });
+    ASSERT_EQ(::shutdown(peer.fd(), SHUT_RDWR), 0);
+    ASSERT_EQ(failed.wait_for(MS(3000)), std::future_status::ready);
+    loop = failed.get();
+    ASSERT_NE(loop, nullptr);
+    ASSERT_FALSE(client->active());
+    loop->runInEventBaseThreadAndWait([] {});
+  }
+  loop->runOnDestruction(
+      [signal = std::move(ioStopped)]() mutable { signal.set_value(); });
+  // Unlike _Exit, exit runs the static factory's destructor in this child.
+  std::exit(EXIT_SUCCESS);
+}
 } // namespace
 
 TEST(TransportClientDeathTest, closeWriteCanFailWhileFetchReleasesClient) {
@@ -296,6 +362,14 @@ TEST(TransportClientDeathTest, closeWriteCanFailWhileFetchReleasesClient) {
       exerciseSynchronousCloseWriteFailure(),
       ::testing::ExitedWithCode(EXIT_SUCCESS),
       "");
+}
+
+TEST(TransportClientDeathTest, releasesRetiredClientAtProcessExit) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  ASSERT_EXIT(
+      exerciseRetiredClientAtProcessExit(),
+      ::testing::ExitedWithCode(EXIT_SUCCESS),
+      "Retired client released at exit");
 }
 
 TEST_F(TransportClientTest, sendRpcRequestSync) {

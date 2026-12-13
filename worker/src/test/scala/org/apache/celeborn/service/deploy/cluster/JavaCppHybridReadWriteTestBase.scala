@@ -273,15 +273,16 @@ trait JavaCppHybridReadWriteTestBase extends AnyFunSuite
           original.foreach { case (probe, local) =>
             val streamId = local.handler.getStreamId
             eventually(timeout(10.seconds), interval(100.millis)) {
-              val closes = probe.streamEnds.iterator().asScala.filter(_.streamId == streamId)
-                .toList
-              assert(closes.size == 1, s"Expected one close for original stream $streamId")
-              val close = closes.head
-              assert(close.channel != local.channel.id(), "Expected a replacement fetch channel")
-              assert(close.wasRegistered, s"Original stream $streamId was already released")
+              // Cleanup may retry on a separate channel before the network reader reconnects.
+              val closed = probe.streamEnds.iterator().asScala.exists { close =>
+                close.streamId == streamId && close.wasRegistered &&
+                close.channel != local.channel.id()
+              }
+              assert(closed, s"Expected a replacement channel to close original stream $streamId")
               assert(streams.getStreamState(streamId) == null)
               if (failLocalRead) {
-                assert(probe.networkOpens.iterator().asScala.toList == List(close.channel))
+                assert(probe.networkOpens.size() == 1)
+                assert(probe.networkOpens.peek() != local.channel.id())
                 assert(probe.chunkFetches.get() > 0)
               } else {
                 assert(probe.networkOpens.isEmpty)

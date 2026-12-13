@@ -63,7 +63,7 @@ class StreamHandlerClient : public TransportClient {
 
 class LocalPartitionReaderTest : public testing::Test {
  protected:
-  std::shared_ptr<LocalPartitionReader> tryCreate(
+  LocalPartitionReader::OpenResult tryCreate(
       const std::string& path,
       int32_t numChunks,
       const std::vector<int64_t>& offsets) {
@@ -79,8 +79,7 @@ class LocalPartitionReaderTest : public testing::Test {
     location.storageInfo = std::make_unique<StorageInfo>();
     location.storageInfo->type = StorageInfo::HDD;
     return LocalPartitionReader::tryCreate(
-               conf, "test-shuffle", location, 0, 1, client)
-        .value();
+        conf, "test-shuffle", location, 0, 1, client);
   }
 
   std::shared_ptr<CelebornConf> conf = std::make_shared<CelebornConf>();
@@ -115,17 +114,20 @@ TEST_F(LocalPartitionReaderTest, rejectsInvalidChunkOffsets) {
            {"decreasing offsets", 2, {0, 4, 3}}}) {
     SCOPED_TRACE(test.name);
     client->closedStreamIds.clear();
-    EXPECT_EQ(tryCreate(path, test.numChunks, test.offsets), nullptr);
+    auto result = tryCreate(path, test.numChunks, test.offsets);
+    EXPECT_EQ(result.status, LocalPartitionReader::OpenStatus::LocalReadFailed);
+    EXPECT_EQ(result.reader, nullptr);
     EXPECT_EQ(client->closedStreamIds, std::vector<int64_t>{42});
   }
 }
 
 TEST_F(LocalPartitionReaderTest, acceptsEmptyStreamWithoutFile) {
-  auto reader = tryCreate("", 0, {});
-  ASSERT_NE(reader, nullptr);
-  EXPECT_FALSE(reader->hasNext());
+  auto result = tryCreate("", 0, {});
+  ASSERT_EQ(result.status, LocalPartitionReader::OpenStatus::Opened);
+  ASSERT_NE(result.reader, nullptr);
+  EXPECT_FALSE(result.reader->hasNext());
   EXPECT_TRUE(client->closedStreamIds.empty());
-  reader.reset();
+  result.reader.reset();
   EXPECT_EQ(client->closedStreamIds, std::vector<int64_t>{42});
 }
 } // namespace

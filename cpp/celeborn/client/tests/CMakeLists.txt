@@ -22,6 +22,8 @@ add_executable(
         ShuffleClientImplTest.cpp
         CelebornInputStreamTest.cpp
         CelebornInputStreamRetryTest.cpp
+        CelebornInputStreamLocalReadTest.cpp
+        StreamCleanupTest.cpp
         PushStateTest.cpp
         PushStrategyTest.cpp
         ReviveManagerTest.cpp

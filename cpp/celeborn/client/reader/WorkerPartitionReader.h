@@ -37,8 +37,14 @@ class WorkerPartitionReader
       int32_t endMapIndex,
       network::TransportClientFactory* clientFactory);
 
-  // When skipIfInactiveBeforeOpen is set, return nullptr if the connection
-  // was already inactive before OpenStream could be sent.
+  enum class ReadMode {
+    Normal,
+    BoundedOpen, // Include time waiting for the socket's EventBase.
+    LocalFallback, // Also close asynchronously on every exit path.
+  };
+
+  // Both bounded modes return nullptr if the connection retired before
+  // OpenStream was submitted. Failures after submission still throw.
   static std::shared_ptr<WorkerPartitionReader> create(
       const std::shared_ptr<const conf::CelebornConf>& conf,
       const std::string& shuffleKey,
@@ -46,11 +52,9 @@ class WorkerPartitionReader
       int32_t startMapIndex,
       int32_t endMapIndex,
       std::shared_ptr<network::TransportClient> client,
-      bool skipIfInactiveBeforeOpen = false);
+      ReadMode mode = ReadMode::Normal);
 
   ~WorkerPartitionReader() override;
-
-  void closeForReplicaRetry() noexcept;
 
   bool hasNext() override;
 
@@ -67,9 +71,10 @@ class WorkerPartitionReader
       const protocol::PartitionLocation& location,
       int32_t startMapIndex,
       int32_t endMapIndex,
-      std::shared_ptr<network::TransportClient> client);
+      std::shared_ptr<network::TransportClient> client,
+      ReadMode mode);
 
-  bool openStream(bool skipIfInactiveBeforeOpen);
+  bool openStream();
 
   void fetchChunks();
 
@@ -81,6 +86,7 @@ class WorkerPartitionReader
   std::shared_ptr<network::TransportClient> client_;
   int32_t startMapIndex_;
   int32_t endMapIndex_;
+  const ReadMode mode_;
   std::unique_ptr<protocol::StreamHandler> streamHandler_;
 
   int32_t fetchingChunkId_;

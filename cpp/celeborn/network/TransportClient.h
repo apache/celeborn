@@ -136,8 +136,8 @@ class TransportClient {
       std::chrono::steady_clock::time_point deadline,
       std::function<void(bool)> onWriteComplete);
 
-  // A reader switching replicas must be able to drop its client even when
-  // the old socket's EventBase is stalled.
+  // A TCP fallback reader must be able to release its client even when
+  // the socket's EventBase is stalled.
   void deferConnectionTeardown() noexcept;
 
   bool active() const;

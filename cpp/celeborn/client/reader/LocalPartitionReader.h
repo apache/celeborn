@@ -17,11 +17,9 @@
 
 #pragma once
 
-#include <folly/SocketAddress.h>
-#include <folly/futures/Future.h>
-#include <chrono>
 #include <fstream>
-#include <functional>
+#include <memory>
+#include <optional>
 
 #include "celeborn/client/reader/PartitionReader.h"
 #include "celeborn/utils/CelebornUtils.h"
@@ -36,19 +34,21 @@ struct StreamHandler;
 } // namespace protocol
 
 namespace client {
-namespace detail {
-using StreamCleanupConnect =
-    std::function<folly::Future<std::unique_ptr<network::TransportClient>>(
-        const folly::SocketAddress&,
-        std::chrono::steady_clock::time_point)>;
-} // namespace detail
-
 class LocalPartitionReader : public PartitionReader {
  public:
-  // No value means the connection retired before OpenStream was submitted.
-  // A null reader means local reads are unavailable for this file. The optional
-  // set remembers workers whose files failed to open across partition reads.
-  static std::optional<std::shared_ptr<LocalPartitionReader>> tryCreate(
+  enum class OpenStatus {
+    Opened,
+    ConnectionInactive, // OpenStream was never submitted.
+    WorkerDisabled, // A previous file open failed on this worker.
+    LocalReadFailed, // This file or its chunk offsets could not be used.
+  };
+
+  struct OpenResult {
+    OpenStatus status;
+    std::shared_ptr<LocalPartitionReader> reader;
+  };
+
+  static OpenResult tryCreate(
       const std::shared_ptr<const conf::CelebornConf>& conf,
       const std::string& shuffleKey,
       const protocol::PartitionLocation& location,
@@ -62,24 +62,6 @@ class LocalPartitionReader : public PartitionReader {
 
   std::optional<int64_t> takeStreamIdForClose() override;
 
-  static void sendStreamEnd(
-      network::TransportClient& client,
-      const protocol::PartitionLocation& location,
-      int64_t streamId) noexcept;
-
-  static void scheduleStreamEnd(
-      const protocol::PartitionLocation& location,
-      int64_t streamId,
-      const std::optional<folly::SocketAddress>& peer = std::nullopt) noexcept;
-
-  // Start tracking before network fallback opens a new connection. A
-  // matching connection can take the first write; nullptr triggers independent
-  // cleanup immediately.
-  static std::function<void(network::TransportClient*)> prepareStreamEnd(
-      const protocol::PartitionLocation& location,
-      int64_t streamId,
-      const std::optional<folly::SocketAddress>& peer);
-
   std::shared_ptr<network::TransportClient> getClientForNetworkFallback()
       const override {
     return client_;
@@ -92,14 +74,6 @@ class LocalPartitionReader : public PartitionReader {
   const protocol::PartitionLocation& getLocation() const override;
 
  private:
-  friend class LocalStreamCleanupTestPeer;
-
-  static void scheduleStreamEnd(
-      const protocol::PartitionLocation& location,
-      int64_t streamId,
-      const std::optional<folly::SocketAddress>& peer,
-      detail::StreamCleanupConnect connect) noexcept;
-
   LocalPartitionReader(
       const protocol::PartitionLocation& location,
       std::shared_ptr<network::TransportClient> client);
