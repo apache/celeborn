@@ -447,6 +447,8 @@ class MemoryTierWriter(
           discardEvictionTarget(file, t)
           throw t
       }
+      // The buffer now belongs to the new tier, which releases it after flushing.
+      flushBuffer = null
       MemoryManager.instance.releaseMemoryFileStorage(numBytes)
       MemoryManager.instance.incrementDiskBuffer(numBytes)
       storageManager.unregisterMemoryPartitionWriterAndFileInfo(fileInfo, shuffleKey, filename)
@@ -506,9 +508,19 @@ class MemoryTierWriter(
 
   override def returnBufferInternal(destroy: Boolean): Unit = {
     if (destroy && flushBuffer != null) {
+      val numBytes = flushBuffer.readableBytes()
       flushBuffer.removeComponents(0, flushBuffer.numComponents)
       flushBuffer.release()
+      // Until the file is committed its bytes are tracked only by this writer, so nothing else
+      // will release them from the memory file storage.
+      if (fileInfo.getBuffer == null) {
+        Option(MemoryManager.instance()).foreach(_.releaseMemoryFileStorage(numBytes))
+      }
     }
+  }
+
+  override def cleanLocalOrDfsFiles(): Unit = {
+    storageManager.unregisterMemoryPartitionWriterAndFileInfo(fileInfo, shuffleKey, filename)
   }
 
   override def addFlushTask(task: FlushTask): Unit = {
