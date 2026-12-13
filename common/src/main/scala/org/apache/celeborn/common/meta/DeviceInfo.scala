@@ -275,7 +275,8 @@ object DeviceInfo {
           val tokens = line.trim.split("[ \t]+")
           (tokens.last, tokens.head)
         }
-        // Keep the first entry of a mount point listed more than once.
+        // Keep the first entry of a mount point listed more than once, as before;
+        // this map is only a fallback for working dirs not resolved through mountinfo.
         .reverse
         .toMap
     }
@@ -284,8 +285,28 @@ object DeviceInfo {
     val sysBlockDir = conf.workerDiskMonitorSysBlockDir
     val blocks = Option(new File(sysBlockDir).list()).getOrElse(Array.empty[String])
     logger.info(s"ls block\n${blocks.mkString(" ")}")
+    if (blocks.isEmpty) {
+      logger.warn(
+        s"No block devices listed in $sysBlockDir " +
+          s"(${CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key}); " +
+          "device monitoring is unavailable for all disks.")
+    }
     val sysDevBlockDir =
       Option(Paths.get(sysBlockDir).getParent).map(_.resolve("dev").resolve("block"))
+    sysDevBlockDir match {
+      case Some(dir) if !Files.isDirectory(dir) =>
+        logger.warn(
+          s"$dir is not a directory; block devices are resolved by mount source " +
+            s"name instead of major:minor. The parent of " +
+            s"${CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key} must be the sysfs root.")
+      case None =>
+        logger.warn(
+          s"$sysBlockDir has no parent directory to resolve dev/block under; block " +
+            "devices are resolved by mount source name instead of major:minor. The " +
+            s"parent of ${CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key} must " +
+            "be the sysfs root.")
+      case _ =>
+    }
     val blockSet = blocks.toSet
 
     val mountInfos = readMountInfos(mountInfoPath, pathCharset)
@@ -304,17 +325,28 @@ object DeviceInfo {
               // A sysfs-resolved name must match a listed block device exactly;
               // when none does, the link target name is used but the device is
               // reported as not found rather than attributed to another disk.
-              Some((
-                mount.mountPoint,
-                deviceNames.find(blockSet.contains).getOrElse(deviceNames.head),
-                true))
+              val deviceName =
+                deviceNames.find(blockSet.contains).getOrElse(deviceNames.head)
+              logger.info(
+                s"Working dir $path: mount point ${mount.mountPoint}, " +
+                  s"${mount.majorMinor} -> $deviceName via ${sysDevBlockDir.get}")
+              Some((mount.mountPoint, deviceName, true))
             case None =>
+              logger.info(
+                s"Working dir $path: mount point ${mount.mountPoint}, no block " +
+                  s"device for ${mount.majorMinor}, using mount source ${mount.source}")
               Some((mount.mountPoint, lastPathSegment(mount.source), false))
           }
         case None =>
           val mountPoint = getMountPoint(path, dfMounts.keySet.asJava)
-          if (mountPoint.isEmpty) None
-          else Some((mountPoint, lastPathSegment(dfMounts(mountPoint)), false))
+          if (mountPoint.isEmpty) {
+            None
+          } else {
+            logger.info(
+              s"Working dir $path: not in mountinfo, using df mount point " +
+                s"$mountPoint on ${dfMounts(mountPoint)}")
+            Some((mountPoint, lastPathSegment(dfMounts(mountPoint)), false))
+          }
       }
     }
 

@@ -29,9 +29,8 @@ import scala.collection.mutable.ListBuffer
 
 import org.junit.Assert.assertEquals
 import org.mockito.MockitoSugar._
-import org.scalatest.BeforeAndAfterAll
-import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.WORKER_DISK_MONITOR_CHECK_INTERVAL
 import org.apache.celeborn.common.meta.{DeviceInfo, DiskInfo, DiskStatus}
@@ -39,7 +38,7 @@ import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 
-class DeviceMonitorSuite extends AnyFunSuite with BeforeAndAfterAll {
+class DeviceMonitorSuite extends CelebornFunSuite {
   val dfCmd = "df -ah"
   val dfOut =
     """
@@ -563,6 +562,10 @@ class DeviceMonitorSuite extends AnyFunSuite with BeforeAndAfterAll {
     "253:0" -> "../../devices/virtual/block/dm-0",
     "253:1" -> "../../devices/virtual/block/dm-1")
 
+  /**
+   * @param mountInfo mountinfo content to write under `root`; `None` writes no
+   *                  file, but a file already present under `root` is still read
+   */
   private def getDeviceAndDiskInfosWith(
       mountInfo: Option[String],
       sysBlock: Seq[String] = Seq("loop0", "loop1", "vda", "vdb", "dm-0", "dm-1"),
@@ -822,6 +825,13 @@ class DeviceMonitorSuite extends AnyFunSuite with BeforeAndAfterAll {
     // The kernel writes raw path bytes; /mnt/café in ISO-8859-1 is 0xE9, which is
     // not valid UTF-8. Decoding with UTF-8 would produce a replacement character
     // and attribute the working dir to the root mount's disk instead.
+    val pathCharset = Option(System.getProperty("sun.jnu.encoding"))
+      .map(Charset.forName)
+      .getOrElse(Charset.defaultCharset())
+    assume(
+      pathCharset.newEncoder().canEncode('é'),
+      "getCanonicalPath re-encodes the working dir bytes with the JVM path " +
+        "charset, which cannot encode é")
     val root = Files.createTempDirectory("celeborn-device-info")
     try {
       val bytes = "22 1 252:1 / / rw,relatime - ext4 /dev/vda1 rw\n".getBytes(
@@ -843,6 +853,54 @@ class DeviceMonitorSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
+  test("missing dev block dir falls back to mount source names") {
+    // Only <root>/sys/block is mounted; <root>/sys/dev/block is absent, so
+    // major:minor cannot be resolved and the mount source name is used.
+    val root = Files.createTempDirectory("celeborn-device-info")
+    try {
+      val mountInfoPath = root.resolve("mountinfo")
+      Files.write(mountInfoPath, mapperMountInfo.getBytes(UTF_8))
+      val sysBlockDir = Files.createDirectories(root.resolve("sys").resolve("block"))
+      Seq("dm-0", "dm-1", "vda").foreach(name =>
+        Files.createDirectory(sysBlockDir.resolve(name)))
+      val sysConf = new CelebornConf()
+      sysConf.set(CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key, sysBlockDir.toString)
+      var deviceInfos: java.util.Map[String, DeviceInfo] = null
+      var diskInfos: java.util.Map[String, DiskInfo] = null
+      val appender = new LogAppender("missing dev/block")
+      withLogAppender(appender) {
+        withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
+          when(Utils.runCommand(dfCmd)) thenReturn dfMapperOut
+          val (tdeviceInfos, tdiskInfos) = DeviceInfo.getDeviceAndDiskInfos(
+            dirs.asScala.toSeq.map(f => (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
+            sysConf,
+            mountInfoPath = mountInfoPath,
+            pathCharset = UTF_8)
+          deviceInfos = tdeviceInfos
+          diskInfos = tdiskInfos
+        }
+      }
+      assert(appender.loggingEvents.exists(event =>
+        event.getRenderedMessage.contains(
+          "is not a directory; block devices are resolved by mount source name")))
+      assertEquals(2, deviceInfos.size())
+      assertDiskOnDevice(
+        deviceInfos,
+        diskInfos,
+        "/mnt/disk1",
+        "vg0-lv0",
+        deviceStatAvailable = false)
+      assertDiskOnDevice(
+        deviceInfos,
+        diskInfos,
+        "/mnt/disk2",
+        "vg1-lv1",
+        deviceStatAvailable = false)
+    } finally {
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
   test("missing configured sys block dir lists no devices") {
     val root = Files.createTempDirectory("celeborn-device-info")
     try {
@@ -854,16 +912,23 @@ class DeviceMonitorSuite extends AnyFunSuite with BeforeAndAfterAll {
         root.resolve("nonexistent/sys/block").toString)
       var deviceInfos: java.util.Map[String, DeviceInfo] = null
       var diskInfos: java.util.Map[String, DiskInfo] = null
-      withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
-        when(Utils.runCommand(dfCmd)) thenReturn dfMapperOut
-        val (tdeviceInfos, tdiskInfos) = DeviceInfo.getDeviceAndDiskInfos(
-          dirs.asScala.toSeq.map(f => (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
-          sysConf,
-          mountInfoPath = mountInfoPath,
-          pathCharset = UTF_8)
-        deviceInfos = tdeviceInfos
-        diskInfos = tdiskInfos
+      val appender = new LogAppender("missing sys/block dir")
+      withLogAppender(appender) {
+        withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
+          when(Utils.runCommand(dfCmd)) thenReturn dfMapperOut
+          val (tdeviceInfos, tdiskInfos) = DeviceInfo.getDeviceAndDiskInfos(
+            dirs.asScala.toSeq.map(f => (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
+            sysConf,
+            mountInfoPath = mountInfoPath,
+            pathCharset = UTF_8)
+          deviceInfos = tdeviceInfos
+          diskInfos = tdiskInfos
+        }
       }
+      assert(appender.loggingEvents.exists(event =>
+        event.getRenderedMessage.contains(
+          "No block devices listed") && event.getRenderedMessage.contains(
+          "device monitoring is unavailable for all disks")))
       assertEquals(2, deviceInfos.size())
       assertDiskOnDevice(
         deviceInfos,
