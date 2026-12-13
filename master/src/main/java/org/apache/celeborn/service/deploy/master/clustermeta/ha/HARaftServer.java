@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
+import javax.annotation.Nullable;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.TrustManager;
 
@@ -78,6 +79,8 @@ public class HARaftServer {
   public static final long REQUEST_TIMEOUT_MS = 60_000;
 
   private final MasterNode localNode;
+  // The masters in this node's HA configuration, by node id.
+  private final Map<String, MasterNode> configuredNodes;
   private final InetSocketAddress ratisAddr;
   private final String rpcEndpoint;
   private final String internalRpcEndpoint;
@@ -116,6 +119,7 @@ public class HARaftServer {
    * @param conf configuration
    * @param localRaftPeerId raft peer id of this Ratis server
    * @param localNode local node of this Ratis server
+   * @param configuredNodes the masters in this node's HA configuration, by node id
    * @param raftPeers peer nodes in the raft ring
    * @throws IOException
    */
@@ -124,10 +128,12 @@ public class HARaftServer {
       CelebornConf conf,
       RaftPeerId localRaftPeerId,
       MasterNode localNode,
+      Map<String, MasterNode> configuredNodes,
       List<RaftPeer> raftPeers)
       throws IOException {
     this.metaHandler = metaHandler;
     this.localNode = localNode;
+    this.configuredNodes = configuredNodes;
     this.ratisAddr = localNode.ratisAddr();
     this.rpcEndpoint = localNode.rpcEndpoint();
     this.internalRpcEndpoint = localNode.internalRpcEndpoint();
@@ -187,7 +193,7 @@ public class HARaftServer {
         RaftPeer.newBuilder()
             .setId(localRaftPeerId)
             .setAddress(ratisAddr)
-            .setClientAddress(localNode.rpcEndpoint())
+            .setClientAddress(localNode.clientEndpoint())
             // We use admin address to host the internal rpc address
             .setAdminAddress(localNode.internalRpcEndpoint())
             .build();
@@ -204,7 +210,7 @@ public class HARaftServer {
                 RaftPeer.newBuilder()
                     .setId(raftPeerId)
                     .setAddress(peer.ratisEndpoint())
-                    .setClientAddress(peer.rpcEndpoint())
+                    .setClientAddress(peer.clientEndpoint())
                     // We use admin address to host the internal rpc address
                     .setAdminAddress(peer.internalRpcEndpoint())
                     .build();
@@ -214,7 +220,7 @@ public class HARaftServer {
                 RaftPeer.newBuilder()
                     .setId(raftPeerId)
                     .setAddress(peerRatisAddr)
-                    .setClientAddress(peer.rpcEndpoint())
+                    .setClientAddress(peer.clientEndpoint())
                     // We use admin address to host the internal rpc address
                     .setAdminAddress(peer.internalRpcEndpoint())
                     .build();
@@ -224,7 +230,12 @@ public class HARaftServer {
           raftPeers.add(raftPeer);
         });
 
-    return new HARaftServer(metaHandler, conf, localRaftPeerId, localNode, raftPeers);
+    Map<String, MasterNode> configuredNodes = new HashMap<>();
+    configuredNodes.put(nodeId, localNode);
+    peerNodes.forEach(peer -> configuredNodes.put(peer.nodeId(), peer));
+
+    return new HARaftServer(
+        metaHandler, conf, localRaftPeerId, localNode, configuredNodes, raftPeers);
   }
 
   public ResourceResponse submitRequest(ResourceProtos.ResourceRequest request)
@@ -636,17 +647,14 @@ public class HARaftServer {
         // example, in 3 node Ratis, if 2 nodes are down, there will
         // be no leader.
         if (leaderNodeId != null && !leaderNodeId.isEmpty()) {
-          String clientAddress =
-              roleInfoProto.getFollowerInfo().getLeaderInfo().getId().getClientAddress();
-          leaderPeerRpcEndpoint = Utils.addressToIpHostAddressPair(clientAddress);
-          // We use admin address to host the internal rpc address
-          if (conf.internalPortEnabled()) {
-            String adminAddress =
-                roleInfoProto.getFollowerInfo().getLeaderInfo().getId().getAdminAddress();
-            leaderPeerInternalRpcEndpoint = Utils.addressToIpHostAddressPair(adminAddress);
-          } else {
-            leaderPeerInternalRpcEndpoint = leaderPeerRpcEndpoint;
-          }
+          RaftProtos.RaftPeerProto leaderPeer =
+              roleInfoProto.getFollowerInfo().getLeaderInfo().getId();
+          MasterNode leaderNode = configuredNodes.get(leaderNodeId.toStringUtf8());
+          leaderPeerRpcEndpoint =
+              leaderClientEndpointPair(conf, leaderNode, leaderPeer.getClientAddress());
+          leaderPeerInternalRpcEndpoint =
+              leaderInternalEndpointPair(
+                  leaderNode, leaderPeer.getAdminAddress(), leaderPeer.getClientAddress());
         }
 
         setServerRole(thisNodeRole, leaderPeerRpcEndpoint, leaderPeerInternalRpcEndpoint);
@@ -662,6 +670,46 @@ public class HARaftServer {
           e);
       setServerRole(null, null, null);
     }
+  }
+
+  /**
+   * The (ip, host) pair suggested to clients as the leader's address. A leader in this node's HA
+   * configuration is suggested from that configuration rather than from its Raft peer metadata: on
+   * restart Ratis restores the persisted peer configuration, which keeps the addresses the group
+   * was first started with even after client.host is added or removed. An explicitly configured
+   * client.host is suggested as is, since it is an externally-reachable name (such as a gateway
+   * hostname routed by SNI) that resolving to an IP would drop. A leader that is not configured,
+   * such as a peer added through the Ratis API, is suggested from its peer metadata.
+   */
+  @VisibleForTesting
+  static Tuple2<String, String> leaderClientEndpointPair(
+      CelebornConf conf, @Nullable MasterNode leader, String clientAddress) {
+    if (leader == null) {
+      return Utils.addressToIpHostAddressPair(clientAddress);
+    }
+    if (conf.haMasterClientHostConfigured(leader.nodeId())) {
+      String endpoint = leader.clientEndpoint();
+      return Tuple2.apply(endpoint, endpoint);
+    }
+    return Utils.addressToIpHostAddressPair(leader.rpcEndpoint());
+  }
+
+  /**
+   * The (ip, host) pair suggested to workers as the leader's internal address. A leader in this
+   * node's HA configuration is suggested from that configuration (the internal port, or the rpc
+   * port when the internal port is disabled), so the persisted Raft peer metadata cannot point
+   * workers at a port the leader no longer listens on. A leader that is not configured is suggested
+   * from its admin address, which hosts the internal rpc address, falling back to its client
+   * address when the admin address is absent: the peer-add API and Ratis shell allow omitting it.
+   */
+  @VisibleForTesting
+  static Tuple2<String, String> leaderInternalEndpointPair(
+      @Nullable MasterNode leader, String adminAddress, String clientAddress) {
+    if (leader != null) {
+      return Utils.addressToIpHostAddressPair(leader.internalRpcEndpoint());
+    }
+    String address = adminAddress == null || adminAddress.isEmpty() ? clientAddress : adminAddress;
+    return Utils.addressToIpHostAddressPair(address);
   }
 
   /** Set the current server role and the leader peer rpc endpoint. */
