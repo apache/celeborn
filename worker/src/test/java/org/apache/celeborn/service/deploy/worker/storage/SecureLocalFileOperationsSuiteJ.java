@@ -48,8 +48,9 @@ public class SecureLocalFileOperationsSuiteJ {
   public void createAndReopenBelowConfiguredRoot() throws IOException {
     Path root = temp.getRoot().toPath().resolve("working");
     Path data = root.resolve("app-1/0/data");
-    SecureLocalFileOperations.createDataFile(root, data);
-    try (FileChannel channel = SecureLocalFileOperations.openDataFile(root, data)) {
+    SecureLocalFileOperations.FileIdentity owner =
+        SecureLocalFileOperations.createDataFile(root, data);
+    try (FileChannel channel = SecureLocalFileOperations.openFile(root, data, owner)) {
       channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
     }
     assertThrows(
@@ -57,17 +58,34 @@ public class SecureLocalFileOperationsSuiteJ {
         () -> SecureLocalFileOperations.createDataFile(root, data));
     assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(data));
     Path index = data.resolveSibling("data.index");
-    try (FileChannel channel = SecureLocalFileOperations.createIndexFile(root, index)) {
+    SecureLocalFileOperations.FileIdentity indexOwner =
+        SecureLocalFileOperations.createIndexFile(root, index);
+    try (FileChannel channel = SecureLocalFileOperations.openFile(root, index, indexOwner)) {
       channel.write(ByteBuffer.wrap(new byte[] {4}));
     }
     assertThrows(
         FileAlreadyExistsException.class,
         () -> SecureLocalFileOperations.createIndexFile(root, index));
-    SecureLocalFileOperations.deleteFile(root, data);
-    SecureLocalFileOperations.deleteFile(root, data);
+    SecureLocalFileOperations.deleteFile(root, data, owner);
+    SecureLocalFileOperations.deleteFile(root, data, owner);
     assertThrows(
-        NoSuchFileException.class, () -> SecureLocalFileOperations.openDataFile(root, data));
+        NoSuchFileException.class, () -> SecureLocalFileOperations.openFile(root, data, owner));
     assertArrayEquals(new byte[] {4}, Files.readAllBytes(index));
+  }
+
+  @Test
+  public void aDifferentEmptyFileCannotTakeOverTheReservation() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path file = root.resolve("app/0/data");
+    SecureLocalFileOperations.FileIdentity owner =
+        SecureLocalFileOperations.createDataFile(root, file);
+    Path original = Files.move(file, file.resolveSibling("original"));
+    Files.createFile(file);
+    Files.setLastModifiedTime(file, Files.getLastModifiedTime(original));
+
+    assertThrows(IOException.class, () -> SecureLocalFileOperations.openFile(root, file, owner));
+    SecureLocalFileOperations.deleteFile(root, file, owner);
+    assertTrue(Files.isRegularFile(file));
   }
 
   @Test
@@ -125,14 +143,17 @@ public class SecureLocalFileOperationsSuiteJ {
     try {
       Files.setPosixFilePermissions(app, PosixFilePermissions.fromString("-wx------"));
       assumeFalse("current user can still read the directory", Files.isReadable(app));
-      SecureLocalFileOperations.createDataFile(root, data);
+      SecureLocalFileOperations.FileIdentity owner =
+          SecureLocalFileOperations.createDataFile(root, data);
       Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("-wx------"));
-      try (FileChannel channel = SecureLocalFileOperations.openDataFile(root, data);
-          FileChannel indexChannel = SecureLocalFileOperations.createIndexFile(root, index)) {
+      SecureLocalFileOperations.FileIdentity indexOwner =
+          SecureLocalFileOperations.createIndexFile(root, index);
+      try (FileChannel channel = SecureLocalFileOperations.openFile(root, data, owner);
+          FileChannel indexChannel = SecureLocalFileOperations.openFile(root, index, indexOwner)) {
         channel.write(ByteBuffer.wrap(new byte[] {5}));
         indexChannel.write(ByteBuffer.wrap(new byte[] {6}));
       }
-      SecureLocalFileOperations.deleteFile(root, data);
+      SecureLocalFileOperations.deleteFile(root, data, owner);
       assertFalse(Files.exists(data));
       assertArrayEquals(new byte[] {6}, Files.readAllBytes(index));
     } finally {
@@ -148,19 +169,23 @@ public class SecureLocalFileOperationsSuiteJ {
     Path real = temp.newFolder("disk").toPath();
     Path root = Files.createSymbolicLink(temp.getRoot().toPath().resolve("working"), real);
     Path data = root.resolve("app/0/data");
-    SecureLocalFileOperations.createDataFile(root, data);
+    SecureLocalFileOperations.FileIdentity owner =
+        SecureLocalFileOperations.createDataFile(root, data);
     Path alias = Files.createSymbolicLink(root.resolve("alias"), root.resolve("app"));
     Path indirect = alias.resolve("0/data");
-    assertThrows(IOException.class, () -> SecureLocalFileOperations.openDataFile(root, indirect));
+    assertThrows(
+        IOException.class, () -> SecureLocalFileOperations.openFile(root, indirect, owner));
     assertThrows(
         IOException.class,
         () -> SecureLocalFileOperations.createDataFile(root, alias.resolve("1/data")));
-    assertThrows(IOException.class, () -> SecureLocalFileOperations.deleteFile(root, indirect));
+    assertThrows(
+        IOException.class, () -> SecureLocalFileOperations.deleteFile(root, indirect, owner));
     Path fileAlias = Files.createSymbolicLink(data.resolveSibling("alias"), data);
-    assertThrows(IOException.class, () -> SecureLocalFileOperations.openDataFile(root, fileAlias));
+    assertThrows(
+        IOException.class, () -> SecureLocalFileOperations.openFile(root, fileAlias, owner));
     assertThrows(
         IOException.class, () -> SecureLocalFileOperations.createIndexFile(root, fileAlias));
-    assertThrows(IOException.class, () -> SecureLocalFileOperations.deleteFile(root, fileAlias));
+    SecureLocalFileOperations.deleteFile(root, fileAlias, owner);
     assertTrue(Files.isSymbolicLink(fileAlias));
     assertTrue(Files.isRegularFile(data));
   }

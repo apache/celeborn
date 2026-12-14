@@ -41,11 +41,15 @@ import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.service.deploy.worker.WorkerSource;
 
 public class PartitionDataWriterSuiteUtils {
-  public static File getTemporaryFile(File tempDir) throws IOException {
-    String filename = UUID.randomUUID().toString();
-    File temporaryFile = new File(tempDir, filename);
-    temporaryFile.createNewFile();
-    return temporaryFile;
+  private static DiskFileInfo reserveFile(File dir, UserIdentifier user, CelebornConf conf) {
+    return new LocalFileReservation(
+        user,
+        true,
+        new ReduceFileMeta(conf.shuffleChunkSize()),
+        new File(dir, UUID.randomUUID().toString()).getAbsolutePath(),
+        StorageInfo.Type.HDD,
+        dir,
+        "app");
   }
 
   public static StorageManager prepareDiskFileTestEnvironment(
@@ -57,16 +61,15 @@ public class PartitionDataWriterSuiteUtils {
       StoragePolicy storagePolicy,
       PartitionDataWriterContext context)
       throws IOException {
-    File file = getTemporaryFile(tempDir);
     context.setWorkingDir(tempDir);
-    DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, conf);
+    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, conf);
 
     AtomicInteger numPendingWriters = new AtomicInteger();
     FlushNotifier flushNotifier = new FlushNotifier();
     PartitionMetaHandler metaHandler = null;
     if (!reduceMeta) {
       fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
-      metaHandler = new MapPartitionMetaHandler(fileInfo, flushNotifier, tempDir);
+      metaHandler = new MapPartitionMetaHandler(fileInfo, flushNotifier);
     } else {
       metaHandler = new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled(), fileInfo);
     }
@@ -172,9 +175,8 @@ public class PartitionDataWriterSuiteUtils {
 
     File tempDir = Files.createTempDirectory(null).toFile();
     tempDir.deleteOnExit();
-    File file = getTemporaryFile(tempDir);
     writerContext.setWorkingDir(tempDir);
-    DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, celebornConf);
+    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, celebornConf);
     if (!reduceMeta) {
       fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
     }

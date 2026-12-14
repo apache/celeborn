@@ -17,10 +17,9 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.{File, IOException}
+import java.io.IOException
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.FileChannel
-import java.nio.file.Paths
 import java.util
 
 import com.google.common.annotations.VisibleForTesting
@@ -100,8 +99,7 @@ trait PartitionMetaHandler {
 
 class MapPartitionMetaHandler(
     diskFileInfo: DiskFileInfo,
-    notifier: FlushNotifier,
-    workingDir: File) extends PartitionMetaHandler {
+    notifier: FlushNotifier) extends PartitionMetaHandler {
   lazy val hadoopFs: FileSystem = StorageManager.hadoopFs.get(diskFileInfo.getStorageType)
   val logger: Logger = LoggerFactory.getLogger(classOf[MapPartitionMetaHandler])
   val fileMeta: MapFileMeta = diskFileInfo.getFileMeta.asInstanceOf[MapFileMeta]
@@ -193,9 +191,7 @@ class MapPartitionMetaHandler(
 
   private def createIndexFile(): FileChannel = {
     if (!diskFileInfo.isDFS) {
-      SecureLocalFileOperations.createIndexFile(
-        workingDir.toPath,
-        Paths.get(diskFileInfo.getIndexPath))
+      LocalFileReservation.requireReservation(diskFileInfo).createIndexFile()
     } else {
       try {
         val hdfsPath = diskFileInfo.getDfsIndexPath
@@ -402,9 +398,8 @@ class ReducePartitionMetaHandler(val rangeReadFilter: Boolean, val fileInfo: Fil
 
 class SegmentMapPartitionMetaHandler(
     diskFileInfo: DiskFileInfo,
-    notifier: FlushNotifier,
-    workingDir: File)
-  extends MapPartitionMetaHandler(diskFileInfo, notifier, workingDir) {
+    notifier: FlushNotifier)
+  extends MapPartitionMetaHandler(diskFileInfo, notifier) {
 
   @VisibleForTesting
   private val subPartitionHasStartSegment: util.Map[Integer, Boolean] =

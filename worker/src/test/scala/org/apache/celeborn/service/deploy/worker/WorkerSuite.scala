@@ -40,7 +40,7 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, WorkerInfo}
+import org.apache.celeborn.common.meta.{ReduceFileMeta, WorkerInfo}
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
 import org.apache.celeborn.common.protocol.message.StatusCode
@@ -48,7 +48,7 @@ import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
-import org.apache.celeborn.service.deploy.worker.storage.{PartitionDataWriter, StorageManager}
+import org.apache.celeborn.service.deploy.worker.storage.{LocalFileReservation, PartitionDataWriter, StorageManager}
 
 class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFeature {
   private var worker: Worker = _
@@ -77,12 +77,16 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       val waitForCleanup = Eventually.timeout(Span(15, Seconds))
       val workingDir = Files.createDirectories(storage.healthyLocalWorkingDirs().head.toPath)
       def pendingFile(key: String): java.nio.file.Path = {
-        val file = Files.createTempFile(workingDir, "partition-", ".data")
-        storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(
-          key,
-          new DiskFileInfo(file.toFile, user, conf),
+        val file = workingDir.resolve(util.UUID.randomUUID().toString)
+        val info = new LocalFileReservation(
+          user,
+          false,
+          new ReduceFileMeta(conf.shuffleChunkSize),
+          file.toString,
+          StorageInfo.Type.HDD,
           workingDir.toFile,
-          createdIndex = false))
+          Utils.splitShuffleKey(key)._1)
+        storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(key, info))
         file
       }
 
@@ -131,6 +135,10 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       // Local shutdown can also call storage cleanup without a Master reply.
       storage.cleanupExpiredShuffleKey(mixed, cleanDB = false)
       assert(Files.exists(legacyFile))
+      val pendingValid = pendingFile(validKey)
+      storage.cleanupExpiredAppDirs(0L)
+      assert(Files.exists(legacyFile))
+      assert(!Files.exists(pendingValid))
     } finally {
       shutdownMiniCluster()
     }

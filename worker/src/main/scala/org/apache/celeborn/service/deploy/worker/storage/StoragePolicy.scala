@@ -106,13 +106,11 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
           if (partitionDataWriterContext.isSegmentGranularityVisible) {
             new SegmentMapPartitionMetaHandler(
               fileInfo.asInstanceOf[DiskFileInfo],
-              notifier,
-              partitionDataWriterContext.getWorkingDir)
+              notifier)
           } else {
             new MapPartitionMetaHandler(
               fileInfo.asInstanceOf[DiskFileInfo],
-              notifier,
-              partitionDataWriterContext.getWorkingDir)
+              notifier)
           }
       }
     }
@@ -219,9 +217,7 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                   cleanup.attempt(storageManager.discardCreatedDiskFile(
                     partitionDataWriterContext.getShuffleKey,
                     location.getFileName,
-                    diskFileInfo,
-                    workingDir,
-                    createdIndex = metaHandler.isInstanceOf[MapPartitionMetaHandler]))
+                    diskFileInfo))
                   cleanup.addSuppressedTo(t)
                   throw t
               }

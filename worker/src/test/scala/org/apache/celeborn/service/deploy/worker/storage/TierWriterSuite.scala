@@ -256,9 +256,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     celebornConf.set("celeborn.client.shuffle.rangeReadFilter.enabled", rangeFilter.toString)
     val reduceFileMeta = new ReduceFileMeta(celebornConf.shuffleChunkSize)
     val userIdentifier = UserIdentifier("`aa`.`bb`")
-    val tmpFile = Files.createTempFile("celeborn", "local-test").toString
-    val diskFileInfo =
-      new DiskFileInfo(userIdentifier, false, reduceFileMeta, tmpFile, StorageInfo.Type.HDD)
+    val root = Files.createTempDirectory("celeborn-tier")
+    val diskFileInfo = new LocalFileReservation(
+      userIdentifier,
+      false,
+      reduceFileMeta,
+      root.resolve("data").toString,
+      StorageInfo.Type.HDD,
+      root.toFile,
+      "app1-1")
     val numPendingWriters = new AtomicInteger()
     val flushNotifier = new FlushNotifier()
     val source = new WorkerSource(celebornConf)
@@ -410,13 +416,14 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     // and the pending writes of the memory file, like PartitionDataWriter.
     def createEvictionTarget(): LocalTierWriter = {
       // StorageManager.createDiskFile fails when the file already exists.
-      assert(new File(filePath).createNewFile())
-      val fileInfo = new DiskFileInfo(
+      val fileInfo = new LocalFileReservation(
         userIdentifier,
         false,
         new ReduceFileMeta(conf.shuffleChunkSize),
         filePath,
-        StorageInfo.Type.HDD)
+        StorageInfo.Type.HDD,
+        dir.toFile,
+        "app1-1")
       new LocalTierWriter(
         conf,
         new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled, fileInfo),
@@ -499,9 +506,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       // StorageManagerSuite covers the retried deletion.
       Mockito.verify(storageManager).keepUndeletedDiscardedFile(StorageManager.DiscardedFile(
         target.shuffleKey,
-        fileInfo,
-        fileInfo.getFile.getParentFile,
-        createdIndex = false))
+        fileInfo))
 
       fileInfo.getFile.getParentFile.setWritable(true)
       assert(fileInfo.getFile.delete())
@@ -1277,9 +1282,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       Mockito.verify(storageManager).discardCreatedDiskFile(
         context.getShuffleKey,
         context.getPartitionLocation.getFileName,
-        fileInfo,
-        null,
-        createdIndex = false)
+        fileInfo)
     } finally {
       memoryTierWriter.destroy(new IOException("test cleanup"))
       StorageManager.hadoopFs = hadoopFsBefore

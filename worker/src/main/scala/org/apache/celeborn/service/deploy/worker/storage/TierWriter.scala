@@ -367,20 +367,10 @@ abstract class TierWriterBase(
     discardFiles(cleanup)
     cleanup.attempt {
       val diskFileInfo = fileInfo.asInstanceOf[DiskFileInfo]
-      val discarded = StorageManager.DiscardedFile(
-        shuffleKey,
-        diskFileInfo,
-        localWorkingDir,
-        metaHandler.isInstanceOf[MapPartitionMetaHandler])
-      if (!discarded.delete()) {
-        storageManager.keepUndeletedDiscardedFile(discarded)
-        throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
-      }
+      StorageManager.DiscardedFile(shuffleKey, diskFileInfo).deleteOrKeep(storageManager)
     }
     cleanup.throwIfFailed()
   }
-
-  protected def localWorkingDir: File = null
 
   // Only a disk or DFS file can be a file to evict to.
   protected def discardFiles(cleanup: CleanupSteps): Unit = {
@@ -554,14 +544,20 @@ class LocalTierWriter(
   assert(storageType == StorageInfo.Type.HDD || storageType == StorageInfo.Type.SSD)
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
-  override protected val localWorkingDir: File = partitionDataWriterContext.getWorkingDir
+  private val localWorkingDir: File = partitionDataWriterContext.getWorkingDir
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     localWorkingDir,
     fileInfo.asInstanceOf[DiskFileInfo])
 
-  private lazy val channel: FileChannel =
-    SecureLocalFileOperations.openDataFile(localWorkingDir.toPath, diskFileInfo.getFile.toPath)
+  private var channel: FileChannel = _
+
+  private def openChannel(): FileChannel = {
+    if (channel == null) {
+      channel = LocalFileReservation.requireReservation(diskFileInfo).openDataFile()
+    }
+    channel
+  }
 
   val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
   val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
@@ -572,7 +568,7 @@ class LocalTierWriter(
 
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
     val flushTask =
-      new LocalFlushTask(flushBuffer, channel, notifier, true, source, gatherApiEnabled)
+      new LocalFlushTask(flushBuffer, openChannel(), notifier, true, source, gatherApiEnabled)
     // Count the pending flush once the task is created, so that a failure to create it, e.g. to
     // open the channel, leaves no pending flush behind.
     notifier.numPendingFlushes.incrementAndGet()
@@ -599,19 +595,25 @@ class LocalTierWriter(
     flushLock.synchronized {
       if (flushBuffer != null && flushBuffer.readableBytes() > 0) {
         flush(true)
+      } else {
+        // An empty partition must still own its reservation before it can be committed.
+        openChannel()
       }
     }
   }
 
   override def closeStreams(): Unit = {
-    if (channel != null) {
-      try {
-        if (commitFilesFsync) {
-          channel.force(false)
+    try {
+      if (channel != null) {
+        try {
+          if (commitFilesFsync) channel.force(false)
+        } finally {
+          channel.close()
         }
-      } finally {
-        channel.close()
       }
+    } finally {
+      // The writer is already marked closed, so destroy() will skip the MAP index channel.
+      metaHandler.beforeDestroy()
     }
   }
 
@@ -628,9 +630,20 @@ class LocalTierWriter(
   }
 
   override def cleanLocalOrDfsFiles(): Unit = {
-    diskFileInfo.deleteAllFiles(null)
-    partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
-      partitionDataWriterContext.getPartitionDataWriter)
+    try {
+      val local = LocalFileReservation.requireReservation(diskFileInfo)
+      if (committed) {
+        local.withCleanup(diskFileInfo.deleteAllFiles(null))
+      } else {
+        // Rollback must leave pre-existing index and sorted files untouched.
+        StorageManager.DiscardedFile(shuffleKey, local).deleteOrKeep(
+          storageManager,
+          failOnError = false)
+      }
+    } finally {
+      partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
+        partitionDataWriterContext.getPartitionDataWriter)
+    }
   }
 
   override protected def discardFiles(cleanup: CleanupSteps): Unit = {

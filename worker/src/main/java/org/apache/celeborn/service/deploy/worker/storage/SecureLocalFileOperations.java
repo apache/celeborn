@@ -26,6 +26,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.util.Objects;
 
 /**
  * Local shuffle writers use a configured root, which may be a symbolic link. Only the Worker and
@@ -86,34 +88,74 @@ public final class SecureLocalFileOperations {
     return path;
   }
 
-  private static Path existingRegularFile(Path root, Path file) throws IOException {
-    Path path = checkedPath(root, file, false);
-    if (!attributes(path).isRegularFile()) {
-      throw new InvalidStoragePathException("Expected a regular shuffle file at " + path);
+  /** Identity saved at exclusive creation, before the path is exposed to a writer. */
+  static final class FileIdentity {
+    private final Object key;
+    private final FileTime created;
+    private FileTime modified;
+
+    private FileIdentity(BasicFileAttributes attrs) {
+      key = attrs.fileKey();
+      created = attrs.creationTime();
+      modified = attrs.lastModifiedTime();
     }
-    return path;
+
+    private boolean matches(BasicFileAttributes attrs) {
+      if (!attrs.isRegularFile() || !Objects.equals(key, attrs.fileKey())) {
+        return false;
+      }
+      // Some JDKs report mtime as creationTime. After opening, allow writes to the same file
+      // key, but require an unchanged mtime before first open and between deletion retries.
+      if (modified != null && !modified.equals(attrs.lastModifiedTime())) {
+        return false;
+      }
+      return created.equals(attrs.creationTime())
+          || (key != null && attrs.creationTime().equals(attrs.lastModifiedTime()));
+    }
   }
 
-  public static void createDataFile(Path root, Path file) throws IOException {
-    Files.createFile(checkedPath(root, file, true));
+  static FileIdentity createDataFile(Path root, Path file) throws IOException {
+    return reserve(checkedPath(root, file, true));
   }
 
-  public static FileChannel openDataFile(Path root, Path file) throws IOException {
-    return FileChannel.open(
-        existingRegularFile(root, file), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+  static FileIdentity createIndexFile(Path root, Path file) throws IOException {
+    return reserve(checkedPath(root, file, false));
   }
 
-  public static FileChannel createIndexFile(Path root, Path file) throws IOException {
-    return FileChannel.open(
-        checkedPath(root, file, false),
-        StandardOpenOption.CREATE_NEW,
-        StandardOpenOption.WRITE,
-        LinkOption.NOFOLLOW_LINKS);
-  }
-
-  public static void deleteFile(Path root, Path file) throws IOException {
+  private static FileIdentity reserve(Path path) throws IOException {
+    Files.createFile(path);
     try {
-      Files.delete(existingRegularFile(root, file));
+      return new FileIdentity(attributes(path));
+    } catch (IOException failure) {
+      try {
+        Files.deleteIfExists(path);
+      } catch (IOException cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
+  }
+
+  static FileChannel openFile(Path root, Path file, FileIdentity owner) throws IOException {
+    Path path = checkedPath(root, file, false);
+    BasicFileAttributes attrs = attributes(path);
+    if (!owner.matches(attrs) || attrs.size() != 0) {
+      throw new InvalidStoragePathException("Shuffle file reservation changed at " + path);
+    }
+    FileChannel channel =
+        FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+    owner.modified = null;
+    return channel;
+  }
+
+  static void deleteFile(Path root, Path file, FileIdentity owner) throws IOException {
+    try {
+      Path path = checkedPath(root, file, false);
+      BasicFileAttributes attrs = attributes(path);
+      if (owner.matches(attrs)) {
+        owner.modified = attrs.lastModifiedTime();
+        Files.delete(path);
+      }
     } catch (NoSuchFileException missing) {
       // A previous rollback or shuffle cleanup already removed it.
     }

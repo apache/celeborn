@@ -35,18 +35,20 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
   test("test map partition meta handler") {
     val byteBufAllocator = UnpooledByteBufAllocator.DEFAULT
 
-    val tmpFilePath = Files.createTempFile("abc", "def")
+    val tmpFilePath = Files.createTempDirectory("map-meta").resolve("data")
     val fileMeta = new MapFileMeta()
     val notifier = new FlushNotifier()
-    val diskFileInfo = new DiskFileInfo(
+    val diskFileInfo = new LocalFileReservation(
       UserIdentifier.apply("`a`.`b`"),
       true,
       fileMeta,
       tmpFilePath.toString,
-      StorageInfo.Type.HDD)
+      StorageInfo.Type.HDD,
+      tmpFilePath.getParent.toFile,
+      "app")
 
     val mapMetaHandler =
-      new MapPartitionMetaHandler(diskFileInfo, notifier, tmpFilePath.getParent.toFile)
+      new MapPartitionMetaHandler(diskFileInfo, notifier)
     val pbPushDataHandShake =
       PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build()
     mapMetaHandler.handleEvent(pbPushDataHandShake)
@@ -146,18 +148,20 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
   test("test map segment partition meta handler") {
     val byteBufAllocator = UnpooledByteBufAllocator.DEFAULT
 
-    val tmpFilePath = Files.createTempFile("abc", "def")
+    val tmpFilePath = Files.createTempDirectory("map-meta").resolve("data")
     val fileMeta = new MapFileMeta()
     val notifier = new FlushNotifier()
-    val diskFileInfo = new DiskFileInfo(
+    val diskFileInfo = new LocalFileReservation(
       UserIdentifier.apply("`a`.`b`"),
       true,
       fileMeta,
       tmpFilePath.toString,
-      StorageInfo.Type.HDD)
+      StorageInfo.Type.HDD,
+      tmpFilePath.getParent.toFile,
+      "app")
 
     val mapMetaHandler =
-      new SegmentMapPartitionMetaHandler(diskFileInfo, notifier, tmpFilePath.getParent.toFile)
+      new SegmentMapPartitionMetaHandler(diskFileInfo, notifier)
     val pbPushDataHandShake =
       PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build()
     mapMetaHandler.handleEvent(pbPushDataHandShake)

@@ -30,11 +30,17 @@ CELEBORN_WORKER_OFFHEAP_MEMORY=4g
 ```
 3. Modify configurations in `$CELEBORN_HOME/conf/celeborn-defaults.conf`.
 
-For local shuffle storage, restrict write access to the working directory and its contents
-to the Worker and trusted administrators. Clients that read shuffle files locally need only
-directory traversal and file read permissions. The configured working directory may be a
-mount or symbolic link. The Worker checks that application and shuffle directories below it
-are real directories and relies on these permissions to prevent concurrent path replacement.
+For each local directory in `celeborn.worker.storage.dirs`, the Worker stores shuffle files
+under the subdirectory named by `celeborn.worker.storage.workingDir`. This working root
+may be a mount point or a symbolic link. Application and shuffle directories below it
+must be real directories.
+
+Restrict writes to the working root and its contents to the Worker and trusted administrators.
+Protect the parent directories of both the configured path and its resolved target so that
+other users cannot rename or replace any component. Do not move the root, change its mount,
+or retarget a symbolic link while the Worker is running. The Worker relies on these permissions
+when it checks and opens local paths. Local readers need only directory traversal and file
+read permissions.
 
 EXAMPLE: single master cluster
 ```properties
