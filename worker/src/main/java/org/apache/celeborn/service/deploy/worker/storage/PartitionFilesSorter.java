@@ -439,10 +439,15 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
         if (key.startsWith(SHUFFLE_KEY_PREFIX)) {
           String shuffleKey = parseDbShuffleKey(key);
           try {
-            Set<String> sortedFiles = PbSerDeUtils.fromPbSortedShuffleFileSet(entry.getValue());
-            logger.debug("Reload DB: {} -> {}", shuffleKey, sortedFiles);
-            sortedShuffleFiles.put(shuffleKey, sortedFiles);
-            sortedFilesDb.delete(entry.getKey());
+            if (Utils.parseShuffleKeyForCleanup(shuffleKey).isDefined()) {
+              Set<String> sortedFiles = PbSerDeUtils.fromPbSortedShuffleFileSet(entry.getValue());
+              logger.debug("Reload DB: {} -> {}", shuffleKey, sortedFiles);
+              sortedShuffleFiles.put(shuffleKey, sortedFiles);
+            } else {
+              logger.warn(
+                  "Skipping a sorted shuffle checkpoint with an invalid storage identifier.");
+            }
+            db.delete(entry.getKey());
           } catch (Exception exception) {
             logger.error("Reload DB: {} failed.", shuffleKey, exception);
           }
@@ -546,17 +551,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
 
   protected void readStreamFully(FSDataInputStream stream, ByteBuffer buffer, String path)
       throws IOException {
-    while (buffer.hasRemaining()) {
-      if (-1 == stream.read(buffer)) {
-        throw new IOException(
-            "Unexpected EOF, file name : "
-                + path
-                + " position :"
-                + stream.getPos()
-                + " buffer size :"
-                + buffer.limit());
-      }
-    }
+    DfsStreamUtils.readFully(stream, buffer, path);
   }
 
   protected void readChannelFully(FileChannel channel, ByteBuffer buffer, String path)

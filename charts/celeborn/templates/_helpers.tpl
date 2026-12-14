@@ -115,3 +115,18 @@ Create the name of the celeborn image to use
 {{- $imageTag := .Values.image.tag | default .Chart.AppVersion }}
 {{- printf "%s/%s:%s" $imageRegistry $imageRepository $imageTag }}
 {{- end }}
+
+{{/*
+Budget of a PodDisruptionBudget, from a `master.podDisruptionBudget` or
+`worker.podDisruptionBudget` value: `minAvailable` when it is set, `maxUnavailable` otherwise,
+and `maxUnavailable: 1` when neither is.
+*/}}
+{{- define "celeborn.podDisruptionBudget.budget" -}}
+{{- if and (not (kindIs "invalid" .minAvailable)) (ne (toString .minAvailable) "") -}}
+minAvailable: {{ .minAvailable }}
+{{- else if and (not (kindIs "invalid" .maxUnavailable)) (ne (toString .maxUnavailable) "") -}}
+maxUnavailable: {{ .maxUnavailable }}
+{{- else -}}
+maxUnavailable: 1
+{{- end -}}
+{{- end -}}

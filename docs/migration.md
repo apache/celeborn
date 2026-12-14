@@ -23,6 +23,20 @@ license: |
 
 # Upgrading from 0.7 to 1.0
 
+- Before upgrading the first Master or Worker, let applications with an invalid ID such as
+  `team:batch` finish, or stop and resubmit them with a valid ID. An upgraded Worker rejects
+  slot reservations and file commits for these IDs even while the old Master accepts heartbeats.
+  An upgraded Master rejects those heartbeats and retires the application metadata after
+  `celeborn.master.heartbeat.application.timeout`. Targeted cleanup skips invalid IDs, so old
+  shuffle files can remain in storage. See the
+  [application ID requirements](./developers/integrate.md#step-two-create-lifecyclemanager).
+
+  If you use `DECOMMISSION` to retire 0.7 Workers after upgrading the Master, query
+  `GET /api/v1/shuffles` on each of those Workers before upgrading the first Master.
+  Wait until the affected applications' shuffle keys disappear from the `shuffleIds` list.
+  The upgraded Master omits those keys from cleanup replies. If any remain, a 0.7 Worker can
+  spend up to `celeborn.worker.decommission.forceExitTimeout` (6 hours by default) waiting to exit.
+
 - Since 1.0.0, `celeborn.master.slot.assign.policy` supports custom strategy names registered through
   the `SlotsAssignStrategyProvider` SPI and can be updated through system-level dynamic
   configuration. Existing `ROUNDROBIN` and `LOADAWARE` values remain supported and require no

@@ -52,10 +52,7 @@ public class MessageDecoderExt {
 
       case RPC_FAILURE:
         requestId = in.readLong();
-        int length = in.readInt();
-        byte[] bytes = new byte[length];
-        in.readBytes(bytes);
-        String errorString = new String(bytes, StandardCharsets.UTF_8);
+        String errorString = new String(readErrorBytes(in), StandardCharsets.UTF_8);
         return new RpcFailure(requestId, errorString);
 
       case ONE_WAY_MESSAGE:
@@ -87,10 +84,7 @@ public class MessageDecoderExt {
 
       case TRANSPORTABLE_ERROR:
         streamId = in.readLong();
-        int len = in.readInt();
-        byte[] errorBytes = new byte[len];
-        in.readBytes(errorBytes);
-        return new TransportableError(streamId, errorBytes);
+        return new TransportableError(streamId, readErrorBytes(in));
 
       case HEARTBEAT:
         return new Heartbeat();
@@ -102,5 +96,15 @@ public class MessageDecoderExt {
       default:
         throw new IllegalArgumentException("Unexpected message type: " + type);
     }
+  }
+
+  private static byte[] readErrorBytes(ByteBuf in) {
+    int length = in.readInt();
+    if (length < 0 || length > in.readableBytes()) {
+      throw new IllegalArgumentException("Invalid encoded length: " + length);
+    }
+    byte[] bytes = new byte[length];
+    in.readBytes(bytes);
+    return bytes;
   }
 }

@@ -139,6 +139,7 @@ object Dependencies {
   val commonsCollections = "commons-collections" % "commons-collections" % commonsCollectionsVersion
   val hadoopAliyun = "org.apache.hadoop" % "hadoop-aliyun" % hadoopVersion
   val aliyunOss = "com.aliyun.oss" % "aliyun-sdk-oss" % aliyunOssVersion
+  val hadoopAzure = "org.apache.hadoop" % "hadoop-azure" % hadoopVersion
   val ioDropwizardMetricsCore = "io.dropwizard.metrics" % "metrics-core" % metricsVersion
   val ioDropwizardMetricsGraphite = "io.dropwizard.metrics" % "metrics-graphite" % metricsVersion excludeAll (
     ExclusionRule("com.rabbitmq", "amqp-client"))
@@ -648,6 +649,7 @@ object CeleborMPU {
 
   lazy val hadoopAwsDependencies = Seq(Dependencies.hadoopAws, Dependencies.awsS3, Dependencies.awsSTS)
   lazy val hadoopAliyunDependencies = Seq(Dependencies.commonsCollections, Dependencies.hadoopAliyun, Dependencies.aliyunOss)
+  lazy val hadoopAzureDependencies = Seq(Dependencies.hadoopAzure)
 
   lazy val celeborMPU = Project("celeborn-multipart-uploader-s3", file("multipart-uploader/multipart-uploader-s3"))
     .dependsOn(CelebornService.service % "test->test;compile->compile")
@@ -834,6 +836,10 @@ object CelebornMaster {
       Seq.empty
     }
 
+  // ADLS Gen2 (abfs/abfss) needs no MPU module, so it can be combined with aws or aliyun.
+  val azureDependencies =
+    if (profiles.exists(_.startsWith("azure"))) CeleborMPU.hadoopAzureDependencies else Seq.empty
+
   lazy val jmhDependencies = Seq(Dependencies.jmhCore, Dependencies.jmhGeneratorAnnprocess)
 
   lazy val master = Project("celeborn-master", file("master"))
@@ -863,7 +869,7 @@ object CelebornMaster {
         Dependencies.ratisServer,
         Dependencies.ratisShell,
         Dependencies.scalatestMockito % "test",
-      ) ++ commonUnitTestDependencies ++ mpuDependencies ++ jmhDependencies
+      ) ++ commonUnitTestDependencies ++ mpuDependencies ++ azureDependencies ++ jmhDependencies
     )
 }
 
@@ -903,6 +909,11 @@ object CelebornWorker {
         Dependencies.jerseyTestFrameworkProviderJetty % "test"
       ) ++ commonUnitTestDependencies
     )
+
+  if (profiles.exists(_.startsWith("azure"))) {
+    // ADLS Gen2 (abfs/abfss) goes through the generic Hadoop FileSystem path, no MPU needed.
+    worker = worker.settings(libraryDependencies ++= CelebornMaster.azureDependencies)
+  }
 }
 
 ////////////////////////////////////////////////////////
@@ -1140,7 +1151,7 @@ trait SparkClientProjects {
         commonSettings,
         libraryDependencies ++= Seq(
           "org.apache.spark" %% "spark-core" % sparkVersion % "provided",
-          "org.apache.spark" %% "spark-sql" % sparkVersion % "test",
+          "org.apache.spark" %% "spark-sql" % sparkVersion % "provided",
           Dependencies.javaxServletApi % "provided",
           Dependencies.jakartaServletApi % "provided"
         ) ++ commonUnitTestDependencies,
@@ -1187,6 +1198,7 @@ trait SparkClientProjects {
       .dependsOn(CelebornMaster.master % "test->test;compile->compile")
       .dependsOn(CelebornWorker.worker % "test->test;compile->compile")
       .dependsOn(sparkClient % "test->test;compile->compile")
+      .dependsOn(sparkClientUi % "test->test;test->compile")
       .settings (
         commonSettings,
         libraryDependencies ++= Seq(
