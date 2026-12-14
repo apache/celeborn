@@ -28,7 +28,9 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
 import org.apache.spark.util.Utils
-import org.apache.spark.util.kvstore.KVStore
+import org.apache.spark.util.kvstore.{KVIndex, KVStore}
+
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 
 /**
  * Collects Celeborn shuffle metrics into the Spark KVStore for live UI and
@@ -66,10 +68,13 @@ private[celeborn] class CelebornListener(
   private val retainedShuffles = conf.get(MAX_RETAINED_STAGES)
   // Only accessed from the listener bus thread.
   private var assignedShuffles = 0L
+  private var lastObservedStageOrder = 0L
   private val workerShuffles = mutable.HashMap[String, Int]()
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
   private val workerRevives = mutable.HashMap[String, mutable.HashMap[String, Int]]()
+  private val unreferencedRegistrations = mutable.LinkedHashSet.empty[Int]
+  private val unreferencedShuffleStatuses = mutable.LinkedHashSet.empty[(Int, Int)]
 
   def register(sc: org.apache.spark.SparkContext): Unit = {
     sc.addSparkListener(this)
@@ -108,6 +113,22 @@ private[celeborn] class CelebornListener(
         totalCompressedWriteBytes.addAndGet(e.getCompressedBytesWritten)
         mayUpdate()
       }
+    case e: CelebornRegisteredShuffleEvent if pluginEnabled =>
+      writeRegistration(e)
+      if (!hasRegistrationReference(e.appShuffleId)) {
+        unreferencedRegistrations.add(e.appShuffleId)
+        if (unreferencedRegistrations.size > retainedShuffles) {
+          val oldest = unreferencedRegistrations.head
+          unreferencedRegistrations.remove(oldest)
+          deleteRegistration(oldest)
+        }
+      }
+    case e: CelebornShuffleStageEvent if pluginEnabled =>
+      onShuffleStage(e)
+    case e: CelebornShuffleFetchStatusEvent if pluginEnabled =>
+      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, e.status, e.fromReducerResponse)
+    case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
+      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, FetchStatus.UNAVAILABLE)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
@@ -151,6 +172,8 @@ private[celeborn] class CelebornListener(
 
   private def onShuffleAssignment(event: CelebornShuffleAssignmentEvent): Unit = {
     val slots = event.workerSlots.values
+    val assignmentClass = classOf[ShuffleAssignmentUIData]
+    val previous = shuffleAssignment(event.shuffleId)
     kvstore.write(ShuffleAssignmentUIData(
       event.shuffleId,
       event.appShuffleId,
@@ -158,7 +181,13 @@ private[celeborn] class CelebornListener(
       slots.sum,
       if (slots.isEmpty) 0 else slots.min,
       if (slots.isEmpty) 0 else slots.max))
-    dropLowestShuffleAssignments()
+    unreferencedRegistrations.remove(event.appShuffleId)
+    unreferencedShuffleStatuses.remove((event.appShuffleId, event.shuffleId))
+    val replaced = previous.filter(_.appShuffleId != event.appShuffleId)
+    (replaced.toList ++ trimShuffles(assignmentClass)(_.id)).foreach { a =>
+      removeUnreferencedShuffleStatus(a.appShuffleId, a.shuffleId)
+      removeUnreferencedRegistration(a.appShuffleId)
+    }
 
     assignedShuffles += 1
     event.workerSlots.foreach { case (worker, numSlots) =>
@@ -180,16 +209,155 @@ private[celeborn] class CelebornListener(
     }.toMap))
   }
 
-  // Drops the lowest Celeborn shuffle ids, which roughly are the oldest shuffles.
-  private def dropLowestShuffleAssignments(): Unit = {
-    val uiDataClass = classOf[ShuffleAssignmentUIData]
-    val excess = kvstore.count(uiDataClass) - retainedShuffles
-    if (excess > 0) {
-      val dropped = Utils.tryWithResource(
-        kvstore.view(uiDataClass).max(excess).closeableIterator()) { iter =>
-        iter.asScala.map(_.shuffleId).toList
+  private def writeRegistration(e: CelebornRegisteredShuffleEvent): Unit = {
+    kvstore.write(RegisteredShuffleUIData(
+      e.appShuffleId,
+      e.mappers,
+      e.partitions,
+      e.fallback,
+      e.stageRerun))
+    if (!e.fallback && !e.stageRerun) {
+      unreferencedShuffleStatuses.remove((e.appShuffleId, e.appShuffleId))
+    }
+  }
+
+  private def onShuffleStage(event: CelebornShuffleStageEvent): Unit = {
+    // A physical mapping may have already created the row before the producer event.
+    event.registration.filter(_.appShuffleId == event.appShuffleId).foreach(writeRegistration)
+    val row = ShuffleStageUIData(event.appShuffleId, event.stageId, event.attempt, event.shuffleId)
+    val rowClass = classOf[ShuffleStageUIData]
+    if (row.shuffleId.isDefined || !hasShuffleStage(row)) {
+      unreferencedRegistrations.remove(row.appShuffleId)
+      lastObservedStageOrder += 1L
+      kvstore.write(row.copy(observedOrder = lastObservedStageOrder))
+      row.shuffleId.foreach { shuffleId =>
+        kvstore.delete(rowClass, row.copy(shuffleId = None).id)
+        unreferencedShuffleStatuses.remove((row.appShuffleId, shuffleId))
+        event.fetchStatus.orElse(event.available.map(ShuffleStageUIData.legacyFetchStatus))
+          .foreach(status => updateShuffleFetchStatus(row.appShuffleId, shuffleId, status))
       }
-      dropped.foreach(shuffleId => kvstore.delete(uiDataClass, shuffleId))
+      trimShuffles(rowClass, ShuffleStageUIData.OBSERVED_ORDER)(_.id).foreach { row =>
+        removeUnreferencedRegistration(row.appShuffleId)
+        row.shuffleId.foreach(shuffleId =>
+          removeUnreferencedShuffleStatus(row.appShuffleId, shuffleId))
+      }
+    }
+  }
+
+  private def hasShuffleStage(row: ShuffleStageUIData): Boolean = {
+    val existing = kvstore.view(classOf[ShuffleStageUIData])
+      .first(row.id).last(row.copy(shuffleId = Some(Int.MaxValue)).id).max(1L)
+    Utils.tryWithResource(existing.closeableIterator())(_.hasNext)
+  }
+
+  private def updateShuffleFetchStatus(
+      appShuffleId: Int,
+      shuffleId: Int,
+      status: FetchStatus,
+      fromReducerResponse: Boolean = false): Unit = {
+    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, status, fromReducerResponse)
+    val previous =
+      try {
+        Some(kvstore.read(classOf[ShuffleFetchStatusUIData], row.id))
+      } catch {
+        case _: NoSuchElementException => None
+      }
+    val changed = previous.forall { old =>
+      val readReportedLoss = old.status == FetchStatus.SHUFFLE_DATA_LOST && old.fromReducerResponse
+      status match {
+        case FetchStatus.PENDING => false
+        case FetchStatus.AVAILABLE =>
+          old.status == FetchStatus.PENDING ||
+            (readReportedLoss && fromReducerResponse)
+        case FetchStatus.SHUFFLE_DATA_LOST =>
+          old.status == FetchStatus.PENDING || old.status == FetchStatus.AVAILABLE ||
+            (readReportedLoss && !fromReducerResponse)
+        case FetchStatus.UNAVAILABLE => old.status != FetchStatus.UNAVAILABLE
+      }
+    }
+    if (changed) {
+      kvstore.write(row)
+    }
+    // Status events can arrive before their stage or assignment events.
+    if (previous.isEmpty && !hasShuffleReference(appShuffleId, shuffleId)) {
+      unreferencedShuffleStatuses.add((appShuffleId, shuffleId))
+      if (unreferencedShuffleStatuses.size > retainedShuffles) {
+        val oldest = unreferencedShuffleStatuses.head
+        unreferencedShuffleStatuses.remove(oldest)
+        kvstore.delete(classOf[ShuffleFetchStatusUIData], Array(oldest._1, oldest._2))
+      }
+    }
+  }
+
+  private def shuffleAssignment(shuffleId: Int): Option[ShuffleAssignmentUIData] = {
+    try {
+      Some(kvstore.read(classOf[ShuffleAssignmentUIData], shuffleId))
+    } catch {
+      case _: NoSuchElementException => None
+    }
+  }
+
+  private def hasRegistrationReference(appShuffleId: Int): Boolean = {
+    def references[T](rowClass: Class[T]): Boolean = {
+      val rows = kvstore.view(rowClass).index("appShuffleId")
+        .first(appShuffleId).last(appShuffleId).max(1L)
+      Utils.tryWithResource(rows.closeableIterator())(_.hasNext)
+    }
+    references(classOf[ShuffleStageUIData]) || references(classOf[ShuffleAssignmentUIData])
+  }
+
+  private def removeUnreferencedRegistration(appShuffleId: Int): Unit = {
+    if (!hasRegistrationReference(appShuffleId)) {
+      deleteRegistration(appShuffleId)
+    }
+  }
+
+  private def deleteRegistration(appShuffleId: Int): Unit = {
+    val direct = hasDirectRegistration(appShuffleId)
+    kvstore.delete(classOf[RegisteredShuffleUIData], appShuffleId)
+    if (direct) {
+      removeUnreferencedShuffleStatus(appShuffleId, appShuffleId)
+    }
+  }
+
+  private def hasDirectRegistration(appShuffleId: Int): Boolean = {
+    try {
+      val registration = kvstore.read(classOf[RegisteredShuffleUIData], appShuffleId)
+      !registration.fallback && !registration.stageRerun
+    } catch {
+      case _: NoSuchElementException => false
+    }
+  }
+
+  private def hasShuffleReference(appShuffleId: Int, shuffleId: Int): Boolean = {
+    (appShuffleId == shuffleId && hasDirectRegistration(appShuffleId)) ||
+    shuffleAssignment(shuffleId).exists(_.appShuffleId == appShuffleId) || {
+      val stages = kvstore.view(classOf[ShuffleStageUIData])
+        .index(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
+        .first(shuffleId).last(shuffleId)
+      Utils.tryWithResource(stages.closeableIterator()) { iter =>
+        iter.asScala.exists(_.appShuffleId == appShuffleId)
+      }
+    }
+  }
+
+  private def removeUnreferencedShuffleStatus(appShuffleId: Int, shuffleId: Int): Unit = {
+    if (!hasShuffleReference(appShuffleId, shuffleId)) {
+      kvstore.delete(classOf[ShuffleFetchStatusUIData], Array(appShuffleId, shuffleId))
+    }
+  }
+
+  private def trimShuffles[T](
+      uiDataClass: Class[T],
+      index: String = KVIndex.NATURAL_INDEX_NAME)(key: T => Any): List[T] = {
+    val excess = kvstore.count(uiDataClass) - retainedShuffles
+    if (excess <= 0) {
+      Nil
+    } else {
+      val dropped = Utils.tryWithResource(
+        kvstore.view(uiDataClass).index(index).max(excess).closeableIterator())(_.asScala.toList)
+      dropped.foreach(row => kvstore.delete(uiDataClass, key(row)))
+      dropped
     }
   }
 

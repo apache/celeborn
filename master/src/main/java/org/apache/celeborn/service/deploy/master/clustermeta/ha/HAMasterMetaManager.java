@@ -187,8 +187,69 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       Map<String, Long> applicationFallbackCounts,
       long time,
       Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
       Map<String, String> clientMetricLabels,
       String requestId) {
+    submitAppHeartbeat(
+        appId,
+        totalWritten,
+        fileCount,
+        shuffleCount,
+        applicationCount,
+        shuffleFallbackCounts,
+        applicationFallbackCounts,
+        time,
+        clientGauges,
+        clientCounters,
+        clientMetricLabels,
+        requestId,
+        false);
+  }
+
+  @Override
+  public void handleTerminalAppHeartbeat(
+      String appId,
+      long totalWritten,
+      long fileCount,
+      long shuffleCount,
+      long applicationCount,
+      Map<String, Long> shuffleFallbackCounts,
+      Map<String, Long> applicationFallbackCounts,
+      long time,
+      Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
+      Map<String, String> clientMetricLabels,
+      String requestId) {
+    submitAppHeartbeat(
+        appId,
+        totalWritten,
+        fileCount,
+        shuffleCount,
+        applicationCount,
+        shuffleFallbackCounts,
+        applicationFallbackCounts,
+        time,
+        clientGauges,
+        clientCounters,
+        clientMetricLabels,
+        requestId,
+        true);
+  }
+
+  private void submitAppHeartbeat(
+      String appId,
+      long totalWritten,
+      long fileCount,
+      long shuffleCount,
+      long applicationCount,
+      Map<String, Long> shuffleFallbackCounts,
+      Map<String, Long> applicationFallbackCounts,
+      long time,
+      Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
+      Map<String, String> clientMetricLabels,
+      String requestId,
+      boolean terminal) {
     ResourceProtos.AppHeartbeatRequest appHeartbeatRequest =
         ResourceProtos.AppHeartbeatRequest.newBuilder()
             .setAppId(appId)
@@ -201,18 +262,24 @@ public class HAMasterMetaManager extends AbstractMetaManager {
             .putAllApplicationFallbackCounts(applicationFallbackCounts)
             .putAllClientGauges(clientGauges)
             .putAllClientMetricLabels(clientMetricLabels)
+            .putAllClientCounters(clientCounters)
             .build();
-    if (heartbeatAggregator != null) {
+    ResourceRequest request =
+        ResourceRequest.newBuilder()
+            .setCmdType(Type.AppHeartbeat)
+            .setRequestId(requestId)
+            .setAppHeartbeatRequest(appHeartbeatRequest)
+            .build();
+    if (heartbeatAggregator != null && !terminal) {
       heartbeatAggregator.offerAppHeartbeat(appHeartbeatRequest);
       return;
     }
     try {
-      ratisServer.submitRequest(
-          ResourceRequest.newBuilder()
-              .setCmdType(Type.AppHeartbeat)
-              .setRequestId(requestId)
-              .setAppHeartbeatRequest(appHeartbeatRequest)
-              .build());
+      if (heartbeatAggregator != null) {
+        heartbeatAggregator.submitAppLifecycle(appId, request);
+      } else {
+        ratisServer.submitRequest(request);
+      }
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle heartbeat for {} failed!", appId, e);
       throw e;

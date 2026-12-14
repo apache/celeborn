@@ -124,7 +124,7 @@ class FetchHandler(
       message = TransportMessage.fromByteBuffer(rpcRequest.body().nioByteBuffer())
         .getParsedPayload[GeneratedMessageV3]
     } catch {
-      case exception: CelebornIOException =>
+      case exception: TransportMessage.UnknownMessageTypeException =>
         logWarning("Handle request with legacy RPCs", exception)
         return handleLegacyRpcMessage(client, rpcRequest, callback)
     }
@@ -209,44 +209,38 @@ class FetchHandler(
       client: TransportClient,
       rpcRequest: RpcRequest,
       callback: RpcResponseCallback): Unit = {
-    try {
-      val message = Message.decode(rpcRequest.body().nioByteBuffer())
-      message.`type`() match {
-        case Message.Type.OPEN_STREAM =>
-          val openStream = message.asInstanceOf[OpenStream]
-          handleOpenStreamInternal(
-            client,
-            new String(openStream.shuffleKey, StandardCharsets.UTF_8),
-            new String(openStream.fileName, StandardCharsets.UTF_8),
-            openStream.startMapIndex,
-            openStream.endMapIndex,
-            initialCredit = 0,
-            rpcRequestId = rpcRequest.requestId,
-            isLegacy = true,
-            // legacy [[OpenStream]] doesn't support read local shuffle
-            readLocalShuffle = false,
-            callback)
-        case Message.Type.OPEN_STREAM_WITH_CREDIT =>
-          val openStreamWithCredit = message.asInstanceOf[OpenStreamWithCredit]
-          handleOpenStreamInternal(
-            client,
-            new String(openStreamWithCredit.shuffleKey, StandardCharsets.UTF_8),
-            new String(openStreamWithCredit.fileName, StandardCharsets.UTF_8),
-            openStreamWithCredit.startIndex,
-            openStreamWithCredit.endIndex,
-            openStreamWithCredit.initialCredit,
-            rpcRequestId = rpcRequest.requestId,
-            isLegacy = true,
-            readLocalShuffle = false,
-            callback)
-        case _ =>
-          logError(s"Received an unknown message type id: ${message.`type`.id}")
-      }
-    } catch {
-      case e: Exception =>
-        logError("Catch an error when handle legacy rpc message.", e)
+    val message = Message.decode(rpcRequest.body().nioByteBuffer())
+    message.`type`() match {
+      case Message.Type.OPEN_STREAM =>
+        val openStream = message.asInstanceOf[OpenStream]
+        handleOpenStreamInternal(
+          client,
+          new String(openStream.shuffleKey, StandardCharsets.UTF_8),
+          new String(openStream.fileName, StandardCharsets.UTF_8),
+          openStream.startMapIndex,
+          openStream.endMapIndex,
+          initialCredit = 0,
+          rpcRequestId = rpcRequest.requestId,
+          isLegacy = true,
+          // legacy [[OpenStream]] doesn't support read local shuffle
+          readLocalShuffle = false,
+          callback)
+      case Message.Type.OPEN_STREAM_WITH_CREDIT =>
+        val openStreamWithCredit = message.asInstanceOf[OpenStreamWithCredit]
+        handleOpenStreamInternal(
+          client,
+          new String(openStreamWithCredit.shuffleKey, StandardCharsets.UTF_8),
+          new String(openStreamWithCredit.fileName, StandardCharsets.UTF_8),
+          openStreamWithCredit.startIndex,
+          openStreamWithCredit.endIndex,
+          openStreamWithCredit.initialCredit,
+          rpcRequestId = rpcRequest.requestId,
+          isLegacy = true,
+          readLocalShuffle = false,
+          callback)
+      case _ =>
+        throw new IllegalArgumentException(s"Unexpected legacy fetch message: ${message.`type`()}")
     }
-
   }
 
   private def handleReduceOpenStreamInternal(

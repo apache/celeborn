@@ -17,24 +17,36 @@
  */
 package org.apache.spark.shuffle.celeborn
 
+import java.lang.ref.WeakReference
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
-import org.apache.spark.{SecurityManager, SparkConf, SparkContext, SparkEnv}
-import org.apache.spark.scheduler.{JobSucceeded, ReplayListenerBus, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd}
+import org.apache.spark.{HashPartitioner, SecurityManager, ShuffleDependency, SparkConf, SparkContext, SparkEnv}
+import org.apache.spark.deploy.history.CelebornHistoryServerTestUtils
+import org.apache.spark.internal.config.Status.{ASYNC_TRACKING_ENABLED, MAX_RETAINED_STAGES}
+import org.apache.spark.scheduler.{JobSucceeded, ReplayListenerBus, SparkListener, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd, SparkListenerJobStart}
 import org.apache.spark.shuffle.celeborn.ui.CelebornUITab
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
 import org.apache.spark.status.ElementTrackingStore
 import org.apache.spark.ui.SparkUI
+import org.apache.spark.util.Utils
 import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
 
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, SHUFFLE_DATA_LOST, UNAVAILABLE}
+import org.apache.celeborn.common.meta.WorkerInfo
+import org.apache.celeborn.common.protocol.{PbGetShuffleId, PbGetShuffleIdResponse}
+import org.apache.celeborn.common.protocol.message.ControlMessages.StageEnd
 import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.util.JavaUtils
 
 @RunWith(classOf[JUnit4])
 class CelebornPluginSuite {
@@ -49,14 +61,17 @@ class CelebornPluginSuite {
     "",
     System.currentTimeMillis())
 
-  private def page(ui: SparkUI): String = {
+  private def page(ui: SparkUI, params: Map[String, String] = Map.empty): String = {
     val request = Proxy.newProxyInstance(
       getClass.getClassLoader,
       Array(classOf[HttpServletRequest]),
       new InvocationHandler {
         override def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef =
           method.getName match {
-            case "getParameterMap" => java.util.Collections.emptyMap[String, Array[String]]()
+            case "getParameterMap" => params.map { case (key, value) =>
+                key -> Array(value)
+              }.asJava
+            case "getParameter" => params.getOrElse(args(0).toString, null)
             case _ => null
           }
       }).asInstanceOf[HttpServletRequest]
@@ -68,6 +83,535 @@ class CelebornPluginSuite {
       .findFirstMatchIn(html).get.group(1).trim
 
   private def hasWorkerRevives(html: String): Boolean = html.contains("<a>Worker Revives</a>")
+
+  @Test
+  def historyReplaysRegisteredShufflesAndPaginatesStageAttempts(): Unit = {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("CelebornPluginSuite")
+      .set("spark.ui.enabled", "false")
+      .set("spark.ui.retainedStages", "3")
+    val sc = new SparkContext(conf)
+    try {
+      val historyPlugin = new CelebornHistoryServerPlugin()
+      val listener = historyPlugin.createListeners(
+        conf,
+        sc.statusStore.store.asInstanceOf[ElementTrackingStore]).head
+      listener.onEnvironmentUpdate(SparkListenerEnvironmentUpdate(Map(
+        "Spark Properties" -> Seq("spark.plugins" -> classOf[CelebornPlugin].getName))))
+      val ui = createUI(sc)
+      historyPlugin.setupUI(ui)
+      assertTrue(page(ui).contains("No registered shuffle details recorded."))
+
+      val replayBus = new ReplayListenerBus()
+      val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+      replayBus.addListener(listener)
+      val events = Seq(
+        CelebornRegisteredShuffleEvent(0, 3, 2, false, false),
+        CelebornShuffleStageEvent(0, 0, 0, None),
+        CelebornRegisteredShuffleEvent(1, 5, 4, false, true),
+        CelebornShuffleStageEvent(1, 6, 0, Some(7), fetchStatus = Some(PENDING)),
+        CelebornShuffleStageEvent(1, 6, 0, None),
+        CelebornRegisteredShuffleEvent(2, 7, 6, true, true),
+        CelebornShuffleStageEvent(2, 8, 0, Some(12), fetchStatus = Some(UNAVAILABLE)),
+        CelebornShuffleStageEvent(1, 6, 1, Some(7), fetchStatus = Some(PENDING)),
+        CelebornShuffleAssignmentEvent(7, 1, Map("workerA" -> 4)),
+        CelebornShuffleAssignmentEvent(11, 9, Map("workerA" -> 3)))
+      assertTrue(replayBus.replay(
+        events.iterator.map(event => mapper.writeValueAsString(event)),
+        "shuffle-events",
+        false,
+        _ => true))
+
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      def rows(appShuffleId: Int): Seq[RegisteredShuffleRow] =
+        store.registeredShuffles().filter(_.appShuffleId == appShuffleId)
+
+      val rerun = rows(1)
+      assertEquals(Seq(1, 0), rerun.flatMap(_.stage.map(_.attempt)))
+      assertEquals(Seq(7, 7), rerun.flatMap(_.shuffleId))
+      val fallback = rows(2).head
+      assertTrue(fallback.registration.exists(_.fallback))
+      assertEquals(Some(UNAVAILABLE), fallback.fetchStatus)
+      assertTrue("""<td class="">\s*Spark fallback\s*</td>""".r
+        .findFirstIn(page(ui, Map("sparkShuffleId" -> "2"))).isDefined)
+      assertTrue(rows(0).isEmpty)
+
+      val params = Map("sparkShuffleId" -> "1", "registered.pageSize" -> "1")
+      assertEquals(Seq(PENDING, PENDING), rows(1).flatMap(_.fetchStatus))
+      assertTrue("""class="text-warning">\s*Pending\s*</td>""".r
+        .findFirstIn(page(ui, params)).isDefined)
+      assertTrue(replayBus.replay(
+        Iterator(mapper.writeValueAsString(CelebornShuffleFetchStatusEvent(1, 7, AVAILABLE))),
+        "completion-event",
+        false,
+        _ => true))
+      assertEquals(Seq(AVAILABLE, AVAILABLE), rows(1).flatMap(_.fetchStatus))
+      val first = page(ui, params)
+      val second = page(ui, params + ("registered.page" -> "2"))
+      assertTrue(first.contains("<td>6-1</td>"))
+      assertTrue(second.contains("<td>6-0</td>"))
+      assertTrue(first.contains("2 Pages. Jump to"))
+      assertTrue(first.contains("sparkShuffleId=1"))
+      assertTrue("""class="text-success">\s*Available\s*</td>""".r.findFirstIn(first).isDefined)
+      assertTrue(first.indexOf("Fetch Status") > first.indexOf("Slots per Worker"))
+      assertFalse(first.contains("No matching shuffles."))
+      assertFalse(page(ui).contains("<a>Shuffle Assignments</a>"))
+      assertTrue(page(ui, Map("sparkShuffleId" -> "9")).contains("3 / 3.0 / 3"))
+      assertEquals(None, rows(9).head.stage)
+      assertTrue("""<td class="">\s*</td>""".r
+        .findFirstIn(page(ui, Map("sparkShuffleId" -> "9"))).isDefined)
+      assertTrue(
+        page(ui, Map("sparkShuffleId" -> "-1")).contains("Enter a non-negative Spark shuffle ID."))
+      assertTrue(page(ui, Map("sparkShuffleId" -> "99")).contains("No matching shuffles."))
+
+      val sorted = page(ui, params + ("registered.sort" -> "Stage Id - Attempt Number"))
+      assertTrue(sorted.contains("<td>6-0</td>"))
+      assertFalse(sorted.contains("<td>6-1</td>"))
+
+      assertTrue(replayBus.replay(
+        Iterator(mapper.writeValueAsString(CelebornShuffleFetchStatusEvent(1, 7, UNAVAILABLE))),
+        "invalidation-event",
+        false,
+        _ => true))
+      assertEquals(Seq(UNAVAILABLE, UNAVAILABLE), rows(1).flatMap(_.fetchStatus))
+      assertTrue("""class="text-danger">\s*Unavailable\s*</td>""".r
+        .findFirstIn(page(ui, params)).isDefined)
+      assertFalse(page(ui, Map("sparkShuffleId" -> "9")).contains("Unavailable"))
+
+      val replacementEvents = Seq(
+        CelebornShuffleStageEvent(1, 6, 1, Some(8), fetchStatus = Some(AVAILABLE)),
+        CelebornShuffleAssignmentEvent(8, 1, Map("workerB" -> 6)),
+        CelebornShuffleStageEvent(1, 6, 1, Some(7), fetchStatus = Some(AVAILABLE)))
+      assertTrue(replayBus.replay(
+        replacementEvents.iterator.map(event => mapper.writeValueAsString(event)),
+        "replacement-events",
+        false,
+        _ => true))
+      val sameAttempt = rows(1).filter(_.stage.exists(_.attempt == 1))
+      assertEquals(Seq(8, 7), sameAttempt.flatMap(_.shuffleId))
+      assertEquals(Seq(AVAILABLE, UNAVAILABLE), sameAttempt.flatMap(_.fetchStatus))
+      assertEquals(Seq(6, 4), sameAttempt.flatMap(_.assignment.map(_.slots)))
+
+      val fetchSort = params + ("registered.sort" -> "Fetch Status")
+      val ascending = page(ui, fetchSort)
+      val descending = page(ui, fetchSort + ("registered.desc" -> "true"))
+      assertTrue("""class="text-success">\s*Available\s*</td>""".r.findFirstIn(ascending).isDefined)
+      assertTrue("""class="text-danger">\s*Unavailable\s*</td>""".r
+        .findFirstIn(descending).isDefined)
+      val legacyMapping = mapper.valueToTree[ObjectNode](
+        CelebornShuffleStageEvent(10, 10, 0, Some(13), available = Some(true)))
+      legacyMapping.remove("fetchStatus")
+      legacyMapping.remove("registration")
+      assertTrue(replayBus.replay(
+        Iterator(
+          mapper.writeValueAsString(CelebornShuffleInvalidatedEvent(9, 11)),
+          legacyMapping.toString),
+        "legacy-shuffle-events",
+        false,
+        _ => true))
+      assertEquals(Some(UNAVAILABLE), rows(9).head.fetchStatus)
+      assertTrue(page(ui, Map("sparkShuffleId" -> "9")).contains("Unavailable"))
+      assertEquals(Some(PENDING), rows(10).head.fetchStatus)
+    } finally {
+      sc.stop()
+    }
+  }
+
+  private def localShuffleConf: SparkConf = new SparkConf()
+    .setMaster("local")
+    .setAppName("CelebornPluginSuite")
+    .set("spark.plugins", classOf[CelebornPlugin].getName)
+    .set("spark.shuffle.manager", classOf[SparkShuffleManager].getName)
+    .set("spark.ui.enabled", "false")
+    .set("spark.celeborn.client.application.unregister.enabled", "false")
+    .set("spark.celeborn.test.client.application.heartbeat.enabled", "false")
+    .set("spark.celeborn.master.endpoints", "127.0.0.1:1")
+    .set("spark.celeborn.rpc.lookupTimeout", "100ms")
+    .set("spark.celeborn.masterClient.maxRetries", "1")
+
+  @Test
+  def directIdRegistrationReportsPendingOrEmptyShuffleStatus(): Unit = {
+    val conf = localShuffleConf
+      .set("spark.celeborn.client.spark.stageRerun.enabled", "false")
+      .set("spark.celeborn.client.spark.fetch.cleanFailedShuffle", "false")
+      .set("spark.celeborn.quota.enabled", "false")
+      .set("spark.celeborn.client.shuffle.checkWorker.enabled", "false")
+    val sc = new SparkContext(conf)
+    try {
+      def register(mappers: Int): Int = {
+        val input =
+          if (mappers == 0) sc.emptyRDD[(Int, Int)]
+          else sc.parallelize(Seq(1 -> 2), mappers)
+        val shuffled = input.partitionBy(new HashPartitioner(1))
+        shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+      }
+      def status(id: Int) = {
+        sc.listenerBus.waitUntilEmpty()
+        new CelebornStatusStore(sc.statusStore.store).registeredShuffles()
+          .find(_.shuffleId.contains(id)).flatMap(_.fetchStatus)
+      }
+
+      val id = register(2)
+      assertEquals(Some(PENDING), status(id))
+      assertEquals(Some(AVAILABLE), status(register(0)))
+      SparkEnv.get.shuffleManager.unregisterShuffle(id)
+      assertEquals(Some(UNAVAILABLE), status(id))
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
+  def determinateWriterRetryShowsReusedShuffleWithFinalCommitDataLoss(): Unit = {
+    val conf = localShuffleConf
+      .set("spark.celeborn.quota.enabled", "false")
+      .set("spark.celeborn.client.shuffle.checkWorker.enabled", "false")
+    val sc = new SparkContext(conf)
+    try {
+      val shuffled = sc.parallelize(Seq(1 -> 2), 1).partitionBy(new HashPartitioner(1))
+      val appId = shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+      val lifecycle = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+        .getLifecycleManager
+      def writerShuffleId(attempt: Int): Int = {
+        val response = lifecycle.self.askSync[PbGetShuffleIdResponse](PbGetShuffleId.newBuilder()
+          .setAppShuffleId(appId)
+          .setAppShuffleIdentifier(s"$appId-7-$attempt")
+          .setIsShuffleWriter(true)
+          .build())
+        assertTrue(response.getSuccess)
+        response.getShuffleId
+      }
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      def stageRows = {
+        sc.listenerBus.waitUntilEmpty()
+        store.registeredShuffles().filter(_.appShuffleId == appId).map { row =>
+          (row.stage.map(stage => stage.stageId -> stage.attempt), row.shuffleId, row.fetchStatus)
+        }.toSet
+      }
+
+      val id = writerShuffleId(0)
+      sc.listenerBus.post(CelebornShuffleStageEvent(appId, 7, 1, None))
+      lifecycle.registeredShuffle.add(id)
+      lifecycle.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+      lifecycle.commitManager.registerShuffle(id, 1, false, 1)
+      lifecycle.commitManager.committedPartitionInfo.get(id).failedPrimaryPartitionIds.put(
+        "0-0",
+        new WorkerInfo("localhost", 1001, 1002, 1003, 1004))
+      lifecycle.receive(StageEnd(id))
+
+      val first = (Some(7 -> 0), Some(id), Some(SHUFFLE_DATA_LOST))
+      assertEquals(Set(first, (Some(7 -> 1), None, None)), stageRows)
+      assertEquals(id, writerShuffleId(1))
+      assertEquals(Set(first, (Some(7 -> 1), Some(id), Some(SHUFFLE_DATA_LOST))), stageRows)
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
+  def olderFetchStatusEventsAndRowsRetainTheirLifecycleStatus(): Unit = {
+    val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+    val event = CelebornShuffleFetchStatusEvent(1, 3, UNAVAILABLE)
+    val json = mapper.valueToTree[ObjectNode](event)
+    json.remove("fromReducerResponse")
+    assertEquals(event, mapper.treeToValue(json, classOf[CelebornShuffleFetchStatusEvent]))
+    val oldRow = """{"appShuffleId":1,"shuffleId":3,"status":"AVAILABLE"}"""
+    assertEquals(
+      ShuffleFetchStatusUIData(1, 3, AVAILABLE),
+      mapper.readValue(oldRow, classOf[ShuffleFetchStatusUIData]))
+  }
+
+  @Test
+  def liveAndHistoryShowReducerDataLossAndRecovery(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      try {
+        val listener = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+          .getShuffleMappingListener
+        (1 to 3).foreach { id =>
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(id, 2, 1, false, false))
+          listener.onShuffleMapped(id, "", id, AVAILABLE)
+          listener.onReducerFileGroupResponse(id, id, SHUFFLE_DATA_LOST)
+        }
+        listener.onShuffleMapped(1, "", 1, AVAILABLE)
+        listener.onReducerFileGroupResponse(2, 2, AVAILABLE)
+        listener.onShuffleMapped(3, "", 3, SHUFFLE_DATA_LOST)
+        listener.onReducerFileGroupResponse(3, 3, AVAILABLE)
+        sc.listenerBus.waitUntilEmpty()
+        val store = new CelebornStatusStore(sc.statusStore.store)
+        assertTrue(store.registeredShuffles().forall(_.stage.isEmpty))
+        assertEquals(
+          Map(1 -> Some(SHUFFLE_DATA_LOST), 2 -> Some(AVAILABLE), 3 -> Some(SHUFFLE_DATA_LOST)),
+          store.registeredShuffles().map(row => row.appShuffleId -> row.fetchStatus).toMap)
+        listener.onShuffleMapped(3, "", 3, UNAVAILABLE)
+        listener.onReducerFileGroupResponse(3, 3, AVAILABLE)
+      } finally {
+        sc.stop()
+      }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
+        def fetchCell(id: Int, label: String): Boolean =
+          ("""<td class="text-[^"]+">\s*""" + label + """\s*</td>""").r
+            .findFirstIn(page(ui, Map("sparkShuffleId" -> id.toString))).isDefined
+        assertTrue(fetchCell(1, "Shuffle data lost"))
+        assertTrue(fetchCell(2, "Available"))
+        assertTrue(fetchCell(3, "Unavailable"))
+      }
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def onlyCollectedDependenciesExpireAfterAWeek(): Unit = {
+    var now = 0L
+    val timeouts = new ShuffleRegistrationTimeouts(() => now)
+    val live = new WeakReference[AnyRef](this)
+    val abandoned = new WeakReference[AnyRef](this)
+    timeouts.register(1, live)
+    timeouts.register(2, abandoned)
+    timeouts.register(3, abandoned)
+    timeouts.remove(3)
+    abandoned.clear()
+
+    now = TimeUnit.DAYS.toNanos(7) - 1
+    assertTrue(timeouts.register(4, abandoned).isEmpty)
+    now += 1
+    assertEquals(List(2), timeouts.register(5, live))
+    live.clear()
+    now += TimeUnit.DAYS.toNanos(7)
+    assertEquals(Set(1, 4, 5), timeouts.register(6, live).toSet)
+  }
+
+  @Test
+  def queuedProducerKeepsItsSnapshotUntilUnregister(): Unit = {
+    val timeouts = new ShuffleRegistrationTimeouts()
+    val listener = new CelebornShuffleStageListener(timeouts, _ => ())
+    val registration = CelebornRegisteredShuffleEvent(1, 2, 3, true, true)
+    listener.onOtherEvent(registration)
+    listener.onOtherEvent(registration.copy(appShuffleId = 2))
+    assertEquals(Some(registration), listener.startProducer(1))
+    listener.onOtherEvent(CelebornShuffleRegistrationsRemoved(List(1, 2), onlyIfPending = true))
+    assertEquals(None, listener.startProducer(2))
+    assertEquals(Some(registration), listener.startProducer(1))
+
+    listener.onOtherEvent(registration.copy(appShuffleId = 3))
+    listener.onOtherEvent(CelebornShuffleRegistrationsRemoved(List(1, 3), onlyIfPending = false))
+    assertEquals(None, listener.startProducer(1))
+    assertEquals(None, listener.startProducer(3))
+  }
+
+  private def fallbackWithEvictedRegistration(sc: SparkContext) = {
+    val shuffled = sc.parallelize(Seq(1 -> 2), 2).partitionBy(new HashPartitioner(3))
+    val id = shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+    // Fill the default history with lightweight registrations before running the producer.
+    val limit = sc.conf.get(MAX_RETAINED_STAGES)
+    (1 to limit).foreach { offset =>
+      sc.listenerBus.post(CelebornRegisteredShuffleEvent(id + offset, 1, 1, true, true))
+    }
+    sc.listenerBus.waitUntilEmpty()
+    val store = new CelebornStatusStore(sc.statusStore.store)
+    val rows = store.registeredShuffles()
+    assertEquals(limit, rows.size)
+    assertFalse(rows.exists(_.appShuffleId == id))
+    (shuffled, id)
+  }
+
+  @Test
+  def liveAndHistoryRestoreEvictedRegistrationWhenProducerStarts(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.celeborn.client.spark.shuffle.fallback.policy", "ALWAYS")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      def checkProducer(ui: SparkUI, id: Int): Unit = {
+        val rows = new CelebornStatusStore(ui.store.store).registeredShuffles()
+        val producer = rows.find(row => row.appShuffleId == id && row.stage.isDefined)
+        assertEquals(
+          Some((2, 3)),
+          producer.flatMap(_.registration).map(r =>
+            (r.mappers, r.partitions)))
+        assertTrue(page(ui, Map("sparkShuffleId" -> id.toString)).contains("Spark fallback"))
+      }
+      val shuffleId =
+        try {
+          val (shuffled, id) = fallbackWithEvictedRegistration(sc)
+          assertEquals(1L, shuffled.count())
+          SparkEnv.get.shuffleManager.unregisterShuffle(id)
+          sc.listenerBus.waitUntilEmpty()
+          val ui = createUI(sc)
+          new CelebornUITab(new CelebornStatusStore(sc.statusStore.store), ui)
+          checkProducer(ui, id)
+          id
+        } finally {
+          sc.stop()
+        }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId)(checkProducer(_, shuffleId))
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def liveAndHistoryKeepTheProducerLabelAfterSparkEvictsTheStage(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set(MAX_RETAINED_STAGES, 2)
+        .set(ASYNC_TRACKING_ENABLED, false)
+        .set("spark.celeborn.client.spark.shuffle.fallback.policy", "ALWAYS")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      def checkEvicted(ui: SparkUI, stage: ShuffleStageUIData): Unit = {
+        assertTrue(ui.store.asOption(ui.store.stageAttempt(stage.stageId, stage.attempt)).isEmpty)
+        val html = page(ui)
+        assertTrue(html.contains(s"<td>${stage.stageId}-${stage.attempt}</td>"))
+        assertTrue(html.contains("Spark fallback"))
+      }
+
+      val producer =
+        try {
+          val input = sc.parallelize(Seq(1 -> 2), 1)
+          input.partitionBy(new HashPartitioner(1)).count()
+          sc.listenerBus.waitUntilEmpty()
+          val ui = createUI(sc)
+          val store = new CelebornStatusStore(sc.statusStore.store)
+          new CelebornUITab(store, ui)
+          val stage = store.registeredShuffles().head.stage.get
+          // A different attempt of the same stage has no details in Spark.
+          val retry = stage.attempt + 1
+          sc.listenerBus.post(CelebornShuffleStageEvent(
+            stage.appShuffleId,
+            stage.stageId,
+            retry,
+            None))
+          sc.listenerBus.waitUntilEmpty()
+          val html = page(ui)
+          assertTrue(
+            html.contains(s"/stages/stage/?id=${stage.stageId}&amp;attempt=${stage.attempt}"))
+          assertTrue(html.contains(s"<td>${stage.stageId}-$retry</td>"))
+
+          // This result stage evicts the producer from Spark without adding a Celeborn shuffle.
+          input.count()
+          sc.listenerBus.waitUntilEmpty()
+          checkEvicted(ui, stage)
+          stage
+        } finally {
+          sc.stop()
+        }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId)(checkEvicted(_, producer))
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def historyReplaysProducerStageQueuedDuringShutdown(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.celeborn.client.spark.shuffle.fallback.policy", "ALWAYS")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      val queuesDrainedAfterStop = new CountDownLatch(2)
+      try {
+        val bus = sc.listenerBus
+        val field = bus.getClass.getDeclaredField("stopped")
+        field.setAccessible(true)
+        val stopped = field.get(bus).asInstanceOf[AtomicBoolean]
+        val holdStages = new SparkListener {
+          override def onJobStart(event: SparkListenerJobStart): Unit = {
+            // Keep the subsequent StageSubmitted queued until posts are disabled.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (!stopped.get() && System.nanoTime() < deadline) {
+              Thread.sleep(10)
+            }
+            if (stopped.get()) queuesDrainedAfterStop.countDown()
+          }
+        }
+        val (shuffled, id) = fallbackWithEvictedRegistration(sc)
+        sc.addSparkListener(holdStages)
+        bus.addToEventLogQueue(holdStages)
+        assertEquals(1L, shuffled.count())
+        SparkEnv.get.shuffleManager.unregisterShuffle(id)
+      } finally {
+        sc.stop()
+      }
+      assertEquals(0L, queuesDrainedAfterStop.getCount)
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
+        val rows = new CelebornStatusStore(ui.store.store).registeredShuffles()
+        assertTrue(rows.exists(row => row.registration.exists(_.fallback) && row.stage.isDefined))
+      }
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def historyServerRetainsLateRetryInDiskStore(): Unit = {
+    val logs = Utils.createTempDir()
+    val diskStore = Utils.createTempDir()
+    try {
+      val conf = new SparkConf()
+        .setMaster("local")
+        .setAppName("CelebornPluginSuite")
+        .set("spark.plugins", classOf[CelebornPlugin].getName)
+        .set("spark.ui.enabled", "false")
+        .set("spark.ui.retainedStages", "2")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+        .set("spark.history.store.path", diskStore.getAbsolutePath)
+      val sc = new SparkContext(conf)
+      val appId =
+        try {
+          sc.listenerBus.post(
+            CelebornShuffleStageEvent(1, 7, 0, Some(7), fetchStatus = Some(AVAILABLE)))
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(2, 5, 6, true, true))
+          sc.listenerBus.post(CelebornShuffleStageEvent(2, 8, 0, None))
+          sc.listenerBus.post(
+            CelebornShuffleStageEvent(1, 6, 1, Some(9), fetchStatus = Some(PENDING)))
+          sc.listenerBus.post(CelebornShuffleAssignmentEvent(9, 1, Map("w1" -> 2)))
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(1, 3, 4, false, true))
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(4, 1, 1, false, true))
+          sc.listenerBus.post(CelebornRegisteredShuffleEvent(5, 1, 1, false, true))
+          sc.applicationId
+        } finally {
+          sc.stop()
+        }
+
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
+        val rows = new CelebornStatusStore(ui.store.store).registeredShuffles()
+        assertEquals(Seq((8, 0), (6, 1)), rows.flatMap(_.stage.map(s => (s.stageId, s.attempt))))
+        val fallback = rows.find(_.appShuffleId == 2).get
+        assertEquals(Some(RegisteredShuffleUIData(2, 5, 6, true, true)), fallback.registration)
+        val retry = rows.find(_.shuffleId.contains(9)).get
+        assertEquals(Some(PENDING), retry.fetchStatus)
+        assertEquals(Some(2), retry.assignment.map(_.slots))
+        assertEquals(Some(RegisteredShuffleUIData(1, 3, 4, false, true)), retry.registration)
+        assertTrue(page(ui, Map("sparkShuffleId" -> "1")).contains("<td>6-1</td>"))
+      }
+    } finally {
+      Utils.deleteRecursively(diskStore)
+      Utils.deleteRecursively(logs)
+    }
+  }
 
   @Test
   def historyServerDistinguishesUnavailableRevivesFromZero(): Unit = {
@@ -122,7 +666,7 @@ class CelebornPluginSuite {
   }
 
   @Test
-  def shuffleAssignmentsReportedThroughSparkShuffleManager(): Unit = {
+  def shuffleAssignmentsAndFetchStatusReportedThroughSparkShuffleManager(): Unit = {
     val conf = new SparkConf()
       .setMaster("local")
       .setAppName("CelebornPluginSuite")
@@ -131,14 +675,26 @@ class CelebornPluginSuite {
       .set("spark.ui.enabled", "false")
     val sc = new SparkContext(conf)
     try {
-      val listener =
-        SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager].getShuffleAssignmentListener
-      listener.onShuffleAssigned(3, 1, Map[String, Integer]("w1" -> 2, "w2" -> 4).asJava)
-      sc.listenerBus.waitUntilEmpty()
+      val manager = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+      val assignments = manager.getShuffleAssignmentListener
+      val mappings = manager.getShuffleMappingListener
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      def statuses = {
+        sc.listenerBus.waitUntilEmpty()
+        store.registeredShuffles().map(row => row.stage.map(_.attempt) -> row.fetchStatus)
+      }
 
-      assertEquals(
-        Seq(ShuffleAssignmentUIData(3, 1, 2, 6, 2, 4)),
-        new CelebornStatusStore(sc.statusStore.store).shuffleAssignments())
+      assignments.onShuffleAssigned(3, 1, Map[String, Integer]("w1" -> 2, "w2" -> 4).asJava)
+      mappings.onShuffleMapped(1, "1-6-0", 3, PENDING)
+      mappings.onShuffleMapped(1, "1-6-1", 3, PENDING)
+      assertEquals(Seq(Some(1) -> Some(PENDING), Some(0) -> Some(PENDING)), statuses)
+      assertEquals(Seq(ShuffleAssignmentUIData(3, 1, 2, 6, 2, 4)), store.shuffleAssignments())
+
+      mappings.onShuffleMapped(1, "1-6-0", 3, AVAILABLE)
+      assertEquals(Seq(Some(1) -> Some(AVAILABLE), Some(0) -> Some(AVAILABLE)), statuses)
+
+      mappings.onShuffleMapped(1, "1-6-0", 3, UNAVAILABLE)
+      assertEquals(Seq(Some(1) -> Some(UNAVAILABLE), Some(0) -> Some(UNAVAILABLE)), statuses)
     } finally {
       sc.stop()
     }
