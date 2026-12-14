@@ -24,6 +24,8 @@ from collections import Counter
 def traverse_ids(obj, ids):
     if isinstance(obj, dict):
         for key, value in obj.items():
+            if key == "overrides":
+                continue
             if key == "id":
                 ids.append(value)
             traverse_ids(value, ids)

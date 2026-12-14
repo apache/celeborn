@@ -35,13 +35,12 @@ object CliConfigManager {
 
 class CliConfigManager extends CliLogging {
 
-  private val properties = new Properties()
-
   def loadConfig(): Option[CliConfig] = {
     val file = new File(CliConfigManager.cliConfigFilePath)
     if (!file.exists()) {
       None
     } else {
+      val properties = new Properties()
       Utils.tryWithResources(new FileInputStream(file)) { inputStream =>
         properties.load(inputStream)
         Some(CliConfig(properties.stringPropertyNames().toArray.map(_.toString).map { key =>
@@ -57,7 +56,7 @@ class CliConfigManager extends CliLogging {
       file.getParentFile.mkdirs()
       file.createNewFile()
     }
-    properties.clear()
+    val properties = new Properties()
     val outputStream = new FileOutputStream(file)
     Utils.tryWithResources(outputStream) { os =>
       cliConfig.cliConfigData.foreach { case (key, value) =>

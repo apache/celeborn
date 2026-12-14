@@ -51,8 +51,37 @@ public interface IMetadataHandler {
       Map<String, Long> applicationFallbackCounts,
       long time,
       Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
       Map<String, String> clientMetricLabels,
       String requestId);
+
+  default void handleTerminalAppHeartbeat(
+      String appId,
+      long totalWritten,
+      long fileCount,
+      long shuffleCount,
+      long applicationCount,
+      Map<String, Long> shuffleFallbackCounts,
+      Map<String, Long> applicationFallbackCounts,
+      long time,
+      Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
+      Map<String, String> clientMetricLabels,
+      String requestId) {
+    handleAppHeartbeat(
+        appId,
+        totalWritten,
+        fileCount,
+        shuffleCount,
+        applicationCount,
+        shuffleFallbackCounts,
+        applicationFallbackCounts,
+        time,
+        clientGauges,
+        clientCounters,
+        clientMetricLabels,
+        requestId);
+  }
 
   void handleAppLost(String appId, String requestId);
 

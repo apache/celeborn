@@ -18,28 +18,39 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
-import java.io.IOException
-import java.nio.file.Files
-import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Executors, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.io.{File, IOException}
+import java.nio.file.{FileAlreadyExistsException, Files}
+import java.nio.file.attribute.FileTime
+import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
+import scala.concurrent.duration._
 
+import io.netty.util.HashedWheelTimer
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.FileSystem
-import org.mockito.{Mockito, MockitoSugar}
+import org.mockito.{ArgumentCaptor, Mockito, MockitoSugar}
 import org.mockito.ArgumentMatchersSugar.any
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.{Answer, Stubber}
+import org.scalatest.concurrent.Eventually
+import org.scalatest.time.{Millis, Span}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS}
+import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, Utils}
-import org.apache.celeborn.service.deploy.worker.WorkerSource
+import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
+import org.apache.celeborn.common.metrics.source.Role
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, DestroyWorkerSlotsResponse, ReserveSlots, ReserveSlotsResponse}
+import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
+import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
+import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource}
+import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -69,6 +80,45 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       .computeIfAbsent("app-1-0", _ => JavaUtils.newConcurrentHashMap[String, MemoryFileInfo]())
       .put("0-0-0", fileInfo)
     assert(storageManager.shuffleKeySet().asScala == Set("app-1-0"))
+  }
+
+  test("restoring a legacy application retires its checkpoint without deleting its files") {
+    val root = Files.createTempDirectory("legacy-application-recovery")
+    val recoveryDir = Files.createDirectory(root.resolve("recovery"))
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, recoveryDir.toString)
+    try {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      val legacyFile = Files.createTempFile(root, "legacy-", ".data")
+      try {
+        val user = UserIdentifier("tenant", "user")
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        val (_, valid, _) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          "app",
+          1,
+          "0-0-0",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        manager.notifyFileInfoCommitted("app-1", "0-0-0", valid)
+        manager.notifyFileInfoCommitted(
+          "legacy:batch-1",
+          "0-0-0",
+          new DiskFileInfo(legacyFile.toFile, user, conf))
+      } finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      val restarted = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(restarted.shuffleKeySet().asScala == Set("app-1"))
+        assert(restarted.getFileInfo("app-1", "0-0-0") != null)
+        assert(Files.exists(legacyFile))
+      } finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally JavaUtils.deleteRecursively(root.toFile)
   }
 
   test("[CELEBORN-2495] committedFileInfos should not leak when graceful shutdown is disabled") {
@@ -379,17 +429,613 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  private def withDiskFile(gracefulShutdown: Boolean)(
+  test("a discarded file that could not be deleted is deleted again before its path is reused") {
+    withDiskFile(gracefulShutdown = false) { (storageManager, fileInfo, _) =>
+      def createFile(): DiskFileInfo = storageManager.createDiskFile(
+        genPartitionLocation(0, Array(0L)),
+        "app-1",
+        0,
+        "0-0-0",
+        new UserIdentifier("t1", "u1"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)._2
+
+      val shuffleDir = fileInfo.getFile.getParentFile
+      assert(shuffleDir.setWritable(false))
+      try {
+        assume(!shuffleDir.canWrite, "files can still be deleted from a read-only dir")
+        intercept[IOException](
+          storageManager.discardCreatedDiskFile("app-1-0", "0-0-0", fileInfo))
+        assert(storageManager.getFileInfo("app-1-0", "0-0-0") == null)
+        // Still undeletable, so it still blocks its path.
+        intercept[FileAlreadyExistsException](createFile())
+      } finally {
+        shuffleDir.setWritable(true)
+      }
+
+      val recreated = createFile()
+      assert(recreated.getFilePath === fileInfo.getFilePath)
+    }
+  }
+
+  test("queued application cleanup preserves a newly registered shuffle") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val workingDir = info.getFile.getParentFile.getParentFile.getParentFile.toPath
+      val app = Files.createDirectory(workingDir.resolve("new-app"))
+      val orphan = Files.createDirectory(workingDir.resolve("orphan-app"))
+      Seq(app, orphan).foreach(Files.setLastModifiedTime(_, FileTime.fromMillis(1L)))
+      val field = classOf[StorageManager].getDeclaredField("diskOperators")
+      field.setAccessible(true)
+      val operators = field.get(manager).asInstanceOf[ConcurrentHashMap[String, ThreadPoolExecutor]]
+      val original = operators.asScala.toMap
+      val queued = mutable.ArrayBuffer.empty[Runnable]
+      val executor =
+        new ThreadPoolExecutor(
+          1,
+          1,
+          0L,
+          TimeUnit.MILLISECONDS,
+          new LinkedBlockingQueue[Runnable]()) {
+          override def execute(task: Runnable): Unit = queued.synchronized { queued += task }
+        }
+      original.keys.foreach(operators.put(_, executor))
+      try {
+        manager.cleanupExpiredAppDirs(System.currentTimeMillis())
+        val tasks = queued.synchronized(queued.toList)
+        assert(tasks.size >= 2)
+        val (_, fresh, _) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          "new-app",
+          1,
+          "0-0-0",
+          new UserIdentifier("t1", "u1"),
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        // Keep the application timestamp stale so only the registration protects it.
+        Files.setLastModifiedTime(app, FileTime.fromMillis(1L))
+        tasks.foreach(_.run())
+        assert(fresh.getFile.isFile)
+        assert(!Files.exists(orphan))
+      } finally {
+        original.foreach { case (mount, operator) => operators.put(mount, operator) }
+        executor.shutdownNow()
+      }
+    }
+  }
+
+  test("running application cleanup allows other directories and memory writes") {
+    withDiskFile(gracefulShutdown = false, workingDirCount = 2) { (manager, _, _) =>
+      val workingDirs = manager.healthyLocalWorkingDirs()
+      assert(workingDirs.size == 2)
+      val appId = "cleanup-app"
+      // The next round-robin choice is the second working directory.
+      val first = Files.createDirectories(workingDirs.last.toPath.resolve(appId)).toFile
+      val second = Files.createDirectories(workingDirs.head.toPath.resolve(appId)).toFile
+      Seq(first, second).foreach(dir =>
+        Files.setLastModifiedTime(dir.toPath, FileTime.fromMillis(1L)))
+      val cutoff = System.currentTimeMillis()
+      val cleaner = Executors.newSingleThreadExecutor()
+      val started = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val cleanup = manager.applicationDirectoryCleanup
+      val user = new UserIdentifier("t1", "u1")
+      try {
+        cleanup.submit(List((first, cleaner)), cutoff, Set.empty) { dir =>
+          started.countDown()
+          assert(release.await(20, TimeUnit.SECONDS))
+          FileUtils.deleteDirectory(dir)
+        }
+        assert(started.await(20, TimeUnit.SECONDS))
+
+        val inline: Executor = (task: Runnable) => task.run()
+        cleanup.submit(List((second, inline)), cutoff, Set.empty)(FileUtils.deleteDirectory)
+        assert(!second.exists())
+
+        val (_, fresh, _) = manager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          appId,
+          1,
+          "0-0-0",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        assert(fresh.getFile.getParentFile.getParentFile == second)
+        val memory = manager.createMemoryFileInfo(
+          appId,
+          2,
+          "0-0-0",
+          user,
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        assert(manager.getFileInfo(Utils.makeShuffleKey(appId, 2), "0-0-0") eq memory)
+
+        release.countDown()
+        cleaner.shutdown()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+        assert(!first.exists())
+        assert(fresh.getFile.exists())
+      } finally {
+        // This test only creates memory metadata, without registering a writer.
+        manager.memoryFileInfos.remove(Utils.makeShuffleKey(appId, 2))
+        release.countDown()
+        cleaner.shutdownNow()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+      }
+    }
+  }
+
+  test("a writer waits for cleanup of the only local working directory") {
+    checkWriterWaitingForCleanup(diskFailsDuringWait = false)
+  }
+
+  test("a writer rechecks disk health after waiting for directory cleanup") {
+    checkWriterWaitingForCleanup(diskFailsDuringWait = true)
+  }
+
+  private def checkWriterWaitingForCleanup(diskFailsDuringWait: Boolean): Unit = {
+    withDiskFile(gracefulShutdown = false) { (manager, _, _) =>
+      val appId = "cleanup-app"
+      val appDir =
+        Files.createDirectory(manager.healthyLocalWorkingDirs().head.toPath.resolve(appId))
+          .toFile
+      Files.setLastModifiedTime(appDir.toPath, FileTime.fromMillis(1L))
+      val cleanup = manager.applicationDirectoryCleanup
+      val cleaner = Executors.newSingleThreadExecutor()
+      val started = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val writerThread = new AtomicReference[Thread]()
+      val writer = Executors.newSingleThreadExecutor { task =>
+        val thread = new Thread(task, "cleanup-wait-test-writer")
+        writerThread.set(thread)
+        thread
+      }
+      try {
+        cleanup.submit(List((appDir, cleaner)), System.currentTimeMillis(), Set.empty) { dir =>
+          started.countDown()
+          assert(release.await(20, TimeUnit.SECONDS))
+          FileUtils.deleteDirectory(dir)
+        }
+        assert(started.await(20, TimeUnit.SECONDS))
+        assert(cleanup.awaitAvailableDirectory(
+          List(appDir),
+          TimeUnit.MILLISECONDS.toNanos(10)).isEmpty)
+
+        val created = writer.submit(new Callable[DiskFileInfo] {
+          override def call(): DiskFileInfo = manager.createDiskFile(
+            genPartitionLocation(0, Array(0L)),
+            appId,
+            1,
+            "0-0-0",
+            new UserIdentifier("t1", "u1"),
+            PartitionType.REDUCE,
+            partitionSplitEnabled = false)._2
+        })
+        Eventually.eventually(
+          Eventually.timeout(Span(900, Millis)),
+          Eventually.interval(Span(5, Millis))) {
+          assert(writerThread.get().getState == Thread.State.TIMED_WAITING)
+        }
+        assert(!created.isDone)
+        if (diskFailsDuringWait) {
+          manager.localDisksSnapshot().head.setStatus(DiskStatus.CRITICAL_ERROR)
+        }
+        release.countDown()
+        if (diskFailsDuringWait) {
+          val failure = intercept[ExecutionException](created.get(20, TimeUnit.SECONDS))
+          assert(failure.getCause.isInstanceOf[IOException])
+          assert(failure.getCause.getMessage.contains("No available disks"))
+          assert(!appDir.exists())
+        } else {
+          assert(created.get(20, TimeUnit.SECONDS).getFile.isFile)
+        }
+      } finally {
+        release.countDown()
+        cleaner.shutdownNow()
+        writer.shutdownNow()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+        assert(writer.awaitTermination(20, TimeUnit.SECONDS))
+      }
+    }
+  }
+
+  test("overlapping partition operations leave RPC threads free for other partitions") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val disk = manager.localDisksSnapshot().head
+      val appId = "app-slot-mount"
+      val shuffleId = 1
+      val shuffleKey = Utils.makeShuffleKey(appId, shuffleId)
+      val missingMount = new File(disk.dirs.head, "missing-mount").getAbsolutePath
+
+      def newPrimary(id: Int): PartitionLocation = {
+        val location = genPartitionLocation(0, Array(0L))
+        location.setId(id)
+        location.setStorageInfo(new StorageInfo(
+          missingMount,
+          StorageInfo.Type.HDD,
+          StorageInfo.LOCAL_DISK_MASK))
+        location
+      }
+
+      val rpcEnv = newSlotRpcEnv(conf)
+      val controller = newSlotController(manager, conf, rpcEnv)
+      val creating = new CountDownLatch(1)
+      val finishCreation = new CountDownLatch(1)
+      val creations = new AtomicInteger
+      val creators = new ThreadPoolExecutor(
+        2,
+        2,
+        0L,
+        TimeUnit.MILLISECONDS,
+        new LinkedBlockingQueue[Runnable]()) {
+        override def beforeExecute(thread: Thread, task: Runnable): Unit = {
+          if (creations.getAndIncrement() == 0) {
+            creating.countDown()
+            assert(finishCreation.await(30, TimeUnit.SECONDS))
+          }
+        }
+      }
+      val deferred = ThreadUtils.newDaemonFixedThreadPool(2, "test-partition-operations")
+      controller.createWriterThreadPool = creators
+      controller.deferredPartitionOperationPool = deferred
+      try {
+        val worker = rpcEnv.setupEndpoint("partition-operations", controller)
+        val primary = newPrimary(0)
+        val other = newPrimary(1)
+        val first = worker.ask[ReserveSlotsResponse](reserveSlots(appId, shuffleId, primary))
+        assert(creating.await(10, TimeUnit.SECONDS))
+        val duplicate = worker.ask[ReserveSlotsResponse](reserveSlots(appId, shuffleId, primary))
+
+        assert(ThreadUtils.awaitResult(
+          worker.ask[ReserveSlotsResponse](reserveSlots(appId, shuffleId, other)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(!first.isCompleted && !duplicate.isCompleted)
+        assert(disk.activeSlots == 1)
+        assert(other.getStorageInfo.getMountPoint == missingMount)
+
+        val pendingDestroy =
+          worker.ask[DestroyWorkerSlotsResponse](destroySlot(shuffleKey, primary))
+        assert(ThreadUtils.awaitResult(
+          worker.ask[DestroyWorkerSlotsResponse](destroySlot(shuffleKey, other)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(!pendingDestroy.isCompleted)
+        assert(disk.activeSlots == 0)
+
+        finishCreation.countDown()
+        assert(ThreadUtils.awaitResult(first, 10.seconds).status == StatusCode.SUCCESS)
+        assert(ThreadUtils.awaitResult(duplicate, 10.seconds).status == StatusCode.SUCCESS)
+        assert(ThreadUtils.awaitResult(pendingDestroy, 10.seconds).status == StatusCode.SUCCESS)
+        assert(creations.get() == 2)
+        assert(disk.activeSlots == 0)
+        assert(controller.partitionLocationInfo.emptyShuffle(shuffleKey))
+        assert(manager.getFileInfo(shuffleKey, primary.getFileName) == null)
+      } finally {
+        finishCreation.countDown()
+        rpcEnv.shutdown()
+        rpcEnv.awaitTermination()
+        Seq(creators, deferred).foreach { pool =>
+          pool.shutdown()
+          assert(pool.awaitTermination(20, TimeUnit.SECONDS))
+        }
+      }
+    }
+  }
+
+  test("unrelated RPCs proceed while reservations for distinct partitions wait for writers") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val rpcEnv = newSlotRpcEnv(conf)
+      val controller = newSlotController(manager, conf, rpcEnv)
+      val appId = "app-pending-reservations"
+      val shuffleId = 1
+      val shuffleKey = Utils.makeShuffleKey(appId, shuffleId)
+      val committing = localSlotLocation(0)
+      val destroying = localSlotLocation(1)
+      val waitingLocations = List(localSlotLocation(2), localSlotLocation(3))
+      val creating = new CountDownLatch(waitingLocations.size)
+      val unblock = new CountDownLatch(1)
+      val creators = new ThreadPoolExecutor(
+        2,
+        2,
+        0L,
+        TimeUnit.MILLISECONDS,
+        new LinkedBlockingQueue[Runnable]()) {
+        override def beforeExecute(thread: Thread, task: Runnable): Unit = {
+          creating.countDown()
+          assert(unblock.await(30, TimeUnit.SECONDS))
+        }
+      }
+      val deferred = ThreadUtils.newDaemonFixedThreadPool(2, "test-distinct-reservations")
+      controller.deferredPartitionOperationPool = deferred
+      controller.commitThreadPool = ThreadUtils.newDaemonFixedThreadPool(1, "test-slot-committer")
+      controller.asyncReplyPool = Executors.newSingleThreadScheduledExecutor()
+      controller.timer =
+        new HashedWheelTimer(ThreadUtils.namedSingleThreadFactory("test-slot-timer"))
+      controller.shuffleMapperAttempts = new ConcurrentHashMap()
+      controller.shuffleCommitInfos = new ConcurrentHashMap()
+      try {
+        val worker = rpcEnv.setupEndpoint("distinct-partition-operations", controller)
+        assert(ThreadUtils.awaitResult(
+          worker.ask[ReserveSlotsResponse](reserveSlots(appId, shuffleId, committing, destroying)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(controller.workerInfo.usedSlots() == 2)
+
+        controller.createWriterThreadPool = creators
+        val waiting = waitingLocations.map { location =>
+          worker.ask[ReserveSlotsResponse](reserveSlots(appId, shuffleId, location))
+        }
+        assert(creating.await(10, TimeUnit.SECONDS))
+
+        // Each retry waits for its predecessor without using a thread, but consumes a permit.
+        val queued = waitingLocations.map { location =>
+          val context = mock[RpcCallContext]
+          controller.receiveAndReply(context)(reserveSlots(appId, shuffleId, location))
+          context
+        }
+        val overloaded = ThreadUtils.awaitResult(
+          worker.ask[ReserveSlotsResponse](reserveSlots(appId, shuffleId, localSlotLocation(4))),
+          10.seconds)
+        assert(overloaded.status == StatusCode.RESERVE_SLOTS_FAILED)
+
+        assert(ThreadUtils.awaitResult(
+          worker.ask[CommitFilesResponse](CommitFiles(
+            appId,
+            shuffleId,
+            List(committing.getUniqueId).asJava,
+            util.Collections.emptyList[String](),
+            Array(0),
+            0L)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(ThreadUtils.awaitResult(
+          worker.ask[DestroyWorkerSlotsResponse](destroySlot(shuffleKey, destroying)),
+          10.seconds).status == StatusCode.SUCCESS)
+        assert(waiting.forall(!_.isCompleted))
+        assert(controller.workerInfo.usedSlots() == 0)
+
+        unblock.countDown()
+        waiting.foreach { response =>
+          assert(ThreadUtils.awaitResult(response, 10.seconds).status == StatusCode.SUCCESS)
+        }
+        queued.foreach { context =>
+          Mockito.verify(context, Mockito.timeout(10000))
+            .reply(ReserveSlotsResponse(StatusCode.SUCCESS))
+        }
+        assert(controller.workerInfo.usedSlots() == waitingLocations.size)
+      } finally {
+        unblock.countDown()
+        rpcEnv.shutdown()
+        rpcEnv.awaitTermination()
+        Seq(deferred, creators, controller.commitThreadPool, controller.asyncReplyPool).foreach {
+          pool =>
+            pool.shutdown()
+            assert(pool.awaitTermination(20, TimeUnit.SECONDS))
+        }
+        controller.timer.stop()
+      }
+    }
+  }
+
+  test("a failed slot reservation removes earlier writers from disk and storage indexes") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val appId = "app-partial-reservation"
+      val shuffleId = 1
+      val shuffleKey = Utils.makeShuffleKey(appId, shuffleId)
+      val first = localSlotLocation(0)
+      val conflicting = localSlotLocation(1)
+      val workingDir = manager.healthyLocalWorkingDirs().head
+      val shuffleDir = Files.createDirectories(workingDir.toPath.resolve(s"$appId/$shuffleId"))
+      val existingFile = Files.createFile(shuffleDir.resolve(conflicting.getFileName))
+      val createdFile = shuffleDir.resolve(first.getFileName).toFile
+      val controller = newSlotController(manager, conf)
+      val deferred = ThreadUtils.newDaemonFixedThreadPool(1, "test-reservation-rollback")
+      controller.deferredPartitionOperationPool = deferred
+      try {
+        val context = mock[RpcCallContext]
+        controller.receiveAndReply(context)(reserveSlots(appId, shuffleId, first, conflicting))
+        val response = ArgumentCaptor.forClass(classOf[ReserveSlotsResponse])
+        Mockito.verify(context, Mockito.timeout(10000)).reply(response.capture())
+        assert(response.getValue.status == StatusCode.RESERVE_SLOTS_FAILED)
+        assert(!createdFile.exists())
+        assert(manager.getFileInfo(shuffleKey, first.getFileName) == null)
+        assert(!manager.workingDirWriters.get(workingDir).containsKey(createdFile.getPath))
+        assert(Files.exists(existingFile))
+        assert(controller.workerInfo.usedSlots() == 0)
+      } finally {
+        deferred.shutdown()
+        assert(deferred.awaitTermination(20, TimeUnit.SECONDS))
+      }
+    }
+  }
+
+  test("parallel reservation timeout rolls back both completed and late writers") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val appId = "app-reservation-timeout"
+      val shuffleId = 1
+      val shuffleKey = Utils.makeShuffleKey(appId, shuffleId)
+      val first = localSlotLocation(0)
+      val late = localSlotLocation(1)
+      val lateCreated = new CountDownLatch(1)
+      val interrupted = new CountDownLatch(1)
+      val finishLate = new CountDownLatch(1)
+      val blockFirstAttempt = new AtomicBoolean(true)
+      val storage = spy(manager)
+      Mockito.doAnswer(new Answer[PartitionDataWriter] {
+        override def answer(invocation: InvocationOnMock): PartitionDataWriter = {
+          val writer = invocation.callRealMethod().asInstanceOf[PartitionDataWriter]
+          val location = invocation.getArgument[PartitionLocation](2)
+          if (location.getId == late.getId && blockFirstAttempt.compareAndSet(true, false)) {
+            lateCreated.countDown()
+            try {
+              assert(finishLate.await(20, TimeUnit.SECONDS))
+            } catch {
+              case _: InterruptedException =>
+                interrupted.countDown()
+                // An operation can complete successfully even if cancel interrupts its caller.
+                assert(finishLate.await(20, TimeUnit.SECONDS))
+            }
+          }
+          writer
+        }
+      }).when(storage).createPartitionDataWriter(
+        any[String],
+        any[Int],
+        any[PartitionLocation],
+        any[Long],
+        any[PartitionSplitMode],
+        any[PartitionType],
+        any[Boolean],
+        any[UserIdentifier],
+        any[Boolean],
+        any[Boolean])
+
+      val controller = newSlotController(
+        storage,
+        conf.clone().set(CelebornConf.WORKER_WRITER_CREATE_PARALLEL_TIMEOUT, 2000L))
+      val creators = ThreadUtils.newDaemonFixedThreadPool(2, "test-timed-out-creators")
+      val deferred = ThreadUtils.newDaemonFixedThreadPool(1, "test-timed-out-reservations")
+      controller.createWriterThreadPool = creators
+      controller.deferredPartitionOperationPool = deferred
+      try {
+        val context = mock[RpcCallContext]
+        controller.receiveAndReply(context)(reserveSlots(appId, shuffleId, first, late))
+        assert(lateCreated.await(10, TimeUnit.SECONDS))
+        val lateFile = manager.getFileInfo(shuffleKey, late.getFileName).asInstanceOf[DiskFileInfo]
+        val response = ArgumentCaptor.forClass(classOf[ReserveSlotsResponse])
+        Mockito.verify(context, Mockito.timeout(10000)).reply(response.capture())
+        assert(response.getValue.status == StatusCode.RESERVE_SLOTS_FAILED)
+        assert(interrupted.await(10, TimeUnit.SECONDS))
+
+        val workingDir = manager.healthyLocalWorkingDirs().head
+        val firstFile = new File(workingDir, s"$appId/$shuffleId/${first.getFileName}")
+        assert(!firstFile.exists())
+        assert(manager.getFileInfo(shuffleKey, first.getFileName) == null)
+        assert(!manager.workingDirWriters.get(workingDir).containsKey(firstFile.getPath))
+        assert(lateFile.getFile.isFile)
+        assert(controller.workerInfo.usedSlots() == 0)
+
+        val retry = mock[RpcCallContext]
+        controller.receiveAndReply(retry)(reserveSlots(appId, shuffleId, late))
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        Mockito.verifyNoInteractions(retry)
+        finishLate.countDown()
+        Mockito.verify(retry, Mockito.timeout(10000)).reply(ReserveSlotsResponse(
+          StatusCode.SUCCESS))
+        val retryFile = manager.getFileInfo(shuffleKey, late.getFileName).asInstanceOf[DiskFileInfo]
+        assert(retryFile ne lateFile)
+        assert(retryFile.getFile.isFile)
+        assert(controller.workerInfo.usedSlots() == 1)
+      } finally {
+        finishLate.countDown()
+        Seq(deferred, creators).foreach { pool =>
+          pool.shutdown()
+          assert(pool.awaitTermination(20, TimeUnit.SECONDS))
+        }
+      }
+    }
+  }
+
+  test("a cleanup scan shares one application snapshot across its queued directories") {
+    val cleanup = new ApplicationDirectoryCleanup(new Object)
+    val tasks = mutable.ArrayBuffer.empty[Runnable]
+    val executor: Executor = (task: Runnable) => { tasks += task }
+    val root = Files.createTempDirectory("queued-app-cleanup")
+    try {
+      val candidates = List("orphan-a", "orphan-b").map { appId =>
+        val dir = Files.createDirectory(root.resolve(appId))
+        Files.setLastModifiedTime(dir, FileTime.fromMillis(1L))
+        (dir.toFile, executor)
+      }
+      var snapshots = 0
+      def activeApplications: Set[String] = {
+        snapshots += 1
+        Set.empty
+      }
+      cleanup.submit(candidates, System.currentTimeMillis(), activeApplications)(
+        FileUtils.deleteDirectory)
+      assert(tasks.size == 2)
+      tasks.foreach(_.run())
+      assert(snapshots == 1)
+      assert(candidates.forall { case (dir, _) => !dir.exists() })
+    } finally {
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  private def newSlotRpcEnv(conf: CelebornConf): RpcEnv = RpcEnv.create(
+    "worker-partition-operations-test",
+    TransportModuleConstants.RPC_SERVICE_MODULE,
+    "localhost",
+    0,
+    conf.clone()
+      .set(CelebornConf.RPC_DISPATCHER_THREADS, 2)
+      .set(CelebornConf.RPC_IO_THREADS, 2)
+      .set(CelebornConf.ENDPOINT_VERIFIER_SEPARATE_ENABLED, false),
+    Role.WORKER,
+    None)
+
+  private def localSlotLocation(id: Int): PartitionLocation = {
+    val location = genPartitionLocation(0, Array(0L))
+    location.setId(id)
+    location.getStorageInfo.availableStorageTypes = StorageInfo.LOCAL_DISK_MASK
+    location
+  }
+
+  private def reserveSlots(
+      appId: String,
+      shuffleId: Int,
+      primary: PartitionLocation*): ReserveSlots = ReserveSlots(
+    appId,
+    shuffleId,
+    primary.asJava,
+    util.Collections.emptyList[PartitionLocation](),
+    100000,
+    PartitionSplitMode.SOFT,
+    PartitionType.REDUCE,
+    false,
+    new UserIdentifier("test", "test"),
+    0L)
+
+  private def destroySlot(shuffleKey: String, primary: PartitionLocation): DestroyWorkerSlots =
+    DestroyWorkerSlots(
+      shuffleKey,
+      List(primary.getUniqueId).asJava,
+      util.Collections.emptyList[String]())
+
+  private def newSlotController(
+      manager: StorageManager,
+      conf: CelebornConf,
+      rpcEnv: RpcEnv = null): Controller = {
+    val controller = new Controller(rpcEnv, conf, null, new WorkerSource(conf))
+    controller.storageManager = manager
+    controller.workerInfo = new WorkerInfo("localhost", 0, 0, 0, 0)
+    manager.localDisksSnapshot().foreach(disk =>
+      controller.workerInfo.diskInfos.put(disk.mountPoint, disk))
+    controller.partitionLocationInfo = new WorkerPartitionLocationInfo
+    controller.shufflePartitionType = new ConcurrentHashMap[String, PartitionType]()
+    controller.shufflePushDataTimeout = new ConcurrentHashMap[String, Long]()
+    controller.shutdown = new AtomicBoolean(false)
+    controller
+  }
+
+  private def withDiskFile(
+      gracefulShutdown: Boolean,
+      workingDirCount: Int = 1,
+      initializeMemoryManager: Boolean = false)(
       run: (StorageManager, DiskFileInfo, CelebornConf) => Unit): Unit = {
     val root = Files.createTempDirectory("committed-file-info-")
     val recoveryDir = Files.createDirectory(root.resolve("recovery"))
     val conf = new CelebornConf()
-      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_DIRS, (1 to workingDirCount).map(i => root.resolve(s"data-$i").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      // Closing the monitor would leave the shared device check pool terminated.
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
       .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, gracefulShutdown)
       .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, recoveryDir.toString)
       .set(WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, TimeUnit.HOURS.toMillis(1))
     val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    var testMemoryManager: Option[MemoryManager] = None
     try {
+      if (initializeMemoryManager && MemoryManager.instance() == null) {
+        testMemoryManager = Some(MemoryManager.initialize(conf, storageManager, null))
+      }
       storageManager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
       val (_, fileInfo, _) = storageManager.createDiskFile(
         genPartitionLocation(0, Array(0L)),
@@ -401,10 +1047,17 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         partitionSplitEnabled = false)
       run(storageManager, fileInfo, conf)
     } finally {
-      storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet(), cleanDB = false)
-      storageManager.committedFileInfos.clear()
-      storageManager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
-      JavaUtils.deleteRecursively(root.toFile)
+      try {
+        storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet(), cleanDB = false)
+        storageManager.committedFileInfos.clear()
+        storageManager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        JavaUtils.deleteRecursively(root.toFile)
+      } finally {
+        testMemoryManager.foreach { memoryManager =>
+          try memoryManager.close()
+          finally MemoryManager.reset()
+        }
+      }
     }
   }
 

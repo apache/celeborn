@@ -158,4 +158,26 @@ class CelebornCliExitCodeSuite extends CelebornFunSuite {
     }
     assert(CliConfigManager.cliConfigFilePath == configDir.resolve("cli.conf").toString)
   }
+
+  test("reloading CLI configuration drops removed aliases") {
+    val property = "celeborn.testing.cli.config.file"
+    val originalPath = CliConfigManager.cliConfigFilePath
+    val path = configDir.resolve("reload.conf")
+    sys.props.put(property, path.toString)
+    try {
+      Files.write(
+        path,
+        "keep=localhost:9098\nremoved=localhost:9099\n"
+          .getBytes(StandardCharsets.UTF_8))
+      val manager = new CliConfigManager
+      assert(manager.get("removed").contains("localhost:9099"))
+
+      Files.write(path, "keep=localhost:9098\n".getBytes(StandardCharsets.UTF_8))
+      assert(manager.get("removed").isEmpty)
+      assert(manager.get("keep").contains("localhost:9098"))
+    } finally {
+      sys.props.put(property, originalPath)
+    }
+  }
+
 }
