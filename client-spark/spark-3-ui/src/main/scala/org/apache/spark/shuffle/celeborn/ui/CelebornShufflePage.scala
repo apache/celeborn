@@ -314,8 +314,10 @@ private class CommitInfosTable(
     if (visibleRows.isEmpty) Nil
     else renderSection("Celeborn Commit Infos") {
       <p>{s"Retained ${visibleRows.size} records."}</p> ++
-        <p>File totals include primary and replica files at or above the worker's
-          minimum size for partition estimates (8 MiB by default).</p> ++ renderPage()
+        <p>Commit Time measures the final parallel file commit, including retries.
+          It excludes the wait for earlier batches to finish.</p> ++
+        <p>File totals include earlier batches. Workers count primary and replica files at or above
+          the minimum size for partition estimates (8 MiB by default).</p> ++ renderPage()
     }
 
   override def row(commit: ShuffleCommitUIData): Seq[Node] = {

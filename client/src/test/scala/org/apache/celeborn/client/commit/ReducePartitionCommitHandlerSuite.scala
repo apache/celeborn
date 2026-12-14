@@ -18,17 +18,19 @@
 package org.apache.celeborn.client.commit
 
 import java.nio.ByteBuffer
-import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, ThreadPoolExecutor}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, FutureTask, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, eq => eqTo}
-import org.mockito.Mockito.{doAnswer, doCallRealMethod, mock, never, spy, times, verify, when}
+import org.mockito.Mockito.{doCallRealMethod, mock, never, spy, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
+import org.scalatest.time.SpanSugar.convertIntToGrainOfTime
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.client.{CommitManager, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
@@ -43,104 +45,167 @@ import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionType, St
 import org.apache.celeborn.common.protocol.message.ControlMessages
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, GetReducerFileGroupResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.rpc.RpcEndpointRef
 import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RemoteNettyRpcCallContext}
 import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils}
 
 class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
   private val shuffleId = 1
+  private val fileSize = 16L * 1024 * 1024
+
+  private class CommitFixture(batchEnabled: Boolean) {
+    val conf = new CelebornConf()
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_COMMIT_PARTITION_ENABLED, batchEnabled)
+      .set(CelebornConf.CLIENT_BATCH_HANDLED_COMMIT_PARTITION_INTERVAL, 50L)
+      .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, false)
+    val lifecycleManager = mock(classOf[LifecycleManager])
+    val allocatedWorker = worker("allocated")
+    allocatedWorker.endpoint = mock(classOf[RpcEndpointRef])
+    val locations = Seq(2, 5).zipWithIndex.map { case (epoch, partitionId) =>
+      new PartitionLocation(
+        partitionId,
+        epoch,
+        allocatedWorker.host,
+        allocatedWorker.rpcPort,
+        allocatedWorker.pushPort,
+        allocatedWorker.fetchPort,
+        allocatedWorker.replicatePort,
+        PartitionLocation.Mode.PRIMARY)
+    }
+    val allocation = new ShufflePartitionLocationInfo(allocatedWorker)
+    allocation.addPrimaryPartitions(locations.asJava)
+    val workers = JavaUtils.newConcurrentHashMap[String, ShufflePartitionLocationInfo]()
+    workers.put(allocatedWorker.toUniqueId, allocation)
+    val allocatedWorkers = new ShuffleAllocatedWorkers()
+    allocatedWorkers.put(shuffleId, workers)
+    val latest = JavaUtils.newConcurrentHashMap[Int, ConcurrentHashMap[Int, PartitionLocation]]()
+    val partitions = JavaUtils.newConcurrentHashMap[Int, PartitionLocation]()
+    locations.foreach(location => partitions.put(location.getId, location))
+    latest.put(shuffleId, partitions)
+    when(lifecycleManager.getPartitionType(shuffleId)).thenReturn(PartitionType.REDUCE)
+    when(lifecycleManager.shuffleAllocatedWorkers).thenReturn(allocatedWorkers)
+    when(lifecycleManager.latestPartitionLocation).thenReturn(latest)
+    doCallRealMethod().when(lifecycleManager).registerShuffleCommitListener(
+      any(classOf[ShuffleCommitListener]))
+    doCallRealMethod().when(lifecycleManager).reportShuffleCommit(
+      anyInt(),
+      anyLong(),
+      any(classOf[ShuffleCommittedInfo]),
+      anyBoolean())
+    val observations = ArrayBuffer.empty[(Int, Long, Long, Long, Int, Int, Boolean)]
+    lifecycleManager.registerShuffleCommitListener((id, elapsed, files, bytes, min, max, lost) =>
+      observations += ((id, elapsed, files, bytes, min, max, lost)))
+    val pool = ThreadUtils.newDaemonFixedThreadPool(1, "commit-info-test")
+    when(lifecycleManager.rpcSharedThreadPool).thenReturn(pool)
+    val tracker = new WorkerStatusTracker(conf, lifecycleManager)
+    when(lifecycleManager.workerStatusTracker).thenReturn(tracker)
+    val commitManager = new CommitManager("test-app", conf, lifecycleManager)
+
+    def response(
+        committed: Seq[PartitionLocation],
+        failed: Seq[PartitionLocation] = Nil): CommitFilesResponse = {
+      val storage = committed.map { location =>
+        val info = new StorageInfo(StorageInfo.Type.HDD, true, s"/${location.getUniqueId}")
+        info.setFileSize(fileSize)
+        location.getUniqueId -> info
+      }.toMap
+      val status = if (failed.nonEmpty) StatusCode.PARTIAL_SUCCESS else StatusCode.SUCCESS
+      CommitFilesResponse(
+        status,
+        committed.map(_.getUniqueId).asJava,
+        Seq.empty[String].asJava,
+        failed.map(_.getUniqueId).asJava,
+        Seq.empty[String].asJava,
+        committedPrimaryStorageInfos = storage.asJava,
+        totalWritten = committed.size * fileSize,
+        fileCount = committed.size)
+    }
+  }
+
+  private def withCommitFixture(batchEnabled: Boolean)(run: CommitFixture => Unit): Unit = {
+    val fixture = new CommitFixture(batchEnabled)
+    import fixture._
+    commitManager.start()
+    try {
+      commitManager.registerShuffle(
+        shuffleId,
+        numMappers = 1,
+        isSegmentGranularityVisible = false,
+        numPartitions = locations.size)
+      run(fixture)
+    } finally {
+      try commitManager.stop()
+      finally ThreadUtils.shutdown(pool)
+    }
+  }
 
   Seq(false, true).foreach { dataLost =>
     val result = if (dataLost) "missing shuffle data" else "success"
     test(s"report final commit result once for $result") {
-      val conf = new CelebornConf()
-        .set(CelebornConf.CLIENT_BATCH_HANDLE_COMMIT_PARTITION_ENABLED, false)
-        .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, false)
-      val lifecycleManager = mock(classOf[LifecycleManager])
-      val allocatedWorker = worker("allocated")
-      val locations = Seq(2, 5).zipWithIndex.map { case (epoch, partitionId) =>
-        new PartitionLocation(
-          partitionId,
-          epoch,
-          allocatedWorker.host,
-          allocatedWorker.rpcPort,
-          allocatedWorker.pushPort,
-          allocatedWorker.fetchPort,
-          allocatedWorker.replicatePort,
-          PartitionLocation.Mode.PRIMARY)
-      }
-      val allocation = new ShufflePartitionLocationInfo(allocatedWorker)
-      allocation.addPrimaryPartitions(locations.asJava)
-      val workers = JavaUtils.newConcurrentHashMap[String, ShufflePartitionLocationInfo]()
-      workers.put(allocatedWorker.toUniqueId, allocation)
-      val allocatedWorkers = new ShuffleAllocatedWorkers()
-      allocatedWorkers.put(shuffleId, workers)
-      val latest = JavaUtils.newConcurrentHashMap[Int, ConcurrentHashMap[Int, PartitionLocation]]()
-      val partitions = JavaUtils.newConcurrentHashMap[Int, PartitionLocation]()
-      locations.foreach(location => partitions.put(location.getId, location))
-      latest.put(shuffleId, partitions)
-      when(lifecycleManager.getPartitionType(shuffleId)).thenReturn(PartitionType.REDUCE)
-      when(lifecycleManager.shuffleAllocatedWorkers).thenReturn(allocatedWorkers)
-      when(lifecycleManager.latestPartitionLocation).thenReturn(latest)
-      doCallRealMethod().when(lifecycleManager).registerShuffleCommitListener(
-        any(classOf[ShuffleCommitListener]))
-      doCallRealMethod().when(lifecycleManager).reportShuffleCommit(
-        anyInt(),
-        anyLong(),
-        any(classOf[ShuffleCommittedInfo]),
-        anyBoolean())
-      val observations = ArrayBuffer.empty[(Int, Long, Long, Long, Int, Int, Boolean)]
-      lifecycleManager.registerShuffleCommitListener((id, elapsed, files, bytes, min, max, lost) =>
-        observations += ((id, elapsed, files, bytes, min, max, lost)))
-      val pool = ThreadUtils.newDaemonFixedThreadPool(1, "commit-info-test")
-      when(lifecycleManager.rpcSharedThreadPool).thenReturn(pool)
-      val commitManager = new CommitManager("test-app", conf, lifecycleManager)
-      commitManager.start()
-      try {
-        commitManager.registerShuffle(
-          shuffleId,
-          numMappers = 1,
-          isSegmentGranularityVisible = false,
-          numPartitions = locations.size)
-        val handler = spy[ReducePartitionCommitHandler](
-          commitManager.getCommitHandler(shuffleId).asInstanceOf[ReducePartitionCommitHandler])
+      withCommitFixture(batchEnabled = false) { fixture =>
+        import fixture._
         val committed = if (dataLost) locations.take(1) else locations
         val failed = if (dataLost) locations.drop(1) else Seq.empty
-        val fileSize = 16L * 1024 * 1024
-        val storage = committed.map { location =>
-          val info = new StorageInfo(StorageInfo.Type.HDD, true, s"/${location.getUniqueId}")
-          info.setFileSize(fileSize)
-          location.getUniqueId -> info
-        }.toMap
-        val status = if (dataLost) StatusCode.PARTIAL_SUCCESS else StatusCode.SUCCESS
-        val response = CommitFilesResponse(
-          status,
-          committed.map(_.getUniqueId).asJava,
-          Seq.empty[String].asJava,
-          failed.map(_.getUniqueId).asJava,
-          Seq.empty[String].asJava,
-          committedPrimaryStorageInfos = storage.asJava,
-          totalWritten = committed.size * fileSize,
-          fileCount = committed.size)
-        doAnswer(new Answer[Future[CommitFilesResponse]] {
-          override def answer(invocation: InvocationOnMock): Future[CommitFilesResponse] =
-            Future.successful(response)
-        }).when(handler).commitFiles(
-          eqTo(allocatedWorker),
-          any(classOf[CommitFiles]),
-          eqTo(false))
+        when(allocatedWorker.endpoint.ask[CommitFilesResponse](any(), any())(any()))
+          .thenReturn(Future.successful(response(committed, failed)))
 
-        assert(handler.tryFinalCommit(shuffleId, _ => ()))
-        assert(handler.isStageDataLost(shuffleId) == dataLost)
-        assert(!handler.tryFinalCommit(shuffleId, _ => ()))
+        assert(commitManager.tryFinalCommit(shuffleId))
+        assert(commitManager.isStageDataLost(shuffleId) == dataLost)
+        assert(!commitManager.tryFinalCommit(shuffleId))
         assert(observations.size == 1)
         val (id, elapsed, files, bytes, min, max, lost) = observations.head
         assert(elapsed >= 0L)
         assert((id, files, bytes, min, max, lost) ==
           ((shuffleId, committed.size.toLong, committed.size * fileSize, 2, 5, dataLost)))
-      } finally {
-        try commitManager.stop()
-        finally ThreadUtils.shutdown(pool)
       }
+    }
+  }
+
+  test("commit time excludes the wait for a hard-split batch but totals include its files") {
+    withCommitFixture(batchEnabled = true) { fixture =>
+      import fixture._
+      val batchSent = new CountDownLatch(1)
+      val batchReply = Promise[CommitFilesResponse]()
+      when(allocatedWorker.endpoint.ask[CommitFilesResponse](any(), any())(any()))
+        .thenAnswer((call: InvocationOnMock) => {
+          val ids = call.getArgument[CommitFiles](0).primaryIds.asScala
+          if (ids == Seq(locations.head.getUniqueId)) {
+            batchSent.countDown()
+            batchReply.future
+          } else {
+            require(ids == Seq(locations.last.getUniqueId), s"Unexpected final commit: $ids")
+            Future.successful(response(locations.tail))
+          }
+        })
+
+      commitManager.registerCommitPartitionRequest(
+        shuffleId,
+        locations.head,
+        Some(StatusCode.HARD_SPLIT))
+      val info = commitManager.committedPartitionInfo.get(shuffleId)
+      val stageEnd = new FutureTask[Boolean](() => commitManager.tryFinalCommit(shuffleId))
+      val thread = new Thread(stageEnd, "test-stage-end")
+      thread.setDaemon(true)
+      val beforeBatchReplyMs =
+        try {
+          assert(batchSent.await(10, TimeUnit.SECONDS))
+          val start = System.nanoTime()
+          thread.start()
+          // The final request has accounted for one file and stage end is waiting for the batch.
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            assert(info.currentShuffleFileCount.sum() == 1L)
+            assert(thread.getState == Thread.State.TIMED_WAITING)
+          }
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        } finally {
+          batchReply.success(response(locations.take(1)))
+        }
+
+      assert(stageEnd.get(10, TimeUnit.SECONDS))
+      assert(observations.size == 1)
+      val (_, elapsed, files, bytes, _, _, lost) = observations.head
+      assert(elapsed >= 0L && elapsed <= beforeBatchReplyMs)
+      assert((files, bytes, lost) == ((2L, 2 * fileSize, false)))
     }
   }
 
