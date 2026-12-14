@@ -685,9 +685,10 @@ class CelebornPluginSuite {
       val succeededRow = (
         """<td>7</td>\s*<td>0 ms</td>\s*<td></td>\s*<td></td>\s*<td></td>\s*""" +
           """<td class="text-success">\s*Success\s*</td>""").r
-      assertTrue(second.contains("/stages/stage/?id=6&amp;attempt=0"))
-      assertFalse(second.contains("/stages/stage/?id=6&amp;attempt=1"))
+      assertTrue(second.contains("<td>6-0</td>"))
+      assertFalse(second.contains("<td>6-1</td>"))
       assertTrue(second.contains("Files (Total Size)"))
+      assertTrue(second.contains("primary and replica files"))
       assertTrue(second.contains("Min Partition Epoch"))
       assertTrue(second.contains("Max Partition Epoch"))
       assertTrue(succeededRow.findFirstIn(second).isDefined)
@@ -697,7 +698,7 @@ class CelebornPluginSuite {
         second.contains("registered.page=2&amp;registered.pageSize=1&amp;sparkShuffleId=1"))
 
       val firstCommitPage = page(ui, params + ("commits.page" -> "1"))
-      assertTrue(firstCommitPage.contains("/stages/stage/?id=6&amp;attempt=0"))
+      assertTrue(firstCommitPage.contains("<td>6-0</td>"))
       assertTrue(lostRow.findFirstIn(firstCommitPage).isDefined)
 
       val zero =

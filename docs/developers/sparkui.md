@@ -49,7 +49,7 @@ With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle ID
 
 **Spark fallback** takes precedence over the Celeborn fetch status. The cell is blank when there is no recorded status and the shuffle did not fall back to Spark.
 
-**Celeborn Commit Infos** shows the final commit for each retained Celeborn reduce shuffle ID. **Commit Time** measures the final parallel file commit, including its retries. **Files (Total Size)** sums the file counts and sizes reported by workers for the shuffle. Workers count files at or above `celeborn.master.estimatedPartitionSize.minSize`, which defaults to 8 MiB. **Min Partition Epoch** and **Max Partition Epoch** summarize the latest successfully allocated primary location for each tracked partition. **Result** comes from the final data-loss check.
+**Celeborn Commit Infos** shows the final commit for each retained Celeborn reduce shuffle ID. **Commit Time** measures the final parallel file commit, including its retries. **Files (Total Size)** sums the file counts and sizes reported by workers for the shuffle. Workers count primary and replica files at or above `celeborn.master.estimatedPartitionSize.minSize`, which defaults to 8 MiB. **Min Partition Epoch** and **Max Partition Epoch** summarize the latest successfully allocated primary location for each tracked partition. **Result** comes from the final data-loss check.
 
 The table retains up to `spark.ui.retainedStages` commit results and shows the most recently reported results first. Fields missing from older event logs are blank.
 

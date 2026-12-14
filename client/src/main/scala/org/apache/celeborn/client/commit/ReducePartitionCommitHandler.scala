@@ -201,21 +201,19 @@ class ReducePartitionCommitHandler(
   override def tryFinalCommit(
       shuffleId: Int,
       recordWorkerFailure: ShuffleFailedWorkers => Unit): Boolean = {
-    if (isStageEnd(shuffleId)) {
-      logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+    // Claim the shuffle before checking completion so a racing commit cannot finish
+    // and clear its in-process marker between the check and the claim.
+    if (!inProcessStageEndShuffleSet.add(shuffleId)) {
+      logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
       return false
-    } else {
-      inProcessStageEndShuffleSet.synchronized {
-        if (inProcessStageEndShuffleSet.contains(shuffleId)) {
-          logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
-          return false
-        } else {
-          inProcessStageEndShuffleSet.add(shuffleId)
-        }
-      }
     }
 
     try {
+      if (isStageEnd(shuffleId)) {
+        logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+        return false
+      }
+
       // ask allLocations workers holding partitions to commit files
       val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
       val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)

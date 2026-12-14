@@ -313,7 +313,9 @@ private class CommitInfosTable(
   def render(): Seq[Node] =
     if (visibleRows.isEmpty) Nil
     else renderSection("Celeborn Commit Infos") {
-      <p>{s"Retained ${visibleRows.size} records."}</p> ++ renderPage()
+      <p>{s"Retained ${visibleRows.size} records."}</p> ++
+        <p>File totals include primary and replica files at or above the worker's
+          minimum size for partition estimates (8 MiB by default).</p> ++ renderPage()
     }
 
   override def row(commit: ShuffleCommitUIData): Seq[Node] = {

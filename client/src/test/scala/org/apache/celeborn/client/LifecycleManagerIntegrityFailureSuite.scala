@@ -30,6 +30,7 @@ import org.mockito.Mockito._
 import org.mockito.invocation.InvocationOnMock
 
 import org.apache.celeborn.CelebornFunSuite
+import org.apache.celeborn.client.commit.CommitHandler
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, SHUFFLE_DATA_LOST, UNAVAILABLE}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
@@ -68,6 +69,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     setField(manager, "unregisterShuffleCallback", None)
     setField(manager, "validateCelebornShuffleIdForClean", None)
     setField(manager, "clientSource", None)
+    setField(manager, "shuffleCommitListener", None)
     manager.registerReportTaskShuffleFetchFailurePreCheck(new java.util.function.Function[
       java.lang.Long,
       Boolean] {
@@ -381,6 +383,31 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
         }
         assert(observations.isEmpty)
       }
+    }
+  }
+
+  test("overlapping stage-end requests report only one final commit") {
+    withCommitManager { (manager, commit, _) =>
+      val id = 10
+      manager.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+      setField(manager, "latestPartitionLocation", JavaUtils.newConcurrentHashMap())
+      val reports = new AtomicInteger()
+      manager.registerShuffleCommitListener((_, _, _, _, _, _, _) => reports.incrementAndGet())
+      commit.registerShuffle(id, 2, false, 1)
+
+      // Let a second request run after the first has read the stage-end flag.
+      val first = spy[CommitHandler](commit.getCommitHandler(id))
+      val second = new FutureTask[Boolean](() => commit.tryFinalCommit(id))
+      doAnswer((invocation: InvocationOnMock) => {
+        val ended = invocation.callRealMethod()
+        new Thread(second, "concurrent-stage-end").start()
+        second.get(10, TimeUnit.SECONDS)
+        ended
+      }).when(first).isStageEnd(id)
+
+      val committed = first.tryFinalCommit(id, _ => ())
+      assert(committed != second.get(10, TimeUnit.SECONDS))
+      assert(reports.get() == 1)
     }
   }
 
