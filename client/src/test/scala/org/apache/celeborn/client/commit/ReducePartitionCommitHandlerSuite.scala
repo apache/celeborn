@@ -26,7 +26,7 @@ import scala.concurrent.{Future, Promise}
 
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, eq => eqTo}
-import org.mockito.Mockito.{doCallRealMethod, mock, never, spy, times, verify, when}
+import org.mockito.Mockito.{doAnswer, doCallRealMethod, mock, never, spy, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
@@ -46,7 +46,7 @@ import org.apache.celeborn.common.protocol.message.ControlMessages
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, GetReducerFileGroupResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.RpcEndpointRef
-import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RemoteNettyRpcCallContext}
+import org.apache.celeborn.common.rpc.netty.{LocalNettyRpcCallContext, NettyRpcEnv, RemoteNettyRpcCallContext}
 import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils}
 
 class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
@@ -91,6 +91,7 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
       anyInt(),
       anyLong(),
       any(classOf[ShuffleCommittedInfo]),
+      any(),
       anyBoolean())
     val observations = ArrayBuffer.empty[(Int, Long, Long, Long, Int, Int, Boolean)]
     lifecycleManager.registerShuffleCommitListener((id, elapsed, files, bytes, min, max, lost) =>
@@ -100,6 +101,10 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
     val tracker = new WorkerStatusTracker(conf, lifecycleManager)
     when(lifecycleManager.workerStatusTracker).thenReturn(tracker)
     val commitManager = new CommitManager("test-app", conf, lifecycleManager)
+
+    def reportedEpochs: List[(Int, Int)] = observations.map {
+      case (_, _, _, _, min, max, _) => (min, max)
+    }.toList
 
     def response(
         committed: Seq[PartitionLocation],
@@ -161,6 +166,53 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
     }
   }
 
+  test("report the highest primary epoch per partition in the final commit") {
+    withCommitFixture(batchEnabled = false) { fixture =>
+      import fixture._
+      val split = new PartitionLocation(locations.head)
+      split.setEpoch(7)
+      allocation.addPrimaryPartitions(List(split).asJava)
+      partitions.put(split.getId, split)
+      when(allocatedWorker.endpoint.ask[CommitFilesResponse](any(), any())(any()))
+        .thenReturn(Future.successful(response(locations :+ split)))
+
+      assert(commitManager.tryFinalCommit(shuffleId))
+      // Partition 0 has epochs 2 and 7. Partition 1 has epoch 5.
+      assert(reportedEpochs == List((5, 7)))
+    }
+  }
+
+  test("a late allocation during a reducer reply cannot change the final commit epochs") {
+    withCommitFixture(batchEnabled = false) { fixture =>
+      import fixture._
+      when(allocatedWorker.endpoint.ask[CommitFilesResponse](any(), any())(any()))
+        .thenReturn(Future.successful(response(locations)))
+      val reader = mock(classOf[LocalNettyRpcCallContext])
+      doAnswer((_: InvocationOnMock) => {
+        val late = new PartitionLocation(locations.head)
+        late.setEpoch(9)
+        allocation.addPrimaryPartitions(List(late).asJava)
+        partitions.put(late.getId, late)
+        null
+      }).when(reader).reply(any())
+      commitManager.handleGetReducerFileGroup(reader, shuffleId, SerdeVersion.V1)
+      verify(reader, never()).reply(any())
+
+      assert(commitManager.tryFinalCommit(shuffleId))
+      assert(partitions.get(0).getEpoch == 9)
+      assert(reportedEpochs == List((2, 5)))
+    }
+  }
+
+  test("report no epoch bounds when the final commit has no primary locations") {
+    withCommitFixture(batchEnabled = false) { fixture =>
+      import fixture._
+      allocation.removeAllPrimaryPartitions()
+      assert(commitManager.tryFinalCommit(shuffleId))
+      assert(reportedEpochs == List((-1, -1)))
+    }
+  }
+
   test("commit time excludes the wait for a hard-split batch but totals include its files") {
     withCommitFixture(batchEnabled = true) { fixture =>
       import fixture._
@@ -206,6 +258,7 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
       val (_, elapsed, files, bytes, _, _, lost) = observations.head
       assert(elapsed >= 0L && elapsed <= beforeBatchReplyMs)
       assert((files, bytes, lost) == ((2L, 2 * fileSize, false)))
+      assert(reportedEpochs == List((2, 5)))
     }
   }
 

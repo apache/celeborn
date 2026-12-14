@@ -94,6 +94,8 @@ class CelebornRegisteredShufflesSuite extends SparkTestBase {
             val current = store.shuffleCommits()
             assert(current.map(_.shuffleId).sorted == Seq(oldId, newId).sorted)
             assert(!current.exists(_.dataLost))
+            // Neither shuffle splits a partition. Epoch zero must survive the UI event.
+            assert(current.forall(c => c.minEpoch.contains(0) && c.maxEpoch.contains(0)))
             current
           }
           (rows, commits)

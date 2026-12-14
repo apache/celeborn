@@ -999,24 +999,24 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       shuffleId: Int,
       commitFilesTimeMs: Long,
       committed: ShuffleCommittedInfo,
+      primaryLocations: util.Collection[PartitionLocation],
       dataLost: Boolean): Unit = {
     shuffleCommitListener.foreach { listener =>
       try {
-        val partitions = Option(latestPartitionLocation.get(shuffleId))
-          .iterator.flatMap(_.values().iterator().asScala)
-        var minEpoch = Int.MaxValue
-        var maxEpoch = -1
-        partitions.foreach { location =>
-          minEpoch = math.min(minEpoch, location.getEpoch)
-          maxEpoch = math.max(maxEpoch, location.getEpoch)
+        // A late split can advance latestPartitionLocation after the commit requests were built.
+        val latestEpochs = mutable.HashMap.empty[Int, Int]
+        primaryLocations.asScala.foreach { location =>
+          val id = location.getId
+          latestEpochs(id) = math.max(latestEpochs.getOrElse(id, -1), location.getEpoch)
         }
+        val epochs = latestEpochs.values
         listener.onShuffleCommitted(
           shuffleId,
           commitFilesTimeMs,
           committed.currentShuffleFileCount.sum(),
           committed.currentShuffleWritten.sum(),
-          if (maxEpoch < 0) -1 else minEpoch,
-          maxEpoch,
+          if (epochs.isEmpty) -1 else epochs.min,
+          if (epochs.isEmpty) -1 else epochs.max,
           dataLost)
       } catch {
         case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)

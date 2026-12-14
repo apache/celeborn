@@ -694,6 +694,8 @@ class CelebornPluginSuite {
       assertTrue(second.contains("primary and replica files"))
       assertTrue(second.contains("Min Partition Epoch"))
       assertTrue(second.contains("Max Partition Epoch"))
+      assertTrue(second.contains("highest primary epoch per partition in the final commit"))
+      assertTrue(second.contains("data skew or write failures"))
       assertTrue(succeededRow.findFirstIn(second).isDefined)
       assertFalse(lostRow.findFirstIn(second).isDefined)
       assertTrue(second.contains("commits.page=2&amp;commits.pageSize=1&amp;sparkShuffleId=1"))

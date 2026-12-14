@@ -51,7 +51,11 @@ With Stage Rerun, a stage attempt can have rows for multiple Celeborn shuffle ID
 
 **Celeborn Commit Infos** shows the final commit for each retained Celeborn reduce shuffle ID. **Commit Time** measures the final parallel file commit, including retries. It excludes any additional time spent waiting for earlier commit batches to finish. Those batches still contribute to **Files (Total Size)** and the final data-loss check that determines **Result**.
 
-Workers count primary and replica files at or above `celeborn.master.estimatedPartitionSize.minSize`, which defaults to 8 MiB. **Min Partition Epoch** and **Max Partition Epoch** summarize the latest successfully allocated primary location for each tracked partition.
+Workers count primary and replica files at or above `celeborn.master.estimatedPartitionSize.minSize`, which defaults to 8 MiB.
+
+**Min Partition Epoch** and **Max Partition Epoch** summarize the highest primary epoch for each partition in the final commit, including locations handled by earlier batches. For example, if one partition has epochs 2 and 7 and another has epoch 5, the table shows 5 and 7. Later allocations do not change these values. Both cells are blank if the commit has no primary locations.
+
+A wide epoch range can help identify data skew because a hot partition may split more often. Reallocations after write failures can also increase epochs. Compare shuffle read sizes across reduce tasks and check for write failures before concluding that the data is skewed.
 
 The table retains up to `spark.ui.retainedStages` commit results and shows the most recently reported results first. Fields missing from older event logs are blank.
 
