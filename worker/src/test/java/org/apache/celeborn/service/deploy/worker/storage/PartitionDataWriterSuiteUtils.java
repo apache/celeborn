@@ -22,7 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 
 import scala.Function0;
 import scala.Tuple4;
@@ -50,7 +50,7 @@ public class PartitionDataWriterSuiteUtils {
         new File(dir, UUID.randomUUID().toString()).getAbsolutePath(),
         StorageInfo.Type.HDD,
         dir,
-        new LocalFileReservation.Shuffle(new ReentrantReadWriteLock()));
+        new LocalFileReservation.Shuffle(new StampedLock()));
   }
 
   public static StorageManager prepareDiskFileTestEnvironment(

@@ -23,6 +23,7 @@ import static org.junit.Assume.assumeTrue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -93,6 +94,26 @@ public class SecureLocalFileOperationsSuiteJ {
     assertThrows(IOException.class, () -> SecureLocalFileOperations.verifyFile(root, file, owner));
     SecureLocalFileOperations.deleteFile(root, file, owner);
     assertTrue(Files.exists(file));
+  }
+
+  @Test
+  public void interruptedWriteKeepsThePartialFileIdentifiableForRollback() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path file = root.resolve("app/0/data");
+    SecureLocalFileOperations.FileIdentity owner =
+        SecureLocalFileOperations.createDataFile(root, file);
+    try (FileChannel channel = SecureLocalFileOperations.openFile(root, file, owner)) {
+      channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+      Files.setLastModifiedTime(
+          file, FileTime.fromMillis(Files.getLastModifiedTime(file).toMillis() + 10000L));
+      Thread.currentThread().interrupt();
+      assertThrows(ClosedByInterruptException.class, () -> channel.write(ByteBuffer.allocate(1)));
+      SecureLocalFileOperations.recordInterruptedWrite(root, file, owner, () -> true);
+    } finally {
+      Thread.interrupted();
+    }
+    SecureLocalFileOperations.deleteFile(root, file, owner);
+    assertFalse(Files.exists(file));
   }
 
   @Test

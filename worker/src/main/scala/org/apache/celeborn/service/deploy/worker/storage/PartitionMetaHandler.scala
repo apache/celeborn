@@ -241,8 +241,11 @@ class MapPartitionMetaHandler(
       try {
         if (indexBuffer.hasRemaining) {
           // map partition synchronously writes file index
-          if (indexChannel != null) while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
-          else if (diskFileInfo.isDFS) {
+          if (indexChannel != null) {
+            LocalFileReservation.requireReservation(diskFileInfo).writeIndex {
+              while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
+            }
+          } else if (diskFileInfo.isDFS) {
             val dfsStream = hadoopFs.append(diskFileInfo.getDfsIndexPath)
             val indexBytes = new Array[Byte](indexBuffer.remaining)
             indexBuffer.get(indexBytes)
@@ -325,15 +328,8 @@ class MapPartitionMetaHandler(
   }
 
   override def beforeDestroy(): Unit = {
-    try {
-      if (indexChannel != null) {
-        LocalFileReservation.requireReservation(diskFileInfo).closeIndexFile(indexChannel)
-      }
-    } catch {
-      case e: IOException =>
-        logger.warn(
-          s"Close channel failed for file ${diskFileInfo.getIndexPath} caused by {}.",
-          e.getMessage)
+    if (indexChannel != null) {
+      LocalFileReservation.requireReservation(diskFileInfo).closeIndexFile(indexChannel)
     }
   }
 

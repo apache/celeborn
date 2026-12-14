@@ -18,13 +18,15 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
-import java.nio.channels.FileChannel
-import java.nio.file.{Files, Paths}
+import java.nio.channels.{ClosedByInterruptException, FileChannel}
+import java.nio.file.{Files, Path, Paths}
 import java.nio.file.attribute.BasicFileAttributes
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.{Lock, ReadWriteLock, ReentrantReadWriteLock}
+import java.util.concurrent.locks.{Lock, StampedLock}
+
+import scala.util.control.NonFatal
 
 import com.google.common.collect.MapMaker
 
@@ -58,10 +60,35 @@ final private[worker] class LocalFileReservation(
     SecureLocalFileOperations.openFile(workingDir.toPath, file, index)
   }
 
-  // Let an in-flight flush finish before recording the last write and closing its channel.
-  def closeDataFile(channel: FileChannel): Unit = channel.synchronized {
-    SecureLocalFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
+  def writeData(write: => Unit): Unit = writeFile(getFile.toPath, data)(write)
+
+  def writeIndex(write: => Unit): Unit = writeFile(Paths.get(getIndexPath), index)(write)
+
+  private def writeFile(
+      path: => Path,
+      owner: SecureLocalFileOperations.FileIdentity)(write: => Unit): Unit = {
+    // An interrupt closes the channel before we can take the usual snapshot. An optimistic
+    // stamp detects cleanup during the write without blocking it on disk I/O.
+    val appStamp = directory.application.tryOptimisticRead()
+    val shuffleStamp = directory.tryOptimisticRead()
+    try write
+    catch {
+      case e: ClosedByInterruptException =>
+        try {
+          SecureLocalFileOperations.recordInterruptedWrite(
+            workingDir.toPath,
+            path,
+            owner,
+            () => directory.validate(shuffleStamp) && directory.application.validate(appStamp))
+        } catch {
+          case NonFatal(error) => e.addSuppressed(error)
+        }
+        throw e
+    }
   }
+
+  def closeDataFile(channel: FileChannel): Unit =
+    SecureLocalFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
 
   def closeIndexFile(channel: FileChannel): Unit =
     SecureLocalFileOperations.closeFile(workingDir.toPath, Paths.get(getIndexPath), index, channel)
@@ -70,7 +97,10 @@ final private[worker] class LocalFileReservation(
 
   def commit(publish: => Unit): Unit = directory.withFiles {
     // Earlier flushes may have used open handles whose paths have since disappeared or changed.
-    SecureLocalFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
+    val size = SecureLocalFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
+    if (size != getFileLength) {
+      throw new IOException(s"Expected $getFileLength bytes at $getFile but found $size")
+    }
     if (index != null) {
       SecureLocalFileOperations.verifyFile(workingDir.toPath, Paths.get(getIndexPath), index)
     }
@@ -93,14 +123,14 @@ final private[worker] class LocalFileReservation(
 private[worker] object LocalFileReservation {
   // Whole-application cleanup takes the parent write lock. Deleting one shuffle only needs
   // exclusive access to that shuffle, so other shuffles can still create and commit files.
-  final class Shuffle(application: ReadWriteLock) {
-    private val lock = new ReentrantReadWriteLock()
-
+  // Cache the lock itself. The read/write views must retain the weakly cached value
+  // through unlock, even when a cleanup task has no live reservation.
+  final class Shuffle(val application: StampedLock) extends StampedLock {
     def withFiles[T](f: => T): T =
-      withLock(application.readLock())(withLock(lock.readLock())(f))
+      withLock(application.asReadLock())(withLock(asReadLock())(f))
 
     def withCleanup[T](f: => T): T =
-      withLock(application.readLock())(withLock(lock.writeLock())(f))
+      withLock(application.asReadLock())(withLock(asWriteLock())(f))
   }
 
   // Cache the physical roots for this Worker. Only aliases of the same application directory
@@ -108,23 +138,18 @@ private[worker] object LocalFileReservation {
   final class Locks {
     private val roots = new ConcurrentHashMap[File, AnyRef]()
     private val applications =
-      new MapMaker().weakValues().makeMap[(AnyRef, String), ReadWriteLock]()
-    private val shuffles = new MapMaker().weakValues().makeMap[(ReadWriteLock, Int), Shuffle]()
+      new MapMaker().weakValues().makeMap[(AnyRef, String), StampedLock]()
+    private val shuffles = new MapMaker().weakValues().makeMap[(StampedLock, Int), Shuffle]()
 
     def shuffle(root: File, appId: String, shuffleId: Int): Shuffle = {
       val application = lockFor(root, appId)
       shuffles.computeIfAbsent((application, shuffleId), _ => new Shuffle(application))
     }
 
-    def withApplicationCleanup[T](root: File, appId: String)(f: => T): T = {
-      // Retain the weakly cached parent until cleanup releases its write lock.
-      val application = lockFor(root, appId)
-      application.writeLock().lock()
-      try f
-      finally application.writeLock().unlock()
-    }
+    def withApplicationCleanup[T](root: File, appId: String)(f: => T): T =
+      withLock(lockFor(root, appId).asWriteLock())(f)
 
-    private def lockFor(root: File, appId: String): ReadWriteLock = {
+    private def lockFor(root: File, appId: String): StampedLock = {
       var identity = roots.get(root)
       if (identity == null) {
         // Resolve the root outside map callbacks so a slow disk cannot block other roots.
@@ -135,7 +160,7 @@ private[worker] object LocalFileReservation {
         roots.put(root, identity)
       }
       val name = Normalizer.normalize(appId, Normalizer.Form.NFD).toLowerCase(Locale.ROOT)
-      applications.computeIfAbsent((identity, name), _ => new ReentrantReadWriteLock())
+      applications.computeIfAbsent((identity, name), _ => new StampedLock())
     }
   }
 

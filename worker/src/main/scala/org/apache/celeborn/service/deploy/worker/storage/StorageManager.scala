@@ -19,9 +19,9 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{FileAlreadyExistsException, Files, Paths}
+import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, Paths}
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, RejectedExecutionException, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import java.util.function.{BiConsumer, IntUnaryOperator}
 
@@ -376,7 +376,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
               logDebug(s"Reload DB: $shuffleKey -> $files")
               diskFileInfos.put(shuffleKey, files)
-              committedFileInfos.put(shuffleKey, files)
+              // New reservations are visible to the Worker before they are committed.
+              committedFileInfos.put(shuffleKey, new ConcurrentHashMap[String, DiskFileInfo](files))
             } else {
               // Retire only the checkpoint. A legacy key cannot identify files to serve or delete.
               logWarning("Skipping a recovered shuffle with an invalid storage identifier.")
@@ -632,6 +633,21 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   def keepUndeletedDiscardedFile(entry: DiscardedFile): Unit = {
     undeletedDiscardedFiles.put(entry.fileInfo.getFilePath, entry)
+  }
+
+  // Never make a shared flusher wait for the shuffle cleanup lock. Keep the entry
+  // available for same-name reuse and expiry even if the disk cleaner has stopped.
+  private[storage] def deferRollback(entry: DiscardedFile): Unit = {
+    val path = entry.fileInfo.getFilePath
+    undeletedDiscardedFiles.putIfAbsent(path, entry)
+    val cleaner = diskOperators.get(DeviceInfo.getMountPoint(path, mountPoints))
+    if (cleaner != null) {
+      try cleaner.execute(() => Utils.tryLogNonFatalError(retryDelete(path, entry)))
+      catch {
+        case _: RejectedExecutionException =>
+          logDebug(s"Disk cleaner stopped before rolling back $path")
+      }
+    }
   }
 
   private def retryDeleteDiscardedFile(path: String): Unit = {
@@ -1006,10 +1022,15 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     while (!deleteSuccess && retryCount <= 3) {
       try {
         FileUtils.deleteDirectory(dir)
+        // FileUtils also returns normally when it cannot traverse a parent directory.
+        if (!Files.notExists(dir.toPath, LinkOption.NOFOLLOW_LINKS)) {
+          throw new IOException(s"Cannot confirm deletion of $dir")
+        }
         deleteSuccess = true
       } catch {
-        case _: IOException =>
+        case e: IOException =>
           retryCount += 1
+          if (retryCount > 3) logWarning(s"Failed to delete directory $dir", e)
       }
     }
     // Once the directory is gone, a retry could refer to an unrelated new reservation.

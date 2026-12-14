@@ -20,7 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{File, FileInputStream}
 import java.nio.ByteBuffer
 import java.nio.file.Files
-import java.util.concurrent.locks.ReentrantReadWriteLock
+import java.util.concurrent.locks.StampedLock
 
 import io.netty.buffer.{ByteBuf, UnpooledByteBufAllocator}
 
@@ -46,7 +46,7 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
       tmpFilePath.toString,
       StorageInfo.Type.HDD,
       tmpFilePath.getParent.toFile,
-      new LocalFileReservation.Shuffle(new ReentrantReadWriteLock()))
+      new LocalFileReservation.Shuffle(new StampedLock()))
 
     val mapMetaHandler =
       new MapPartitionMetaHandler(diskFileInfo, notifier)
@@ -159,7 +159,7 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
       tmpFilePath.toString,
       StorageInfo.Type.HDD,
       tmpFilePath.getParent.toFile,
-      new LocalFileReservation.Shuffle(new ReentrantReadWriteLock()))
+      new LocalFileReservation.Shuffle(new StampedLock()))
 
     val mapMetaHandler =
       new SegmentMapPartitionMetaHandler(diskFileInfo, notifier)

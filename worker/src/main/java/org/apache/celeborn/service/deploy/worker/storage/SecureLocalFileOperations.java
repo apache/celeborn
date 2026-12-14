@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 /**
  * Local shuffle writers use a configured root, which may be a symbolic link. Only the Worker and
@@ -144,6 +145,21 @@ public final class SecureLocalFileOperations {
     return FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
   }
 
+  static void recordInterruptedWrite(
+      Path root, Path file, FileIdentity owner, BooleanSupplier noCleanupDuringWrite)
+      throws IOException {
+    BasicFileAttributes attrs = attributes(checkedPath(root, file, false));
+    // Older providers can report mtime as creation time. Only the interrupted write may
+    // refresh such a snapshot, and only if neither directory was cleaned in the meantime.
+    if (attrs.fileKey() != null
+        && owner.sameFile(attrs)
+        && (owner.snapshot.creationTime().equals(attrs.creationTime())
+            || (attrs.creationTime().equals(attrs.lastModifiedTime())
+                && noCleanupDuringWrite.getAsBoolean()))) {
+      owner.snapshot = attrs;
+    }
+  }
+
   static void closeFile(Path root, Path file, FileIdentity owner, FileChannel channel)
       throws IOException {
     if (!channel.isOpen()) return;
@@ -161,11 +177,12 @@ public final class SecureLocalFileOperations {
     }
   }
 
-  static void verifyFile(Path root, Path file, FileIdentity owner) throws IOException {
-    Path path = checkedPath(root, file, false);
-    if (!owner.matches(attributes(path))) {
+  static long verifyFile(Path root, Path file, FileIdentity owner) throws IOException {
+    BasicFileAttributes attrs = attributes(checkedPath(root, file, false));
+    if (!owner.matches(attrs)) {
       throw new InvalidStoragePathException("Shuffle file reservation changed at " + file);
     }
+    return attrs.size();
   }
 
   static void deleteFile(Path root, Path file, FileIdentity owner) throws IOException {
