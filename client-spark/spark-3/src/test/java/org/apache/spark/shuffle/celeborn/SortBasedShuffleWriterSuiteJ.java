@@ -229,8 +229,9 @@ public class SortBasedShuffleWriterSuiteJ extends CelebornShuffleWriterSuiteBase
       writer.write(records.toIterator());
       assertTrue(writer.stop(true).isDefined());
       client.shutdown();
-      assertEquals(recordCount * 16L, dataSize.value());
-      assertEquals(recordCount * (16L + 4L), tempFile.length());
+      final String writerMode = "sortWriter=" + sortWriter + ", fastWrite=" + fastWrite;
+      assertEquals(writerMode, recordCount * 16L, dataSize.value());
+      assertEquals(writerMode, recordCount * (16L + 4L), tempFile.length());
     } finally {
       writer.stop(false);
       client.shutdown();
