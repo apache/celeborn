@@ -77,6 +77,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       val waitForCleanup = Eventually.timeout(Span(15, Seconds))
       val workingDir = Files.createDirectories(storage.healthyLocalWorkingDirs().head.toPath)
       def pendingFile(key: String): java.nio.file.Path = {
+        val (appId, shuffleId) = Utils.splitShuffleKey(key)
         val file = workingDir.resolve(util.UUID.randomUUID().toString)
         val info = new LocalFileReservation(
           user,
@@ -85,7 +86,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
           file.toString,
           StorageInfo.Type.HDD,
           workingDir.toFile,
-          Utils.splitShuffleKey(key)._1)
+          storage.localFileLocks.shuffle(workingDir.toFile, appId, shuffleId))
         storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(key, info))
         file
       }

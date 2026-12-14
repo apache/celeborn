@@ -325,8 +325,11 @@ class MapPartitionMetaHandler(
   }
 
   override def beforeDestroy(): Unit = {
-    try if (indexChannel != null) indexChannel.close()
-    catch {
+    try {
+      if (indexChannel != null) {
+        LocalFileReservation.requireReservation(diskFileInfo).closeIndexFile(indexChannel)
+      }
+    } catch {
       case e: IOException =>
         logger.warn(
           s"Close channel failed for file ${diskFileInfo.getIndexPath} caused by {}.",

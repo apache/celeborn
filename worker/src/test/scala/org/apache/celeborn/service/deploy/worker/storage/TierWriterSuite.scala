@@ -22,6 +22,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
@@ -264,7 +265,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       root.resolve("data").toString,
       StorageInfo.Type.HDD,
       root.toFile,
-      "app1-1")
+      new LocalFileReservation.Shuffle(new ReentrantReadWriteLock()))
     val numPendingWriters = new AtomicInteger()
     val flushNotifier = new FlushNotifier()
     val source = new WorkerSource(celebornConf)
@@ -423,7 +424,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
         filePath,
         StorageInfo.Type.HDD,
         dir.toFile,
-        "app1-1")
+        new LocalFileReservation.Shuffle(new ReentrantReadWriteLock()))
       new LocalTierWriter(
         conf,
         new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled, fileInfo),

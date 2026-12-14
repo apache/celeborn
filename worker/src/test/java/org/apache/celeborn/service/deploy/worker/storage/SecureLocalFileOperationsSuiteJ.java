@@ -28,6 +28,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +53,7 @@ public class SecureLocalFileOperationsSuiteJ {
         SecureLocalFileOperations.createDataFile(root, data);
     try (FileChannel channel = SecureLocalFileOperations.openFile(root, data, owner)) {
       channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+      SecureLocalFileOperations.closeFile(root, data, owner, channel);
     }
     assertThrows(
         FileAlreadyExistsException.class,
@@ -62,6 +64,7 @@ public class SecureLocalFileOperationsSuiteJ {
         SecureLocalFileOperations.createIndexFile(root, index);
     try (FileChannel channel = SecureLocalFileOperations.openFile(root, index, indexOwner)) {
       channel.write(ByteBuffer.wrap(new byte[] {4}));
+      SecureLocalFileOperations.closeFile(root, index, indexOwner, channel);
     }
     assertThrows(
         FileAlreadyExistsException.class,
@@ -71,6 +74,25 @@ public class SecureLocalFileOperationsSuiteJ {
     assertThrows(
         NoSuchFileException.class, () -> SecureLocalFileOperations.openFile(root, data, owner));
     assertArrayEquals(new byte[] {4}, Files.readAllBytes(index));
+  }
+
+  @Test
+  public void rollbackRequiresTheSnapshotTakenBeforeClose() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path file = root.resolve("app/0/data");
+    SecureLocalFileOperations.FileIdentity owner =
+        SecureLocalFileOperations.createDataFile(root, file);
+    try (FileChannel channel = SecureLocalFileOperations.openFile(root, file, owner)) {
+      channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+      SecureLocalFileOperations.closeFile(root, file, owner, channel);
+    }
+    SecureLocalFileOperations.verifyFile(root, file, owner);
+    // Same file key and size, but a later write must no longer be attributed to this writer.
+    Files.setLastModifiedTime(
+        file, FileTime.fromMillis(Files.getLastModifiedTime(file).toMillis() + 10000L));
+    assertThrows(IOException.class, () -> SecureLocalFileOperations.verifyFile(root, file, owner));
+    SecureLocalFileOperations.deleteFile(root, file, owner);
+    assertTrue(Files.exists(file));
   }
 
   @Test
@@ -141,6 +163,7 @@ public class SecureLocalFileOperationsSuiteJ {
     Path data = shuffle.resolve("data");
     Path index = shuffle.resolve("data.index");
     try {
+      Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("r-x------"));
       Files.setPosixFilePermissions(app, PosixFilePermissions.fromString("-wx------"));
       assumeFalse("current user can still read the directory", Files.isReadable(app));
       SecureLocalFileOperations.FileIdentity owner =
@@ -152,11 +175,21 @@ public class SecureLocalFileOperationsSuiteJ {
           FileChannel indexChannel = SecureLocalFileOperations.openFile(root, index, indexOwner)) {
         channel.write(ByteBuffer.wrap(new byte[] {5}));
         indexChannel.write(ByteBuffer.wrap(new byte[] {6}));
+        // A provisioned directory may stop allowing new files once both names are reserved.
+        Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("--x------"));
+        Files.setLastModifiedTime(
+            data, FileTime.fromMillis(Files.getLastModifiedTime(data).toMillis() + 10000L));
+        SecureLocalFileOperations.closeFile(root, data, owner, channel);
+        SecureLocalFileOperations.closeFile(root, index, indexOwner, indexChannel);
       }
+      SecureLocalFileOperations.verifyFile(root, data, owner);
+      SecureLocalFileOperations.verifyFile(root, index, indexOwner);
+      Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("-wx------"));
       SecureLocalFileOperations.deleteFile(root, data, owner);
       assertFalse(Files.exists(data));
       assertArrayEquals(new byte[] {6}, Files.readAllBytes(index));
     } finally {
+      Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"));
       Files.setPosixFilePermissions(app, PosixFilePermissions.fromString("rwx------"));
       if (Files.exists(shuffle)) {
         Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("rwx------"));

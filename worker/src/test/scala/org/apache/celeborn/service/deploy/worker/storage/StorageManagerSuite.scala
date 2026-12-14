@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.{File, IOException}
+import java.nio.ByteBuffer
 import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException}
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
@@ -28,7 +29,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
 
-import io.netty.buffer.Unpooled
+import io.netty.buffer.{CompositeByteBuf, Unpooled}
 import io.netty.util.HashedWheelTimer
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.FileSystem
@@ -524,6 +525,87 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("rollback waits for a running flush and leaves the file name reusable") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, conf) =>
+      val local = LocalFileReservation.requireReservation(info)
+      val channel = local.openDataFile()
+      val notifier = new FlushNotifier()
+      val flushing = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val buffer = mock[CompositeByteBuf]
+      when(buffer.readableBytes()).thenReturn(3)
+      when(buffer.nioBuffers()).thenAnswer { (_: InvocationOnMock) =>
+        flushing.countDown()
+        assert(resume.await(20, TimeUnit.SECONDS))
+        Array(ByteBuffer.wrap(Array[Byte](1, 2, 3)))
+      }
+      val task = new LocalFlushTask(buffer, channel, notifier, false, new WorkerSource(conf), true)
+      val executor = Executors.newFixedThreadPool(2)
+      try {
+        val writing = executor.submit(new Runnable {
+          override def run(): Unit = task.flush(null)
+        })
+        assert(flushing.await(10, TimeUnit.SECONDS))
+        val closingThread = new AtomicReference[Thread]()
+        val cleanup = executor.submit(new Runnable {
+          override def run(): Unit = {
+            closingThread.set(Thread.currentThread())
+            notifier.setException(new IOException("rolling back"))
+            local.closeDataFile(channel)
+            manager.discardCreatedDiskFile("app-1-0", "0-0-0", info)
+          }
+        })
+        Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
+          assert(notifier.hasException)
+          assert(cleanup.isDone || closingThread.get().getState == Thread.State.BLOCKED)
+        }
+        assert(channel.isOpen)
+        resume.countDown()
+        writing.get(10, TimeUnit.SECONDS)
+        cleanup.get(10, TimeUnit.SECONDS)
+        assert(!channel.isOpen && !info.getFile.exists())
+        assert(manager.undeletedDiscardedFiles.isEmpty)
+        // A second task dequeued before cancellation must not write to the closed channel.
+        task.flush(null)
+        val (_, next, _) = manager.createDiskFile(
+          localSlotLocation(0),
+          "app-1",
+          0,
+          "0-0-0",
+          UserIdentifier("t", "u"),
+          PartitionType.REDUCE,
+          false)
+        assert(next.getFile == info.getFile && next.getFile.isFile && next.getFile.length() == 0L)
+      } finally {
+        resume.countDown()
+        executor.shutdownNow()
+        channel.close()
+      }
+    }
+  }
+
+  test("close cannot publish a data file replaced after an earlier flush") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      val writer = localWriter(manager, "flushed", PartitionType.REDUCE)
+      val path = writer.getDiskFileInfo.getFile.toPath
+      val data = Unpooled.wrappedBuffer(Array.fill[Byte](1024)(5))
+      assert(writer.tryIncrementPendingWrites())
+      try writer.write(data)
+      finally data.release()
+      writer.flush()
+      Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
+        assert(Files.size(path) == 1024)
+      }
+      Files.move(path, path.resolveSibling("original"))
+      val replacement = Array[Byte](1, 2, 3)
+      Files.write(path, replacement)
+      intercept[IOException](writer.close())
+      assert(!manager.committedFileInfos.containsKey("flushed-1"))
+      writer.destroy(new IOException("failed close"))
+      assert(Files.readAllBytes(path).sameElements(replacement))
+    }
+  }
+
   test("an empty writer cannot commit a missing reservation for recovery") {
     withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
       val writer = localWriter(manager, "empty", PartitionType.REDUCE)
@@ -535,10 +617,11 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  test("MAP writers close the index on both successful and failed final flush") {
-    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
-      for (segment <- Seq(false, true); missing <- Seq(false, true)) {
-        val writer = localWriter(manager, s"index-$segment-$missing", PartitionType.MAP, segment)
+  test("MAP writers require both files for commit and always close the index") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      for (segment <- Seq(false, true); missing <- Seq("none", "data", "index")) {
+        val app = s"index-$segment-$missing"
+        val writer = localWriter(manager, app, PartitionType.MAP, segment)
         val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
         handler.pushDataHandShake(2, 32)
         if (segment) {
@@ -549,9 +632,12 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(writer.tryIncrementPendingWrites())
         try writer.write(data)
         finally data.release()
-        if (missing) {
-          Files.delete(writer.getDiskFileInfo.getFile.toPath)
+        if (missing != "none") {
+          val info = writer.getDiskFileInfo
+          Files.delete(if (missing == "data") info.getFile.toPath
+          else new File(info.getIndexPath).toPath)
           intercept[NoSuchFileException](writer.close())
+          assert(!manager.committedFileInfos.containsKey(s"$app-1"))
         } else {
           assert(writer.close() == 32)
         }
@@ -573,7 +659,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           file.toString,
           StorageInfo.Type.HDD,
           root,
-          app)
+          manager.localFileLocks.shuffle(root, app, 1))
         info.createIndexFile().close()
         val index = new File(info.getIndexPath).toPath
         val (replaced, owned) = if (replaceData) (file, index) else (index, file)
@@ -622,6 +708,37 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       val recreated = createFile()
       assert(recreated.getFilePath === fileInfo.getFilePath)
       assert(Files.readAllBytes(index).sameElements(original))
+    }
+  }
+
+  test("periodic cleanup never retries a shared path after another Worker can reuse it") {
+    withDiskFile(gracefulShutdown = false) { (manager, _, conf) =>
+      val previous = StorageManager.hadoopFs
+      val fs = mock[FileSystem]
+      StorageManager.hadoopFs =
+        Map[StorageInfo.Type, FileSystem](StorageInfo.Type.HDFS -> fs).asJava
+      try {
+        val info = new DiskFileInfo(
+          UserIdentifier("tenant", "user"),
+          false,
+          new ReduceFileMeta(conf.shuffleChunkSize),
+          "hdfs://cluster/shared/1/0-0-0",
+          StorageInfo.Type.HDFS)
+        when(fs.exists(info.getDfsPath)).thenReturn(true)
+        val entry = StorageManager.DiscardedFile("shared-1", info)
+        entry.deleteOrKeep(manager, failOnError = false)
+        manager.cleanupExpiredAppDirs(0L)
+        Mockito.verify(fs).delete(info.getDfsPath, false)
+        manager.cleanupExpiredShuffleKey(new util.HashSet(Seq("shared-1").asJava))
+        Mockito.verify(fs, Mockito.times(2)).delete(info.getDfsPath, false)
+        assert(manager.undeletedDiscardedFiles.isEmpty)
+        // A new writer can now own the data, index and success marker at the same paths.
+        Mockito.clearInvocations(fs)
+        manager.cleanupExpiredAppDirs(0L)
+        Mockito.verifyNoInteractions(fs)
+      } finally {
+        StorageManager.hadoopFs = previous
+      }
     }
   }
 
@@ -721,6 +838,46 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         tasks.foreach(_.run())
         assert(fresh.getFile.isFile)
         assert(!Files.exists(orphan))
+      }
+    }
+  }
+
+  test("cleanup does not block reservations in other roots, applications or shuffles") {
+    withDiskFile(gracefulShutdown = false, workingDirCount = 2) { (manager, _, _) =>
+      val roots = manager.healthyLocalWorkingDirs()
+      val locks = manager.localFileLocks
+      val app = "application_1730000000000_0102"
+      // These distinct application IDs shared a lock in the old 1024-stripe pool.
+      val other = "application_1730000000000_0007"
+      val alias = Files.createSymbolicLink(
+        roots.last.toPath.resolveSibling("alias"),
+        Files.createDirectories(roots.last.toPath))
+      val first = locks.shuffle(roots.last, app, 0)
+      assert(first eq locks.shuffle(alias.toFile, "APPLICATION_1730000000000_0102", 0))
+      assert(first ne locks.shuffle(roots.last, other, 0))
+      val writer = Executors.newSingleThreadExecutor()
+      try {
+        // The next reservation goes to the second root, shuffle 1.
+        locks.withApplicationCleanup(roots.head, app) {
+          locks.withApplicationCleanup(roots.last, other) {
+            first.withCleanup {
+              val created = writer.submit(new Callable[File] {
+                override def call(): File = manager.createDiskFile(
+                  localSlotLocation(0),
+                  app,
+                  1,
+                  "0-0-0",
+                  UserIdentifier("t", "u"),
+                  PartitionType.REDUCE,
+                  false)._2.getFile
+              })
+              val file = created.get(10, TimeUnit.SECONDS)
+              assert(file.isFile && file.toPath.startsWith(roots.last.toPath))
+            }
+          }
+        }
+      } finally {
+        writer.shutdownNow()
       }
     }
   }

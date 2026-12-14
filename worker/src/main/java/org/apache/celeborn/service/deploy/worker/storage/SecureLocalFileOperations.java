@@ -26,7 +26,6 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.FileTime;
 import java.util.Objects;
 
 /**
@@ -88,29 +87,29 @@ public final class SecureLocalFileOperations {
     return path;
   }
 
-  /** Identity saved at exclusive creation, before the path is exposed to a writer. */
+  /** Identity saved at exclusive creation and refreshed only while the writer holds the file. */
   static final class FileIdentity {
-    private final Object key;
-    private final FileTime created;
-    private FileTime modified;
+    private BasicFileAttributes snapshot;
 
     private FileIdentity(BasicFileAttributes attrs) {
-      key = attrs.fileKey();
-      created = attrs.creationTime();
-      modified = attrs.lastModifiedTime();
+      snapshot = attrs;
+    }
+
+    void release() {
+      snapshot = null;
+    }
+
+    private boolean sameFile(BasicFileAttributes attrs) {
+      return snapshot != null
+          && attrs.isRegularFile()
+          && Objects.equals(snapshot.fileKey(), attrs.fileKey());
     }
 
     private boolean matches(BasicFileAttributes attrs) {
-      if (!attrs.isRegularFile() || !Objects.equals(key, attrs.fileKey())) {
-        return false;
-      }
-      // Some JDKs report mtime as creationTime. After opening, allow writes to the same file
-      // key, but require an unchanged mtime before first open and between deletion retries.
-      if (modified != null && !modified.equals(attrs.lastModifiedTime())) {
-        return false;
-      }
-      return created.equals(attrs.creationTime())
-          || (key != null && attrs.creationTime().equals(attrs.lastModifiedTime()));
+      return sameFile(attrs)
+          && snapshot.size() == attrs.size()
+          && snapshot.lastModifiedTime().equals(attrs.lastModifiedTime())
+          && snapshot.creationTime().equals(attrs.creationTime());
     }
   }
 
@@ -142,10 +141,31 @@ public final class SecureLocalFileOperations {
     if (!owner.matches(attrs) || attrs.size() != 0) {
       throw new InvalidStoragePathException("Shuffle file reservation changed at " + path);
     }
-    FileChannel channel =
-        FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-    owner.modified = null;
-    return channel;
+    return FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+  }
+
+  static void closeFile(Path root, Path file, FileIdentity owner, FileChannel channel)
+      throws IOException {
+    if (!channel.isOpen()) return;
+    try (FileChannel open = channel) {
+      BasicFileAttributes attrs = attributes(checkedPath(root, file, false));
+      // Some JDKs expose mtime as creationTime. An open handle pins the file key through the
+      // last write. Once closed, neither commit nor rollback may accept a new timestamp.
+      if (!owner.sameFile(attrs)
+          || (attrs.fileKey() == null
+              && !owner.snapshot.creationTime().equals(attrs.creationTime()))
+          || attrs.size() != open.size()) {
+        throw new InvalidStoragePathException("Shuffle file reservation changed at " + file);
+      }
+      owner.snapshot = attrs;
+    }
+  }
+
+  static void verifyFile(Path root, Path file, FileIdentity owner) throws IOException {
+    Path path = checkedPath(root, file, false);
+    if (!owner.matches(attributes(path))) {
+      throw new InvalidStoragePathException("Shuffle file reservation changed at " + file);
+    }
   }
 
   static void deleteFile(Path root, Path file, FileIdentity owner) throws IOException {
@@ -153,11 +173,11 @@ public final class SecureLocalFileOperations {
       Path path = checkedPath(root, file, false);
       BasicFileAttributes attrs = attributes(path);
       if (owner.matches(attrs)) {
-        owner.modified = attrs.lastModifiedTime();
         Files.delete(path);
       }
     } catch (NoSuchFileException missing) {
       // A previous rollback or shuffle cleanup already removed it.
     }
+    owner.release();
   }
 }

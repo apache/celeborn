@@ -172,10 +172,13 @@ abstract class TierWriterBase(
     if (closeStreamsError != null) {
       throw closeStreamsError
     }
+    commitFile()
+    fileInfo.getFileLength
+  }
+
+  protected def commitFile(): Unit = {
     committed = true
     notifyFileCommitted()
-
-    fileInfo.getFileLength
   }
 
   private def ensureNotClosed(): Unit = {
@@ -552,9 +555,12 @@ class LocalTierWriter(
 
   private var channel: FileChannel = _
 
+  private def reservation: LocalFileReservation =
+    LocalFileReservation.requireReservation(diskFileInfo)
+
   private def openChannel(): FileChannel = {
     if (channel == null) {
-      channel = LocalFileReservation.requireReservation(diskFileInfo).openDataFile()
+      channel = reservation.openDataFile()
     }
     channel
   }
@@ -608,7 +614,7 @@ class LocalTierWriter(
         try {
           if (commitFilesFsync) channel.force(false)
         } finally {
-          channel.close()
+          reservation.closeDataFile(channel)
         }
       }
     } finally {
@@ -617,11 +623,14 @@ class LocalTierWriter(
     }
   }
 
+  override protected def commitFile(): Unit =
+    reservation.commit(super.commitFile())
+
   override def notifyFileCommitted(): Unit =
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, diskFileInfo)
 
   override def closeResource(): Unit = {
-    try if (channel != null) channel.close()
+    try if (channel != null) reservation.closeDataFile(channel)
     catch {
       case e: IOException =>
         logWarning(
@@ -631,12 +640,11 @@ class LocalTierWriter(
 
   override def cleanLocalOrDfsFiles(): Unit = {
     try {
-      val local = LocalFileReservation.requireReservation(diskFileInfo)
       if (committed) {
-        local.withCleanup(diskFileInfo.deleteAllFiles(null))
+        reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
       } else {
         // Rollback must leave pre-existing index and sorted files untouched.
-        StorageManager.DiscardedFile(shuffleKey, local).deleteOrKeep(
+        StorageManager.DiscardedFile(shuffleKey, reservation).deleteOrKeep(
           storageManager,
           failOnError = false)
       }

@@ -125,6 +125,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     localDisksSnapshot().filter(_.isHealthy).flatMap(_.dirs)
 
   private val applicationDirectoryLock = new Object
+  private[worker] val localFileLocks = new LocalFileReservation.Locks
   private val activeAppFileCreations = mutable.Map.empty[String, Int]
   // Leave most of the reservation timeout for creating the file writers.
   private val applicationDirectoryWaitNanos = TimeUnit.MILLISECONDS.toNanos(math.min(
@@ -635,7 +636,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   private def retryDeleteDiscardedFile(path: String): Unit = {
     val entry = undeletedDiscardedFiles.get(path)
-    if (entry != null) {
+    if (entry != null && !entry.fileInfo.isDFS) {
       try retryDelete(path, entry)
       catch {
         case NonFatal(e) => throw new FileAlreadyExistsException(path).initCause(e)
@@ -644,17 +645,22 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 
   private def retryDelete(path: String, entry: DiscardedFile): Unit = entry.withCleanup {
-    if (undeletedDiscardedFiles.get(path) eq entry) {
+    if (entry.fileInfo.isDFS) {
+      // Claim a shared path only once at expiry. Another Worker may reuse it afterwards.
+      if (undeletedDiscardedFiles.remove(path, entry)) entry.delete()
+    } else if (undeletedDiscardedFiles.get(path) eq entry) {
       entry.delete()
       undeletedDiscardedFiles.remove(path, entry)
     }
   }
 
-  private def retryDiscardedFiles(shouldRetry: String => Boolean): Unit = {
+  private def retryDiscardedFiles(shouldRetry: DiscardedFile => Boolean): Unit = {
     undeletedDiscardedFiles.asScala.foreach { case (path, entry) =>
-      if (shouldRetry(entry.shuffleKey)) {
+      if (shouldRetry(entry)) {
         try retryDelete(path, entry)
         catch {
+          case NonFatal(e) if entry.fileInfo.isDFS =>
+            logWarning(s"Failed to delete discarded file $path at shuffle expiry.", e)
           case NonFatal(e) => logDebug(s"Discarded file $path still pending cleanup.", e)
         }
       }
@@ -825,7 +831,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
     } {
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
-      retryDiscardedFiles(_ == shuffleKey)
+      retryDiscardedFiles(_.shuffleKey == shuffleKey)
       if (diskFileInfos.containsKey(shuffleKey)) {
         val removedFileInfos = diskFileInfos.remove(shuffleKey)
         val expireStorageTypes = mutable.Set[StorageInfo.Type]()
@@ -841,8 +847,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           diskInfo.status == DiskStatus.HEALTHY
             || diskInfo.status == DiskStatus.HIGH_DISK_USAGE).foreach { diskInfo =>
           diskInfo.dirs.foreach { dir =>
-            val file = new File(dir, s"$appId/$shuffleId")
-            deleteDirectory(file, appId, diskOperators.get(diskInfo.mountPoint))
+            deleteShuffleDirectory(dir, appId, shuffleId, diskOperators.get(diskInfo.mountPoint))
           }
         }
         expireStorageTypes.foreach(storageType => {
@@ -903,8 +908,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   private[worker] def cleanupExpiredAppDirs(expireDuration: Long): Unit = {
     // Expired shuffles are no longer reported in heartbeats. Retry their failed rollbacks here.
-    retryDiscardedFiles(key =>
-      !diskFileInfos.containsKey(key) && Utils.parseShuffleKeyForCleanup(key).isDefined)
+    retryDiscardedFiles(entry =>
+      !entry.fileInfo.isDFS && !diskFileInfos.containsKey(entry.shuffleKey) &&
+        Utils.parseShuffleKeyForCleanup(entry.shuffleKey).isDefined)
     val candidates = localDisksSnapshot()
       .filter(diskInfo =>
         diskInfo.status == DiskStatus.HEALTHY
@@ -920,7 +926,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       candidates,
       expireDuration,
       shuffleKeySet().asScala.iterator.map(key => Utils.splitShuffleKey(key)._1).toSet ++
-        activeAppFileCreations.keySet)(dir => deleteDirectoryWithRetry(dir, dir.getName))
+        activeAppFileCreations.keySet) { dir =>
+      localFileLocks.withApplicationCleanup(dir.getParentFile, dir.getName) {
+        deleteDirectoryWithRetry(dir)
+      }
+    }
   }
 
   private def availableLocalWorkingDir(
@@ -975,36 +985,39 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, fileInfo)
   }
 
-  private def deleteDirectory(dir: File, appId: String, threadPool: ThreadPoolExecutor): Unit = {
+  private def deleteShuffleDirectory(
+      root: File,
+      appId: String,
+      shuffleId: Int,
+      threadPool: ThreadPoolExecutor): Unit = {
+    val dir = new File(root, s"$appId/$shuffleId")
     if (dir.exists()) {
       threadPool.submit(new Runnable {
         override def run(): Unit = {
-          deleteDirectoryWithRetry(dir, appId)
+          localFileLocks.shuffle(root, appId, shuffleId).withCleanup(deleteDirectoryWithRetry(dir))
         }
       })
     }
   }
 
-  private def deleteDirectoryWithRetry(dir: File, appId: String): Unit = {
-    LocalFileReservation.withLock(LocalFileReservation.lockFor(appId).writeLock()) {
-      var retryCount = 0
-      var deleteSuccess = false
-      while (!deleteSuccess && retryCount <= 3) {
-        try {
-          FileUtils.deleteDirectory(dir)
-          deleteSuccess = true
-        } catch {
-          case _: IOException =>
-            retryCount += 1
-        }
+  private def deleteDirectoryWithRetry(dir: File): Unit = {
+    var retryCount = 0
+    var deleteSuccess = false
+    while (!deleteSuccess && retryCount <= 3) {
+      try {
+        FileUtils.deleteDirectory(dir)
+        deleteSuccess = true
+      } catch {
+        case _: IOException =>
+          retryCount += 1
       }
-      // Once the directory is gone, a retry could refer to an unrelated new reservation.
-      if (deleteSuccess && !undeletedDiscardedFiles.isEmpty) {
-        val directory = dir.toPath.toAbsolutePath
-        undeletedDiscardedFiles.asScala.foreach { case (path, entry) =>
-          if (!entry.fileInfo.isDFS && entry.fileInfo.getFile.toPath.startsWith(directory)) {
-            undeletedDiscardedFiles.remove(path, entry)
-          }
+    }
+    // Once the directory is gone, a retry could refer to an unrelated new reservation.
+    if (deleteSuccess && !undeletedDiscardedFiles.isEmpty) {
+      val directory = dir.toPath.toAbsolutePath
+      undeletedDiscardedFiles.asScala.foreach { case (path, entry) =>
+        if (!entry.fileInfo.isDFS && entry.fileInfo.getFile.toPath.startsWith(directory)) {
+          undeletedDiscardedFiles.remove(path, entry)
         }
       }
     }
@@ -1449,7 +1462,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               filePath,
               storageType,
               dir,
-              appId)
+              localFileLocks.shuffle(dir, appId, shuffleId))
             logInfo(s"created file at $filePath")
             diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
               fileName,

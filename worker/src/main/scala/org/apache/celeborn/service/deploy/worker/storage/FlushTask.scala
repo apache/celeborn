@@ -58,17 +58,20 @@ private[worker] class LocalFlushTask(
     gatherApiEnabled: Boolean) extends FlushTask(buffer, notifier, keepBuffer, source) {
   override def flush(copyBytes: Array[Byte]): Unit = {
     val readableBytes = buffer.readableBytes()
-    val buffers = buffer.nioBuffers()
-    if (gatherApiEnabled) {
-      val readableBytes = buffer.readableBytes()
-      var written = 0L
-      do {
-        written = fileChannel.write(buffers) + written
-      } while (written != readableBytes)
-    } else {
-      for (buffer <- buffers) {
-        while (buffer.hasRemaining) {
-          fileChannel.write(buffer)
+    // Rollback may close this channel after the flusher has dequeued the task.
+    fileChannel.synchronized {
+      if (notifier.hasException) return
+      val buffers = buffer.nioBuffers()
+      if (gatherApiEnabled) {
+        var written = 0L
+        do {
+          written = fileChannel.write(buffers) + written
+        } while (written != readableBytes)
+      } else {
+        for (buffer <- buffers) {
+          while (buffer.hasRemaining) {
+            fileChannel.write(buffer)
+          }
         }
       }
     }

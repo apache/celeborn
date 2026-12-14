@@ -19,12 +19,14 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
 import java.nio.channels.FileChannel
-import java.nio.file.Paths
+import java.nio.file.{Files, Paths}
+import java.nio.file.attribute.BasicFileAttributes
 import java.text.Normalizer
 import java.util.Locale
-import java.util.concurrent.locks.{Lock, ReadWriteLock}
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.{Lock, ReadWriteLock, ReentrantReadWriteLock}
 
-import com.google.common.util.concurrent.Striped
+import com.google.common.collect.MapMaker
 
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileMeta}
@@ -38,26 +40,45 @@ final private[worker] class LocalFileReservation(
     path: String,
     storage: StorageInfo.Type,
     workingDir: File,
-    appId: String)
+    directory: LocalFileReservation.Shuffle)
   extends DiskFileInfo(user, split, meta, path, storage) {
 
-  private val lock = LocalFileReservation.lockFor(appId)
-  private val data = LocalFileReservation.withLock(lock.readLock()) {
+  private val data = directory.withFiles {
     SecureLocalFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
   }
   private var index: SecureLocalFileOperations.FileIdentity = _
 
-  def openDataFile(): FileChannel = LocalFileReservation.withLock(lock.readLock()) {
+  def openDataFile(): FileChannel = directory.withFiles {
     SecureLocalFileOperations.openFile(workingDir.toPath, getFile.toPath, data)
   }
 
-  def createIndexFile(): FileChannel = LocalFileReservation.withLock(lock.readLock()) {
+  def createIndexFile(): FileChannel = directory.withFiles {
     val file = Paths.get(getIndexPath)
     index = SecureLocalFileOperations.createIndexFile(workingDir.toPath, file)
     SecureLocalFileOperations.openFile(workingDir.toPath, file, index)
   }
 
-  def withCleanup[T](f: => T): T = LocalFileReservation.withLock(lock.writeLock())(f)
+  // Let an in-flight flush finish before recording the last write and closing its channel.
+  def closeDataFile(channel: FileChannel): Unit = channel.synchronized {
+    SecureLocalFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
+  }
+
+  def closeIndexFile(channel: FileChannel): Unit =
+    SecureLocalFileOperations.closeFile(workingDir.toPath, Paths.get(getIndexPath), index, channel)
+
+  def withCleanup[T](f: => T): T = directory.withCleanup(f)
+
+  def commit(publish: => Unit): Unit = directory.withFiles {
+    // Earlier flushes may have used open handles whose paths have since disappeared or changed.
+    SecureLocalFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
+    if (index != null) {
+      SecureLocalFileOperations.verifyFile(workingDir.toPath, Paths.get(getIndexPath), index)
+    }
+    publish
+    // Committed files no longer need rollback snapshots.
+    data.release()
+    index = null
+  }
 
   // Keep the data name reserved until the index acquired by this writer is gone.
   def deleteOwnedFiles(): Unit = {
@@ -70,19 +91,60 @@ final private[worker] class LocalFileReservation(
 }
 
 private[worker] object LocalFileReservation {
-  // Writers can reserve and open files concurrently. Cleanup must not replace a path between
-  // its identity check and open. Group case and Unicode variants on case-insensitive volumes.
-  private val locks = Striped.readWriteLock(1024)
+  // Whole-application cleanup takes the parent write lock. Deleting one shuffle only needs
+  // exclusive access to that shuffle, so other shuffles can still create and commit files.
+  final class Shuffle(application: ReadWriteLock) {
+    private val lock = new ReentrantReadWriteLock()
+
+    def withFiles[T](f: => T): T =
+      withLock(application.readLock())(withLock(lock.readLock())(f))
+
+    def withCleanup[T](f: => T): T =
+      withLock(application.readLock())(withLock(lock.writeLock())(f))
+  }
+
+  // Cache the physical roots for this Worker. Only aliases of the same application directory
+  // should share a lock, even when a recursive delete is slow.
+  final class Locks {
+    private val roots = new ConcurrentHashMap[File, AnyRef]()
+    private val applications =
+      new MapMaker().weakValues().makeMap[(AnyRef, String), ReadWriteLock]()
+    private val shuffles = new MapMaker().weakValues().makeMap[(ReadWriteLock, Int), Shuffle]()
+
+    def shuffle(root: File, appId: String, shuffleId: Int): Shuffle = {
+      val application = lockFor(root, appId)
+      shuffles.computeIfAbsent((application, shuffleId), _ => new Shuffle(application))
+    }
+
+    def withApplicationCleanup[T](root: File, appId: String)(f: => T): T = {
+      // Retain the weakly cached parent until cleanup releases its write lock.
+      val application = lockFor(root, appId)
+      application.writeLock().lock()
+      try f
+      finally application.writeLock().unlock()
+    }
+
+    private def lockFor(root: File, appId: String): ReadWriteLock = {
+      var identity = roots.get(root)
+      if (identity == null) {
+        // Resolve the root outside map callbacks so a slow disk cannot block other roots.
+        val path = root.toPath
+        if (!Files.isDirectory(path)) Files.createDirectories(path)
+        val key = Files.readAttributes(path, classOf[BasicFileAttributes]).fileKey()
+        identity = if (key != null) key else path.toRealPath()
+        roots.put(root, identity)
+      }
+      val name = Normalizer.normalize(appId, Normalizer.Form.NFD).toLowerCase(Locale.ROOT)
+      applications.computeIfAbsent((identity, name), _ => new ReentrantReadWriteLock())
+    }
+  }
 
   def requireReservation(info: DiskFileInfo): LocalFileReservation = info match {
     case local: LocalFileReservation => local
     case _ => throw new IOException(s"Missing local reservation for ${info.getFilePath}")
   }
 
-  def lockFor(appId: String): ReadWriteLock =
-    locks.get(Normalizer.normalize(appId, Normalizer.Form.NFD).toLowerCase(Locale.ROOT))
-
-  def withLock[T](lock: Lock)(f: => T): T = {
+  private def withLock[T](lock: Lock)(f: => T): T = {
     lock.lock()
     try f
     finally lock.unlock()
