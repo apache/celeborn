@@ -78,7 +78,6 @@ public class ShuffleClientImpl extends ShuffleClient {
   protected static final byte PRIMARY_MODE = PartitionLocation.Mode.PRIMARY.mode();
 
   private static final Random RND = new Random();
-  private static final long REVIVE_POLL_INTERVAL_MS = 50;
 
   protected final CelebornConf conf;
 
@@ -353,223 +352,101 @@ public class ShuffleClientImpl extends ShuffleClient {
     pushDataRetryPool.schedule(retry, delayMs, TimeUnit.MILLISECONDS);
   }
 
-  @FunctionalInterface
-  private interface RetryStep {
-    void run() throws IOException;
-  }
-
-  private final class PendingPush {
-    private final PushState state;
-    private final int shuffleId;
-    private final int mapId;
-    private int remainingBytes;
-    private boolean completed;
-
-    private PendingPush(PushState state, int shuffleId, int mapId, int bytes) {
-      this.state = state;
-      this.shuffleId = shuffleId;
-      this.mapId = mapId;
-      this.remainingBytes = bytes;
-    }
-
-    private void run(RetryStep step) {
-      if (state.exception.get() != null || mapperEnded(shuffleId, mapId)) {
-        complete();
-        return;
-      }
-      try {
-        step.run();
-      } catch (IOException | RuntimeException e) {
-        state.exception.compareAndSet(null, new CelebornIOException("Push retry failed", e));
-        complete();
-      }
-    }
-
-    private void schedule(RetryStep step, long delayMs) {
-      scheduleRetry(() -> run(step), delayMs);
-    }
-
-    private void poll(RetryStep step) {
-      schedule(step, Math.max(1, conf.clientPushLimitInFlightSleepDeltaMs()));
-    }
-
-    private void complete() {
-      if (!completed) {
-        completed = true;
-        state.finishRetry(remainingBytes);
-      }
-    }
-
-    private void admitted(int bytes) {
-      remainingBytes -= bytes;
-      state.releaseRetryBytes(bytes);
-    }
-  }
-
-  private long retryCapacityDeadline() {
-    return System.nanoTime()
-        + TimeUnit.MILLISECONDS.toNanos(conf.clientPushLimitInFlightTimeoutMs());
-  }
-
-  private long reviveDeadline() {
-    return System.currentTimeMillis()
-        + conf.clientRpcRequestPartitionLocationAskTimeout().duration().toMillis();
-  }
-
-  private void startRetryPushData(
-      PushState state,
+  private void submitRetryPushData(
       int shuffleId,
       byte[] body,
       int batchId,
-      PushDataRpcResponseCallback callback,
-      ReviveRequest request,
-      int remainReviveTimes,
-      long delayMs) {
-    if (!state.beginRetry(batchId, request.loc.hostAndPushPort(), body.length)) {
-      return;
-    }
-    PendingPush pending = new PendingPush(state, shuffleId, request.mapId, body.length);
-    pending.run(
-        () ->
-            schedulePushDataRevive(
-                pending, body, batchId, callback, request, remainReviveTimes, delayMs));
-  }
-
-  private void schedulePushDataRevive(
-      PendingPush pending,
-      byte[] body,
-      int batchId,
-      PushDataRpcResponseCallback callback,
-      ReviveRequest request,
-      int remainReviveTimes,
-      long delayMs) {
-    reviveManager.addRequest(request);
-    long dueTime = reviveDeadline();
-    pending.schedule(
-        () ->
-            submitRetryPushData(
-                pending, body, batchId, callback, request, remainReviveTimes, dueTime, 0),
-        delayMs);
-  }
-
-  private void submitRetryPushData(
-      PendingPush pending,
-      byte[] body,
-      int batchId,
       PushDataRpcResponseCallback pushDataRpcResponseCallback,
+      PushState pushState,
       ReviveRequest request,
       int remainReviveTimes,
-      long dueTime,
-      long capacityDeadline)
-      throws IOException {
-    int shuffleId = pending.shuffleId;
+      long dueTime) {
     int mapId = request.mapId;
     int attemptId = request.attemptId;
-    int partitionId = request.partitionId;
-    if (request.reviveStatus == StatusCode.REVIVE_INITIALIZED.getValue()
-        && System.currentTimeMillis() < dueTime) {
-      pending.schedule(
-          () ->
-              submitRetryPushData(
-                  pending,
-                  body,
-                  batchId,
-                  pushDataRpcResponseCallback,
-                  request,
-                  remainReviveTimes,
-                  dueTime,
-                  0),
-          REVIVE_POLL_INTERVAL_MS);
-      return;
-    }
-    if (request.reviveStatus != StatusCode.SUCCESS.getValue()) {
-      if (remainReviveTimes <= 0) {
-        throw new CelebornIOException(
-            request.cause
-                + " then revive but "
-                + StatusCode.fromValue(request.reviveStatus)
-                + ", old location: "
-                + request.loc);
+    PartitionLocation loc = request.loc;
+    StatusCode cause = request.cause;
+    int partitionId = loc.getId();
+    long reviveWaitTime = dueTime - System.currentTimeMillis();
+    final long delta = 50;
+    long accumulatedTime = 0;
+    while (request.reviveStatus == StatusCode.REVIVE_INITIALIZED.getValue()
+        && accumulatedTime <= reviveWaitTime) {
+      try {
+        Thread.sleep(delta);
+        accumulatedTime += delta;
+      } catch (InterruptedException e) {
+        logger.error("Interrupted while waiting for Revive result!");
+        Thread.currentThread().interrupt();
       }
-      int remaining = pushDataRpcResponseCallback.consumeReviveAttempt();
-      schedulePushDataRevive(
-          pending,
-          body,
-          batchId,
-          pushDataRpcResponseCallback,
-          new ReviveRequest(
-              shuffleId,
-              mapId,
-              attemptId,
-              partitionId,
-              request.loc.getEpoch(),
-              request.loc,
-              request.cause),
-          remaining,
-          pushRetryBackoffMs(maxReviveTimes - remaining));
-      return;
     }
-
-    PartitionLocation newLoc = reducePartitionMap.get(shuffleId).get(partitionId);
-    if (!pending.state.tryReserveRetry(batchId, body.length, newLoc.hostAndPushPort())) {
-      long deadline = capacityDeadline == 0 ? retryCapacityDeadline() : capacityDeadline;
-      if (System.nanoTime() - deadline >= 0) {
-        throw new CelebornIOException("Waiting timeout for retry push capacity at " + newLoc);
-      }
-      pending.poll(
-          () ->
-              submitRetryPushData(
-                  pending,
-                  body,
-                  batchId,
-                  pushDataRpcResponseCallback,
-                  request,
-                  remainReviveTimes,
-                  dueTime,
-                  deadline));
-      return;
-    }
-    pending.complete();
-    logger.info(
-        "Revive for push data success, new location for shuffle {} map {} attempt {} partition {} batch {} is location {}.",
-        shuffleId,
-        mapId,
-        attemptId,
-        partitionId,
-        batchId,
-        newLoc);
-    pushDataRpcResponseCallback.updateLatestPartition(newLoc);
-    try {
-      if (!isPushTargetWorkerExcluded(newLoc, pushDataRpcResponseCallback)) {
-        if (!testRetryRevive || remainReviveTimes < 1) {
-          assert dataClientFactory != null;
-          TransportClient client =
-              dataClientFactory.createClient(newLoc.getHost(), newLoc.getPushPort(), partitionId);
-          NettyManagedBuffer newBuffer = new NettyManagedBuffer(Unpooled.wrappedBuffer(body));
-          String shuffleKey = Utils.makeShuffleKey(appUniqueId, shuffleId);
-          PushData newPushData =
-              new PushData(PRIMARY_MODE, shuffleKey, newLoc.getUniqueId(), newBuffer);
-          client.pushData(newPushData, pushDataTimeout, pushDataRpcResponseCallback);
-        } else {
-          throw new RuntimeException(
-              "Mock push data submit retry failed. remainReviveTimes = " + remainReviveTimes + ".");
-        }
-      }
-    } catch (Exception e) {
-      logger.error(
-          "Exception raised while pushing data for shuffle {} map {} attempt {} partition {} batch {} location {}.",
+    if (mapperEnded(shuffleId, mapId)) {
+      logger.debug(
+          "Revive for push data success, but the mapper already ended for shuffle {} map {} attempt {} partition {} batch {} location {}.",
           shuffleId,
           mapId,
           attemptId,
           partitionId,
           batchId,
-          newLoc,
-          e);
-      if (e instanceof InterruptedException) {
-        pushDataRpcResponseCallback.onFailure(e);
-      } else {
-        pushDataRpcResponseCallback.onFailure(
-            new CelebornIOException(StatusCode.PUSH_DATA_CREATE_CONNECTION_FAIL_PRIMARY, e));
+          loc);
+      pushState.removeBatch(batchId, loc.hostAndPushPort());
+    } else if (request.reviveStatus != StatusCode.SUCCESS.getValue()) {
+      pushDataRpcResponseCallback.onFailure(
+          new CelebornIOException(
+              cause
+                  + " then revive but "
+                  + StatusCode.REVIVE_FAILED
+                  + ", revive status "
+                  + request.reviveStatus
+                  + "("
+                  + StatusCode.fromValue(request.reviveStatus)
+                  + ")"
+                  + ", old location: "
+                  + request.loc));
+    } else {
+      PartitionLocation newLoc = reducePartitionMap.get(shuffleId).get(partitionId);
+      logger.info(
+          "Revive for push data success, new location for shuffle {} map {} attempt {} partition {} batch {} is location {}.",
+          shuffleId,
+          mapId,
+          attemptId,
+          partitionId,
+          batchId,
+          newLoc);
+      pushDataRpcResponseCallback.updateLatestPartition(newLoc);
+      try {
+        if (!isPushTargetWorkerExcluded(newLoc, pushDataRpcResponseCallback)) {
+          if (!testRetryRevive || remainReviveTimes < 1) {
+            assert dataClientFactory != null;
+            TransportClient client =
+                dataClientFactory.createClient(newLoc.getHost(), newLoc.getPushPort(), partitionId);
+            NettyManagedBuffer newBuffer = new NettyManagedBuffer(Unpooled.wrappedBuffer(body));
+            String shuffleKey = Utils.makeShuffleKey(appUniqueId, shuffleId);
+            PushData newPushData =
+                new PushData(PRIMARY_MODE, shuffleKey, newLoc.getUniqueId(), newBuffer);
+            client.pushData(newPushData, pushDataTimeout, pushDataRpcResponseCallback);
+          } else {
+            throw new RuntimeException(
+                "Mock push data submit retry failed. remainReviveTimes = "
+                    + remainReviveTimes
+                    + ".");
+          }
+        }
+      } catch (Exception e) {
+        logger.error(
+            "Exception raised while pushing data for shuffle {} map {} attempt {} partition {} batch {} location {}.",
+            shuffleId,
+            mapId,
+            attemptId,
+            partitionId,
+            batchId,
+            newLoc,
+            e);
+        if (e instanceof InterruptedException) {
+          pushDataRpcResponseCallback.onFailure(e);
+        } else {
+          pushDataRpcResponseCallback.onFailure(
+              new CelebornIOException(StatusCode.PUSH_DATA_CREATE_CONNECTION_FAIL_PRIMARY, e));
+        }
       }
     }
   }
@@ -592,140 +469,241 @@ public class ShuffleClientImpl extends ShuffleClient {
     return reviveRequests;
   }
 
-  private void startRetryPushMergedData(
+  private void scheduleMergedRetry(
       PushState state,
+      ArrayList<DataBatches.DataBatch> batches,
+      Integer previousGroupId,
+      Runnable retry,
+      long delayMs) {
+    int bytes = batches.stream().mapToInt(batch -> batch.body.length).sum();
+    // The destinations are unknown until revive completes. A subsequent revive of a failed
+    // subset has no previous RPC to release.
+    state.addPendingMergedRetry(null, bytes);
+    if (previousGroupId != null) {
+      state.removeBatch(previousGroupId, batches.get(0).loc.hostAndPushPort());
+    }
+    try {
+      scheduleRetry(
+          () -> {
+            try {
+              if (state.exception.get() == null) {
+                retry.run();
+              }
+            } catch (RuntimeException e) {
+              state.exception.compareAndSet(
+                  null, new CelebornIOException("Merged revive failed", e));
+            } finally {
+              state.removePendingMergedRetry(null, bytes);
+            }
+          },
+          delayMs);
+    } catch (RuntimeException e) {
+      state.exception.compareAndSet(
+          null, new CelebornIOException("Failed to schedule merged revive", e));
+      state.removePendingMergedRetry(null, bytes);
+    }
+  }
+
+  private void submitRetryPushMergedData(
+      PushState pushState,
       int shuffleId,
       int mapId,
       int attemptId,
       ArrayList<DataBatches.DataBatch> batches,
       StatusCode cause,
-      int groupedBatchId,
-      String hostPort,
+      Integer oldGroupedBatchId,
+      ReviveRequest[] reviveRequests,
       int remainReviveTimes,
-      long delayMs) {
-    int bytes = mergedBatchSize(batches);
-    if (!state.beginRetry(groupedBatchId, hostPort, bytes)) {
-      return;
-    }
-    PendingPush pending = new PendingPush(state, shuffleId, mapId, bytes);
-    pending.run(
-        () -> scheduleMergedRevive(pending, attemptId, batches, cause, remainReviveTimes, delayMs));
-  }
+      long reviveResponseDueTime) {
+    HashMap<Pair<String, String>, DataBatches> newDataBatchesMap = new HashMap<>();
+    ArrayList<DataBatches.DataBatch> reviveFailedBatchesMap = new ArrayList<>();
 
-  private void scheduleMergedRevive(
-      PendingPush pending,
-      int attemptId,
-      ArrayList<DataBatches.DataBatch> batches,
-      StatusCode cause,
-      int remainReviveTimes,
-      long delayMs) {
-    ReviveRequest[] requests =
-        addAndGetReviveRequests(pending.shuffleId, pending.mapId, attemptId, batches, cause);
-    pending.schedule(
-        () ->
-            resolveMergedRevive(
-                pending, attemptId, batches, cause, requests, remainReviveTimes, reviveDeadline()),
-        delayMs);
-  }
-
-  private void resolveMergedRevive(
-      PendingPush pending,
-      int attemptId,
-      ArrayList<DataBatches.DataBatch> batches,
-      StatusCode cause,
-      ReviveRequest[] requests,
-      int remainReviveTimes,
-      long deadline)
-      throws IOException {
-    if (System.currentTimeMillis() < deadline) {
-      for (ReviveRequest request : requests) {
-        if (request.reviveStatus == StatusCode.REVIVE_INITIALIZED.getValue()) {
-          pending.schedule(
-              () ->
-                  resolveMergedRevive(
-                      pending, attemptId, batches, cause, requests, remainReviveTimes, deadline),
-              REVIVE_POLL_INTERVAL_MS);
-          return;
+    long reviveWaitTime = reviveResponseDueTime - System.currentTimeMillis();
+    final long delta = 50;
+    long accumulatedTime = 0;
+    int index = 0;
+    while (index < reviveRequests.length && accumulatedTime <= reviveWaitTime) {
+      ReviveRequest request = reviveRequests[index];
+      DataBatches.DataBatch batch = batches.get(index);
+      if (request.reviveStatus != StatusCode.REVIVE_INITIALIZED.getValue()) {
+        if (mapperEnded(shuffleId, mapId)) {
+          logger.debug(
+              "Revive for push merged data success, but the mapper already ended for shuffle {} map {} attempt {} partition {} batch {}.",
+              shuffleId,
+              mapId,
+              attemptId,
+              request.partitionId,
+              oldGroupedBatchId);
+        } else if (request.reviveStatus == StatusCode.SUCCESS.getValue()) {
+          PartitionLocation newLoc = reducePartitionMap.get(shuffleId).get(request.partitionId);
+          DataBatches newDataBatches =
+              newDataBatchesMap.computeIfAbsent(genAddressPair(newLoc), (s) -> new DataBatches());
+          newDataBatches.addDataBatch(newLoc, batch.batchId, batch.body);
+        } else {
+          if (remainReviveTimes > 0) {
+            reviveFailedBatchesMap.add(batch);
+          } else {
+            String errorMsg =
+                String.format(
+                    "Revive failed while pushing merged for shuffle %d map %d attempt %d partition %d batch %d location %s.",
+                    shuffleId, mapId, attemptId, request.partitionId, oldGroupedBatchId, batch.loc);
+            pushState.exception.compareAndSet(
+                null,
+                new CelebornIOException(
+                    errorMsg,
+                    new CelebornIOException(
+                        cause
+                            + " then revive but "
+                            + request.reviveStatus
+                            + "("
+                            + StatusCode.fromValue(request.reviveStatus)
+                            + ")")));
+            return;
+          }
         }
+        index++;
+      } else {
+        try {
+          Thread.sleep(delta);
+        } catch (InterruptedException e) {
+          logger.error("Interrupted while waiting for Revive result!");
+          Thread.currentThread().interrupt();
+        }
+        accumulatedTime += delta;
       }
     }
 
-    Map<Pair<String, String>, DataBatches> ready = new HashMap<>();
-    ArrayList<DataBatches.DataBatch> failed = new ArrayList<>();
-    for (int i = 0; i < requests.length; i++) {
-      ReviveRequest request = requests[i];
+    for (int i = index; i < reviveRequests.length; i++) {
+      ReviveRequest request = reviveRequests[i];
       DataBatches.DataBatch batch = batches.get(i);
-      if (request.reviveStatus == StatusCode.SUCCESS.getValue()) {
-        PartitionLocation loc = reducePartitionMap.get(pending.shuffleId).get(request.partitionId);
-        ready
-            .computeIfAbsent(genAddressPair(loc), address -> new DataBatches())
-            .addDataBatch(loc, batch.batchId, batch.body);
-      } else if (remainReviveTimes > 0) {
-        failed.add(batch);
+      if (remainReviveTimes > 0) {
+        reviveFailedBatchesMap.add(batch);
       } else {
-        throw new CelebornIOException(
-            "Revive failed for merged push to "
-                + batch.loc
-                + ": "
-                + cause
-                + " then "
-                + StatusCode.fromValue(request.reviveStatus));
+        String errorMsg =
+            String.format(
+                "Revive failed while pushing merged for shuffle %d map %d attempt %d partition %d batch %d location %s.",
+                shuffleId, mapId, attemptId, request.partitionId, oldGroupedBatchId, batch.loc);
+        pushState.exception.compareAndSet(
+            null,
+            new CelebornIOException(
+                errorMsg,
+                new CelebornIOException(
+                    cause
+                        + " then revive but "
+                        + request.reviveStatus
+                        + "("
+                        + StatusCode.fromValue(request.reviveStatus)
+                        + ")")));
+        return;
       }
     }
-    dispatchMergedRetries(
-        pending, attemptId, ready, failed, cause, remainReviveTimes, retryCapacityDeadline());
+
+    if (!reviveFailedBatchesMap.isEmpty()) {
+      ReviveRequest[] requests =
+          addAndGetReviveRequests(shuffleId, mapId, attemptId, reviveFailedBatchesMap, cause);
+      scheduleMergedRetry(
+          pushState,
+          reviveFailedBatchesMap,
+          null,
+          () ->
+              submitRetryPushMergedData(
+                  pushState,
+                  shuffleId,
+                  mapId,
+                  attemptId,
+                  reviveFailedBatchesMap,
+                  cause,
+                  oldGroupedBatchId,
+                  requests,
+                  remainReviveTimes - 1,
+                  System.currentTimeMillis()
+                      + conf.clientRpcRequestPartitionLocationAskTimeout().duration().toMillis()),
+          pushRetryBackoffMs(maxReviveTimes - (remainReviveTimes - 1)));
+    }
+    if (!newDataBatchesMap.isEmpty()) {
+      newDataBatchesMap.forEach(
+          (address, group) ->
+              pushState.addPendingMergedRetry(address.getLeft(), group.getTotalSize()));
+      dispatchMergedRetries(
+          pushState,
+          shuffleId,
+          mapId,
+          attemptId,
+          newDataBatchesMap,
+          remainReviveTimes,
+          System.nanoTime()
+              + TimeUnit.MILLISECONDS.toNanos(conf.clientPushLimitInFlightTimeoutMs()));
+    }
+  }
+
+  private boolean canRetryMergedPush(PushState state, int shuffleId, int mapId, int attemptId) {
+    // A timed-out mapperEnd removes its state even if a capacity poll is still queued.
+    return state.exception.get() == null
+        && !mapperEnded(shuffleId, mapId)
+        && pushStates.get(Utils.makeMapKey(shuffleId, mapId, attemptId)) == state;
   }
 
   private void dispatchMergedRetries(
-      PendingPush pending,
+      PushState pushState,
+      int shuffleId,
+      int mapId,
       int attemptId,
       Map<Pair<String, String>, DataBatches> ready,
-      ArrayList<DataBatches.DataBatch> failed,
-      StatusCode cause,
       int remainReviveTimes,
-      long deadline)
-      throws IOException {
-    Iterator<Map.Entry<Pair<String, String>, DataBatches>> iterator = ready.entrySet().iterator();
-    while (iterator.hasNext()) {
-      Map.Entry<Pair<String, String>, DataBatches> entry = iterator.next();
-      Pair<String, String> address = entry.getKey();
-      DataBatches batches = entry.getValue();
-      int groupId = pending.state.nextBatchId();
-      if (pending.state.tryReserveRetry(groupId, batches.getTotalSize(), address.getLeft())) {
-        pending.admitted(batches.getTotalSize());
-        iterator.remove();
-        sendReservedMergedData(
-            address,
-            pending.shuffleId,
-            pending.mapId,
-            attemptId,
-            batches.requireBatches(),
-            pending.state,
-            remainReviveTimes,
-            groupId);
+      long deadline) {
+    try {
+      Iterator<Map.Entry<Pair<String, String>, DataBatches>> iterator = ready.entrySet().iterator();
+      while (iterator.hasNext()) {
+        if (!canRetryMergedPush(pushState, shuffleId, mapId, attemptId)) {
+          break;
+        }
+        Map.Entry<Pair<String, String>, DataBatches> entry = iterator.next();
+        Pair<String, String> address = entry.getKey();
+        DataBatches group = entry.getValue();
+        Integer groupId = pushState.tryReserveMergedRetry(address.getLeft(), group.getTotalSize());
+        if (groupId != null) {
+          iterator.remove();
+          try {
+            doPushMergedData(
+                address,
+                shuffleId,
+                mapId,
+                attemptId,
+                group.requireBatches(),
+                pushState,
+                remainReviveTimes,
+                groupId);
+          } catch (RuntimeException e) {
+            pushState.exception.compareAndSet(
+                null, new CelebornIOException("Failed to send merged retry", e));
+            pushState.removeBatch(groupId, address.getLeft());
+            break;
+          }
+        }
       }
-    }
-    if (!ready.isEmpty()) {
-      if (System.nanoTime() - deadline >= 0) {
-        throw new CelebornIOException(
-            "Waiting timeout for merged push retry capacity at " + ready.keySet());
+      if (ready.isEmpty()) {
+        return;
       }
-      pending.poll(
-          () ->
-              dispatchMergedRetries(
-                  pending, attemptId, ready, failed, cause, remainReviveTimes, deadline));
-    } else if (!failed.isEmpty()) {
-      int remaining = remainReviveTimes - 1;
-      scheduleMergedRevive(
-          pending,
-          attemptId,
-          failed,
-          cause,
-          remaining,
-          pushRetryBackoffMs(maxReviveTimes - remaining));
-    } else {
-      pending.complete();
+      if (canRetryMergedPush(pushState, shuffleId, mapId, attemptId)) {
+        if (System.nanoTime() - deadline >= 0) {
+          throw new CelebornIOException(
+              "Waiting timeout for merged push retry capacity at " + ready.keySet());
+        }
+        // Do not occupy a retry thread while another RPC owns the last slot.
+        scheduleRetry(
+            () ->
+                dispatchMergedRetries(
+                    pushState, shuffleId, mapId, attemptId, ready, remainReviveTimes, deadline),
+            Math.max(1, conf.clientPushLimitInFlightSleepDeltaMs()));
+        return;
+      }
+    } catch (IOException | RuntimeException e) {
+      pushState.exception.compareAndSet(
+          null, new CelebornIOException("Merged push retry failed", e));
     }
+    ready.forEach(
+        (address, group) ->
+            pushState.removePendingMergedRetry(address.getLeft(), group.getTotalSize()));
   }
 
   private Pair<String, String> genAddressPair(PartitionLocation loc) {
@@ -1153,9 +1131,7 @@ public class ShuffleClientImpl extends ShuffleClient {
   }
 
   private interface PushDataRpcResponseCallback extends RpcResponseCallback {
-    void updateLatestPartition(PartitionLocation latest);
-
-    int consumeReviveAttempt();
+    default void updateLatestPartition(PartitionLocation latest) {}
   }
 
   public int pushOrMergeData(
@@ -1270,7 +1246,11 @@ public class ShuffleClientImpl extends ShuffleClient {
     System.arraycopy(data, offset, body, BATCH_HEADER_SIZE, length);
 
     if (doPush) {
-      pushState.reserveBatch(nextBatchId, body.length, loc.hostAndPushPort());
+      // check limit
+      limitMaxInFlight(mapKey, pushState, loc.hostAndPushPort());
+
+      // add inFlight requests
+      pushState.addBatch(nextBatchId, body.length, loc.hostAndPushPort());
 
       // build PushData request
       NettyManagedBuffer buffer = new NettyManagedBuffer(Unpooled.wrappedBuffer(body));
@@ -1316,12 +1296,9 @@ public class ShuffleClientImpl extends ShuffleClient {
             PartitionLocation latest = loc;
 
             @Override
-            public int consumeReviveAttempt() {
-              return --remainReviveTimes;
-            }
-
-            @Override
             public void updateLatestPartition(PartitionLocation newloc) {
+              pushState.addBatch(nextBatchId, body.length, newloc.hostAndPushPort());
+              pushState.removeBatch(nextBatchId, this.latest.hostAndPushPort());
               this.latest = newloc;
             }
 
@@ -1376,14 +1353,23 @@ public class ShuffleClientImpl extends ShuffleClient {
                           latest.getEpoch(),
                           latest,
                           StatusCode.HARD_SPLIT);
-                  startRetryPushData(
-                      pushState,
-                      shuffleId,
-                      body,
-                      nextBatchId,
-                      this,
-                      reviveRequest,
-                      remainReviveTimes,
+                  reviveManager.addRequest(reviveRequest);
+                  long dueTime =
+                      System.currentTimeMillis()
+                          + conf.clientRpcRequestPartitionLocationAskTimeout()
+                              .duration()
+                              .toMillis();
+                  scheduleRetry(
+                      () ->
+                          submitRetryPushData(
+                              shuffleId,
+                              body,
+                              nextBatchId,
+                              this,
+                              pushState,
+                              reviveRequest,
+                              remainReviveTimes,
+                              dueTime),
                       pushRetryBackoffMs(++hardSplitRetryTimes));
                 } else if (reason == StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED.getValue()) {
                   logger.debug(
@@ -1429,13 +1415,11 @@ public class ShuffleClientImpl extends ShuffleClient {
                 pushState.recordFailedBatch(latest.getUniqueId(), mapId, attemptId, nextBatchId);
               }
               if (pushState.exception.get() != null) {
-                pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
                 return;
               }
               if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
                 callback.onFailure(e);
-                pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
                 return;
               }
               StatusCode cause = getPushDataFailCause(e.getMessage());
@@ -1445,7 +1429,6 @@ public class ShuffleClientImpl extends ShuffleClient {
                 } else {
                   callback.onFailure(new CelebornIOException(cause, e));
                 }
-                pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
                 return;
               }
 
@@ -1461,18 +1444,25 @@ public class ShuffleClientImpl extends ShuffleClient {
                   e);
               // async retry push data
               if (!mapperEnded(shuffleId, mapId)) {
-                consumeReviveAttempt();
+                remainReviveTimes = remainReviveTimes - 1;
                 ReviveRequest reviveRequest =
                     new ReviveRequest(
                         shuffleId, mapId, attemptId, partitionId, latest.getEpoch(), latest, cause);
-                startRetryPushData(
-                    pushState,
-                    shuffleId,
-                    body,
-                    nextBatchId,
-                    this,
-                    reviveRequest,
-                    remainReviveTimes,
+                reviveManager.addRequest(reviveRequest);
+                long dueTime =
+                    System.currentTimeMillis()
+                        + conf.clientRpcRequestPartitionLocationAskTimeout().duration().toMillis();
+                scheduleRetry(
+                    () ->
+                        submitRetryPushData(
+                            shuffleId,
+                            body,
+                            nextBatchId,
+                            this,
+                            pushState,
+                            reviveRequest,
+                            remainReviveTimes,
+                            dueTime),
                     pushRetryBackoffMs(maxReviveTimes - remainReviveTimes));
               } else {
                 pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
@@ -1527,16 +1517,18 @@ public class ShuffleClientImpl extends ShuffleClient {
       Pair<String, String> addressPair = genAddressPair(loc);
       boolean shouldPush = pushState.addBatchData(addressPair, loc, nextBatchId, body);
       if (shouldPush) {
+        limitMaxInFlight(mapKey, pushState, loc.hostAndPushPort());
         DataBatches dataBatches = pushState.takeDataBatches(addressPair);
         if (dataBatches != null) {
-          reserveAndPushMergedData(
+          doPushMergedData(
               addressPair,
               shuffleId,
               mapId,
               attemptId,
               dataBatches.requireBatches(),
               pushState,
-              maxReviveTimes);
+              maxReviveTimes,
+              null);
         }
       }
     }
@@ -1628,54 +1620,13 @@ public class ShuffleClientImpl extends ShuffleClient {
     while (!batchesArr.isEmpty()) {
       Map.Entry<Pair<String, String>, DataBatches> entry =
           batchesArr.get(RND.nextInt(batchesArr.size()));
+      limitMaxInFlight(mapKey, pushState, entry.getKey().getLeft());
       ArrayList<DataBatches.DataBatch> batches = entry.getValue().requireBatches(pushBufferMaxSize);
       if (entry.getValue().getTotalSize() == 0) {
         batchesArr.remove(entry);
       }
-      if (!batches.isEmpty()) {
-        reserveAndPushMergedData(
-            entry.getKey(), shuffleId, mapId, attemptId, batches, pushState, maxReviveTimes);
-      }
-    }
-  }
-
-  private static int mergedBatchSize(ArrayList<DataBatches.DataBatch> batches) {
-    return batches.stream().mapToInt(batch -> batch.body.length).sum();
-  }
-
-  private void reserveAndPushMergedData(
-      Pair<String, String> address,
-      int shuffleId,
-      int mapId,
-      int attemptId,
-      ArrayList<DataBatches.DataBatch> batches,
-      PushState state,
-      int remainReviveTimes)
-      throws IOException {
-    int groupId = state.nextBatchId();
-    state.reserveBatch(groupId, mergedBatchSize(batches), address.getLeft());
-    sendReservedMergedData(
-        address, shuffleId, mapId, attemptId, batches, state, remainReviveTimes, groupId);
-  }
-
-  private void sendReservedMergedData(
-      Pair<String, String> address,
-      int shuffleId,
-      int mapId,
-      int attemptId,
-      ArrayList<DataBatches.DataBatch> batches,
-      PushState state,
-      int remainReviveTimes,
-      int groupId)
-      throws IOException {
-    try {
       doPushMergedData(
-          address, shuffleId, mapId, attemptId, batches, state, remainReviveTimes, groupId);
-    } catch (RuntimeException e) {
-      CelebornIOException failure = new CelebornIOException("Failed to send merged push", e);
-      state.exception.compareAndSet(null, failure);
-      state.removeBatch(groupId, address.getLeft());
-      throw failure;
+          entry.getKey(), shuffleId, mapId, attemptId, batches, pushState, maxReviveTimes, null);
     }
   }
 
@@ -1687,11 +1638,17 @@ public class ShuffleClientImpl extends ShuffleClient {
       ArrayList<DataBatches.DataBatch> batches,
       PushState pushState,
       int remainReviveTimes,
-      int groupedBatchId) {
+      Integer reservedGroupId) {
     String hostPort = addressPair.getLeft();
     String[] hostPortArr = Utils.parseColonSeparatedHostPorts(hostPort, 1);
     final String host = hostPortArr[0];
     final int port = Integer.parseInt(hostPortArr[1]);
+
+    int groupedBatchId = reservedGroupId == null ? pushState.nextBatchId() : reservedGroupId;
+    if (reservedGroupId == null) {
+      int groupedBatchBytesSize = batches.stream().mapToInt(batch -> batch.body.length).sum();
+      pushState.addBatch(groupedBatchId, groupedBatchBytesSize, hostPort);
+    }
 
     final int numBatches = batches.size();
     final Integer[] partitionIds = new Integer[numBatches];
@@ -1727,12 +1684,12 @@ public class ShuffleClientImpl extends ShuffleClient {
                 Arrays.toString(partitionIds),
                 groupedBatchId,
                 Arrays.toString(batchIds));
+            pushState.removeBatch(groupedBatchId, hostPort);
             if (response.remaining() > 0 && response.get() == StatusCode.MAP_ENDED.getValue()) {
               mapperEndMap
                   .computeIfAbsent(shuffleId, (id) -> ConcurrentHashMap.newKeySet())
                   .add(mapId);
             }
-            pushState.removeBatch(groupedBatchId, hostPort);
           }
 
           @Override
@@ -1763,7 +1720,6 @@ public class ShuffleClientImpl extends ShuffleClient {
                     remainReviveTimes);
               }
             }
-            pushState.removeBatch(groupedBatchId, hostPort);
           }
         };
 
@@ -1850,17 +1806,32 @@ public class ShuffleClientImpl extends ShuffleClient {
                         resubmitBatch.loc.getUniqueId(), mapId, attemptId, resubmitBatch.batchId);
                   }
                 }
-                // HARD_SPLIT does not consume the normal revive attempt budget.
-                startRetryPushMergedData(
+                ReviveRequest[] requests =
+                    addAndGetReviveRequests(
+                        shuffleId, mapId, attemptId, batchesNeedResubmit, StatusCode.HARD_SPLIT);
+                // remainReviveTimes is a parameter here and is not decremented on the HARD_SPLIT
+                // path, so there is no per-batch attempt counter to grow from. Apply the initial
+                // delay with jitter, which is what decorrelates the herd; growing this one too
+                // needs the counter threaded through doPushMergedData and is left as follow-up.
+                scheduleMergedRetry(
                     pushState,
-                    shuffleId,
-                    mapId,
-                    attemptId,
                     batchesNeedResubmit,
-                    StatusCode.HARD_SPLIT,
                     groupedBatchId,
-                    hostPort,
-                    remainReviveTimes,
+                    () ->
+                        submitRetryPushMergedData(
+                            pushState,
+                            shuffleId,
+                            mapId,
+                            attemptId,
+                            batchesNeedResubmit,
+                            StatusCode.HARD_SPLIT,
+                            groupedBatchId,
+                            requests,
+                            remainReviveTimes,
+                            System.currentTimeMillis()
+                                + conf.clientRpcRequestPartitionLocationAskTimeout()
+                                    .duration()
+                                    .toMillis()),
                     pushRetryBackoffMs(1));
               }
             } else if (reason == StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED.getValue()) {
@@ -1904,7 +1875,6 @@ public class ShuffleClientImpl extends ShuffleClient {
               }
             }
             if (pushState.exception.get() != null) {
-              pushState.removeBatch(groupedBatchId, hostPort);
               return;
             }
             if (e instanceof InterruptedException) {
@@ -1933,16 +1903,27 @@ public class ShuffleClientImpl extends ShuffleClient {
                 remainReviveTimes,
                 e);
             if (!mapperEnded(shuffleId, mapId)) {
-              startRetryPushMergedData(
+              ReviveRequest[] requests =
+                  addAndGetReviveRequests(shuffleId, mapId, attemptId, batches, cause);
+              scheduleMergedRetry(
                   pushState,
-                  shuffleId,
-                  mapId,
-                  attemptId,
                   batches,
-                  cause,
                   groupedBatchId,
-                  hostPort,
-                  remainReviveTimes - 1,
+                  () ->
+                      submitRetryPushMergedData(
+                          pushState,
+                          shuffleId,
+                          mapId,
+                          attemptId,
+                          batches,
+                          cause,
+                          groupedBatchId,
+                          requests,
+                          remainReviveTimes - 1,
+                          System.currentTimeMillis()
+                              + conf.clientRpcRequestPartitionLocationAskTimeout()
+                                  .duration()
+                                  .toMillis()),
                   pushRetryBackoffMs(maxReviveTimes - (remainReviveTimes - 1)));
             } else {
               pushState.removeBatch(groupedBatchId, hostPort);
@@ -2060,12 +2041,8 @@ public class ShuffleClientImpl extends ShuffleClient {
       if (response.status() != StatusCode.SUCCESS) {
         throw new CelebornIOException("MapperEnd failed! StatusCode: " + response.status());
       }
-    } catch (IOException e) {
-      pushState.exception.compareAndSet(null, e);
-      throw e;
     } finally {
       pushStates.remove(mapKey);
-      pushState.cleanup();
     }
   }
 

@@ -78,25 +78,16 @@ public class PushState {
     inFlightRequestTracker.removeBatch(batchId, hostAndPushPort);
   }
 
-  public void reserveBatch(int batchId, int batchBytesSize, String address) throws IOException {
-    inFlightRequestTracker.reserveBatch(batchId, batchBytesSize, address);
+  public void addPendingMergedRetry(String address, int bytes) {
+    inFlightRequestTracker.addPendingMergedRetry(address, bytes);
   }
 
-  public boolean tryReserveRetry(int batchId, int batchBytesSize, String address)
-      throws IOException {
-    return inFlightRequestTracker.tryReserveBatch(batchId, batchBytesSize, address, true);
+  public void removePendingMergedRetry(String address, int bytes) {
+    inFlightRequestTracker.removePendingMergedRetry(address, bytes);
   }
 
-  public boolean beginRetry(int batchId, String address, int retryBytes) {
-    return inFlightRequestTracker.beginRetry(batchId, address, retryBytes);
-  }
-
-  public void finishRetry(int retryBytes) {
-    inFlightRequestTracker.finishRetry(retryBytes);
-  }
-
-  public void releaseRetryBytes(int bytes) {
-    inFlightRequestTracker.releaseRetryBytes(bytes);
+  public Integer tryReserveMergedRetry(String address, int bytes) {
+    return inFlightRequestTracker.tryReserveMergedRetry(address, bytes);
   }
 
   public void onSuccess(String hostAndPushPort) {
