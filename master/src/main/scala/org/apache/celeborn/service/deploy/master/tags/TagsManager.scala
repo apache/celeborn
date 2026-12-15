@@ -23,15 +23,20 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Predicate
 import java.util.stream.Collectors
 
-import scala.collection.JavaConverters.{asScalaIteratorConverter, mapAsScalaConcurrentMapConverter}
+import scala.collection.JavaConverters.{asScalaIteratorConverter, mapAsScalaConcurrentMapConverter, mapAsScalaMapConverter}
+import scala.util.control.NonFatal
 
+import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.WorkerInfo
-import org.apache.celeborn.common.util.JavaUtils
+import org.apache.celeborn.common.metrics.source.AbstractSource
+import org.apache.celeborn.common.util.{JavaUtils, Utils}
 import org.apache.celeborn.server.common.service.config.ConfigService
 
-class TagsManager(configService: Option[ConfigService]) extends Logging {
+class TagsManager(
+    configService: Option[ConfigService],
+    providers: Seq[WorkerTagsProvider] = Nil) extends Logging {
   private val defaultTagStore = JavaUtils.newConcurrentHashMap[String, JSet[String]]()
 
   private val addNewTagFunc =
@@ -41,13 +46,47 @@ class TagsManager(configService: Option[ConfigService]) extends Logging {
     }
 
   private def getTagStore: ConcurrentHashMap[String, JSet[String]] = {
-    configService match {
+    val store: ConcurrentHashMap[String, JSet[String]] = configService match {
       case Some(cs) =>
         // TODO: Make configStore.getTags return ConcurrentMap
         JavaUtils.newConcurrentHashMap(cs.getSystemConfigFromCache.getTags)
       case _ =>
         defaultTagStore
     }
+    if (providers.isEmpty) store else mergeProviderTags(store)
+  }
+
+  /** Returns a new store; neither the base store nor the providers' sets are modified. */
+  private def mergeProviderTags(
+      base: ConcurrentHashMap[String, JSet[String]]): ConcurrentHashMap[String, JSet[String]] = {
+    val merged = JavaUtils.newConcurrentHashMap[String, JSet[String]](base)
+    providers.foreach { provider =>
+      val provided =
+        try {
+          provider.getTags
+        } catch {
+          case NonFatal(e) =>
+            logWarning(s"Worker tags provider ${provider.getClass.getName} failed", e)
+            null
+        }
+      if (provided != null) {
+        provided.asScala.foreach {
+          case (tag, workers) if tag == null || workers == null =>
+            logWarning(s"Worker tags provider ${provider.getClass.getName} returned a null tag " +
+              "or worker set, ignoring it.")
+          case (tag, workers) =>
+            val existing = merged.get(tag)
+            if (existing == null) {
+              merged.put(tag, workers)
+            } else {
+              val union = new util.HashSet[String](existing)
+              union.addAll(workers)
+              merged.put(tag, union)
+            }
+        }
+      }
+    }
+    merged
   }
 
   def getTaggedWorkers(
@@ -72,9 +111,10 @@ class TagsManager(configService: Option[ConfigService]) extends Logging {
 
     val tags = tagsExpr.split(",").map(_.trim)
 
+    val tagStore = getTagStore
     var workersForTags: Option[JSet[String]] = None
     tags.foreach { tag =>
-      val taggedWorkers = getTagStore.getOrDefault(tag, Collections.emptySet())
+      val taggedWorkers = tagStore.getOrDefault(tag, Collections.emptySet())
       workersForTags match {
         case Some(w) =>
           w.retainAll(taggedWorkers)
@@ -126,5 +166,36 @@ class TagsManager(configService: Option[ConfigService]) extends Logging {
 
   def getTagsForCluster: Set[String] = {
     defaultTagStore.keySet().iterator().asScala.toSet
+  }
+}
+
+object TagsManager extends Logging {
+
+  /**
+   * Instantiates and initializes the providers in `celeborn.master.tags.providers`. A provider
+   * that cannot be loaded is logged and skipped, so that it never stops the master from starting.
+   */
+  def loadProviders(
+      conf: CelebornConf,
+      registeredWorkers: () => util.Collection[WorkerInfo],
+      metricsSource: AbstractSource): Seq[WorkerTagsProvider] = {
+    val supplier = new util.function.Supplier[util.Collection[WorkerInfo]] {
+      override def get(): util.Collection[WorkerInfo] = registeredWorkers()
+    }
+    conf.masterTagsProviders.flatMap { className =>
+      try {
+        val provider = Utils.classForName(className).getDeclaredConstructor().newInstance()
+          .asInstanceOf[WorkerTagsProvider]
+        provider.initialize(conf, supplier, metricsSource)
+        logInfo(s"Loaded worker tags provider $className.")
+        Some(provider)
+      } catch {
+        // LinkageError covers a provider jar with a missing dependency or a failing static
+        // initializer, which NonFatal does not match.
+        case e @ (NonFatal(_) | _: LinkageError) =>
+          logError(s"Failed to load worker tags provider $className, its tags are disabled.", e)
+          None
+      }
+    }
   }
 }

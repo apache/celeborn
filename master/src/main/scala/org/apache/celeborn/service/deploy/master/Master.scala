@@ -220,7 +220,9 @@ private[celeborn] class Master(
     resourceConsumptionSource,
     conf,
     configService)
-  private val tagsManager = new TagsManager(Option(configService))
+  private val workerTagsProviders =
+    TagsManager.loadProviders(conf, () => statusSystem.workersMap.values(), masterSource)
+  private val tagsManager = new TagsManager(Option(configService), workerTagsProviders)
 
   private val slotsAssignMaxWorkers = conf.masterSlotAssignMaxWorkers
   private val splitSlotAssignMaxWorkers = conf.masterSplitSlotAssignMaxWorkers
@@ -397,6 +399,17 @@ private[celeborn] class Master(
     }
   }
 
+  private def stopWorkerTagsProviders(): Unit = {
+    workerTagsProviders.foreach { provider =>
+      try {
+        provider.stop()
+      } catch {
+        case NonFatal(e) =>
+          logWarning(s"Failed to stop worker tags provider ${provider.getClass.getName}.", e)
+      }
+    }
+  }
+
   private def stopScaleManager(): Unit = {
     scaleManager.foreach { manager =>
       scaleManager = None
@@ -423,11 +436,13 @@ private[celeborn] class Master(
     threadsStopped = true
     if (!threadsStarted) {
       stopScaleManager()
+      stopWorkerTagsProviders()
       return
     }
     logInfo("Stopping Celeborn Master.")
 
     stopScaleManager()
+    stopWorkerTagsProviders()
 
     Option(checkForWorkerTimeoutTask).foreach(_.cancel(true))
     Option(checkForUnavailableWorkerTimeOutTask).foreach(_.cancel(true))
