@@ -474,7 +474,9 @@ scaleDown:
 ```
 
 Both are the HPA's upper limits for those fields. A zone four replicas above its floor takes
-about two and a half hours to reach it. Set `behavior.scaleDown` to replace this; a
+about two and a half hours to reach it. This pacing covers scale-in down to `minReplicaCount`
+of 1 or more; the final step to zero is KEDA's and skips it - see
+[Floors, scaling to zero and the drain](#floors-scaling-to-zero-and-the-drain). Set `behavior.scaleDown` to replace this; a
 `behavior.scaleUp` of your own leaves it in place. Without the drain the chart adds no default,
 and the HPA's own five-minute scale-down window applies.
 
