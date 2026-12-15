@@ -180,9 +180,10 @@ instant value even with a window, so a worker drops out as soon as its drain sta
   metadata:
     serverAddress: {{ required "worker.autoscaling.prometheusAddress is required by the built-in triggers" $autoscaling.prometheusAddress }}
     {{- $free := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornFreeBytes") $gauge) }}
-    {{- /* `> 0` drops a device with no capacity rather than dividing by zero. */}}
+    {{- /* Workers without the effective capacity gauge fall back to the filesystem total. */}}
     {{- $capacity := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornEffectiveCapacityBytes") $gauge) }}
-    query: {{ printf "%s((1 - %s / (%s > 0)) %s)" $aggregation $free $capacity $live | quote }}
+    {{- $total := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornTotalBytes") $gauge) }}
+    query: {{ printf "%s((1 - %s / ((%s > 0) or %s)) %s)" $aggregation $free $capacity $total $live | quote }}
     threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.diskUsage.threshold" "value" $autoscaling.diskUsage.threshold) }}
 {{- end }}
 {{- if $autoscaling.memoryUsage.enabled }}

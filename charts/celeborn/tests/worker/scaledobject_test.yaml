@@ -414,7 +414,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: 1 - avg_over_time\(metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\[5m\]\) / \(avg_over_time\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\}\[5m\]\) > 0\)
+          pattern: 1 - avg_over_time\(metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\[5m\]\) / \(\(avg_over_time\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\}\[5m\]\) > 0\) or avg_over_time\(metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\[5m\]\)\)
       - matchRegex:
           path: spec.triggers[1].metadata.query
           pattern: max\(avg_over_time\(metrics_DirectMemoryUsageRatio_Value\{[^}]*\}\[5m\]\) and on
@@ -674,7 +674,7 @@ tests:
       - failedTemplate:
           errorMessage: worker.autoscaling.diskUsage.aggregation must be max or avg, got "sum"
 
-  - it: Should divide each device's free bytes by its own effective capacity
+  - it: Should divide each device's free bytes by its effective capacity, else its total
     set:
       celeborn:
         celeborn.worker.storage.dirs: /mnt/disk1:disktype=SSD:capacity=100Gi,/mnt/disk2:capacity=1T
@@ -685,10 +685,10 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: ^avg\(\(1 - metrics_DeviceCelebornFreeBytes_Value\{[^}]*\} / \(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\} > 0\)\) and on \(instance\) metrics_IsDecommissioningWorker_Value\{[^}]*\} == 0\)$
+          pattern: ^avg\(\(1 - metrics_DeviceCelebornFreeBytes_Value\{[^}]*\} / \(\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\} > 0\) or metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\)\) and on \(instance\) metrics_IsDecommissioningWorker_Value\{[^}]*\} == 0\)$
       - notMatchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: DeviceCelebornTotalBytes|clamp_max
+          pattern: clamp_max
 
   - it: "Should keep a matcher containing ` #` or `: ` intact in every built-in query"
     set:

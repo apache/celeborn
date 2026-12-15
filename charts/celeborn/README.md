@@ -302,7 +302,8 @@ capacity:
 
 ```promql
 avg((1 - metrics_DeviceCelebornFreeBytes_Value{...}
-        / (metrics_DeviceCelebornEffectiveCapacityBytes_Value{...} > 0))
+        / ((metrics_DeviceCelebornEffectiveCapacityBytes_Value{...} > 0)
+           or metrics_DeviceCelebornTotalBytes_Value{...}))
     and on (instance) metrics_IsDecommissioningWorker_Value{...} == 0)
 ```
 
@@ -318,11 +319,11 @@ scales on the fullest disk instead.
 
 Each device's free bytes are divided by its own effective capacity: the `capacity=` of each of
 its storage dirs, bounded by the filesystem's size less the disk reserve. That is the figure the
-free bytes count down from, so an empty device reads 0 whatever its caps. Do not divide by
-`DeviceCelebornTotalBytes`: it is the filesystem's size, so a 600Gi capacity on a 1.7Ti disk
-would read as 65% used while empty, and hold the statefulset at that size. The trigger needs
-workers that export `DeviceCelebornEffectiveCapacityBytes`; on older ones it returns nothing and
-never fires.
+free bytes count down from, so an empty device reads 0 whatever its caps. Workers that do not
+export `DeviceCelebornEffectiveCapacityBytes` yet fall back to `DeviceCelebornTotalBytes`, the
+filesystem's size. That overstates use on a capped disk - a 600Gi capacity on a 1.7Ti disk reads
+as 65% used while empty, and holds the statefulset at that size - so upgrade the workers before
+relying on this trigger with `capacity=` below the disk size.
 
 This trigger is also the slot utilization target. Celeborn sizes a disk's slot capacity from
 its space - `maxSlots = totalSpace / estimatedPartitionSize` in `WorkerInfo` - so slots and
