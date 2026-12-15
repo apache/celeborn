@@ -32,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.protocol.PartitionSplitMode;
@@ -52,6 +53,8 @@ public class PartitionDataWriter implements DeviceObserver {
   private final PartitionSplitMode splitMode;
   private final long memoryFileStorageMaxFileSize;
   private final AtomicInteger numPendingWrites = new AtomicInteger(0);
+  private final Object closeLock = new Object();
+  private volatile boolean closing = false;
   // Latches on the first hard split of this file so the hard split cause is logged once per
   // split file instead of once per push. Dies with the writer, so it needs no cleanup.
   private final AtomicBoolean hardSplitLogged = new AtomicBoolean(false);
@@ -112,8 +115,25 @@ public class PartitionDataWriter implements DeviceObserver {
     return "";
   }
 
+  @VisibleForTesting
   public void incrementPendingWrites() {
     numPendingWrites.incrementAndGet();
+  }
+
+  /** Admit a push only while the writer is open and has not started closing. */
+  public boolean tryIncrementPendingWrites() {
+    if (closing || isClosed()) {
+      return false;
+    }
+    // Register before the final closing check. If this check admits the push, its pending count
+    // precedes close publishing closing=true and draining writes. Otherwise return the count
+    // without acquiring the writer monitor, even if final close is already doing I/O.
+    numPendingWrites.incrementAndGet();
+    if (closing || isClosed()) {
+      numPendingWrites.decrementAndGet();
+      return false;
+    }
+    return true;
   }
 
   public void decrementPendingWrites() {
@@ -194,9 +214,19 @@ public class PartitionDataWriter implements DeviceObserver {
     return currentTierWriter.closed();
   }
 
-  // evict and flush method need to be in a same synchronized block
-  // because memory manager may want to evict a file under memory pressure
-  public synchronized void evict(boolean checkClose) {
+  /**
+   * Evicts this memory file to the storage chosen by the evict policy. It is synchronized with
+   * flush, because the memory manager may evict a file under memory pressure. When the data of the
+   * memory file can not be handed to the new file, the new file is discarded and this memory file
+   * is kept, so that it can be evicted again.
+   *
+   * @param checkClose true when the memory manager evicts under memory pressure, then a closed file
+   *     is skipped. false when a write exceeds the max memory file size or the worker shuts down
+   *     gracefully.
+   * @throws CelebornIOException if there is no storage to evict to, or creating the file to evict
+   *     to is interrupted. The file stays in memory.
+   */
+  public synchronized void evict(boolean checkClose) throws CelebornIOException {
     // close and evict might be invoked concurrently
     // do not evict committed files from memory manager
     // evict memory file info if worker is shutdown gracefully
@@ -205,22 +235,59 @@ public class PartitionDataWriter implements DeviceObserver {
         return;
       }
     }
+    // Only memory files can be evicted. The memory manager works on a snapshot of memory writers,
+    // so it may reach a writer that a push has already evicted to disk.
+    if (!(currentTierWriter.fileInfo() instanceof MemoryFileInfo)) {
+      return;
+    }
+    // Returns null when there is no evict policy for memory files, and throws a
+    // CelebornIOException when no storage in the evict policy is available.
     TierWriterBase newTierWriter =
         storageManager
             .storagePolicy()
             .getEvictedFileWriter(currentTierWriter, writerContext, numPendingWrites, notifier);
+    if (newTierWriter == null) {
+      throw new CelebornIOException("No evict policy for " + this);
+    }
     currentTierWriter.evict(newTierWriter);
     currentTierWriter = newTierWriter;
   }
 
-  public synchronized void destroy(IOException ioException) {
-    currentTierWriter.destroy(ioException);
+  private void stopWriteAdmission() {
+    closing = true;
   }
 
-  public synchronized long close() {
-    long length = currentTierWriter.close();
-    source.updateHistogram(WorkerSource.PARTITION_FILE_SIZE(), length);
-    return length;
+  public void destroy(IOException ioException) {
+    stopWriteAdmission();
+    synchronized (this) {
+      currentTierWriter.destroy(ioException);
+    }
+  }
+
+  public long close() {
+    synchronized (closeLock) {
+      stopWriteAdmission();
+      synchronized (this) {
+        if (isClosed()) {
+          // Preserve the already-closed failure without waiting on outstanding writes again.
+          return currentTierWriter.close(false);
+        }
+      }
+      long length;
+      try {
+        // Admitted pushes need this writer's monitor to finish writing and decrement pending.
+        // Reject new pushes, but release the monitor while draining the admitted ones.
+        currentTierWriter.waitOnNoPendingWrites();
+      } finally {
+        synchronized (this) {
+          // Eviction may have changed the tier while draining. Close the current tier and do not
+          // wait for pending writes again while holding the writer monitor.
+          length = currentTierWriter.close(false);
+          source.updateHistogram(WorkerSource.PARTITION_FILE_SIZE(), length);
+        }
+      }
+      return length;
+    }
   }
 
   public FileInfo getCurrentFileInfo() {
@@ -277,6 +344,9 @@ public class PartitionDataWriter implements DeviceObserver {
     if (currentTierWriter.committed()) {
       return;
     }
+    if (!isOnDeviceOf(mountPoint)) {
+      return;
+    }
     destroy(
         new IOException(
             "Destroy FileWriter "
@@ -286,6 +356,30 @@ public class PartitionDataWriter implements DeviceObserver {
                 + mountPoint
                 + " Status: "
                 + diskStatus));
+  }
+
+  /**
+   * Whether the current file is on the device of {@code mountPoint}. The error may be for a
+   * discarded eviction target, while the current file is in memory or on another disk.
+   */
+  private boolean isOnDeviceOf(String mountPoint) {
+    String currentMountPoint = getLocalMountPoint();
+    if (currentMountPoint == null) {
+      return false;
+    }
+    if (mountPoint.equals(currentMountPoint)) {
+      return true;
+    }
+    DiskInfo reported = storageManager.diskInfos().get(mountPoint);
+    DiskInfo current = storageManager.diskInfos().get(currentMountPoint);
+    return reported != null
+        && current != null
+        && Objects.equals(reported.deviceInfo(), current.deviceInfo());
+  }
+
+  public String getLocalMountPoint() {
+    Flusher flusher = currentTierWriter.getFlusher();
+    return flusher instanceof LocalFlusher ? ((LocalFlusher) flusher).mountPoint() : null;
   }
 
   // These empty methods are intended to match scala 2.11 restrictions that
