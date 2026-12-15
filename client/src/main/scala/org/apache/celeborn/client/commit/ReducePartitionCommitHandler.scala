@@ -230,11 +230,11 @@ class ReducePartitionCommitHandler(
       }
 
       // setStageEnd marks the shuffle complete before replying to waiting reducers.
-      // If a reply throws, a retry will skip this shuffle and cannot report the result.
+      // Finalize both the commit and fetch status even if a reply throws.
       try {
         setStageEnd(shuffleId)
       } finally {
-        lifecycleManager.reportShuffleCommit(
+        lifecycleManager.onShuffleCommitted(
           shuffleId,
           commitFilesTimeMs,
           shuffleCommittedInfo,

@@ -84,10 +84,11 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
     latest.put(shuffleId, partitions)
     when(lifecycleManager.getPartitionType(shuffleId)).thenReturn(PartitionType.REDUCE)
     when(lifecycleManager.shuffleAllocatedWorkers).thenReturn(allocatedWorkers)
+    when(lifecycleManager.workerSnapshots(shuffleId)).thenReturn(workers)
     when(lifecycleManager.latestPartitionLocation).thenReturn(latest)
     doCallRealMethod().when(lifecycleManager).registerShuffleCommitListener(
       any(classOf[ShuffleCommitListener]))
-    doCallRealMethod().when(lifecycleManager).reportShuffleCommit(
+    doCallRealMethod().when(lifecycleManager).onShuffleCommitted(
       anyInt(),
       anyLong(),
       any(classOf[ShuffleCommittedInfo]),
@@ -182,6 +183,7 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
       }
       assert(thrown eq failure)
       assert(commitManager.isStageEnd(shuffleId))
+      assert(allocation.isEmpty())
       assert(observations.size == 1)
       val (id, _, files, bytes, min, max, lost) = observations.head
       assert((id, files, bytes, min, max, lost) == ((shuffleId, 2L, 2 * fileSize, 2, 5, false)))

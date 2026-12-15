@@ -995,7 +995,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     }
   }
 
-  private[client] def reportShuffleCommit(
+  private[client] def onShuffleCommitted(
       shuffleId: Int,
       commitFilesTimeMs: Long,
       committed: ShuffleCommittedInfo,
@@ -1021,6 +1021,13 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       } catch {
         case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
       }
+    }
+    // A failed reducer reply still leaves the stage complete. Retries skip this shuffle.
+    reportStageEnd(shuffleId)
+    // Keep the workers for reruns and speculative tasks, but release the partition locations.
+    workerSnapshots(shuffleId).values().asScala.foreach { locations =>
+      locations.removeAllPrimaryPartitions()
+      locations.removeAllReplicaPartitions()
     }
   }
 
@@ -1436,15 +1443,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       return
     }
 
-    if (commitManager.tryFinalCommit(shuffleId)) {
-      reportStageEnd(shuffleId)
-      // Here we only clear PartitionLocation info in shuffleAllocatedWorkers.
-      // Since rerun or speculation task may running after we handle StageEnd.
-      workerSnapshots(shuffleId).asScala.foreach { case (_, partitionLocationInfo) =>
-        partitionLocationInfo.removeAllPrimaryPartitions()
-        partitionLocationInfo.removeAllReplicaPartitions()
-      }
-    }
+    commitManager.tryFinalCommit(shuffleId)
   }
 
   private def handleMapPartitionEnd(
