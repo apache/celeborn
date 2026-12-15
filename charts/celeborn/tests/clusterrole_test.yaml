@@ -25,7 +25,16 @@ release:
   namespace: celeborn
 
 tests:
-  - it: Should grant get on nodes by default
+  - it: Should not create the cluster role by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should grant get on nodes when zone tags are enabled
+    set:
+      master:
+        zoneTags:
+          enabled: true
     asserts:
       - containsDocument:
           apiVersion: rbac.authorization.k8s.io/v1
@@ -38,17 +47,11 @@ tests:
               resources: ["nodes"]
               verbs: ["get"]
 
-  - it: Should not create the cluster role when zone tags are disabled
+  - it: Should not create the cluster role when rbac.create is false
     set:
       master:
         zoneTags:
-          enabled: false
-    asserts:
-      - hasDocuments:
-          count: 0
-
-  - it: Should not create the cluster role when rbac.create is false
-    set:
+          enabled: true
       rbac:
         create: false
     asserts:

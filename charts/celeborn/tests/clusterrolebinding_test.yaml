@@ -25,8 +25,16 @@ release:
   namespace: celeborn
 
 tests:
+  - it: Should not create the binding by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: Should bind the service account in the release namespace
     set:
+      master:
+        zoneTags:
+          enabled: true
       serviceAccount:
         create: true
         name: celeborn
@@ -45,11 +53,13 @@ tests:
           path: roleRef.name
           value: celeborn-celeborn-zone-tags
 
-  - it: Should not create the binding when zone tags are disabled
+  - it: Should not create the binding when rbac.create is false
     set:
       master:
         zoneTags:
-          enabled: false
+          enabled: true
+      rbac:
+        create: false
     asserts:
       - hasDocuments:
           count: 0

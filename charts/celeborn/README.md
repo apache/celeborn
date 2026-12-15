@@ -133,7 +133,7 @@ Treat it as a maintenance-window change rather than a rolling update.
 
 ## Zone tags
 
-With `master.zoneTags.enabled` (the default), every master tags each registered worker with
+With `master.zoneTags.enabled: true`, every master tags each registered worker with
 the zone of the Kubernetes node its pod runs on, read from the `topology.kubernetes.io/zone`
 node label. A worker in `us-east-1a` gets the tag `zone=us-east-1a`. An application keeps its
 shuffle data in its own zone by selecting that tag:
@@ -142,7 +142,8 @@ shuffle data in its own zone by selecting that tag:
 spark.celeborn.tags.tagsExpr zone=us-east-1a
 ```
 
-Applications that set no tags expression keep using every worker, so enabling this changes
+It is off by default because it needs Celeborn 1.0.0 and cluster-scoped RBAC. Applications
+that set no tags expression keep using every worker, so enabling this changes
 nothing until a client opts in. Tags are recomputed every 5 seconds and are kept as they are
 if the Kubernetes API is unavailable. See the Celeborn worker tags documentation for the
 provider's configuration and metrics.
@@ -150,8 +151,19 @@ provider's configuration and metrics.
 Reading node labels needs `get` on `nodes`, which is cluster-scoped. With `rbac.create`, the
 chart creates a `ClusterRole` and `ClusterRoleBinding` named
 `<fullname>-<namespace>-zone-tags` for it, so installing the chart needs permission to create
-cluster-scoped RBAC objects. With `rbac.create: false`, grant it yourself, or set
-`master.zoneTags.enabled: false`.
+cluster-scoped RBAC objects. With `rbac.create: false`, grant it yourself.
+
+Set `serviceAccount.create: true` together with zone tags. Otherwise the binding goes to the
+namespace's `default` service account, and every pod in the namespace that does not set its
+own service account can read nodes across the cluster:
+
+```yaml
+master:
+  zoneTags:
+    enabled: true
+serviceAccount:
+  create: true
+```
 
 If a dynamic config store backend is also configured, set
 `celeborn.tags.preferClientTagsExpr: true` in it so that the client's tags expression is used.
