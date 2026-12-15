@@ -79,6 +79,8 @@ public class KubernetesZoneTagsProvider implements WorkerTagsProvider {
       Supplier<Collection<WorkerInfo>> registeredWorkers,
       AbstractSource metricsSource)
       throws Exception {
+    // Registered first, so that a provider that fails to start still shows up in the metrics.
+    registerMetrics(metricsSource);
     String namespace = conf.masterTagsKubernetesNamespace();
     if (namespace.isEmpty()) {
       namespace = KubernetesApiClient.podNamespace();
@@ -119,6 +121,11 @@ public class KubernetesZoneTagsProvider implements WorkerTagsProvider {
     this.source = source;
     this.workerLabelSelector = workerLabelSelector;
     this.tagPrefix = tagPrefix;
+    registerMetrics(source);
+  }
+
+  /** Idempotent: the source ignores a metric registered twice. */
+  private void registerMetrics(AbstractSource source) {
     source.addGauge(TAGGED_WORKER_COUNT, (Gauge<Integer>) () -> taggedWorkers);
     source.addGauge(UNRESOLVED_WORKER_COUNT, (Gauge<Integer>) () -> unresolvedWorkers);
     source.addGauge(LAST_REFRESH_TIME, (Gauge<Long>) () -> lastRefreshTime);

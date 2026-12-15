@@ -70,15 +70,19 @@ class TagsManager(
             null
         }
       if (provided != null) {
-        provided.asScala.foreach { case (tag, workers) =>
-          val existing = merged.get(tag)
-          if (existing == null) {
-            merged.put(tag, workers)
-          } else {
-            val union = new util.HashSet[String](existing)
-            union.addAll(workers)
-            merged.put(tag, union)
-          }
+        provided.asScala.foreach {
+          case (tag, workers) if tag == null || workers == null =>
+            logWarning(s"Worker tags provider ${provider.getClass.getName} returned a null tag " +
+              "or worker set, ignoring it.")
+          case (tag, workers) =>
+            val existing = merged.get(tag)
+            if (existing == null) {
+              merged.put(tag, workers)
+            } else {
+              val union = new util.HashSet[String](existing)
+              union.addAll(workers)
+              merged.put(tag, union)
+            }
         }
       }
     }
@@ -186,7 +190,9 @@ object TagsManager extends Logging {
         logInfo(s"Loaded worker tags provider $className.")
         Some(provider)
       } catch {
-        case NonFatal(e) =>
+        // LinkageError covers a provider jar with a missing dependency or a failing static
+        // initializer, which NonFatal does not match.
+        case e @ (NonFatal(_) | _: LinkageError) =>
           logError(s"Failed to load worker tags provider $className, its tags are disabled.", e)
           None
       }

@@ -263,6 +263,23 @@ class TagsManagerSuite extends CelebornFunSuite {
     assert(tagsManager.getTaggedWorkers(user, TAG1, workers).size == 1)
   }
 
+  test("a null tag or worker set from a provider is ignored") {
+    val nullSet = new FixedTagsProvider(Map.empty) {
+      override def getTags: JMap[String, JSet[String]] = {
+        val m = new java.util.HashMap[String, JSet[String]]()
+        m.put("zone=a", null)
+        m.put(null, Set(WORKER1.toUniqueId).asJava)
+        m.put("zone=b", Set(WORKER2.toUniqueId).asJava)
+        m
+      }
+    }
+    tagsManager = new TagsManager(Option(null), Seq(nullSet))
+    assert(tagsManager.getTaggedWorkers(user, "zone=a", workers).isEmpty)
+    val zoneB = tagsManager.getTaggedWorkers(user, "zone=b", workers)
+    assert(zoneB.size == 1)
+    assert(zoneB.contains(WORKER2))
+  }
+
   test("providers are loaded by class name and broken ones are skipped") {
     val conf = new CelebornConf()
     conf.set(
@@ -270,6 +287,7 @@ class TagsManagerSuite extends CelebornFunSuite {
       Seq(
         classOf[WorkerCountTagsProvider].getName,
         classOf[FailingInitTagsProvider].getName,
+        "org.apache.celeborn.service.deploy.master.tags.StaticInitFailingTagsProvider",
         "org.apache.celeborn.NoSuchProvider").mkString(","))
     val source = new org.apache.celeborn.service.deploy.master.MasterSource(conf)
     val providers = TagsManager.loadProviders(conf, () => workers, source)

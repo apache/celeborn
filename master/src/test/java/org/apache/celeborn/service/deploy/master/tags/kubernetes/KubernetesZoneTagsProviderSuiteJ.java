@@ -20,6 +20,7 @@ package org.apache.celeborn.service.deploy.master.tags.kubernetes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -31,11 +32,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import scala.collection.JavaConverters;
+
 import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.meta.WorkerInfo;
+import org.apache.celeborn.common.metrics.source.NamedGauge;
 import org.apache.celeborn.service.deploy.master.MasterSource;
 
 public class KubernetesZoneTagsProviderSuiteJ {
@@ -193,6 +197,25 @@ public class KubernetesZoneTagsProviderSuiteJ {
     kubernetes.zones.put("n-b", "us-east-1b");
     provider.refresh();
     assertTwoZones();
+  }
+
+  @Test
+  public void metricsExistEvenWhenTheProviderCannotStart() {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.MASTER_TAGS_KUBERNETES_NAMESPACE().key(), "celeborn");
+    MasterSource source = new MasterSource(conf);
+    try {
+      // Not running in a pod: building the in-cluster client fails.
+      new KubernetesZoneTagsProvider().initialize(conf, () -> workers, source);
+      fail("expected the in-cluster client to fail outside a pod");
+    } catch (Exception expected) {
+    }
+    Set<String> gauges = new HashSet<>();
+    for (NamedGauge<?> g : JavaConverters.seqAsJavaList(source.gauges())) {
+      gauges.add(g.name());
+    }
+    assertTrue(gauges.contains(KubernetesZoneTagsProvider.TAGGED_WORKER_COUNT));
+    assertTrue(gauges.contains(KubernetesZoneTagsProvider.LAST_REFRESH_TIME));
   }
 
   private static List<String> sorted(List<String> l) {
