@@ -54,7 +54,8 @@ jobs:
         java-version: ${{ matrix.java }}
         check-latest: false
     - name: Cache SBT launcher and dependencies
-      uses: actions/cache@v4
+      id: sbt-cache
+      uses: actions/cache/restore@v4
       with:
         path: |
           build/*.jar
@@ -66,6 +67,15 @@ jobs:
     - name: Test Service with SBT
       run: |
         build/sbt ++${{ matrix.scala }} "clean; test"
+    - name: Save SBT launcher and dependencies
+      if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          build/*.jar
+          ~/.sbt
+          ~/.cache/coursier
+        key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
     - name: Upload test log
       if: failure()
       uses: actions/upload-artifact@v4
@@ -168,7 +178,8 @@ jobs:
         java-version: ${{ matrix.java }}
         check-latest: false
     - name: Cache SBT launcher and dependencies
-      uses: actions/cache@v4
+      id: sbt-cache
+      uses: actions/cache/restore@v4
       with:
         path: |
           build/*.jar
@@ -180,6 +191,15 @@ jobs:
     - name: Test with SBT
       run: |
         build/sbt -Dspark.shuffle.plugin.class=${{ matrix.shuffle-plugin-class }} -Pspark-${{ matrix.spark }} ++${{ matrix.scala }} "clean; celeborn-spark-group/test"
+    - name: Save SBT launcher and dependencies
+      if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          build/*.jar
+          ~/.sbt
+          ~/.cache/coursier
+        key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
     - name: Upload test log
       if: failure()
       uses: actions/upload-artifact@v4
@@ -220,7 +240,8 @@ jobs:
           java-version: ${{ matrix.java }}
           check-latest: false
       - name: Cache SBT launcher and dependencies
-        uses: actions/cache@v4
+        id: sbt-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             build/*.jar
@@ -232,6 +253,15 @@ jobs:
       - name: Test with SBT
         run: |
           build/sbt -Dspark.shuffle.plugin.class=${{ matrix.shuffle-plugin-class }} -Pspark-${{ matrix.spark }} ++${{ matrix.scala }} "clean; celeborn-spark-group/test"
+      - name: Save SBT launcher and dependencies
+        if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -262,7 +292,8 @@ jobs:
           java-version: ${{ matrix.java }}
           check-latest: false
       - name: Cache SBT launcher and dependencies
-        uses: actions/cache@v4
+        id: sbt-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             build/*.jar
@@ -274,6 +305,15 @@ jobs:
       - name: Test with SBT
         run: |
           build/sbt -Pflink-${{ matrix.flink }} "clean; celeborn-flink-group/test"
+      - name: Save SBT launcher and dependencies
+        if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -305,7 +345,8 @@ jobs:
           java-version: ${{ matrix.java }}
           check-latest: false
       - name: Cache SBT launcher and dependencies
-        uses: actions/cache@v4
+        id: sbt-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             build/*.jar
@@ -317,6 +358,15 @@ jobs:
       - name: Test with SBT
         run: |
           build/sbt -Pflink-${{ matrix.flink }} "clean; celeborn-flink-group/test"
+      - name: Save SBT launcher and dependencies
+        if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -343,7 +393,8 @@ jobs:
           java-version: ${{ matrix.java }}
           check-latest: false
       - name: Cache SBT launcher and dependencies
-        uses: actions/cache@v4
+        id: sbt-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             build/*.jar
@@ -355,6 +406,15 @@ jobs:
       - name: Test with SBT
         run: |
           build/sbt -Pmr "clean; celeborn-mr-group/test"
+      - name: Save SBT launcher and dependencies
+        if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -381,7 +441,8 @@ jobs:
           java-version: ${{ matrix.java }}
           check-latest: false
       - name: Cache SBT launcher and dependencies
-        uses: actions/cache@v4
+        id: sbt-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             build/*.jar
@@ -393,3 +454,12 @@ jobs:
       - name: Test with SBT
         run: |
           build/sbt "clean;celeborn-openapi-client/check"
+      - name: Save SBT launcher and dependencies
+        if: github.event_name != 'pull_request' && steps.sbt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
