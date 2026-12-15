@@ -464,6 +464,35 @@ class DeviceMonitorSuite extends AnyFunSuite {
       when(DeviceMonitor.getDiskUsageInfos(diskInfos2.get("/mnt/disk1"))).thenReturn(
         dfBOut6DiskUsageInfo)
       assertEquals(1264867868672L, metrics2.head.gauge.getValue)
+
+      val metrics5 = workerSource2.gauges().filter(
+        _.name.startsWith(WorkerSource.DEVICE_CELEBORN_EFFECTIVE_CAPACITY))
+        .sortBy(_.labels("device"))
+      val reserve = conf.workerDiskReserveSize
+      val fsTotal = 1L << 40
+      val savedSpaces = diskInfos2.values().asScala.map { diskInfo =>
+        (diskInfo, diskInfo.configuredUsableSpace, diskInfo.totalSpace)
+      }.toList
+      try {
+        // Each disk takes the smaller of its own capacity and the filesystem less the reserve.
+        diskInfos2.values().asScala.foreach(_.setTotalSpace(fsTotal))
+        assertEquals("vda", metrics5.head.labels("device"))
+        assertEquals(Int.MaxValue.toLong * 2, metrics5.head.gauge.getValue)
+        assertEquals("vdb", metrics5.last.labels("device"))
+        assertEquals(Int.MaxValue.toLong * 3, metrics5.last.gauge.getValue)
+
+        // A capacity above the filesystem's size counts only the filesystem less the reserve.
+        diskInfos2.get("/mnt/disk1").configuredUsableSpace = fsTotal * 10
+        assertEquals(
+          Int.MaxValue.toLong + fsTotal - reserve,
+          metrics5.head.gauge.getValue)
+        assertEquals(Int.MaxValue.toLong * 3, metrics5.last.gauge.getValue)
+      } finally {
+        savedSpaces.foreach { case (diskInfo, configured, total) =>
+          diskInfo.configuredUsableSpace = configured
+          diskInfo.setTotalSpace(total)
+        }
+      }
     }
   }
 
