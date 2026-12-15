@@ -292,8 +292,8 @@ worker:
     maxReplicaCount: 10
     # -- How often KEDA evaluates the triggers, in seconds.
     pollingInterval: 30
-    # -- Seconds before scaling to zero. Only applies with `minReplicaCount: 0`; pace
-    # ordinary scale-in with `behavior.scaleDown` instead.
+    # -- Seconds before scaling to zero. Only applies with `minReplicaCount: 0`, and that step
+    # skips `behavior.scaleDown` pacing; pace ordinary scale-in with `behavior.scaleDown`.
     cooldownPeriod: 300
     # -- Scaling behaviour, passed through to the underlying HPA. With `worker.drain.enabled`
     # and no `scaleDown` here, scale-in is paced at one worker per 30 minutes after an hour of
@@ -318,8 +318,8 @@ worker:
     diskUsage:
       # -- Whether to add the disk usage trigger.
       enabled: true
-      # -- Fraction of the worker's Celeborn disk capacity in use, between 0 and 1. The capacity
-      # is the largest `capacity=` in `celeborn.worker.storage.dirs`, else the disk size.
+      # -- Fraction of the worker's Celeborn disk capacity in use, between 0 and 1. Each device's
+      # capacity is its dirs' `capacity=`, bounded by the disk size less the reserve. See README.md.
       threshold: "0.70"
       # -- How the statefulset's disks are combined: `avg` or `max` (the fullest disk). Shuffle
       # files never move to new workers, so under `max` one full disk can hold the statefulset at
@@ -356,7 +356,7 @@ worker:
     #   metricType: Value
     #   metadata:
     #     serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
-    #     query: max(1 - metrics_DeviceCelebornFreeBytes_Value{role="Worker",zone="{{ .zone.name }}"} / metrics_DeviceCelebornTotalBytes_Value{role="Worker",zone="{{ .zone.name }}"})
+    #     query: max(1 - metrics_DeviceCelebornFreeBytes_Value{role="Worker",zone="{{ .zone.name }}"} / metrics_DeviceCelebornEffectiveCapacityBytes_Value{role="Worker",zone="{{ .zone.name }}"})
     #     threshold: "0.7"
 
   # -- Annotations for Celeborn worker pods.

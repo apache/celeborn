@@ -106,6 +106,13 @@ class LocalDeviceMonitor(
         workerSource.addGauge(WorkerSource.DEVICE_CELEBORN_FREE_CAPACITY, deviceLabel) { () =>
           diskInfos.map(_.actualUsableSpace).sum
         }
+        workerSource.addGauge(WorkerSource.DEVICE_CELEBORN_EFFECTIVE_CAPACITY, deviceLabel) {
+          () =>
+            diskInfos.map(DiskUtils.getEffectiveCapacity(
+              _,
+              conf.workerDiskReserveSize,
+              conf.workerDiskReserveRatio)).sum
+        }
       }
     workerSource.addGauge(WorkerSource.UNHEALTHY_DISK_COUNT) { () =>
       diskInfos.values().asScala.count(_.status != DiskStatus.HEALTHY)

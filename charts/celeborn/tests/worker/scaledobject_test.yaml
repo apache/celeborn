@@ -414,7 +414,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: 1 - avg_over_time\(metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\[5m\]\) / clamp_max\(avg_over_time\(metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\[5m\]\), [0-9]+\)
+          pattern: 1 - avg_over_time\(metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\[5m\]\) / \(avg_over_time\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\}\[5m\]\) > 0\)
       - matchRegex:
           path: spec.triggers[1].metadata.query
           pattern: max\(avg_over_time\(metrics_DirectMemoryUsageRatio_Value\{[^}]*\}\[5m\]\) and on
@@ -530,6 +530,48 @@ tests:
           value:
             stabilizationWindowSeconds: 600
 
+  - it: Should pace scale-in by default when `behavior.scaleDown` is null
+    set:
+      rbac:
+        create: true
+      worker:
+        drain:
+          enabled: true
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          behavior:
+            scaleDown: null
+            scaleUp:
+              stabilizationWindowSeconds: 0
+    asserts:
+      - equal:
+          path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleDown
+          value:
+            stabilizationWindowSeconds: 3600
+            policies:
+              - type: Pods
+                value: 1
+                periodSeconds: 1800
+      - equal:
+          path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleUp
+          value:
+            stabilizationWindowSeconds: 0
+
+  - it: Should drop a null `behavior.scaleDown` when the drain is disabled
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          behavior:
+            scaleDown: null
+            scaleUp:
+              stabilizationWindowSeconds: 0
+    asserts:
+      - notExists:
+          path: spec.advanced.horizontalPodAutoscalerConfig.behavior.scaleDown
+
   - it: Should not add a behavior when the drain is disabled and none is set
     set:
       worker:
@@ -632,8 +674,10 @@ tests:
       - failedTemplate:
           errorMessage: worker.autoscaling.diskUsage.aggregation must be max or avg, got "sum"
 
-  - it: Should cap the disk trigger's total at the default `capacity=` of the storage dirs
+  - it: Should divide each device's free bytes by its own effective capacity
     set:
+      celeborn:
+        celeborn.worker.storage.dirs: /mnt/disk1:disktype=SSD:capacity=100Gi,/mnt/disk2:capacity=1T
       worker:
         autoscaling:
           enabled: true
@@ -641,45 +685,95 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: / clamp_max\(metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}, 107374182400\)\)
+          pattern: ^avg\(\(1 - metrics_DeviceCelebornFreeBytes_Value\{[^}]*\} / \(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\} > 0\)\) and on \(instance\) metrics_IsDecommissioningWorker_Value\{[^}]*\} == 0\)$
+      - notMatchRegex:
+          path: spec.triggers[0].metadata.query
+          pattern: DeviceCelebornTotalBytes|clamp_max
 
-  - it: Should cap the disk trigger's total at the largest `capacity=` of the storage dirs
+  - it: "Should keep a matcher containing ` #` or `: ` intact in every built-in query"
     set:
-      celeborn:
-        celeborn.worker.storage.dirs: /mnt/disk1:disktype=SSD:capacity=600Gi,/mnt/disk2:capacity=1T
       worker:
         autoscaling:
           enabled: true
           prometheusAddress: http://prometheus:9090
+          extraSelector: 'cluster="prod #east",region="us: east",path=~"a\\.b"'
+          activeSlots:
+            enabled: true
+            threshold: "2000"
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: clamp_max\(metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}, 1099511627776\)
+          pattern: '^avg\(.*metrics_DeviceCelebornFreeBytes_Value\{[^}]*,cluster="prod #east",region="us: east",path=~"a\\\\\.b"\}.* == 0\)$'
+      - matchRegex:
+          path: spec.triggers[1].metadata.query
+          pattern: '^max\(metrics_DirectMemoryUsageRatio_Value\{[^}]*,cluster="prod #east",region="us: east",path=~"a\\\\\.b"\}.* == 0\)$'
+      - matchRegex:
+          path: spec.triggers[2].metadata.query
+          pattern: '^sum\(metrics_ActiveSlotsCount_Value\{[^}]*,cluster="prod #east",region="us: east",path=~"a\\\\\.b"\}.* == 0\)$'
 
-  - it: Should not cap the disk trigger's total when a storage dir has no `capacity=`
+  - it: Should treat a null `worker.autoscaling.extraSelector` and `window` as unset
     set:
-      celeborn:
-        celeborn.worker.storage.dirs: /mnt/disk1:disktype=SSD:capacity=600Gi,/mnt/disk2:disktype=SSD
       worker:
         autoscaling:
           enabled: true
           prometheusAddress: http://prometheus:9090
+          extraSelector: null
+          window: null
     asserts:
       - notMatchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: clamp_max
+          pattern: nil|avg_over_time
       - matchRegex:
-          path: spec.triggers[0].metadata.query
-          pattern: / metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\)
+          path: spec.triggers[1].metadata.query
+          pattern: pod=~"celeborn-worker-\[0-9\]\+"\} and on
 
-  - it: Should fail on an unknown `capacity=` unit
+  - it: Should fail on a zero active slots threshold
     set:
-      celeborn:
-        celeborn.worker.storage.dirs: /mnt/disk1:capacity=600zz
       worker:
         autoscaling:
           enabled: true
           prometheusAddress: http://prometheus:9090
+          activeSlots:
+            enabled: true
+            threshold: 0
     asserts:
       - failedTemplate:
-          errorMessage: 'celeborn.worker.storage.dirs: unknown capacity unit in "/mnt/disk1:capacity=600zz"'
+          errorMessage: worker.autoscaling.activeSlots.threshold must be a positive number, got "0"
+
+  - it: Should fail on a negative active slots threshold
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          activeSlots:
+            enabled: true
+            threshold: "-5"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.autoscaling.activeSlots.threshold must be a positive number, got "-5"
+
+  - it: Should fail on a non-numeric active slots threshold
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          activeSlots:
+            enabled: true
+            threshold: "NaN"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.autoscaling.activeSlots.threshold must be a positive number, got "NaN"
+
+  - it: Should fail on a non-positive disk usage threshold
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          diskUsage:
+            threshold: "0"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.autoscaling.diskUsage.threshold must be a positive number, got "0"

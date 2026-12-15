@@ -301,7 +301,8 @@ pushes. It scales on the average use of the statefulset's disks, as a fraction o
 capacity:
 
 ```promql
-avg((1 - metrics_DeviceCelebornFreeBytes_Value{...} / metrics_DeviceCelebornTotalBytes_Value{...})
+avg((1 - metrics_DeviceCelebornFreeBytes_Value{...}
+        / (metrics_DeviceCelebornEffectiveCapacityBytes_Value{...} > 0))
     and on (instance) metrics_IsDecommissioningWorker_Value{...} == 0)
 ```
 
@@ -315,11 +316,13 @@ disk is still protected by `celeborn.worker.storage.disk.reserve.size`: the work
 to it and the master stops offering its slots. `worker.autoscaling.diskUsage.aggregation: max`
 scales on the fullest disk instead.
 
-The total is capped at the largest `capacity=` in `celeborn.worker.storage.dirs`, as
-`clamp_max(metrics_DeviceCelebornTotalBytes_Value{...}, <capacity bytes>)`. Celeborn caps a
-disk's free bytes at its configured capacity but reports the filesystem's size as its total,
-so a 600Gi capacity on a 1.7Ti disk would otherwise read as 65% used while empty, and hold the
-statefulset at that size. If any dir has no `capacity=`, the total is not capped.
+Each device's free bytes are divided by its own effective capacity: the `capacity=` of each of
+its storage dirs, bounded by the filesystem's size less the disk reserve. That is the figure the
+free bytes count down from, so an empty device reads 0 whatever its caps. Do not divide by
+`DeviceCelebornTotalBytes`: it is the filesystem's size, so a 600Gi capacity on a 1.7Ti disk
+would read as 65% used while empty, and hold the statefulset at that size. The trigger needs
+workers that export `DeviceCelebornEffectiveCapacityBytes`; on older ones it returns nothing and
+never fires.
 
 This trigger is also the slot utilization target. Celeborn sizes a disk's slot capacity from
 its space - `maxSlots = totalSpace / estimatedPartitionSize` in `WorkerInfo` - so slots and
@@ -432,7 +435,13 @@ the Ratis directory.
 `minReplicaCount` defaults to the statefulset's own replica count, so a zone never scales
 below the size it was deployed at unless you set it explicitly.
 
-Scaling to zero needs a trigger that does not come from the workers. The built-in queries read
+Scaling to zero bypasses the scale-in pacing below. Once every trigger is inactive for
+`cooldownPeriod` (300 seconds by default), KEDA sets the statefulset straight to zero rather
+than going through the HPA, so neither the stabilization window nor the one-pod policy applies:
+the statefulset deletes its pods one at a time, highest ordinal first, and each drains as soon as
+the one before it is gone. If you need paced drains, keep `minReplicaCount` at 1 or more.
+
+Scaling to zero also needs a trigger that does not come from the workers. The built-in queries read
 metrics the statefulset's own workers emit, so once the last one is gone they return nothing and
 KEDA has no signal to scale back up on. The chart refuses `minReplicaCount: 0` unless
 `worker.autoscaling.triggers` has an entry - a `cron` schedule, or a query on something outside
