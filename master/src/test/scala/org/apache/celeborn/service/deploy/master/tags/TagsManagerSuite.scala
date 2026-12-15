@@ -262,4 +262,46 @@ class TagsManagerSuite extends CelebornFunSuite {
     tagsManager.addTagToWorker(TAG1, WORKER1.toUniqueId)
     assert(tagsManager.getTaggedWorkers(user, TAG1, workers).size == 1)
   }
+
+  test("providers are loaded by class name and broken ones are skipped") {
+    val conf = new CelebornConf()
+    conf.set(
+      CelebornConf.MASTER_TAGS_PROVIDERS.key,
+      Seq(
+        classOf[WorkerCountTagsProvider].getName,
+        classOf[FailingInitTagsProvider].getName,
+        "org.apache.celeborn.NoSuchProvider").mkString(","))
+    val source = new org.apache.celeborn.service.deploy.master.MasterSource(conf)
+    val providers = TagsManager.loadProviders(conf, () => workers, source)
+
+    assert(providers.size == 1)
+    tagsManager = new TagsManager(Option(null), providers)
+    assert(tagsManager.getTaggedWorkers(user, "workers=3", workers).size == 3)
+  }
+}
+
+class WorkerCountTagsProvider extends WorkerTagsProvider {
+  private var tags: JMap[String, JSet[String]] = _
+
+  override def initialize(
+      conf: CelebornConf,
+      registeredWorkers: Supplier[JCollection[WorkerInfo]],
+      metricsSource: AbstractSource): Unit = {
+    val ids = new java.util.HashSet[String]()
+    registeredWorkers.get().forEach(new java.util.function.Consumer[WorkerInfo] {
+      override def accept(w: WorkerInfo): Unit = ids.add(w.toUniqueId)
+    })
+    tags = java.util.Collections.singletonMap[String, JSet[String]](s"workers=${ids.size}", ids)
+  }
+
+  override def getTags: JMap[String, JSet[String]] = tags
+}
+
+class FailingInitTagsProvider extends WorkerTagsProvider {
+  override def initialize(
+      conf: CelebornConf,
+      registeredWorkers: Supplier[JCollection[WorkerInfo]],
+      metricsSource: AbstractSource): Unit = throw new IllegalStateException("not in a pod")
+
+  override def getTags: JMap[String, JSet[String]] = java.util.Collections.emptyMap()
 }

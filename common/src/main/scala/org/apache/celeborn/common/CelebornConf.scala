@@ -7528,8 +7528,7 @@ object CelebornConf extends Logging {
       .categories("master")
       .version("1.0.0")
       .doc("Prefix of the tags created by `KubernetesZoneTagsProvider`: a worker in zone " +
-        "`us-east-1a` gets the tag `<prefix>us-east-1a`. The default suits TagsQL, " +
-        "for example `zone:us-east-1a`.")
+        "`us-east-1a` gets the tag `<prefix>us-east-1a`.")
       .stringConf
       .createWithDefault("zone=")
 

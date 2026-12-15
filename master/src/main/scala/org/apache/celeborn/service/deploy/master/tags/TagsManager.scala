@@ -167,7 +167,10 @@ class TagsManager(
 
 object TagsManager extends Logging {
 
-  /** Instantiates and initializes the providers in `celeborn.master.tags.providers`. */
+  /**
+   * Instantiates and initializes the providers in `celeborn.master.tags.providers`. A provider
+   * that cannot be loaded is logged and skipped, so that it never stops the master from starting.
+   */
   def loadProviders(
       conf: CelebornConf,
       registeredWorkers: () => util.Collection[WorkerInfo],
@@ -175,12 +178,18 @@ object TagsManager extends Logging {
     val supplier = new util.function.Supplier[util.Collection[WorkerInfo]] {
       override def get(): util.Collection[WorkerInfo] = registeredWorkers()
     }
-    conf.masterTagsProviders.map { className =>
-      val provider = Utils.classForName(className).getDeclaredConstructor().newInstance()
-        .asInstanceOf[WorkerTagsProvider]
-      provider.initialize(conf, supplier, metricsSource)
-      logInfo(s"Loaded worker tags provider $className.")
-      provider
+    conf.masterTagsProviders.flatMap { className =>
+      try {
+        val provider = Utils.classForName(className).getDeclaredConstructor().newInstance()
+          .asInstanceOf[WorkerTagsProvider]
+        provider.initialize(conf, supplier, metricsSource)
+        logInfo(s"Loaded worker tags provider $className.")
+        Some(provider)
+      } catch {
+        case NonFatal(e) =>
+          logError(s"Failed to load worker tags provider $className, its tags are disabled.", e)
+          None
+      }
     }
   }
 }
