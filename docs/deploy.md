@@ -62,8 +62,10 @@ celeborn.worker.replicate.fastFail.duration 240s
 celeborn.storage.hdfs.kerberos.principal user@REALM
 celeborn.storage.hdfs.kerberos.keytab /path/to/user.keytab
 
-# If your hosts have disk raid or use lvm, set `celeborn.worker.monitor.disk.enabled` to false
-celeborn.worker.monitor.disk.enabled false
+# The disk monitor resolves each worker dir to its block device (LVM/device-mapper volumes as dm-N) by reading
+# `dev`, `stat` and `inflight` under `celeborn.worker.monitor.disk.sys.block.dir` (default /sys/block); in
+# containers, make sure that directory is visible and readable. IO hang detection is opt-in:
+# celeborn.worker.monitor.disk.checklist readwrite,diskusage,iohang
 ```   
 
 EXAMPLE: HA cluster
@@ -108,8 +110,10 @@ celeborn.worker.flusher.hdfs.buffer.size 4m
 celeborn.storage.hdfs.dir hdfs://<namenode>/celeborn
 celeborn.worker.replicate.fastFail.duration 240s
 
-# If your hosts have disk raid or use lvm, set `celeborn.worker.monitor.disk.enabled` to false
-celeborn.worker.monitor.disk.enabled false
+# The disk monitor resolves each worker dir to its block device (LVM/device-mapper volumes as dm-N) by reading
+# `dev`, `stat` and `inflight` under `celeborn.worker.monitor.disk.sys.block.dir` (default /sys/block); in
+# containers, make sure that directory is visible and readable. IO hang detection is opt-in:
+# celeborn.worker.monitor.disk.checklist readwrite,diskusage,iohang
 ```
 
 Note: In an HA cluster, each master runs a Ratis JvmPauseMonitor. If the JVM or the host is paused
