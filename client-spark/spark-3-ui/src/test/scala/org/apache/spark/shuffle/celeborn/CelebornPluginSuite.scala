@@ -19,7 +19,7 @@ package org.apache.spark.shuffle.celeborn
 
 import java.lang.ref.WeakReference
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
@@ -609,6 +609,81 @@ class CelebornPluginSuite {
       }
     } finally {
       Utils.deleteRecursively(diskStore)
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def concurrentStageEndsRetainTheSameCommitsInLiveAndHistory(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.ui.retainedStages", "2")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+        .set("spark.celeborn.quota.enabled", "false")
+        .set("spark.celeborn.client.shuffle.checkWorker.enabled", "false")
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      val live =
+        try {
+          // Register a dependency to initialize the driver's LifecycleManager.
+          val shuffled = sc.parallelize(Seq(1 -> 2), 1).partitionBy(new HashPartitioner(1))
+          val first = shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+          val lifecycle =
+            sc.env.shuffleManager.asInstanceOf[SparkShuffleManager].getLifecycleManager
+          val producers = 4
+          val rounds = 128
+          val ids = first until first + producers * rounds
+          ids.foreach { id =>
+            lifecycle.registeredShuffle.add(id)
+            lifecycle.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+            lifecycle.commitManager.registerShuffle(id, 1, false, 1)
+          }
+
+          // Compare the complete order too, since an inversion can be evicted before the last pair.
+          class CommitOrder extends SparkListener {
+            val seen = scala.collection.mutable.ArrayBuffer.empty[Int]
+            override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+              case e: CelebornShuffleCommitEvent => seen += e.shuffleId
+              case _ =>
+            }
+          }
+          val shared = new CommitOrder
+          val logged = new CommitOrder
+          sc.addSparkListener(shared)
+          sc.listenerBus.addToEventLogQueue(logged)
+          val start = new CyclicBarrier(producers)
+          val pool = Executors.newFixedThreadPool(producers)
+          try {
+            val tasks = (0 until producers).map { producer =>
+              pool.submit(new Runnable {
+                override def run(): Unit = {
+                  (0 until rounds).foreach { round =>
+                    start.await(10, TimeUnit.SECONDS)
+                    lifecycle.receive(StageEnd(first + round * producers + producer))
+                  }
+                }
+              })
+            }
+            tasks.foreach(_.get(30, TimeUnit.SECONDS))
+          } finally {
+            pool.shutdownNow()
+          }
+          sc.listenerBus.waitUntilEmpty()
+          assertEquals(ids, shared.seen.sorted)
+          assertEquals(shared.seen, logged.seen)
+          val rows = new CelebornStatusStore(sc.statusStore.store).shuffleCommits()
+          assertEquals(shared.seen.takeRight(2).reverse, rows.map(_.shuffleId))
+          rows
+        } finally {
+          sc.stop()
+        }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
+        assertEquals(live, new CelebornStatusStore(ui.store.store).shuffleCommits())
+      }
+    } finally {
       Utils.deleteRecursively(logs)
     }
   }

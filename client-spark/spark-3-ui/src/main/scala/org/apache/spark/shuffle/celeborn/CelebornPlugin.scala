@@ -82,16 +82,23 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
     SparkEnv.get.shuffleManager match {
       case manager: SparkShuffleManager =>
         registerShuffleDetails(manager)
-        manager.registerShuffleCommitListener(
+        val commitPostLock = new Object
+        manager.registerShuffleCommitListener {
           (shuffleId, commitFilesTimeMs, files, bytes, minEpoch, maxEpoch, dataLost) =>
-            sc.listenerBus.post(CelebornShuffleCommitEvent(
+            val event = CelebornShuffleCommitEvent(
               shuffleId,
               commitFilesTimeMs,
               dataLost,
               Some(files),
               Some(bytes),
               Option(minEpoch).filter(_ >= 0),
-              Option(maxEpoch).filter(_ >= 0))))
+              Option(maxEpoch).filter(_ >= 0))
+            // Spark enqueues each post separately for live listeners and the event log.
+            // Both must observe the same commit order when evicting older rows.
+            commitPostLock.synchronized {
+              sc.listenerBus.post(event)
+            }
+        }
         manager.registerShuffleAssignmentListener((shuffleId, appShuffleId, workerSlots) =>
           sc.listenerBus.post(CelebornShuffleAssignmentEvent(
             shuffleId,
