@@ -24,12 +24,10 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
@@ -133,9 +131,9 @@ public class HARaftServer {
     CompletableFuture<RaftClientReply> submit(RaftClientRequest request) throws IOException;
   }
 
-  private final AtomicLong submitSeq = new AtomicLong(0);
-  private final ConcurrentSkipListMap<Long, Long> pendingSubmits = new ConcurrentSkipListMap<>();
-  private final AtomicInteger pendingSubmitCount = new AtomicInteger(0);
+  // Guard insertion order and empty-queue transitions with the same lock as progress checks.
+  private long submitSeq;
+  private final Map<Long, Long> pendingSubmits = new LinkedHashMap<>();
   private final AtomicLong submitTimeoutCount = new AtomicLong(0);
   private final EnumMap<StepDownReason, AtomicLong> stepDownCounts =
       new EnumMap<>(StepDownReason.class);
@@ -144,6 +142,8 @@ public class HARaftServer {
   private long lastObservedAppliedIndex = -1L;
   private long pendingSinceWithoutApplyProgressMs = -1L;
   private long lastProgressStepDownMs = -1L;
+  private long lastFailedStepDownMs = -1L;
+  private static final long STEP_DOWN_RETRY_MS = 5_000L;
   private final Deque<Long> progressStepDownTimestamps = new ArrayDeque<>();
   private volatile boolean leaderStalled = false;
   private volatile String leaderStallReason = "";
@@ -307,10 +307,11 @@ public class HARaftServer {
             .setMessage(Message.valueOf(HAHelper.convertRequestToByteString(request)))
             .build();
 
-    final long seq = submitSeq.incrementAndGet();
-    final long startMs = monotonicTimeMsSupplier.getAsLong();
-    pendingSubmits.put(seq, startMs);
-    pendingSubmitCount.incrementAndGet();
+    final long seq;
+    synchronized (leaderProgressLock) {
+      seq = ++submitSeq;
+      pendingSubmits.put(seq, monotonicTimeMsSupplier.getAsLong());
+    }
 
     CompletableFuture<RaftClientReply> future;
     try {
@@ -324,7 +325,7 @@ public class HARaftServer {
       throw new CelebornRuntimeException(
           "Ratis submitClientRequestAsync returned null future for request " + requestId);
     }
-    future.whenComplete((reply, err) -> removePendingSubmit(seq));
+    future = future.whenComplete((reply, err) -> removePendingSubmit(seq));
 
     final long submitTimeoutMs = conf.haMasterRatisRequestSubmitTimeoutMs();
     RaftClientReply raftClientReply;
@@ -825,8 +826,11 @@ public class HARaftServer {
   }
 
   private void removePendingSubmit(long seq) {
-    if (pendingSubmits.remove(seq) != null) {
-      pendingSubmitCount.decrementAndGet();
+    synchronized (leaderProgressLock) {
+      pendingSubmits.remove(seq);
+      if (pendingSubmits.isEmpty()) {
+        resetLeaderProgressState();
+      }
     }
   }
 
@@ -849,24 +853,19 @@ public class HARaftServer {
       return;
     }
 
-    final long nowMs = monotonicTimeMsSupplier.getAsLong();
-    final int pendingCount = getPendingSubmitCount();
-    final long oldestPendingAgeMs = getOldestPendingSubmitAgeMs(nowMs);
-    final long appliedIndex = masterStateMachine.getLastAppliedTermIndex().getIndex();
     final long thresholdMs = conf.haMasterRatisLeaderProgressStallThresholdMs();
 
-    boolean shouldStepDown = false;
-    String stallReason = "";
+    final String stallReason;
 
     synchronized (leaderProgressLock) {
+      final int pendingCount = pendingSubmits.size();
       if (pendingCount == 0) {
-        lastObservedAppliedIndex = appliedIndex;
-        pendingSinceWithoutApplyProgressMs = -1L;
-        leaderStalled = false;
-        leaderStallReason = "";
         return;
       }
 
+      final long nowMs = monotonicTimeMsSupplier.getAsLong();
+      final long oldestPendingAgeMs = getOldestPendingSubmitAgeMs(nowMs);
+      final long appliedIndex = masterStateMachine.getLastAppliedTermIndex().getIndex();
       if (appliedIndex != lastObservedAppliedIndex || pendingSinceWithoutApplyProgressMs < 0L) {
         lastObservedAppliedIndex = appliedIndex;
         pendingSinceWithoutApplyProgressMs = nowMs;
@@ -900,6 +899,9 @@ public class HARaftServer {
         return;
       }
 
+      if (lastFailedStepDownMs >= 0L && nowMs - lastFailedStepDownMs < STEP_DOWN_RETRY_MS) {
+        return;
+      }
       final long cooldownMs = conf.haMasterRatisLeaderStepDownCooldownMs();
       if (lastProgressStepDownMs >= 0L && (nowMs - lastProgressStepDownMs) < cooldownMs) {
         LOG.warn(
@@ -924,18 +926,22 @@ public class HARaftServer {
             rateWindowMs);
         return;
       }
-
-      lastProgressStepDownMs = nowMs;
-      progressStepDownTimestamps.addLast(nowMs);
-      shouldStepDown = true;
     }
 
-    if (shouldStepDown) {
-      LOG.warn("{}; stepping down leader.", stallReason);
-      boolean steppedDown = stepDown(StepDownReason.PROGRESS_STALL);
+    // The role checker runs serially. Do not hold the progress lock across Ratis calls.
+    LOG.warn("{}; stepping down leader.", stallReason);
+    boolean steppedDown = stepDown(StepDownReason.PROGRESS_STALL);
+    synchronized (leaderProgressLock) {
+      long completedMs = monotonicTimeMsSupplier.getAsLong();
       if (steppedDown) {
-        updateServerRole();
+        lastProgressStepDownMs = completedMs;
+        progressStepDownTimestamps.addLast(completedMs);
+      } else {
+        lastFailedStepDownMs = completedMs;
       }
+    }
+    if (steppedDown) {
+      updateServerRole();
     }
   }
 
@@ -970,19 +976,22 @@ public class HARaftServer {
   }
 
   public int getPendingSubmitCount() {
-    return pendingSubmitCount.get();
+    synchronized (leaderProgressLock) {
+      return pendingSubmits.size();
+    }
   }
 
   public long getOldestPendingSubmitAgeMs() {
-    return getOldestPendingSubmitAgeMs(monotonicTimeMsSupplier.getAsLong());
+    synchronized (leaderProgressLock) {
+      return getOldestPendingSubmitAgeMs(monotonicTimeMsSupplier.getAsLong());
+    }
   }
 
   private long getOldestPendingSubmitAgeMs(long nowMs) {
-    Map.Entry<Long, Long> oldest = pendingSubmits.firstEntry();
-    if (oldest == null) {
+    if (pendingSubmits.isEmpty()) {
       return 0L;
     }
-    return Math.max(0L, nowMs - oldest.getValue());
+    return Math.max(0L, nowMs - pendingSubmits.values().iterator().next());
   }
 
   public long getSubmitTimeoutCount() {
@@ -1020,6 +1029,7 @@ public class HARaftServer {
   public void resetProgressStepDownRateLimit() {
     synchronized (leaderProgressLock) {
       lastProgressStepDownMs = -1L;
+      lastFailedStepDownMs = -1L;
       progressStepDownTimestamps.clear();
     }
   }

@@ -1790,7 +1790,7 @@ private[celeborn] class Master(
 
   override def healthCheck(): HandleResponse = {
     val ratisServer = getRatisServer
-    if (ratisServer != null && ratisServer.isLeader && ratisServer.isLeaderStalled) {
+    if (ratisServer != null && ratisServer.isLeaderStalled && ratisServer.isLeader) {
       (false, ratisServer.getLeaderStallReason)
     } else {
       super.healthCheck()

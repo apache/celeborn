@@ -356,6 +356,91 @@ public class HARaftServerStallDetectionSuiteJ {
   }
 
   @Test
+  public void testProgressTrackedBeforeSubmitReturnsFuture() throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL().key(), "60s");
+    HARaftServer server = startSingleNodeLeader(conf);
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      AtomicLong clock = new AtomicLong(10_000L);
+      server.setMonotonicTimeMsSupplier(clock::get);
+      server.setClientRequestSubmitter(
+          req -> {
+            entered.countDown();
+            try {
+              release.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new IOException(e);
+            }
+            return CompletableFuture.completedFuture(successReply(req));
+          });
+      CompletableFuture<ResourceProtos.ResourceResponse> response =
+          CompletableFuture.supplyAsync(() -> server.submitRequest(newTestRequest()));
+      Assert.assertTrue(entered.await(5, TimeUnit.SECONDS));
+      clock.addAndGet(conf.haMasterRatisLeaderProgressStallThresholdMs());
+      server.checkLeaderProgress();
+      Assert.assertTrue(server.isLeaderStalled());
+      release.countDown();
+      Assert.assertTrue(response.get(5, TimeUnit.SECONDS).getSuccess());
+      Assert.assertFalse(server.isLeaderStalled());
+    } finally {
+      release.countDown();
+      server.stop();
+    }
+  }
+
+  @Test
+  public void testIdleGapResetsProgressAndFailedStepDownOnlyBacksOff() throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT().key(), "50ms");
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_CHECK_ENABLED().key(), "true");
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD().key(), "1000ms");
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_STEP_DOWN_MAX_PER_WINDOW().key(), "1");
+    conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL().key(), "60s");
+    HARaftServer server = startSingleNodeLeader(conf);
+    try {
+      AtomicLong clock = new AtomicLong(10_000L);
+      server.setMonotonicTimeMsSupplier(clock::get);
+      AtomicInteger attempts = new AtomicInteger();
+      server.setStepDownExecutor(() -> attempts.incrementAndGet() > 1);
+      CompletableFuture<RaftClientReply> first = new CompletableFuture<>();
+      server.setClientRequestSubmitter(r -> first);
+      Assert.assertThrows(
+          CelebornRuntimeException.class, () -> server.submitRequest(newTestRequest()));
+      server.checkLeaderProgress();
+      first.completeExceptionally(new IOException("failed without apply"));
+
+      // No role check observes the empty queue.
+      clock.addAndGet(2_000L);
+      CompletableFuture<RaftClientReply> second = new CompletableFuture<>();
+      server.setClientRequestSubmitter(r -> second);
+      Assert.assertThrows(
+          CelebornRuntimeException.class, () -> server.submitRequest(newTestRequest()));
+      clock.incrementAndGet();
+      server.checkLeaderProgress();
+      Assert.assertFalse(server.isLeaderStalled());
+      Assert.assertEquals(0, attempts.get());
+
+      clock.addAndGet(1_000L);
+      server.checkLeaderProgress();
+      Assert.assertEquals(1, attempts.get());
+      Assert.assertEquals(0L, server.getStepDownCount(HARaftServer.StepDownReason.PROGRESS_STALL));
+      clock.addAndGet(4_999L);
+      server.checkLeaderProgress();
+      Assert.assertEquals(1, attempts.get());
+      clock.incrementAndGet();
+      server.checkLeaderProgress();
+      Assert.assertEquals(2, attempts.get());
+      Assert.assertEquals(1L, server.getStepDownCount(HARaftServer.StepDownReason.PROGRESS_STALL));
+      second.completeExceptionally(new IOException("cleanup"));
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
   public void testLeaderProgressCheckCooldownAndRateLimit() throws Exception {
     CelebornConf conf = new CelebornConf();
     conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT().key(), "50ms");

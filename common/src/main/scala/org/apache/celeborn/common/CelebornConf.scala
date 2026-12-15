@@ -3057,7 +3057,8 @@ object CelebornConf extends Logging {
       .categories("ha")
       .version("1.0.0")
       .doc("Maximum time to wait for a Ratis client request future in HARaftServer.submitRequest " +
-        "before failing the RPC with a retryable error and releasing the dispatcher thread. " +
+        "before failing the RPC with a retryable error. This does not bound the time Ratis " +
+        "takes to return the future. " +
         "Keep it below celeborn.masterClient.rpc.askTimeout so clients receive the retryable " +
         "error before their own ask times out. Set to 0 to disable the timeout and wait " +
         "indefinitely.")
@@ -3069,10 +3070,9 @@ object CelebornConf extends Logging {
     buildConf("celeborn.master.ha.ratis.leader.progress.check.enabled")
       .categories("ha")
       .version("1.0.0")
-      .doc("When true, the periodic role check on the Raft leader verifies that pending Raft " +
-        "submissions are making progress. If pending requests stall beyond " +
-        "celeborn.master.ha.ratis.leader.progress.stall.threshold, the leader steps down " +
-        "so another master can take over.")
+      .doc("Enable automatic leader step-down when pending Raft submissions stall beyond " +
+        "celeborn.master.ha.ratis.leader.progress.stall.threshold. Stall detection and " +
+        "/healthz reporting remain active even when automatic step-down is disabled.")
       .booleanConf
       .createWithDefault(false)
 

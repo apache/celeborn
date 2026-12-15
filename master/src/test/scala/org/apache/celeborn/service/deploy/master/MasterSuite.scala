@@ -23,7 +23,7 @@ import java.util
 import scala.collection.JavaConverters._
 
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, verify, when}
+import org.mockito.Mockito.{mock, never, verify, when}
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -39,6 +39,7 @@ import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
 import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RemoteNettyRpcCallContext}
 import org.apache.celeborn.common.util.{CelebornExitKind, PbSerDeUtils, ThreadUtils}
+import org.apache.celeborn.service.deploy.master.clustermeta.ha.HARaftServer
 
 class MasterSuite extends AnyFunSuite
   with BeforeAndAfterAll
@@ -502,6 +503,7 @@ class MasterSuite extends AnyFunSuite
     conf.set("celeborn.master.ha.node.1.ratis.port", randomRatisPort.toString)
     conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR.key, ratisDir.getAbsolutePath)
     conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT.key, "50ms")
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_ENABLED.key, "false")
     conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD.key, "1000ms")
     conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL.key, "60s")
     conf.set(CelebornConf.MASTER_HTTP_HOST.key, "127.0.0.1")
@@ -515,6 +517,15 @@ class MasterSuite extends AnyFunSuite
       val haMeta = master.statusSystem.asInstanceOf[
         org.apache.celeborn.service.deploy.master.clustermeta.ha.HAMasterMetaManager]
       val ratisServer = haMeta.getRatisServer
+      val follower = mock(classOf[HARaftServer])
+      haMeta.setRatisServer(follower)
+      try {
+        assert(master.healthCheck() == (true, ""))
+        verify(follower, never()).isLeader
+        verify(follower, never()).getGroupInfo
+      } finally {
+        haMeta.setRatisServer(ratisServer)
+      }
       val deadline = System.currentTimeMillis() + 30000L
       while (!ratisServer.isLeader && System.currentTimeMillis() < deadline) {
         Thread.sleep(100L)
