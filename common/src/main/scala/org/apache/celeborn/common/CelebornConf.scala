@@ -1575,6 +1575,13 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def tagsEnabled: Boolean = get(TAGS_ENABLED)
   def tagsExpr: String = get(TAGS_EXPR)
   def preferClientTagsExpr: Boolean = get(PREFER_CLIENT_TAGS_EXPR)
+  def masterTagsProviders: Seq[String] = get(MASTER_TAGS_PROVIDERS)
+  def masterTagsKubernetesNamespace: String = get(MASTER_TAGS_KUBERNETES_NAMESPACE)
+  def masterTagsKubernetesWorkerLabelSelector: String =
+    get(MASTER_TAGS_KUBERNETES_WORKER_LABEL_SELECTOR)
+  def masterTagsKubernetesZoneLabel: String = get(MASTER_TAGS_KUBERNETES_ZONE_LABEL)
+  def masterTagsKubernetesTagPrefix: String = get(MASTER_TAGS_KUBERNETES_TAG_PREFIX)
+  def masterTagsKubernetesRefreshIntervalMs: Long = get(MASTER_TAGS_KUBERNETES_REFRESH_INTERVAL)
 
   // //////////////////////////////////////////////////////
   //                    kerberos                         //
@@ -7476,6 +7483,64 @@ object CelebornConf extends Logging {
       .version("0.6.0")
       .booleanConf
       .createWithDefault(false)
+
+  val MASTER_TAGS_PROVIDERS: ConfigEntry[Seq[String]] =
+    buildConf("celeborn.master.tags.providers")
+      .categories("master")
+      .version("1.0.0")
+      .doc("A comma-separated list of class names implementing " +
+        "`org.apache.celeborn.service.deploy.master.tags.WorkerTagsProvider`. The tags they " +
+        "compute are merged with the tags from the dynamic config store backend. For example, " +
+        "`org.apache.celeborn.service.deploy.master.tags.kubernetes.KubernetesZoneTagsProvider` " +
+        "tags each worker with the availability zone of the Kubernetes node it runs on.")
+      .stringConf
+      .toSequence
+      .createWithDefault(Nil)
+
+  val MASTER_TAGS_KUBERNETES_NAMESPACE: ConfigEntry[String] =
+    buildConf("celeborn.master.tags.kubernetes.namespace")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Namespace of the worker pods, used by `KubernetesZoneTagsProvider`. When empty, " +
+        "the namespace of the master pod's service account is used.")
+      .stringConf
+      .createWithDefault("")
+
+  val MASTER_TAGS_KUBERNETES_WORKER_LABEL_SELECTOR: ConfigEntry[String] =
+    buildConf("celeborn.master.tags.kubernetes.workerLabelSelector")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Label selector of the worker pods, used by `KubernetesZoneTagsProvider`. Add " +
+        "`app.kubernetes.io/instance=<release>` when several Celeborn clusters share a namespace.")
+      .stringConf
+      .createWithDefault("app.kubernetes.io/name=celeborn,app.kubernetes.io/role=worker")
+
+  val MASTER_TAGS_KUBERNETES_ZONE_LABEL: ConfigEntry[String] =
+    buildConf("celeborn.master.tags.kubernetes.zoneLabel")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Node label holding the zone, used by `KubernetesZoneTagsProvider`.")
+      .stringConf
+      .createWithDefault("topology.kubernetes.io/zone")
+
+  val MASTER_TAGS_KUBERNETES_TAG_PREFIX: ConfigEntry[String] =
+    buildConf("celeborn.master.tags.kubernetes.tagPrefix")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Prefix of the tags created by `KubernetesZoneTagsProvider`: a worker in zone " +
+        "`us-east-1a` gets the tag `<prefix>us-east-1a`. The default suits TagsQL, " +
+        "for example `zone:us-east-1a`.")
+      .stringConf
+      .createWithDefault("zone=")
+
+  val MASTER_TAGS_KUBERNETES_REFRESH_INTERVAL: ConfigEntry[Long] =
+    buildConf("celeborn.master.tags.kubernetes.refreshInterval")
+      .categories("master")
+      .version("1.0.0")
+      .doc("How often `KubernetesZoneTagsProvider` recomputes the zone tags.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefaultString("5s")
 
   val MASTER_EXCLUDE_WORKER_UNHEALTHY_DISK_RATIO_THRESHOLD: ConfigEntry[Double] =
     buildConf("celeborn.master.excludeWorker.unhealthyDiskRatioThreshold")

@@ -17,12 +17,16 @@
 
 package org.apache.celeborn.service.deploy.master.tags
 
-import scala.collection.JavaConverters.seqAsJavaListConverter
+import java.util.{Collection => JCollection, Map => JMap, Set => JSet}
+import java.util.function.Supplier
+
+import scala.collection.JavaConverters.{mapAsJavaMapConverter, seqAsJavaListConverter, setAsJavaSetConverter}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.WorkerInfo
+import org.apache.celeborn.common.metrics.source.AbstractSource
 import org.apache.celeborn.server.common.service.config.DynamicConfigServiceFactory
 
 class TagsManagerSuite extends CelebornFunSuite {
@@ -198,5 +202,64 @@ class TagsManagerSuite extends CelebornFunSuite {
       assert(taggedWorkers.contains(WORKER2))
       assert(taggedWorkers.contains(WORKER3))
     }
+  }
+
+  private class FixedTagsProvider(tags: Map[String, Set[String]]) extends WorkerTagsProvider {
+    override def initialize(
+        conf: CelebornConf,
+        registeredWorkers: Supplier[JCollection[WorkerInfo]],
+        metricsSource: AbstractSource): Unit = {}
+
+    override def getTags: JMap[String, JSet[String]] =
+      tags.map { case (tag, ids) => tag -> ids.asJava }.asJava
+  }
+
+  test("provider tags are merged with config service tags") {
+    val conf = new CelebornConf()
+    conf.set(CelebornConf.DYNAMIC_CONFIG_STORE_BACKEND, "FS")
+    conf.set(
+      CelebornConf.DYNAMIC_CONFIG_STORE_FS_PATH.key,
+      getTestResourceFile("dynamicConfig-tags.yaml").getPath)
+    val configService = DynamicConfigServiceFactory.getConfigService(conf)
+    val provider = new FixedTagsProvider(Map(
+      TAG1 -> Set(WORKER3.toUniqueId),
+      "zone=a" -> Set(WORKER1.toUniqueId, WORKER3.toUniqueId)))
+    tagsManager = new TagsManager(Option(configService), Seq(provider))
+
+    // tag1 is WORKER1 and WORKER2 in the config file, the provider adds WORKER3.
+    val union = tagsManager.getTaggedWorkers(user, TAG1, workers)
+    assert(union.size == 3)
+
+    val zone = tagsManager.getTaggedWorkers(user, "zone=a", workers)
+    assert(zone.size == 2)
+    assert(zone.contains(WORKER1))
+    assert(zone.contains(WORKER3))
+
+    val both = tagsManager.getTaggedWorkers(user, "zone=a,tag2", workers)
+    assert(both.size == 1)
+    assert(both.contains(WORKER3))
+
+    // The config service's own tags are left untouched.
+    assert(!configService.getSystemConfigFromCache.getTags.get(TAG1).contains(WORKER3.toUniqueId))
+  }
+
+  test("provider tags are merged with tags added through the master") {
+    val provider = new FixedTagsProvider(Map("zone=a" -> Set(WORKER2.toUniqueId)))
+    tagsManager = new TagsManager(Option(null), Seq(provider))
+    tagsManager.addTagToWorker(TAG1, WORKER1.toUniqueId)
+
+    assert(tagsManager.getTaggedWorkers(user, TAG1, workers).size == 1)
+    val zone = tagsManager.getTaggedWorkers(user, "zone=a", workers)
+    assert(zone.size == 1)
+    assert(zone.contains(WORKER2))
+  }
+
+  test("a failing provider is skipped") {
+    val failing = new FixedTagsProvider(Map.empty) {
+      override def getTags: JMap[String, JSet[String]] = throw new IllegalStateException("boom")
+    }
+    tagsManager = new TagsManager(Option(null), Seq(failing))
+    tagsManager.addTagToWorker(TAG1, WORKER1.toUniqueId)
+    assert(tagsManager.getTaggedWorkers(user, TAG1, workers).size == 1)
   }
 }

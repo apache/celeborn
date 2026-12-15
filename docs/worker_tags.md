@@ -158,6 +158,55 @@ VALUES
     ( 6, 1, 'region=us-west', 'host2:2221:2222:2223:2224', '2023-08-26 22:08:30', '2023-08-26 22:08:30' );
 ```
 
+### Tags Providers
+
+Tags providers compute worker tags inside the `Master`, in addition to the tags of the
+dynamic config store backend. They are configured with `celeborn.master.tags.providers`,
+a comma-separated list of classes implementing
+`org.apache.celeborn.service.deploy.master.tags.WorkerTagsProvider`. A tag set by both a
+provider and the store backend applies to the workers of both.
+
+#### Kubernetes Zone Tags
+
+`org.apache.celeborn.service.deploy.master.tags.kubernetes.KubernetesZoneTagsProvider` tags each
+registered worker with the zone of the Kubernetes node its pod runs on, so that applications
+can keep shuffle data in their own availability zone. Every
+`celeborn.master.tags.kubernetes.refreshInterval`, each master:
+
+1. lists the worker pods matching `celeborn.master.tags.kubernetes.workerLabelSelector`;
+2. maps each registered worker to its pod by pod IP, pod name, pod FQDN or dashed-IP FQDN, so
+   both values of `celeborn.network.bind.preferIpAddress` work;
+3. reads the zone from the node label `celeborn.master.tags.kubernetes.zoneLabel`
+   (default `topology.kubernetes.io/zone`), caching it per node;
+4. tags the worker with `celeborn.master.tags.kubernetes.tagPrefix` followed by the zone, for
+   example `zone=us-east-1a`.
+
+If a Kubernetes call fails, or workers are registered but none of them can be mapped to a zone,
+the previous tags are kept. A worker that cannot be mapped is left untagged and counted in the
+`KubernetesZoneUnresolvedWorkerCount` metric.
+
+Example master configuration:
+
+```properties
+celeborn.master.tags.providers org.apache.celeborn.service.deploy.master.tags.kubernetes.KubernetesZoneTagsProvider
+celeborn.master.tags.kubernetes.workerLabelSelector app.kubernetes.io/instance=celeborn,app.kubernetes.io/role=worker
+```
+
+An application running in `us-east-1a` then selects workers in its zone with:
+
+```properties
+spark.celeborn.tags.tagsExpr zone=us-east-1a
+```
+
+If a dynamic config store backend is also configured, set `celeborn.tags.preferClientTagsExpr`
+to `true` in it so that the client's tags expression is used.
+
+The master's service account needs:
+
+- `list` on `pods` in the worker namespace (`celeborn.master.tags.kubernetes.namespace`,
+  by default the master's own namespace);
+- `get` on `nodes`, which is cluster-scoped and needs a `ClusterRole`.
+
 ## FAQ
 
 #### - What happens if no worker matches the specified tagsExpr?
