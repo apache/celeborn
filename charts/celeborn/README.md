@@ -113,8 +113,8 @@ Notes:
 This only controls where worker pods run. It does not make a client prefer a worker in its
 own zone: Celeborn allocates slots in the master, and the client-side view of which workers
 are eligible comes from worker tags (`celeborn.tags.tagsExpr`, `celeborn.tags.enabled`), not
-from pod topology. To keep shuffle traffic inside one zone, tag each worker with its zone and
-have each application select its own zone's tag. Note that
+from pod topology. To keep shuffle traffic inside one zone, use the zone tags described in
+[Zone tags](#zone-tags) and have each application select its own zone's tag. Note that
 `celeborn.client.reserveSlots.rackaware.enabled` does the opposite on purpose: it spreads a
 partition's replicas across racks for durability.
 
@@ -130,6 +130,31 @@ its identity, so:
 - In-flight shuffles fail.
 
 Treat it as a maintenance-window change rather than a rolling update.
+
+## Zone tags
+
+With `master.zoneTags.enabled` (the default), every master tags each registered worker with
+the zone of the Kubernetes node its pod runs on, read from the `topology.kubernetes.io/zone`
+node label. A worker in `us-east-1a` gets the tag `zone=us-east-1a`. An application keeps its
+shuffle data in its own zone by selecting that tag:
+
+```properties
+spark.celeborn.tags.tagsExpr zone=us-east-1a
+```
+
+Applications that set no tags expression keep using every worker, so enabling this changes
+nothing until a client opts in. Tags are recomputed every 5 seconds and are kept as they are
+if the Kubernetes API is unavailable. See the Celeborn worker tags documentation for the
+provider's configuration and metrics.
+
+Reading node labels needs `get` on `nodes`, which is cluster-scoped. With `rbac.create`, the
+chart creates a `ClusterRole` and `ClusterRoleBinding` named
+`<fullname>-<namespace>-zone-tags` for it, so installing the chart needs permission to create
+cluster-scoped RBAC objects. With `rbac.create: false`, grant it yourself, or set
+`master.zoneTags.enabled: false`.
+
+The provider ships with Celeborn 1.0.0. With an older Celeborn image, set
+`master.zoneTags.enabled: false`, otherwise the master fails to start.
 
 ## Pod disruption budgets
 

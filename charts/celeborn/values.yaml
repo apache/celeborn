@@ -102,6 +102,13 @@ master:
   # statefulset. See README.md.
   podManagementPolicy: ""
 
+  zoneTags:
+    # -- Whether masters tag every worker with the zone of its Kubernetes node, so that
+    # applications can select their zone with `celeborn.tags.tagsExpr`. See README.md.
+    enabled: true
+    # -- Prefix of the zone tags: a worker in zone `us-east-1a` gets the tag `<tagPrefix>us-east-1a`.
+    tagPrefix: "zone="
+
   # -- Annotations for Celeborn master pods.
   annotations:
     # key1: value1

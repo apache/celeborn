@@ -40,7 +40,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.metadata.annotations["celeborn.apache.org/conf-hash"]
-          value: 035c23a53d85eb407eecf3fe864be5e623afae38e8ecdd4c10579e76d85f5c6b
+          value: 6ec4e80d1cfdb5ca1cba4e89ca4acfcf0c9f87b8a5596463858834150ddcc2b1
 
   - it: Should change checksum annotation when celeborn config changes
     template: master/statefulset.yaml
@@ -50,10 +50,10 @@ tests:
     asserts:
       - notEqual:
           path: spec.template.metadata.annotations["celeborn.apache.org/conf-hash"]
-          value: 035c23a53d85eb407eecf3fe864be5e623afae38e8ecdd4c10579e76d85f5c6b
+          value: 6ec4e80d1cfdb5ca1cba4e89ca4acfcf0c9f87b8a5596463858834150ddcc2b1
       - equal:
           path: spec.template.metadata.annotations["celeborn.apache.org/conf-hash"]
-          value: d15c180987eca7e3b13dc37e3277c057a4060799ddd45cf20490ebb91da21ee1
+          value: 953b2ef69055cd5a0699373182f376ad1de151db5fe66d8a1e15b69c7b065c03
 
   - it: Should add extra pod annotations if `master.annotations` is specified
     template: master/statefulset.yaml
