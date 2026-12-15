@@ -160,7 +160,7 @@ private[storage] class FakeHost {
   }
 
   /**
-   * @param df output for `df -ah`; when absent the command must never run,
+   * @param df output for `df -aP`; when absent the command must never run,
    *           so a stub failure makes a df fallback visible as a test failure
    */
   def discover(
@@ -173,9 +173,9 @@ private[storage] class FakeHost {
     withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
       df match {
         case Some(output) =>
-          when(Utils.runCommand("df -ah")).thenReturn(output)
+          when(Utils.runCommand("df -aP")).thenReturn(output)
         case None =>
-          when(Utils.runCommand("df -ah")).thenThrow(
+          when(Utils.runCommand("df -aP")).thenThrow(
             new AssertionError("df must not run when mountinfo resolves every dir"))
       }
       result = DeviceInfo.getDeviceAndDiskInfos(

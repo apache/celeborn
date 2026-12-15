@@ -200,10 +200,33 @@ class DiskInfo(
   }
 }
 
-class DeviceInfo(val name: String) extends Serializable {
+class DeviceInfo private[meta] (
+    val name: String,
+    private[celeborn] val blockDeviceResolved: Boolean) extends Serializable {
+  // A name alone does not establish block device identity.
+  def this(name: String) = this(name, false)
+
   var diskInfos: ListBuffer[DiskInfo] = new ListBuffer[DiskInfo]()
-  // if deviceStatAvailable is false means that there is no device info found.
-  var deviceStatAvailable = true
+  // Only verified devices may retry after a failed sample.
+  @volatile var deviceStatAvailable = blockDeviceResolved
+
+  private[celeborn] def sampleCounters(sysBlockDir: String): Option[DeviceInfo.IoCounters] = {
+    if (!blockDeviceResolved) return None
+    try {
+      val sample = DeviceInfo.readCounters(Paths.get(sysBlockDir, name))
+      deviceStatAvailable = true
+      Some(sample)
+    } catch {
+      case e: IOException =>
+        if (deviceStatAvailable) {
+          DeviceInfo.logger.warn(
+            s"I/O counters are unavailable for device $name: " +
+              s"${e.getMessage}. Check ${CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key} (=$sysBlockDir).")
+        }
+        deviceStatAvailable = false
+        None
+    }
+  }
 
   def addDiskInfo(diskInfo: DiskInfo): Unit = {
     diskInfos.append(diskInfo)
@@ -265,22 +288,24 @@ object DeviceInfo {
     // mount point -> file system, e.g. (/mnt/disk1 -> /dev/vdb). Only needed for
     // working dirs that cannot be resolved through mountinfo.
     lazy val dfMounts: Map[String, String] = {
-      val dfResult = runCommand("df -ah").trim
+      val dfResult = runCommand("df -aP")
       logger.info(s"df result\n$dfResult")
+      // -P keeps each filesystem on one line. Match the usage columns so
+      // spaces in either the source or the mount point stay intact.
+      val row = """(.+?)(?:[ \t]+(?:-?\d+|-)){3}[ \t]+(?:\d+%|-)[ \t]+(/.*)""".r
       dfResult
-        .split("[\n\r]")
-        .tail
-        .map { line =>
-          val tokens = line.trim.split("[ \t]+")
-          (tokens.last, tokens.head)
-        }
+        .split("\r?\n")
+        .collect { case row(source, mountPoint) => (mountPoint, source) }
         // Keep the first entry of a mount point listed more than once, as before;
         // this map is only a fallback for working dirs not resolved through mountinfo.
         .reverse
         .toMap
     }
 
-    // (vda, vdb)
+    // A path lookup can both activate a block device and mount it.
+    val canonicalPaths = workingDirs.map { case (dir, _, _, _) => dir.getCanonicalPath }
+    val mountInfos = readMountInfos(mountInfoPath, pathCharset)
+
     val sysBlockDir = conf.workerDiskMonitorSysBlockDir
     val blocks =
       Option(new File(sysBlockDir).list()).getOrElse(Array.empty[String]).sorted
@@ -292,25 +317,8 @@ object DeviceInfo {
           "device monitoring is unavailable for all disks.")
     }
 
-    // Canonicalize every working dir before reading mountinfo: canonicalizing a
-    // path can trigger an automount that mountinfo must already reflect.
-    val canonicalPaths = workingDirs.map { case (dir, _, _, _) => dir.getCanonicalPath }
-
-    val mountInfos = readMountInfos(mountInfoPath, pathCharset)
-
     // major:minor -> listed block device name, from the dev files under sysBlockDir
     val majorMinorToName = blockDeviceMajorMinors(sysBlockDir, blocks)
-
-    // One counter check per block device, so each device warns at most once
-    val counterChecks = new util.HashMap[String, java.lang.Boolean]()
-    def countersAvailable(deviceName: String): Boolean = {
-      counterChecks.computeIfAbsent(
-        deviceName,
-        new util.function.Function[String, java.lang.Boolean]() {
-          override def apply(name: String): java.lang.Boolean =
-            deviceCountersAvailable(sysBlockDir, name)
-        }).booleanValue()
-    }
 
     // working dir -> (mount point, device name, matched a listed block device)
     def resolveMount(path: String): Option[(String, String, Boolean)] = {
@@ -340,12 +348,9 @@ object DeviceInfo {
             logger.info(
               s"Working dir $path: not in mountinfo, using df mount point " +
                 s"$mountPoint on ${dfMounts(mountPoint)}")
-            val sourceName = lastPathSegment(dfMounts(mountPoint))
-            // legacy longest-prefix match of the df source name against the
-            // listed block devices
-            val matched =
-              blocks.filter(sourceName.startsWith).sortBy(-_.length).headOption
-            Some((mountPoint, matched.getOrElse(sourceName), matched.isDefined))
+            // Even an exact basename can be an alias. Keep unverified mounts
+            // separate so one mount's errors cannot affect another.
+            Some((mountPoint, s"df@$mountPoint", false))
           }
       }
     }
@@ -359,10 +364,8 @@ object DeviceInfo {
         val newDeviceInfoFunc =
           new util.function.Function[String, DeviceInfo]() {
             override def apply(s: String): DeviceInfo = {
-              val deviceInfo = new DeviceInfo(s)
-              // A device resolved to a block device can only be checked for IO
-              // hang when its stat and inflight counters are readable.
-              deviceInfo.deviceStatAvailable = matchedBlock && countersAvailable(s)
+              val deviceInfo = new DeviceInfo(s, matchedBlock)
+              if (matchedBlock) deviceInfo.sampleCounters(sysBlockDir)
               deviceInfo
             }
           }
@@ -613,55 +616,38 @@ object DeviceInfo {
     if (segment.isEmpty) mount.majorMinor else s"$segment@${mount.majorMinor}"
   }
 
-  /**
-   * Checks that the stat and inflight counters of a block device are readable
-   * at discovery, the way ObservedDevice.ioHang parses them, and warns once if
-   * IO hang detection is disabled for the device.
-   */
-  private def deviceCountersAvailable(
-      sysBlockDir: String,
-      name: String): java.lang.Boolean = {
-    val problems = Seq(
-      counterFileProblem(Paths.get(sysBlockDir, name, "stat"), 5),
-      counterFileProblem(Paths.get(sysBlockDir, name, "inflight"), 2)).flatten
-    if (problems.nonEmpty) {
-      logger.warn(
-        s"IO hang detection is disabled for device $name: " +
-          problems.mkString("; ") +
-          s". Check the files under " +
-          s"${CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key} (=$sysBlockDir).")
-      false
-    } else {
-      true
-    }
-  }
+  private[celeborn] case class IoCounters(
+      readComplete: Long,
+      writeComplete: Long,
+      readInflight: Long,
+      writeInflight: Long)
 
-  /**
-   * @return why `path` cannot serve as an IO counter file: its first line must
-   *         hold at least `minFields` whitespace-separated numeric fields
-   */
-  private def counterFileProblem(path: Path, minFields: Int): Option[String] = {
-    try {
+  private def readCounters(block: Path): IoCounters = {
+    def fields(path: Path, minFields: Int): Array[String] = {
       val reader = Files.newBufferedReader(path, StandardCharsets.US_ASCII)
       try {
-        Option(reader.readLine()) match {
-          case None =>
-            Some(s"$path is empty")
-          case Some(line) =>
-            val fields = line.trim.split("\\s+").filter(_.nonEmpty)
-            if (fields.length < minFields || !fields.forall(_.matches("\\d+"))) {
-              Some(s"$path does not contain $minFields numeric fields")
-            } else {
-              None
-            }
+        val values = Option(reader.readLine()).getOrElse("").trim.split("\\s+")
+        if (values.length < minFields) {
+          throw new IOException(s"$path has fewer than $minFields fields")
         }
+        values
       } finally {
         reader.close()
       }
-    } catch {
-      case e: IOException =>
-        Some(s"$path is not readable: ${e.getMessage}")
     }
+    val stat = fields(block.resolve("stat"), 5)
+    val inflight = fields(block.resolve("inflight"), 2)
+    def counter(value: String): Long = {
+      try {
+        val n = value.toLong
+        if (n < 0) throw new IOException(s"Negative counter under $block: $value")
+        n
+      } catch {
+        case e: NumberFormatException =>
+          throw new IOException(s"Invalid counter under $block: $value", e)
+      }
+    }
+    IoCounters(counter(stat(0)), counter(stat(4)), counter(inflight(0)), counter(inflight(1)))
   }
 
   def getMountPoint(absPath: String, mountPoints: util.Set[String]): String = {

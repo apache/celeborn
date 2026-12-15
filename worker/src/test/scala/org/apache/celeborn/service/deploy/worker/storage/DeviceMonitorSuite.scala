@@ -20,7 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.File
 import java.nio.charset.{Charset, StandardCharsets}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.Files
 import java.util.{ArrayList => jArrayList}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
@@ -41,7 +41,7 @@ import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils
 import org.apache.celeborn.service.deploy.worker.WorkerSource
 
 class DeviceMonitorSuite extends CelebornFunSuite {
-  val dfCmd = "df -ah"
+  val dfCmd = "df -aP"
   val dfOut =
     """
       |Filesystem      Size  Used Avail  Use% Mounted on
@@ -71,18 +71,6 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       |/dev/vdb        1.8T   91G  1.7T    6% /mnt/disk5
       |tmpfs           6.3G     0  6.3G    0% /run/user/1001
       |""".stripMargin
-
-  val sysBlockNames = Seq(
-    "loop0",
-    "loop1",
-    "loop2",
-    "loop3",
-    "loop4",
-    "loop5",
-    "loop6",
-    "loop7",
-    "vda",
-    "vdb")
 
   val dfBCmd1 = "df -B1 /mnt/disk1"
   val dfBCmd2 = "df -B1 /mnt/disk2"
@@ -144,20 +132,23 @@ class DeviceMonitorSuite extends CelebornFunSuite {
   dirs2.add(new File("/mnt/disk4/data1"))
   dirs2.add(new File("/mnt/disk5/data1"))
 
-  // A fake sysfs tree so device discovery does not read the test host's /sys.
-  val sysRoot = Files.createTempDirectory("celeborn-device-monitor")
-  val sysBlockDir = Files.createDirectories(sysRoot.resolve("sys").resolve("block"))
-  sysBlockNames.foreach(name => Files.createDirectory(sysBlockDir.resolve(name)))
-  Files.createDirectories(sysRoot.resolve("sys").resolve("dev").resolve("block"))
+  private val monitorHost: FakeHost = new FakeHost()
+    .addDevice("vda", "252:0")
+    .addDevice("vdb", "252:16")
+    .writeMountInfo(Seq(
+      MountLine(30, 1, "252:0", "/mnt/disk1", "/dev/vda"),
+      MountLine(31, 1, "252:16", "/mnt/disk2", "/dev/vdb"),
+      MountLine(32, 1, "252:0", "/mnt/disk3", "/dev/vda"),
+      MountLine(33, 1, "252:16", "/mnt/disk4", "/dev/vdb"),
+      MountLine(34, 1, "252:16", "/mnt/disk5", "/dev/vdb")))
 
   override def afterAll(): Unit = {
-    try JavaUtils.deleteRecursively(sysRoot.toFile)
+    try monitorHost.delete()
     finally super.afterAll()
   }
 
-  val conf = new CelebornConf()
+  val conf = monitorHost.conf
   conf.set(WORKER_DISK_MONITOR_CHECK_INTERVAL.key, "3600s")
-  conf.set(CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key, sysBlockDir.toString)
   val workerSource = new WorkerSource(conf)
   val workerSource2 = new WorkerSource(conf)
 
@@ -171,16 +162,13 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       java.util.Map[String, DeviceInfo],
       java.util.Map[String, DiskInfo]) = (null, null)
 
-  // A non-existent path makes device names come from df instead of the test host's mounts.
-  val missingMountInfo = Paths.get("/nonexistent/proc/self/mountinfo")
-
   withObjectMocked[org.apache.celeborn.common.util.Utils.type] {
     when(Utils.runCommand(dfCmd)) thenReturn dfOut
     val (tdeviceInfos, tdiskInfos) = DeviceInfo.getDeviceAndDiskInfos(
       dirs.asScala.toArray.map(f =>
         (f, Long.MaxValue, 1, StorageInfo.Type.HDD)),
       conf,
-      mountInfoPath = missingMountInfo,
+      mountInfoPath = monitorHost.mountInfoPath,
       pathCharset = UTF_8)
     deviceInfos = tdeviceInfos
     diskInfos = tdiskInfos
@@ -190,7 +178,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
         dirs2.asScala.toArray.map(f =>
           (f, Int.MaxValue.toLong, 8, StorageInfo.Type.SSD)),
         conf,
-        mountInfoPath = missingMountInfo,
+        mountInfoPath = monitorHost.mountInfoPath,
         pathCharset = UTF_8)
     deviceInfos2 = tdeviceInfos2
     diskInfos2 = tdiskInfos2
@@ -553,9 +541,9 @@ class DeviceMonitorSuite extends CelebornFunSuite {
   private val dfMapperOut =
     """
       |Filesystem      Size  Used Avail  Use% Mounted on
-      |/dev/vda1       118G   43G   71G   38% /
-      |/dev/mapper/vg0-lv0  1.8T   91G  1.7T    6% /mnt/disk1
-      |/dev/mapper/vg1-lv1  1.8T   91G  1.7T    6% /mnt/disk2
+      |/dev/vda1           1000  400  600  40% /
+      |/dev/mapper/vg0-lv0 2000  120 1880   6% /mnt/disk1
+      |/dev/mapper/vg1-lv1 2000  120 1880   6% /mnt/disk2
       |""".stripMargin
 
   private def withFakeHost(f: FakeHost => Unit): Unit = {
@@ -1055,22 +1043,20 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       val df =
         """
           |Filesystem      Size  Used Avail  Use% Mounted on
-          |/dev/mapper/vg0-lv0  1.8T   91G  1.7T    6% /mnt/disk1
-          |/dev/vda        1.8T   91G  1.7T    6% /mnt/disk2
+          |/dev/mapper/vg0-lv0 2000 120 1880 6% /mnt/disk1
+          |/dev/dm-0           2000 120 1880 6% /mnt/disk2
           |""".stripMargin
       val (deviceInfos, diskInfos) = host.discover(
         Seq(new File("/mnt/disk1/data1"), new File("/mnt/disk2/data1")),
         df = Some(df))
       assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "dm-0")
-      assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "vda")
+      assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "df@/mnt/disk2", false)
     }
   }
 
   test("a mount stacked by canonicalization is still resolved") {
     withFakeHost { host =>
-      host
-        .addDevice("vda", "252:0")
-        .addDevice("dm-0", "253:0")
+      host.addDevice("vda", "252:0")
       // a File whose first canonicalization mounts dm-0 on top of the autofs
       // mount, like an automounter triggered by path lookup
       val mountPoint = host.root.toString
@@ -1079,6 +1065,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
         override def getCanonicalPath: String = {
           if (!mounted) {
             mounted = true
+            host.addDevice("dm-0", "253:0")
             host.writeMountInfo(Seq(
               MountLine(30, 1, "0:40", mountPoint, "systemd-1", fsType = "autofs"),
               MountLine(41, 30, "253:0", mountPoint, "/dev/mapper/vg0-lv0")))
@@ -1176,7 +1163,8 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       ("missing stat", None, Some("0 0")),
       ("empty stat", Some(""), Some("0 0")),
       ("short stat", Some("1 0 0 0"), Some("0 0")),
-      ("non-numeric stat", Some("1 0 x 0 1 0 0 0 0 0 0"), Some("0 0")),
+      ("non-numeric stat", Some("1 0 0 0 x"), Some("0 0")),
+      ("overflow", Some("9223372036854775808 0 0 0 1"), Some("0 0")),
       ("missing inflight", Some(FakeHost.VALID_STAT), None),
       ("short inflight", Some(FakeHost.VALID_STAT), Some("0"))).foreach {
       case (caseName, stat, inflight) =>
@@ -1195,7 +1183,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
           assert(!deviceInfo.deviceStatAvailable, caseName)
           val warnings = appender.loggingEvents.filter(event =>
             event.getLevel == Level.WARN &&
-              event.getRenderedMessage.contains("IO hang detection is disabled") &&
+              event.getRenderedMessage.contains("I/O counters are unavailable") &&
               event.getRenderedMessage.contains("dm-0"))
           assertEquals(1, warnings.size)
           assert(
@@ -1229,7 +1217,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       assert(deviceInfos.get("dm-1").deviceStatAvailable)
       val warnings = appender.loggingEvents.filter(event =>
         event.getLevel == Level.WARN &&
-          event.getRenderedMessage.contains("IO hang detection is disabled"))
+          event.getRenderedMessage.contains("I/O counters are unavailable"))
       assertEquals(1, warnings.size)
       assert(!warnings.head.getRenderedMessage.contains("dm-1"))
     }
@@ -1247,7 +1235,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       val df =
         """
           |Filesystem      Size  Used Avail  Use% Mounted on
-          |/dev/vdb        1.8T   91G  1.7T    6% /mnt/disk2
+          |/dev/vdb        2000 120 1880 6% /mnt/disk2
           |""".stripMargin
       val dfCalls = new AtomicInteger()
       val sysConf = host.conf
@@ -1270,7 +1258,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       }
       assertEquals(1, dfCalls.get())
       assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk1", "dm-0")
-      assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "vdb")
+      assertDiskOnDevice(deviceInfos, diskInfos, "/mnt/disk2", "df@/mnt/disk2", false)
     }
   }
 
@@ -1291,41 +1279,49 @@ class DeviceMonitorSuite extends CelebornFunSuite {
           deviceInfos,
           diskInfos,
           "/mnt/disk1",
-          "vg0-lv0",
+          "df@/mnt/disk1",
           deviceStatAvailable = false)
         assertDiskOnDevice(
           deviceInfos,
           diskInfos,
           "/mnt/disk2",
-          "vg1-lv1",
+          "df@/mnt/disk2",
           deviceStatAvailable = false)
       }
     }
   }
 
-  test("df fallback matches a listed device and checks its counters") {
-    Seq(
-      ("with counters", Some(FakeHost.VALID_STAT), Some("0 0"), true),
-      ("without counters", None, None, false)).foreach {
-      case (caseName, stat, inflight, available) =>
-        withFakeHost { host =>
-          host
-            .addDevice("vda", "252:0", stat = stat, inflight = inflight)
-          val df =
-            """
-              |Filesystem      Size  Used Avail  Use% Mounted on
-              |/dev/vda        1.8T   91G  1.7T    6% /mnt/disk1
-              |""".stripMargin
-          val (deviceInfos, diskInfos) = host.discover(
-            Seq(new File("/mnt/disk1/data1")),
-            df = Some(df))
-          assertDiskOnDevice(
-            deviceInfos,
-            diskInfos,
-            "/mnt/disk1",
-            "vda",
-            deviceStatAvailable = available)
-        }
+  test("df preserves distinct mount points with spaces instead of grouping them under root") {
+    withFakeHost { host =>
+      val df =
+        """Filesystem 1024-blocks Used Available Capacity Mounted on
+          |/dev/vda1         1000  400       600      40% /
+          |/dev/dm-0         2000  120      1880       6% /mnt/shuffle data
+          |malformed row /mnt/shuffle data/work
+          |source with space 2000  120      1880       6% /mnt/shuffle  logs
+          |""".stripMargin
+      val mounts = Seq("/mnt/shuffle data", "/mnt/shuffle  logs")
+      val (devices, disks) = host.discover(mounts.map(m => new File(s"$m/work")), df = Some(df))
+      assertEquals(2, devices.size())
+      assertEquals(2, disks.size())
+      mounts.foreach { mount =>
+        assertDiskOnDevice(devices, disks, mount, s"df@$mount", false)
+      }
+    }
+  }
+
+  test("df cannot establish device identity from prefixes, aliases or identical sources") {
+    withFakeHost { host =>
+      host.addDevice("dm-1", "253:1").addDevice("vda", "252:0")
+      val sources = Seq("/dev/dm-10", "/dev/dm-1", "/dev/vg0/vda", "/dev/vda", "/dev/vda")
+      val rows = sources.zipWithIndex.map { case (source, i) =>
+        s"$source 1000 10 990 1% /mnt/disk${i + 1}"
+      }
+      val df = ("Filesystem Size Used Avail Use% Mounted on" +: rows).mkString("\n")
+      val (devices, disks) = host.discover(dirs2.asScala.toSeq, df = Some(df))
+      assertEquals(5, devices.size())
+      assertEquals(5, disks.size())
+      assert(devices.values().asScala.forall(d => !d.blockDeviceResolved && !d.deviceStatAvailable))
     }
   }
 
@@ -1333,14 +1329,13 @@ class DeviceMonitorSuite extends CelebornFunSuite {
     withFakeHost { host =>
       host
         .addDevice("vda", "252:0")
-        .addDevice("dm-0", "253:0")
+        .addDevice("dm-0", "253:0", inflight = Some("0 1"))
         .addDevice("dm-1", "253:1")
         .writeMountInfo(mapperMountInfo)
       val (deviceInfos, _) = host.discover(dirs.asScala.toSeq)
       val observedDevice = new ObservedDevice(deviceInfos.get("dm-0"), host.conf, workerSource)
-      assertEquals(
-        host.sysBlockDir.resolve("dm-0").resolve("stat").toFile.getCanonicalFile,
-        observedDevice.statFile.getCanonicalFile)
+      assert(!observedDevice.ioHang())
+      assert(observedDevice.ioHang())
     }
   }
 
@@ -1493,7 +1488,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
     }
   }
 
-  test("unavailable device never reads its counters in ioHang") {
+  test("ioHang ignores readable counters under an unresolved device's synthetic name") {
     withFakeHost { host =>
       host
         .addDevice("vda", "252:0")
@@ -1502,42 +1497,81 @@ class DeviceMonitorSuite extends CelebornFunSuite {
           rootMount,
           MountLine(30, 22, "253:0", "/mnt/disk1", "/dev/mapper/vg0-lv0")))
       val (deviceInfos, _) = host.discover(Seq(new File("/mnt/disk1/data1")))
-      val appender = new LogAppender("ioHang on unavailable")
-      var result = true
-      withLogAppender(appender) {
-        result = new ObservedDevice(
-          deviceInfos.get("vg0-lv0@253:0"),
-          host.conf,
-          workerSource).ioHang()
-      }
-      assert(!result)
-      assert(!appender.loggingEvents.exists(event =>
-        event.getRenderedMessage.contains("check IO hang")))
+      val info = deviceInfos.get("vg0-lv0@253:0")
+      // These counters would signal a hang on the second sample if trusted.
+      host.addDevice(info.name, "253:1", inflight = Some("1 0"))
+      val device = new ObservedDevice(info, host.conf, workerSource)
+      assert(!device.ioHang())
+      assert(!info.deviceStatAvailable)
+      assert(!device.ioHang())
+      assert(!info.deviceStatAvailable)
     }
   }
 
-  test("two dirs on one device share the ObservedDevice and its IO_HANG notification") {
+  test("verified counters retry without repeated warnings and reset the baseline after a gap") {
+    withFakeHost { host =>
+      host.addDevice("dm-0", "253:0", inflight = None).writeMountInfo(mapperMountInfo)
+      val sysConf = host.conf
+      sysConf.set(CelebornConf.WORKER_DISK_MONITOR_CHECKLIST.key, "iohang")
+      val appender = new LogAppender("counter recovery")
+      withLogAppender(appender) {
+        val (devices, disks) = host.discover(Seq(new File("/mnt/disk1/data")))
+        val monitor = new LocalDeviceMonitor(
+          sysConf,
+          mock[DeviceObserver],
+          devices,
+          disks,
+          new WorkerSource(sysConf))
+        monitor.init()
+        val info = devices.get("dm-0")
+        val device = monitor.observedDevices.get(info)
+        assert(!info.deviceStatAvailable)
+        assert(!device.ioHang())
+        assert(!device.ioHang())
+        val warnings = appender.loggingEvents.filter(event =>
+          event.getLevel == Level.WARN && event.getRenderedMessage.contains("dm-0"))
+        assertEquals(1, warnings.size)
+        val inflight = host.devicesDir.resolve("dm-0").resolve("inflight")
+        Files.write(inflight, "1 0".getBytes(UTF_8))
+        assert(!device.ioHang())
+        assert(info.deviceStatAvailable)
+        assert(device.ioHang())
+        Files.write(inflight, "1 invalid".getBytes(UTF_8))
+        assert(!device.ioHang())
+        assert(!info.deviceStatAvailable)
+        Files.write(inflight, "1 0".getBytes(UTF_8))
+        assert(!device.ioHang())
+        assert(device.ioHang())
+      }
+    }
+  }
+
+  test("one IO_HANG sample notifies both mounts of the stalled device only") {
     withFakeHost { host =>
       host
-        .addDevice("vda", "252:0")
-        .addDevice("dm-0", "253:0")
+        .addDevice("vda", "252:1")
+        .addDevice("dm-0", "253:0", inflight = Some("1 0"))
         .writeMountInfo(Seq(
           rootMount,
           MountLine(30, 22, "253:0", "/mnt/disk1", "/dev/mapper/vg0-lv0"),
           MountLine(31, 22, "253:0", "/mnt/disk2", "/dev/mapper/vg0-lv0")))
-      val (deviceInfos, diskInfos) = host.discover(dirs.asScala.toSeq.take(2) ++
-        Seq(new File("/mnt/disk2/data3")))
-      assertEquals(1, deviceInfos.size())
-      assertEquals(2, diskInfos.size())
+      val (deviceInfos, diskInfos) = host.discover(dirs.asScala.toSeq :+ new File("/other"))
+      val sysConf = host.conf
+      sysConf.set(CelebornConf.WORKER_DISK_MONITOR_CHECKLIST.key, "iohang")
       val observer = mock[DeviceObserver]
       val monitor =
-        new LocalDeviceMonitor(host.conf, observer, deviceInfos, diskInfos, workerSource)
+        new LocalDeviceMonitor(sysConf, observer, deviceInfos, diskInfos, new WorkerSource(sysConf))
       monitor.init()
-      assertEquals(1, monitor.observedDevices.size())
-      val device = monitor.observedDevices.values().asScala.head
-      device.notifyObserversOnError(List("/mnt/disk1", "/mnt/disk2"), DiskStatus.IO_HANG)
-      verify(observer).notifyError("/mnt/disk1", DiskStatus.IO_HANG)
-      verify(observer).notifyError("/mnt/disk2", DiskStatus.IO_HANG)
+      assertEquals(2, monitor.observedDevices.size())
+      val device = monitor.observedDevices.get(deviceInfos.get("dm-0"))
+      monitor.diskCheck.run()
+      assert(device.nonCriticalErrors.isEmpty)
+      monitor.diskCheck.run()
+      assertEquals(1, device.nonCriticalErrors.get(DiskStatus.IO_HANG).size())
+      verify(observer).notifyNonCriticalError("/mnt/disk1", DiskStatus.IO_HANG)
+      verify(observer).notifyNonCriticalError("/mnt/disk2", DiskStatus.IO_HANG)
+      verify(observer, never).notifyNonCriticalError("/", DiskStatus.IO_HANG)
+      assertEquals(DiskStatus.HEALTHY, diskInfos.get("/").status)
       assertEquals(
         DiskStatus.IO_HANG,
         diskInfos.get("/mnt/disk1").status)
@@ -1569,6 +1603,29 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       assertEquals(2, monitor.observedDevices.size())
       assert(monitor.observedDevices.containsKey(new DeviceInfo("vdb")))
       assert(monitor.observedDevices.containsKey(new DeviceInfo("vdb@0:99")))
+    }
+  }
+
+  test("synthetic device error gauges remain distinct after Prometheus normalization") {
+    withFakeHost { host =>
+      val mounts = Seq("/mnt/disk-1", "/mnt/disk_1")
+      val df =
+        """Filesystem 1024-blocks Used Available Capacity Mounted on
+          |/dev/vda 1000 10 990 1% /mnt/disk-1
+          |/dev/vdb 1000 10 990 1% /mnt/disk_1
+          |""".stripMargin
+      val (devices, _) = host.discover(mounts.map(m => new File(s"$m/work")), df = Some(df))
+      val source = new WorkerSource(host.conf)
+      mounts.foreach { mount =>
+        val device = new ObservedDevice(devices.get(s"df@$mount"), host.conf, source)
+        device.notifyObserversOnNonCriticalError(List(mount), DiskStatus.READ_OR_WRITE_FAILURE)
+      }
+      val gauges = source.gauges().filter(_.name == "Device_ReadOrWriteFailure_Count")
+      assertEquals(2, gauges.size)
+      val samples = gauges.map(source.getGaugeMetrics)
+      mounts.foreach { mount =>
+        assertEquals(1, samples.count(_.contains(s"""device="df@$mount"""")))
+      }
     }
   }
 
