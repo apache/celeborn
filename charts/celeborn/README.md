@@ -153,8 +153,12 @@ chart creates a `ClusterRole` and `ClusterRoleBinding` named
 cluster-scoped RBAC objects. With `rbac.create: false`, grant it yourself, or set
 `master.zoneTags.enabled: false`.
 
-The provider ships with Celeborn 1.0.0. With an older Celeborn image, set
-`master.zoneTags.enabled: false`, otherwise the master fails to start.
+If a dynamic config store backend is also configured, set
+`celeborn.tags.preferClientTagsExpr: true` in it so that the client's tags expression is used.
+
+The provider ships with Celeborn 1.0.0. An older Celeborn image ignores these settings and
+tags nothing. Without the RBAC above, each refresh logs a warning and no worker is tagged;
+the master itself keeps running.
 
 ## Pod disruption budgets
 
