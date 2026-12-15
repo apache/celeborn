@@ -1,0 +1,65 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+suite: Test Celeborn zone tags cluster role binding
+
+templates:
+  - clusterrolebinding.yaml
+
+release:
+  name: celeborn
+  namespace: celeborn
+
+tests:
+  - it: Should not create the binding by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should bind the service account in the release namespace
+    set:
+      master:
+        zoneTags:
+          enabled: true
+      serviceAccount:
+        create: true
+        name: celeborn
+    asserts:
+      - containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          name: celeborn-celeborn-zone-tags
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: celeborn
+              namespace: celeborn
+      - equal:
+          path: roleRef.name
+          value: celeborn-celeborn-zone-tags
+
+  - it: Should not create the binding when rbac.create is false
+    set:
+      master:
+        zoneTags:
+          enabled: true
+      rbac:
+        create: false
+    asserts:
+      - hasDocuments:
+          count: 0

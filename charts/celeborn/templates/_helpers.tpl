@@ -130,3 +130,11 @@ maxUnavailable: {{ .maxUnavailable }}
 maxUnavailable: 1
 {{- end -}}
 {{- end -}}
+
+{{/*
+Name of the cluster role and binding that let masters read node zones. Cluster-scoped, so it
+includes the namespace.
+*/}}
+{{- define "celeborn.zoneTags.clusterRole.name" -}}
+{{- printf "%s-%s-zone-tags" (include "celeborn.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" }}
+{{- end }}
