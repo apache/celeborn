@@ -43,37 +43,37 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-public class SecureLocalFileOperationsSuiteJ {
+public class LocalShuffleFileOperationsSuiteJ {
   @Rule public final TemporaryFolder temp = new TemporaryFolder();
 
   @Test
   public void createAndReopenBelowConfiguredRoot() throws IOException {
     Path root = temp.getRoot().toPath().resolve("working");
     Path data = root.resolve("app-1/0/data");
-    SecureLocalFileOperations.FileIdentity owner =
-        SecureLocalFileOperations.createDataFile(root, data);
-    try (FileChannel channel = SecureLocalFileOperations.openFile(root, data, owner)) {
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, data);
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, data, owner)) {
       channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
-      SecureLocalFileOperations.closeFile(root, data, owner, channel);
+      LocalShuffleFileOperations.closeFile(root, data, owner, channel);
     }
     assertThrows(
         FileAlreadyExistsException.class,
-        () -> SecureLocalFileOperations.createDataFile(root, data));
+        () -> LocalShuffleFileOperations.createDataFile(root, data));
     assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(data));
     Path index = data.resolveSibling("data.index");
-    SecureLocalFileOperations.FileIdentity indexOwner =
-        SecureLocalFileOperations.createIndexFile(root, index);
-    try (FileChannel channel = SecureLocalFileOperations.openFile(root, index, indexOwner)) {
+    LocalShuffleFileOperations.FileIdentity indexOwner =
+        LocalShuffleFileOperations.createIndexFile(root, index);
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, index, indexOwner)) {
       channel.write(ByteBuffer.wrap(new byte[] {4}));
-      SecureLocalFileOperations.closeFile(root, index, indexOwner, channel);
+      LocalShuffleFileOperations.closeFile(root, index, indexOwner, channel);
     }
     assertThrows(
         FileAlreadyExistsException.class,
-        () -> SecureLocalFileOperations.createIndexFile(root, index));
-    SecureLocalFileOperations.deleteFile(root, data, owner);
-    SecureLocalFileOperations.deleteFile(root, data, owner);
+        () -> LocalShuffleFileOperations.createIndexFile(root, index));
+    LocalShuffleFileOperations.deleteFile(root, data, owner);
+    LocalShuffleFileOperations.deleteFile(root, data, owner);
     assertThrows(
-        NoSuchFileException.class, () -> SecureLocalFileOperations.openFile(root, data, owner));
+        NoSuchFileException.class, () -> LocalShuffleFileOperations.openFile(root, data, owner));
     assertArrayEquals(new byte[] {4}, Files.readAllBytes(index));
   }
 
@@ -81,18 +81,18 @@ public class SecureLocalFileOperationsSuiteJ {
   public void rollbackRequiresTheSnapshotTakenBeforeClose() throws IOException {
     Path root = temp.newFolder("disk").toPath();
     Path file = root.resolve("app/0/data");
-    SecureLocalFileOperations.FileIdentity owner =
-        SecureLocalFileOperations.createDataFile(root, file);
-    try (FileChannel channel = SecureLocalFileOperations.openFile(root, file, owner)) {
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, file);
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, file, owner)) {
       channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
-      SecureLocalFileOperations.closeFile(root, file, owner, channel);
+      LocalShuffleFileOperations.closeFile(root, file, owner, channel);
     }
-    SecureLocalFileOperations.verifyFile(root, file, owner);
+    LocalShuffleFileOperations.verifyFile(root, file, owner);
     // Same file key and size, but a later write must no longer be attributed to this writer.
     Files.setLastModifiedTime(
         file, FileTime.fromMillis(Files.getLastModifiedTime(file).toMillis() + 10000L));
-    assertThrows(IOException.class, () -> SecureLocalFileOperations.verifyFile(root, file, owner));
-    SecureLocalFileOperations.deleteFile(root, file, owner);
+    assertThrows(IOException.class, () -> LocalShuffleFileOperations.verifyFile(root, file, owner));
+    LocalShuffleFileOperations.deleteFile(root, file, owner);
     assertTrue(Files.exists(file));
   }
 
@@ -100,19 +100,19 @@ public class SecureLocalFileOperationsSuiteJ {
   public void interruptedWriteKeepsThePartialFileIdentifiableForRollback() throws IOException {
     Path root = temp.newFolder("disk").toPath();
     Path file = root.resolve("app/0/data");
-    SecureLocalFileOperations.FileIdentity owner =
-        SecureLocalFileOperations.createDataFile(root, file);
-    try (FileChannel channel = SecureLocalFileOperations.openFile(root, file, owner)) {
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, file);
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, file, owner)) {
       channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
       Files.setLastModifiedTime(
           file, FileTime.fromMillis(Files.getLastModifiedTime(file).toMillis() + 10000L));
       Thread.currentThread().interrupt();
       assertThrows(ClosedByInterruptException.class, () -> channel.write(ByteBuffer.allocate(1)));
-      SecureLocalFileOperations.recordInterruptedWrite(root, file, owner, () -> true);
+      LocalShuffleFileOperations.recordInterruptedWrite(root, file, owner, () -> true);
     } finally {
       Thread.interrupted();
     }
-    SecureLocalFileOperations.deleteFile(root, file, owner);
+    LocalShuffleFileOperations.deleteFile(root, file, owner);
     assertFalse(Files.exists(file));
   }
 
@@ -120,14 +120,14 @@ public class SecureLocalFileOperationsSuiteJ {
   public void aDifferentEmptyFileCannotTakeOverTheReservation() throws IOException {
     Path root = temp.newFolder("disk").toPath();
     Path file = root.resolve("app/0/data");
-    SecureLocalFileOperations.FileIdentity owner =
-        SecureLocalFileOperations.createDataFile(root, file);
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, file);
     Path original = Files.move(file, file.resolveSibling("original"));
     Files.createFile(file);
     Files.setLastModifiedTime(file, Files.getLastModifiedTime(original));
 
-    assertThrows(IOException.class, () -> SecureLocalFileOperations.openFile(root, file, owner));
-    SecureLocalFileOperations.deleteFile(root, file, owner);
+    assertThrows(IOException.class, () -> LocalShuffleFileOperations.openFile(root, file, owner));
+    LocalShuffleFileOperations.deleteFile(root, file, owner);
     assertTrue(Files.isRegularFile(file));
   }
 
@@ -144,7 +144,7 @@ public class SecureLocalFileOperationsSuiteJ {
             writers.submit(
                 () -> {
                   start.await();
-                  SecureLocalFileOperations.createDataFile(root, file);
+                  LocalShuffleFileOperations.createDataFile(root, file);
                   return file;
                 }));
       }
@@ -166,7 +166,7 @@ public class SecureLocalFileOperationsSuiteJ {
     Files.setAttribute(app, "unix:mode", 02750);
 
     Path data = app.resolve("0/data");
-    SecureLocalFileOperations.createDataFile(root, data);
+    LocalShuffleFileOperations.createDataFile(root, data);
 
     Path shuffle = data.getParent();
     int mode = (int) Files.getAttribute(shuffle, "unix:mode");
@@ -187,26 +187,26 @@ public class SecureLocalFileOperationsSuiteJ {
       Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("r-x------"));
       Files.setPosixFilePermissions(app, PosixFilePermissions.fromString("-wx------"));
       assumeFalse("current user can still read the directory", Files.isReadable(app));
-      SecureLocalFileOperations.FileIdentity owner =
-          SecureLocalFileOperations.createDataFile(root, data);
+      LocalShuffleFileOperations.FileIdentity owner =
+          LocalShuffleFileOperations.createDataFile(root, data);
       Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("-wx------"));
-      SecureLocalFileOperations.FileIdentity indexOwner =
-          SecureLocalFileOperations.createIndexFile(root, index);
-      try (FileChannel channel = SecureLocalFileOperations.openFile(root, data, owner);
-          FileChannel indexChannel = SecureLocalFileOperations.openFile(root, index, indexOwner)) {
+      LocalShuffleFileOperations.FileIdentity indexOwner =
+          LocalShuffleFileOperations.createIndexFile(root, index);
+      try (FileChannel channel = LocalShuffleFileOperations.openFile(root, data, owner);
+          FileChannel indexChannel = LocalShuffleFileOperations.openFile(root, index, indexOwner)) {
         channel.write(ByteBuffer.wrap(new byte[] {5}));
         indexChannel.write(ByteBuffer.wrap(new byte[] {6}));
         // A provisioned directory may stop allowing new files once both names are reserved.
         Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("--x------"));
         Files.setLastModifiedTime(
             data, FileTime.fromMillis(Files.getLastModifiedTime(data).toMillis() + 10000L));
-        SecureLocalFileOperations.closeFile(root, data, owner, channel);
-        SecureLocalFileOperations.closeFile(root, index, indexOwner, indexChannel);
+        LocalShuffleFileOperations.closeFile(root, data, owner, channel);
+        LocalShuffleFileOperations.closeFile(root, index, indexOwner, indexChannel);
       }
-      SecureLocalFileOperations.verifyFile(root, data, owner);
-      SecureLocalFileOperations.verifyFile(root, index, indexOwner);
+      LocalShuffleFileOperations.verifyFile(root, data, owner);
+      LocalShuffleFileOperations.verifyFile(root, index, indexOwner);
       Files.setPosixFilePermissions(shuffle, PosixFilePermissions.fromString("-wx------"));
-      SecureLocalFileOperations.deleteFile(root, data, owner);
+      LocalShuffleFileOperations.deleteFile(root, data, owner);
       assertFalse(Files.exists(data));
       assertArrayEquals(new byte[] {6}, Files.readAllBytes(index));
     } finally {
@@ -219,27 +219,39 @@ public class SecureLocalFileOperationsSuiteJ {
   }
 
   @Test
+  public void brokenWorkingRootIsReportedAsADiskError() throws IOException {
+    Path parent = temp.getRoot().toPath();
+    Path root = Files.createSymbolicLink(parent.resolve("working"), parent.resolve("missing"));
+    IOException failure =
+        assertThrows(
+            IOException.class,
+            () -> LocalShuffleFileOperations.createDataFile(root, root.resolve("app/0/data")));
+    assertFalse(failure instanceof FileAlreadyExistsException);
+    assertTrue(Files.isSymbolicLink(root));
+  }
+
+  @Test
   public void configuredRootAliasIsAllowedAndChildAliasesAreRejected() throws IOException {
     Path real = temp.newFolder("disk").toPath();
     Path root = Files.createSymbolicLink(temp.getRoot().toPath().resolve("working"), real);
     Path data = root.resolve("app/0/data");
-    SecureLocalFileOperations.FileIdentity owner =
-        SecureLocalFileOperations.createDataFile(root, data);
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, data);
     Path alias = Files.createSymbolicLink(root.resolve("alias"), root.resolve("app"));
     Path indirect = alias.resolve("0/data");
     assertThrows(
-        IOException.class, () -> SecureLocalFileOperations.openFile(root, indirect, owner));
+        IOException.class, () -> LocalShuffleFileOperations.openFile(root, indirect, owner));
     assertThrows(
         IOException.class,
-        () -> SecureLocalFileOperations.createDataFile(root, alias.resolve("1/data")));
+        () -> LocalShuffleFileOperations.createDataFile(root, alias.resolve("1/data")));
     assertThrows(
-        IOException.class, () -> SecureLocalFileOperations.deleteFile(root, indirect, owner));
+        IOException.class, () -> LocalShuffleFileOperations.deleteFile(root, indirect, owner));
     Path fileAlias = Files.createSymbolicLink(data.resolveSibling("alias"), data);
     assertThrows(
-        IOException.class, () -> SecureLocalFileOperations.openFile(root, fileAlias, owner));
+        IOException.class, () -> LocalShuffleFileOperations.openFile(root, fileAlias, owner));
     assertThrows(
-        IOException.class, () -> SecureLocalFileOperations.createIndexFile(root, fileAlias));
-    SecureLocalFileOperations.deleteFile(root, fileAlias, owner);
+        IOException.class, () -> LocalShuffleFileOperations.createIndexFile(root, fileAlias));
+    LocalShuffleFileOperations.deleteFile(root, fileAlias, owner);
     assertTrue(Files.isSymbolicLink(fileAlias));
     assertTrue(Files.isRegularFile(data));
   }

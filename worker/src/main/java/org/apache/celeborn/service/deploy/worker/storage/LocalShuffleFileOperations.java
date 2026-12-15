@@ -33,8 +33,8 @@ import java.util.function.BooleanSupplier;
  * Local shuffle writers use a configured root, which may be a symbolic link. Only the Worker and
  * trusted administrators may modify the directory tree during these path-based operations.
  */
-public final class SecureLocalFileOperations {
-  private SecureLocalFileOperations() {}
+public final class LocalShuffleFileOperations {
+  private LocalShuffleFileOperations() {}
 
   public static final class InvalidStoragePathException extends IOException {
     InvalidStoragePathException(String message) {
@@ -66,6 +66,18 @@ public final class SecureLocalFileOperations {
     }
   }
 
+  static void ensureWorkingRoot(Path root) throws IOException {
+    if (Files.isDirectory(root)) {
+      return;
+    }
+    try {
+      Files.createDirectories(root);
+    } catch (FileAlreadyExistsException e) {
+      // A broken working root is a disk error, not a duplicate partition.
+      throw new IOException("Cannot create Worker working directory " + root, e);
+    }
+  }
+
   private static Path checkedPath(Path root, Path file, boolean createParents) throws IOException {
     Path base = root.toAbsolutePath();
     Path path = file.toAbsolutePath();
@@ -77,8 +89,8 @@ public final class SecureLocalFileOperations {
       throw new InvalidStoragePathException("Invalid shuffle file relative to " + root);
     }
 
-    if (createParents && !Files.isDirectory(base)) {
-      Files.createDirectories(base);
+    if (createParents) {
+      ensureWorkingRoot(base);
     }
     Path directory = base;
     for (int i = 0; i < child.getNameCount() - 1; i++) {

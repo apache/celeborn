@@ -330,7 +330,7 @@ abstract class TierWriterBase(
 
   def takeBufferInternal(): CompositeByteBuf
 
-  def destroy(ioException: IOException): Unit = {
+  def destroy(ioException: IOException, waitForFlush: Boolean = true): Unit = {
     if (!closed) {
       closed = true
       if (!notifier.hasException) {
@@ -338,7 +338,7 @@ abstract class TierWriterBase(
       }
       Utils.tryLogNonFatalError(metaHandler.beforeDestroy())
       returnBuffer(true)
-      closeResource()
+      closeResource(waitForFlush)
     }
 
     if (!destroyed) {
@@ -379,7 +379,7 @@ abstract class TierWriterBase(
     }
   }
 
-  def closeResource(): Unit = {}
+  def closeResource(waitForFlush: Boolean): Unit = {}
 
   def cleanLocalOrDfsFiles(): Unit = {}
 
@@ -587,7 +587,7 @@ class LocalTierWriter(
     }
   }
 
-  // Only a rollback racing a flush needs a waiter. A timed-out commit returns immediately.
+  // Ordinary rollback waits for immediate reuse. Timed-out commits and device errors cannot wait.
   private def closeChannel(waitForFlush: Boolean): Unit = {
     val released = synchronized {
       if (!flushing) return reservation.closeDataFile(channel)
@@ -651,9 +651,9 @@ class LocalTierWriter(
   override def notifyFileCommitted(): Unit =
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, diskFileInfo)
 
-  override def closeResource(): Unit = {
+  override def closeResource(waitForFlush: Boolean): Unit = {
     try {
-      if (channel != null) closeChannel(waitForFlush = true)
+      if (channel != null) closeChannel(waitForFlush)
     } catch {
       case _: InterruptedException => Thread.currentThread().interrupt()
       case e: IOException =>
@@ -682,7 +682,7 @@ class LocalTierWriter(
   }
 
   override protected def discardFiles(cleanup: CleanupSteps): Unit = {
-    cleanup.attempt(closeResource())
+    cleanup.attempt(closeResource(waitForFlush = true))
     cleanup.attempt(storageManager.unregisterDiskFilePartitionWriter(
       partitionDataWriterContext.getPartitionDataWriter,
       localWorkingDir,
@@ -960,7 +960,7 @@ class DfsTierWriter(
   override def notifyFileCommitted(): Unit =
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, dfsFileInfo)
 
-  override def closeResource(): Unit = {
+  override def closeResource(waitForFlush: Boolean): Unit = {
     if (s3MultipartUploadHandler != null) {
       s3MultipartUploadHandler.close()
     }

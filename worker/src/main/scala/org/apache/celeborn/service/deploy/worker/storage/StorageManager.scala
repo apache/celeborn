@@ -124,6 +124,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   def healthyLocalWorkingDirs(): List[File] =
     localDisksSnapshot().filter(_.isHealthy).flatMap(_.dirs)
 
+  private def canClean(disk: DiskInfo): Boolean =
+    disk != null && (disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE)
+
   private val applicationDirectoryLock = new Object
   private[worker] val localFileLocks = new LocalFileReservation.Locks
   private val activeAppFileCreations = mutable.Map.empty[String, Int]
@@ -660,13 +663,20 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
-  private def retryDelete(path: String, entry: DiscardedFile): Unit = entry.withCleanup {
-    if (entry.fileInfo.isDFS) {
-      // Claim a shared path only once at expiry. Another Worker may reuse it afterwards.
-      if (undeletedDiscardedFiles.remove(path, entry)) entry.delete()
-    } else if (undeletedDiscardedFiles.get(path) eq entry) {
-      entry.delete()
-      undeletedDiscardedFiles.remove(path, entry)
+  private def retryDelete(path: String, entry: DiscardedFile): Unit = {
+    // Keep the reservation for a later sweep or same-name retry after the disk recovers.
+    if (!entry.fileInfo.isDFS) {
+      val mountPoint = DeviceInfo.getMountPoint(path, mountPoints)
+      if (!canClean(diskInfos.get(mountPoint))) return
+    }
+    entry.withCleanup {
+      if (entry.fileInfo.isDFS) {
+        // Claim a shared path only once at expiry. Another Worker may reuse it afterwards.
+        if (undeletedDiscardedFiles.remove(path, entry)) entry.delete()
+      } else if (undeletedDiscardedFiles.get(path) eq entry) {
+        entry.delete()
+        undeletedDiscardedFiles.remove(path, entry)
+      }
     }
   }
 
@@ -859,9 +869,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               }
           }
         }
-        localDisksSnapshot().filter(diskInfo =>
-          diskInfo.status == DiskStatus.HEALTHY
-            || diskInfo.status == DiskStatus.HIGH_DISK_USAGE).foreach { diskInfo =>
+        localDisksSnapshot().filter(canClean).foreach { diskInfo =>
           diskInfo.dirs.foreach { dir =>
             deleteShuffleDirectory(dir, appId, shuffleId, diskOperators.get(diskInfo.mountPoint))
           }
@@ -928,9 +936,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       !entry.fileInfo.isDFS && !diskFileInfos.containsKey(entry.shuffleKey) &&
         Utils.parseShuffleKeyForCleanup(entry.shuffleKey).isDefined)
     val candidates = localDisksSnapshot()
-      .filter(diskInfo =>
-        diskInfo.status == DiskStatus.HEALTHY
-          || diskInfo.status == DiskStatus.HIGH_DISK_USAGE)
+      .filter(canClean)
       .flatMap { diskInfo =>
         Option(diskOperators.get(diskInfo.mountPoint)).toList.flatMap { executor =>
           diskInfo.dirs.flatMap(dir => Option(dir.listFiles()).toList.flatten)
@@ -1497,7 +1503,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             case fe: FileAlreadyExistsException =>
               logDebug("Failed to create fileWriter because of existed file", fe)
               throw fe
-            case invalid: SecureLocalFileOperations.InvalidStoragePathException => throw invalid
+            case invalid: LocalShuffleFileOperations.InvalidStoragePathException => throw invalid
             case t: Throwable =>
               logDebug(
                 s"Create FileWriter for ${file.getAbsolutePath} of mount $mountPoint " +

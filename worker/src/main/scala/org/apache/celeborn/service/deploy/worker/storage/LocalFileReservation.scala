@@ -46,18 +46,18 @@ final private[worker] class LocalFileReservation(
   extends DiskFileInfo(user, split, meta, path, storage) {
 
   private val data = directory.withFiles {
-    SecureLocalFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
+    LocalShuffleFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
   }
-  private var index: SecureLocalFileOperations.FileIdentity = _
+  private var index: LocalShuffleFileOperations.FileIdentity = _
 
   def openDataFile(): FileChannel = directory.withFiles {
-    SecureLocalFileOperations.openFile(workingDir.toPath, getFile.toPath, data)
+    LocalShuffleFileOperations.openFile(workingDir.toPath, getFile.toPath, data)
   }
 
   def createIndexFile(): FileChannel = directory.withFiles {
     val file = Paths.get(getIndexPath)
-    index = SecureLocalFileOperations.createIndexFile(workingDir.toPath, file)
-    SecureLocalFileOperations.openFile(workingDir.toPath, file, index)
+    index = LocalShuffleFileOperations.createIndexFile(workingDir.toPath, file)
+    LocalShuffleFileOperations.openFile(workingDir.toPath, file, index)
   }
 
   def writeData(write: => Unit): Unit = writeFile(getFile.toPath, data)(write)
@@ -66,7 +66,7 @@ final private[worker] class LocalFileReservation(
 
   private def writeFile(
       path: => Path,
-      owner: SecureLocalFileOperations.FileIdentity)(write: => Unit): Unit = {
+      owner: LocalShuffleFileOperations.FileIdentity)(write: => Unit): Unit = {
     // An interrupt closes the channel before we can take the usual snapshot. An optimistic
     // stamp detects cleanup during the write without blocking it on disk I/O.
     val appStamp = directory.application.tryOptimisticRead()
@@ -75,7 +75,7 @@ final private[worker] class LocalFileReservation(
     catch {
       case e: ClosedByInterruptException =>
         try {
-          SecureLocalFileOperations.recordInterruptedWrite(
+          LocalShuffleFileOperations.recordInterruptedWrite(
             workingDir.toPath,
             path,
             owner,
@@ -88,21 +88,21 @@ final private[worker] class LocalFileReservation(
   }
 
   def closeDataFile(channel: FileChannel): Unit =
-    SecureLocalFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
+    LocalShuffleFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
 
   def closeIndexFile(channel: FileChannel): Unit =
-    SecureLocalFileOperations.closeFile(workingDir.toPath, Paths.get(getIndexPath), index, channel)
+    LocalShuffleFileOperations.closeFile(workingDir.toPath, Paths.get(getIndexPath), index, channel)
 
   def withCleanup[T](f: => T): T = directory.withCleanup(f)
 
   def commit(publish: => Unit): Unit = directory.withFiles {
     // Earlier flushes may have used open handles whose paths have since disappeared or changed.
-    val size = SecureLocalFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
+    val size = LocalShuffleFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
     if (size != getFileLength) {
       throw new IOException(s"Expected $getFileLength bytes at $getFile but found $size")
     }
     if (index != null) {
-      SecureLocalFileOperations.verifyFile(workingDir.toPath, Paths.get(getIndexPath), index)
+      LocalShuffleFileOperations.verifyFile(workingDir.toPath, Paths.get(getIndexPath), index)
     }
     publish
     // Committed files no longer need rollback snapshots.
@@ -113,10 +113,10 @@ final private[worker] class LocalFileReservation(
   // Keep the data name reserved until the index acquired by this writer is gone.
   def deleteOwnedFiles(): Unit = {
     if (index != null) {
-      SecureLocalFileOperations.deleteFile(workingDir.toPath, Paths.get(getIndexPath), index)
+      LocalShuffleFileOperations.deleteFile(workingDir.toPath, Paths.get(getIndexPath), index)
       index = null
     }
-    SecureLocalFileOperations.deleteFile(workingDir.toPath, getFile.toPath, data)
+    LocalShuffleFileOperations.deleteFile(workingDir.toPath, getFile.toPath, data)
   }
 }
 
@@ -154,7 +154,7 @@ private[worker] object LocalFileReservation {
       if (identity == null) {
         // Resolve the root outside map callbacks so a slow disk cannot block other roots.
         val path = root.toPath
-        if (!Files.isDirectory(path)) Files.createDirectories(path)
+        LocalShuffleFileOperations.ensureWorkingRoot(path)
         val key = Files.readAttributes(path, classOf[BasicFileAttributes]).fileKey()
         identity = if (key != null) key else path.toRealPath()
         roots.put(root, identity)
