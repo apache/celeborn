@@ -220,25 +220,27 @@ class ReducePartitionCommitHandler(
       val (dataLost, commitResult, commitFilesTimeMs) =
         handleFinalCommitFiles(shuffleId, allocatedWorkers, shuffleCommittedInfo)
       recordWorkerFailure(commitResult.commitFilesFailedWorkers)
-      // reply
       if (!dataLost) {
         logInfo(s"Succeed to handle stageEnd for $shuffleId.")
-        // record in stageEndShuffleSet
-        setStageEnd(shuffleId)
       } else {
         logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
         if (dataLostShuffleSet.add(shuffleId) && lifecycleManager != null) {
           lifecycleManager.incClientCounter(CelebornClientSource.SHUFFLE_DATA_LOST_COUNT)
         }
-        // record in stageEndShuffleSet
-        setStageEnd(shuffleId)
       }
-      lifecycleManager.reportShuffleCommit(
-        shuffleId,
-        commitFilesTimeMs,
-        shuffleCommittedInfo,
-        commitResult.primaryPartitionLocationMap.values(),
-        dataLost)
+
+      // setStageEnd marks the shuffle complete before replying to waiting reducers.
+      // If a reply throws, a retry will skip this shuffle and cannot report the result.
+      try {
+        setStageEnd(shuffleId)
+      } finally {
+        lifecycleManager.reportShuffleCommit(
+          shuffleId,
+          commitFilesTimeMs,
+          shuffleCommittedInfo,
+          commitResult.primaryPartitionLocationMap.values(),
+          dataLost)
+      }
       true
     } finally {
       // Clear the in-process marker even if the commit threw, so stage-end can be retried

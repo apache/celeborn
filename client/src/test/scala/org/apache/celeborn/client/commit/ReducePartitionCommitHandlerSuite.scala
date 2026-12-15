@@ -26,7 +26,7 @@ import scala.concurrent.{Future, Promise}
 
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, eq => eqTo}
-import org.mockito.Mockito.{doAnswer, doCallRealMethod, mock, never, spy, times, verify, when}
+import org.mockito.Mockito.{doAnswer, doCallRealMethod, doThrow, mock, never, spy, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
@@ -163,6 +163,31 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
         assert((id, files, bytes, min, max, lost) ==
           ((shuffleId, committed.size.toLong, committed.size * fileSize, 2, 5, dataLost)))
       }
+    }
+  }
+
+  test("report the final commit exactly once when a queued reducer reply fails") {
+    withCommitFixture(batchEnabled = false) { fixture =>
+      import fixture._
+      when(allocatedWorker.endpoint.ask[CommitFilesResponse](any(), any())(any()))
+        .thenReturn(Future.successful(response(locations)))
+      val remote = newRemoteContext()
+      val failure = new IllegalStateException("reducer reply failed")
+      doThrow(failure).when(remote.callback).onSuccess(any())
+      commitManager.handleGetReducerFileGroup(remote.context, shuffleId, SerdeVersion.V1)
+      verify(remote.callback, never()).onSuccess(any())
+
+      val thrown = intercept[IllegalStateException] {
+        commitManager.tryFinalCommit(shuffleId)
+      }
+      assert(thrown eq failure)
+      assert(commitManager.isStageEnd(shuffleId))
+      assert(observations.size == 1)
+      val (id, _, files, bytes, min, max, lost) = observations.head
+      assert((id, files, bytes, min, max, lost) == ((shuffleId, 2L, 2 * fileSize, 2, 5, false)))
+
+      assert(!commitManager.tryFinalCommit(shuffleId))
+      assert(observations.size == 1)
     }
   }
 
