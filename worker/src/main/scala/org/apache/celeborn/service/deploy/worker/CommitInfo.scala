@@ -29,9 +29,7 @@ import org.apache.celeborn.common.protocol.message.ControlMessages.CommitFilesRe
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.util.JavaUtils
 
-class CommitInfo(
-    val requestedPrimaryIds: jList[String],
-    val requestedReplicaIds: jList[String]) {
+class CommitInfo {
   var status: Int = CommitInfo.COMMIT_NOTSTARTED
   // Populated only when the original request finishes; read under this CommitInfo's lock.
   var response: CommitFilesResponse = _
@@ -50,7 +48,10 @@ private[worker] case class CommittedPartition(
     mapIdBitMap: RoaringBitmap,
     bytes: Long)
 
-private[worker] class CommitFilesProgress(minPartitionSizeToEstimate: Long) {
+private[worker] class CommitFilesProgress(
+    val requestedPrimaryIds: jList[String],
+    val requestedReplicaIds: jList[String],
+    minPartitionSizeToEstimate: Long) {
   val committedPrimaryPartitions = JavaUtils.newConcurrentHashMap[String, CommittedPartition]()
   val committedReplicaPartitions = JavaUtils.newConcurrentHashMap[String, CommittedPartition]()
   val emptyFilePrimaryIds = ConcurrentHashMap.newKeySet[String]()
@@ -58,17 +59,14 @@ private[worker] class CommitFilesProgress(minPartitionSizeToEstimate: Long) {
   val failedPrimaryIds = ConcurrentHashMap.newKeySet[String]()
   val failedReplicaIds = ConcurrentHashMap.newKeySet[String]()
 
-  def buildResponse(
-      primaryIds: jList[String],
-      replicaIds: jList[String],
-      failureStatus: StatusCode): CommitFilesResponse = {
+  def buildResponse(failureStatus: StatusCode): CommitFilesResponse = {
     // A running commit can still finish after cancellation. Snapshot complete records once,
     // so IDs, metadata and size estimates always describe the same committed partitions.
     val committedPrimaries = committedPrimaryPartitions.asScala.toMap
     val committedReplicas = committedReplicaPartitions.asScala.toMap
     val failedPrimaries =
       if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
-        primaryIds.asScala.filterNot { id =>
+        requestedPrimaryIds.asScala.filterNot { id =>
           committedPrimaries.contains(id) || emptyFilePrimaryIds.contains(id)
         }.asJava
       } else {
@@ -76,7 +74,7 @@ private[worker] class CommitFilesProgress(minPartitionSizeToEstimate: Long) {
       }
     val failedReplicas =
       if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
-        replicaIds.asScala.filterNot { id =>
+        requestedReplicaIds.asScala.filterNot { id =>
           committedReplicas.contains(id) || emptyFileReplicaIds.contains(id)
         }.asJava
       } else {

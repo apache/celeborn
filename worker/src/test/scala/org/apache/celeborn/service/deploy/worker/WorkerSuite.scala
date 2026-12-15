@@ -293,11 +293,11 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     val startWaitTime = System.currentTimeMillis()
 
     // update an INPROCESS commitInfo
-    epochCommitMap.putIfAbsent(epoch0, new CommitInfo(primaryIds.asJava, replicaIds.asJava))
+    epochCommitMap.putIfAbsent(epoch0, new CommitInfo)
 
     val commitInfo0 = epochCommitMap.get(epoch0)
     commitInfo0.synchronized {
-      commitInfo0.progress = new CommitFilesProgress(1L)
+      commitInfo0.progress = new CommitFilesProgress(primaryIds.asJava, replicaIds.asJava, 1L)
       commitInfo0.status = CommitInfo.COMMIT_INPROCESS
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
@@ -310,11 +310,11 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     assert(epochCommitMap.get(epoch0).status == CommitInfo.COMMIT_INPROCESS)
 
     // update an INPROCESS commitInfo
-    epochCommitMap.putIfAbsent(epoch1, new CommitInfo(primaryIds.asJava, replicaIds.asJava))
+    epochCommitMap.putIfAbsent(epoch1, new CommitInfo)
 
     val commitInfo1 = epochCommitMap.get(epoch1)
     commitInfo1.synchronized {
-      commitInfo1.progress = new CommitFilesProgress(1L)
+      commitInfo1.progress = new CommitFilesProgress(primaryIds.asJava, replicaIds.asJava, 1L)
       commitInfo1.status = CommitInfo.COMMIT_INPROCESS
       shuffleCommitTime.putIfAbsent(
         shuffleKey,
@@ -333,7 +333,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       replicaIds.asJava,
       List.empty.asJava,
       List.empty.asJava)
-    epochCommitMap.put(epoch2, new CommitInfo(primaryIds.asJava, replicaIds.asJava))
+    epochCommitMap.put(epoch2, new CommitInfo)
 
     val commitInfo2 = epochCommitMap.get(epoch2)
     commitInfo2.synchronized {
@@ -619,6 +619,14 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         bitmap
       }
     }).when(writers(3)).getMapIdBitMap
+    val cleaning = new CountDownLatch(1)
+    val finishCleanup = new CountDownLatch(1)
+    Mockito.doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        cleaning.countDown()
+        finishCleanup.await(30, TimeUnit.SECONDS)
+      }
+    }).when(writers(4)).destroy(ArgumentMatchers.any(classOf[IOException]))
     controller.partitionLocationInfo.addPrimaryPartitions(shuffleKey, locations.take(2).asJava)
     controller.partitionLocationInfo.addReplicaPartitions(shuffleKey, locations.drop(2).asJava)
     worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(5)).asJava)
@@ -657,8 +665,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(response.totalWritten == 30L && response.fileCount == 2)
       val commitInfo = controller.shuffleCommitInfos.get(shuffleKey).get(0L)
       assert(commitInfo.status == CommitInfo.COMMIT_INPROCESS)
-      assert(commitInfo.requestedPrimaryIds == primaryIds)
-      assert(commitInfo.requestedReplicaIds == replicaIds)
+      assert(commitInfo.progress.requestedPrimaryIds == primaryIds)
+      assert(commitInfo.progress.requestedReplicaIds == replicaIds)
       assert(commitInfo.response == null)
       assert(worker.workerInfo.usedSlots() == 5)
       verify(context, never).reply(ArgumentMatchers.any())
@@ -669,7 +677,11 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         ArgumentMatchers.eq(controller.shuffleCommitTimeout),
         ArgumentMatchers.eq(TimeUnit.MILLISECONDS))
       timerTask.getValue.run(commitTimeout)
+      assert(cleaning.await(5, TimeUnit.SECONDS))
       verify(context, timeout(5000)).reply(response)
+      val otherReply = new FutureTask[Unit](() => ())
+      controller.asyncReplyPool.execute(otherReply)
+      otherReply.get(5, TimeUnit.SECONDS)
       assert(controller.commitThreadPool.getQueue.asScala.toList == List(otherTask))
       verify(writers(4)).destroy(ArgumentMatchers.any(classOf[IOException]))
       assert(worker.storageManager.getFileInfo(shuffleKey, locations(4).getFileName) == null)
@@ -695,6 +707,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       verify(writers(4), never).close()
     } finally {
       unblock.countDown()
+      finishCleanup.countDown()
+      ThreadUtils.shutdown(worker.cleanThreadPool)
     }
   }
 
@@ -707,7 +721,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     ("committed and empty", List("0"), List("1"), Nil)).foreach {
     case (name, committed, empty, failed) =>
       test(s"cancelled commit response: $name") {
-        val progress = new CommitFilesProgress(1L)
+        val requested = List("0", "1").asJava
+        val progress = new CommitFilesProgress(requested, requested, 1L)
         committed.foreach { id =>
           val partition = CommittedPartition(new StorageInfo(), RoaringBitmap.bitmapOf(0), 10L)
           progress.committedPrimaryPartitions.put(id, partition)
@@ -715,9 +730,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         }
         progress.emptyFilePrimaryIds.addAll(empty.asJava)
         progress.emptyFileReplicaIds.addAll(empty.asJava)
-        val requested = List("0", "1").asJava
-        val response =
-          progress.buildResponse(requested, requested, StatusCode.COMMIT_FILE_EXCEPTION)
+        val response = progress.buildResponse(StatusCode.COMMIT_FILE_EXCEPTION)
         val expectedStatus =
           if (failed.isEmpty) StatusCode.SUCCESS else StatusCode.COMMIT_FILE_EXCEPTION
         assert(response.status == expectedStatus)
@@ -734,13 +747,10 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
   }
 
   test("completed commits retain partial-success status for file failures") {
-    val progress = new CommitFilesProgress(1L)
+    val progress = new CommitFilesProgress(List("0", "1").asJava, List.empty[String].asJava, 1L)
     progress.committedPrimaryPartitions.put("0", CommittedPartition(new StorageInfo(), null, 1L))
     progress.failedPrimaryIds.add("1")
-    val response = progress.buildResponse(
-      List("0", "1").asJava,
-      List.empty[String].asJava,
-      StatusCode.PARTIAL_SUCCESS)
+    val response = progress.buildResponse(StatusCode.PARTIAL_SUCCESS)
     assert(response.status == StatusCode.PARTIAL_SUCCESS)
     assert(response.committedPrimaryIds == List("0").asJava)
     assert(response.failedPrimaryIds == List("1").asJava)

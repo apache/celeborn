@@ -63,6 +63,7 @@ private[deploy] class Controller(
   var partitionLocationInfo: WorkerPartitionLocationInfo = _
   var timer: HashedWheelTimer = _
   var commitThreadPool: ThreadPoolExecutor = _
+  var cleanThreadPool: ThreadPoolExecutor = _
   var commitFinishedChecker: ScheduledExecutorService = _
   var asyncReplyPool: ScheduledExecutorService = _
   var deferredPartitionOperationPool: ThreadPoolExecutor = _
@@ -92,6 +93,7 @@ private[deploy] class Controller(
     partitionLocationInfo = worker.partitionLocationInfo
     timer = worker.timer
     commitThreadPool = worker.commitThreadPool
+    cleanThreadPool = worker.cleanThreadPool
     asyncReplyPool = worker.asyncReplyPool
     deferredPartitionOperationPool = worker.deferredPartitionOperationPool
     createWriterThreadPool = worker.createWriterThreadPool
@@ -518,7 +520,7 @@ private[deploy] class Controller(
     }
   }
 
-  private class CommitTask(commit: Runnable, cleanup: () => Unit)
+  private class CommitTask(commit: Runnable, val cleanup: () => Unit)
     extends CompletableFuture[Void] with Runnable {
     // Claim the task either for committing or for cleanup, never both.
     private val claimed = new AtomicBoolean(false)
@@ -534,10 +536,10 @@ private[deploy] class Controller(
       }
     }
 
-    def cancelCommit(): Unit = {
+    def cancelCommit(): Boolean = {
       val neverStarted = claimed.compareAndSet(false, true)
       cancel(false)
-      if (neverStarted) cleanup()
+      neverStarted
     }
   }
 
@@ -673,7 +675,7 @@ private[deploy] class Controller(
       JavaUtils.newConcurrentHashMap[Long, CommitInfo]())
     val epochCommitMap = shuffleCommitInfos.get(shuffleKey)
 
-    epochCommitMap.putIfAbsent(epoch, new CommitInfo(primaryIds, replicaIds))
+    epochCommitMap.putIfAbsent(epoch, new CommitInfo)
     val commitInfo = epochCommitMap.get(epoch)
 
     val progress = commitInfo.synchronized {
@@ -696,7 +698,10 @@ private[deploy] class Controller(
         logInfo(
           s"Start commitFiles for ${shuffleKey}, primaryIds : ${primaryIds.asScala.mkString(",")}, "
             + s"replicaIds : ${replicaIds.asScala.mkString(",")}")
-        commitInfo.progress = new CommitFilesProgress(minPartitionSizeToEstimate)
+        commitInfo.progress = new CommitFilesProgress(
+          primaryIds,
+          replicaIds,
+          minPartitionSizeToEstimate)
         commitInfo.status = CommitInfo.COMMIT_INPROCESS
         workerSource.startTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
         commitInfo.progress
@@ -746,7 +751,7 @@ private[deploy] class Controller(
         releasePrimaryLocations._2 + releaseReplicaLocations._2
       }
       logDebug(s"$shuffleKey remove slots count $releasedSlots")
-      val response = progress.buildResponse(primaryIds, replicaIds, failureStatus)
+      val response = progress.buildResponse(failureStatus)
       logDebug(s"CommitFiles result" +
         s" ${response.committedPrimaryStorageInfos} ${response.committedReplicaStorageInfos}")
       if (response.status == StatusCode.SUCCESS) {
@@ -799,27 +804,26 @@ private[deploy] class Controller(
           override def apply(v: Void, t: Throwable): Unit = {
             timeout.cancel()
             if (null != t) {
-              tasks.foreach(_.cancelCommit())
+              val tasksToClean = tasks.filter(_.cancelCommit())
               // CommitTasks are also Futures, so purge removes cancellations in one queue pass.
               commitThreadPool.purge()
               val errMsg = s"Exception while handling commitFiles for shuffleId: $shuffleKey"
               t match {
                 case _: CancellationException =>
                   logWarning(s"$errMsg, operation was cancelled.")
-                case ee: ExecutionException =>
-                  logError(s"$errMsg, ExecutionException was raised.", ee)
-                case _: InterruptedException =>
-                  logWarning(s"$errMsg, operation was interrupted.")
-                case _: TimeoutException =>
-                  logWarning(s"$errMsg, operation timed out after $shuffleCommitTimeout ms.")
+                case e: CompletionException =>
+                  logError(errMsg, Option(e.getCause).getOrElse(e))
                 case throwable: Throwable =>
                   logError(s"$errMsg, an unexpected exception occurred.", throwable)
               }
               try {
                 reply(StatusCode.COMMIT_FILE_EXCEPTION)
               } finally {
-                if (t.isInstanceOf[InterruptedException]) {
-                  Thread.currentThread().interrupt()
+                // File deletion must not block the worker's shared reply thread.
+                if (tasksToClean.nonEmpty) {
+                  cleanThreadPool.execute(new Runnable {
+                    override def run(): Unit = tasksToClean.foreach(_.cleanup())
+                  })
                 }
               }
             } else {
@@ -954,8 +958,6 @@ private[deploy] class Controller(
             } else {
               if (currentTime - commitStartWaitTime >= shuffleCommitTimeout) {
                 val replyResponse = commitInfo.progress.buildResponse(
-                  commitInfo.requestedPrimaryIds,
-                  commitInfo.requestedReplicaIds,
                   StatusCode.COMMIT_FILE_EXCEPTION)
                 // Only the original request finalizes the commit and releases its slots.
                 // A waiting retry must not replace the cached response with a partial snapshot.
