@@ -67,6 +67,8 @@ case class ShuffleCommittedInfo(
     allInFlightCommitRequestNum: AtomicInteger,
     // for MapPartition, partition id -> number of in flight commit requests
     partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger]) {
+  private[client] val currentShuffleWritten = new LongAdder()
+
   // Guarded by this record's monitor.
   private[client] var reducerResponseSequence = 0L
   private[client] var lastAcceptedReducerResponseSequence = 0L

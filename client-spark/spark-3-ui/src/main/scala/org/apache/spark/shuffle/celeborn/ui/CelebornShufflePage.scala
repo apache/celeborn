@@ -20,6 +20,7 @@ package org.apache.spark.shuffle.celeborn.ui
 import scala.xml.Node
 
 import org.apache.spark.internal.Logging
+import org.apache.spark.shuffle.celeborn.ShuffleCommitUIData
 import org.apache.spark.shuffle.celeborn.ui.SparkServletBridge.HttpServletRequest
 import org.apache.spark.ui.{UIUtils, WebUIPage}
 import org.apache.spark.util.Utils
@@ -65,6 +66,9 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
   }
 
   private def renderBody(request: HttpServletRequest): Seq[Node] = {
+    val registeredParameters = CelebornPagedTable.requestParameters(request, "registered") ++
+      Option(request.getParameter("sparkShuffleId")).map("sparkShuffleId" -> _)
+    val commitParameters = CelebornPagedTable.requestParameters(request, "commits")
     val taskInfo = store.aggregatedTaskInfo()
     val properties = store.celebornProperties()
     val buildInfo = store.buildInfo()
@@ -237,7 +241,8 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
         <div class="aggregated-celebornProperties collapsible-table collapsed">
           {propertiesTable}
         </div>
-        {new RegisteredShufflesTable(parent, request).render()}
+        {new RegisteredShufflesTable(parent, request, commitParameters).render()}
+        {new CommitInfosTable(parent, request, registeredParameters).render()}
         <span class="collapse-aggregated-celebornWorkerSlots collapse-table"
             onClick="collapseTable('collapse-aggregated-celebornWorkerSlots',
             'aggregated-celebornWorkerSlots')">
@@ -283,4 +288,54 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
       <td>{kv._1}</td>
       <td>{kv._2}</td>
     </tr>
+}
+
+private class CommitInfosTable(
+    parent: CelebornUITab,
+    request: HttpServletRequest,
+    registeredParameters: Seq[(String, String)])
+  extends CelebornPagedTable[ShuffleCommitUIData](
+    parent,
+    request,
+    "commits",
+    "aggregated-celebornCommitInfos",
+    registeredParameters) {
+
+  override protected val columns = Seq(
+    column("Shuffle ID")(_.shuffleId),
+    column("Commit Time")(_.commitFilesTimeMs),
+    column("Files (Total Size)")(commit => (commit.files, commit.bytes)),
+    column("Min Partition Epoch")(_.minEpoch),
+    column("Max Partition Epoch")(_.maxEpoch),
+    column("Result")(commit => !commit.dataLost))
+  override protected val visibleRows: Seq[ShuffleCommitUIData] = parent.store.shuffleCommits()
+
+  def render(): Seq[Node] =
+    if (visibleRows.isEmpty) Nil
+    else renderSection("Celeborn Commit Infos") {
+      <p>{s"Retained ${visibleRows.size} records."}</p> ++
+        <p>Commit Time measures the final parallel file commit, including retries.
+          It excludes the wait for earlier batches to finish.</p> ++
+        <p>File totals include earlier batches. Workers count primary and replica files at or above
+          the minimum size for partition estimates (8 MiB by default).</p> ++
+        <p>The epoch range uses the highest primary epoch per partition in the final commit.
+          A wide range can indicate data skew or write failures.</p> ++ renderPage()
+    }
+
+  override def row(commit: ShuffleCommitUIData): Seq[Node] = {
+    val files = for {
+      count <- commit.files
+      bytes <- commit.bytes
+    } yield s"$count (${Utils.bytesToString(bytes)})"
+    <tr>
+      <td>{commit.shuffleId}</td>
+      <td>{UIUtils.formatDuration(commit.commitFilesTimeMs)}</td>
+      <td>{files.getOrElse("")}</td>
+      <td>{commit.minEpoch.map(_.toString).getOrElse("")}</td>
+      <td>{commit.maxEpoch.map(_.toString).getOrElse("")}</td>
+      <td class={if (commit.dataLost) "text-danger" else "text-success"}>
+        {if (commit.dataLost) "Failed" else "Success"}
+      </td>
+    </tr>
+  }
 }

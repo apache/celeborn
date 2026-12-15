@@ -39,7 +39,7 @@ import com.google.common.annotations.VisibleForTesting
 import com.google.common.cache.{Cache, CacheBuilder}
 
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
-import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleMappingListener, WorkerStatusListener}
+import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, WorkerStatusListener}
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.CelebornConf.ACTIVE_STORAGE_TYPES
@@ -995,6 +995,42 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     }
   }
 
+  private[client] def onShuffleCommitted(
+      shuffleId: Int,
+      commitFilesTimeMs: Long,
+      committed: ShuffleCommittedInfo,
+      primaryLocations: util.Collection[PartitionLocation],
+      dataLost: Boolean): Unit = {
+    shuffleCommitListener.foreach { listener =>
+      try {
+        // A late split can advance latestPartitionLocation after the commit requests were built.
+        val latestEpochs = mutable.HashMap.empty[Int, Int]
+        primaryLocations.asScala.foreach { location =>
+          val id = location.getId
+          latestEpochs(id) = math.max(latestEpochs.getOrElse(id, -1), location.getEpoch)
+        }
+        val epochs = latestEpochs.values
+        listener.onShuffleCommitted(
+          shuffleId,
+          commitFilesTimeMs,
+          committed.currentShuffleFileCount.sum(),
+          committed.currentShuffleWritten.sum(),
+          if (epochs.isEmpty) -1 else epochs.min,
+          if (epochs.isEmpty) -1 else epochs.max,
+          dataLost)
+      } catch {
+        case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
+      }
+    }
+    // A failed reducer reply still leaves the stage complete. Retries skip this shuffle.
+    reportStageEnd(shuffleId)
+    // Keep the workers for reruns and speculative tasks, but release the partition locations.
+    workerSnapshots(shuffleId).values().asScala.foreach { locations =>
+      locations.removeAllPrimaryPartitions()
+      locations.removeAllReplicaPartitions()
+    }
+  }
+
   private[client] def reportPartitionRevives(
       shuffleId: Int,
       requests: Array[ChangePartitionRequest]): Unit = {
@@ -1407,15 +1443,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       return
     }
 
-    if (commitManager.tryFinalCommit(shuffleId)) {
-      reportStageEnd(shuffleId)
-      // Here we only clear PartitionLocation info in shuffleAllocatedWorkers.
-      // Since rerun or speculation task may running after we handle StageEnd.
-      workerSnapshots(shuffleId).asScala.foreach { case (_, partitionLocationInfo) =>
-        partitionLocationInfo.removeAllPrimaryPartitions()
-        partitionLocationInfo.removeAllReplicaPartitions()
-      }
-    }
+    commitManager.tryFinalCommit(shuffleId)
   }
 
   private def handleMapPartitionEnd(
@@ -2525,6 +2553,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   @volatile private var shuffleAssignmentListener: Option[ShuffleAssignmentListener] = None
   def registerShuffleAssignmentListener(listener: ShuffleAssignmentListener): Unit = {
     shuffleAssignmentListener = Some(listener)
+  }
+
+  @volatile private var shuffleCommitListener: Option[ShuffleCommitListener] = None
+  def registerShuffleCommitListener(listener: ShuffleCommitListener): Unit = {
+    shuffleCommitListener = Some(listener)
   }
 
   @volatile private var partitionReviveListener: Option[PartitionReviveListener] = None
