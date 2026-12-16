@@ -54,4 +54,15 @@ class CelebornClientSourceSuite extends CelebornFunSuite {
     assert(source.getMetricsSnapshot()(CelebornClientSource.REVIVE_COUNT).value == 5)
     assert(source.getMetrics.contains("metrics_ClientReviveCount_Count"))
   }
+
+  test("commit files failure counter is registered and starts at zero") {
+    val source = new CelebornClientSource(new CelebornConf())
+    val metric = source.getMetricsSnapshot()(CelebornClientSource.COMMIT_FILES_FAILURE_COUNT)
+    assert(metric.value == 0)
+    assert(metric.metricType == MetricType.Counter)
+
+    source.incCounter(CelebornClientSource.COMMIT_FILES_FAILURE_COUNT)
+    assert(
+      source.getMetricsSnapshot()(CelebornClientSource.COMMIT_FILES_FAILURE_COUNT).value == 1)
+  }
 }
