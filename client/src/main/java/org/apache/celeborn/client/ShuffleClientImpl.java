@@ -964,15 +964,24 @@ public class ShuffleClientImpl extends ShuffleClient {
 
   protected void limitMaxInFlight(String mapKey, PushState pushState, String hostAndPushPort)
       throws IOException {
-    boolean reachLimit = pushState.limitMaxInFlight(hostAndPushPort);
-
-    if (reachLimit) {
-      throw new CelebornIOException(
-          String.format(
-              "Waiting timeout for task %s while limiting max in-flight requests to %s",
-              mapKey, hostAndPushPort),
-          pushState.exception.get());
+    if (pushState.limitMaxInFlight(hostAndPushPort)) {
+      throw inFlightTimeout(mapKey, hostAndPushPort);
     }
+  }
+
+  private void reserveBatch(
+      String mapKey, PushState pushState, String address, int batchId, int bytes)
+      throws IOException {
+    if (!pushState.reserveBatch(batchId, bytes, address)) {
+      throw inFlightTimeout(mapKey, address);
+    }
+  }
+
+  private CelebornIOException inFlightTimeout(String mapKey, String address) {
+    return new CelebornIOException(
+        String.format(
+            "Waiting timeout for task %s while limiting max in-flight requests to %s",
+            mapKey, address));
   }
 
   protected void limitZeroInFlight(String mapKey, PushState pushState) throws IOException {
@@ -1265,11 +1274,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     System.arraycopy(data, offset, body, BATCH_HEADER_SIZE, length);
 
     if (doPush) {
-      // check limit
-      limitMaxInFlight(mapKey, pushState, loc.hostAndPushPort());
-
-      // add inFlight requests
-      pushState.addBatch(nextBatchId, body.length, loc.hostAndPushPort());
+      reserveBatch(mapKey, pushState, loc.hostAndPushPort(), nextBatchId, body.length);
 
       // build PushData request
       NettyManagedBuffer buffer = new NettyManagedBuffer(Unpooled.wrappedBuffer(body));
@@ -1536,19 +1541,7 @@ public class ShuffleClientImpl extends ShuffleClient {
       Pair<String, String> addressPair = genAddressPair(loc);
       boolean shouldPush = pushState.addBatchData(addressPair, loc, nextBatchId, body);
       if (shouldPush) {
-        limitMaxInFlight(mapKey, pushState, loc.hostAndPushPort());
-        DataBatches dataBatches = pushState.takeDataBatches(addressPair);
-        if (dataBatches != null) {
-          doPushMergedData(
-              addressPair,
-              shuffleId,
-              mapId,
-              attemptId,
-              dataBatches.requireBatches(),
-              pushState,
-              maxReviveTimes,
-              null);
-        }
+        flushMergedData(addressPair, shuffleId, mapId, attemptId, pushState, Integer.MAX_VALUE);
       }
     }
 
@@ -1634,19 +1627,47 @@ public class ShuffleClientImpl extends ShuffleClient {
     if (pushState == null) {
       return;
     }
-    ArrayList<Map.Entry<Pair<String, String>, DataBatches>> batchesArr =
-        new ArrayList<>(pushState.batchesMap.entrySet());
-    while (!batchesArr.isEmpty()) {
-      Map.Entry<Pair<String, String>, DataBatches> entry =
-          batchesArr.get(RND.nextInt(batchesArr.size()));
-      limitMaxInFlight(mapKey, pushState, entry.getKey().getLeft());
-      ArrayList<DataBatches.DataBatch> batches = entry.getValue().requireBatches(pushBufferMaxSize);
-      if (entry.getValue().getTotalSize() == 0) {
-        batchesArr.remove(entry);
+    ArrayList<Pair<String, String>> addresses = new ArrayList<>(pushState.batchesMap.keySet());
+    while (!addresses.isEmpty()) {
+      int index = RND.nextInt(addresses.size());
+      if (!flushMergedData(
+          addresses.get(index), shuffleId, mapId, attemptId, pushState, pushBufferMaxSize)) {
+        addresses.remove(index);
       }
-      doPushMergedData(
-          entry.getKey(), shuffleId, mapId, attemptId, batches, pushState, maxReviveTimes, null);
     }
+  }
+
+  private boolean flushMergedData(
+      Pair<String, String> address,
+      int shuffleId,
+      int mapId,
+      int attemptId,
+      PushState state,
+      int maxBytes)
+      throws IOException {
+    DataBatches buffer = state.batchesMap.get(address);
+    if (buffer == null) {
+      return false;
+    }
+    int groupId = state.nextBatchId();
+    ArrayList<DataBatches.DataBatch> batches;
+    boolean more;
+    // Only serialize flushes/appends for this address pair. Callbacks never need the buffer lock.
+    synchronized (buffer) {
+      if (buffer.getTotalSize() == 0) {
+        return false;
+      }
+      reserveBatch(
+          Utils.makeMapKey(shuffleId, mapId, attemptId),
+          state,
+          address.getLeft(),
+          groupId,
+          buffer.requestSize(maxBytes));
+      batches = buffer.requireBatches(maxBytes);
+      more = buffer.getTotalSize() > 0;
+    }
+    doPushMergedData(address, shuffleId, mapId, attemptId, batches, state, maxReviveTimes, groupId);
+    return more;
   }
 
   private void doPushMergedData(
@@ -1657,17 +1678,11 @@ public class ShuffleClientImpl extends ShuffleClient {
       ArrayList<DataBatches.DataBatch> batches,
       PushState pushState,
       int remainReviveTimes,
-      Integer reservedGroupId) {
+      int groupedBatchId) {
     String hostPort = addressPair.getLeft();
     String[] hostPortArr = Utils.parseColonSeparatedHostPorts(hostPort, 1);
     final String host = hostPortArr[0];
     final int port = Integer.parseInt(hostPortArr[1]);
-
-    int groupedBatchId = reservedGroupId == null ? pushState.nextBatchId() : reservedGroupId;
-    if (reservedGroupId == null) {
-      int groupedBatchBytesSize = batches.stream().mapToInt(batch -> batch.body.length).sum();
-      pushState.addBatch(groupedBatchId, groupedBatchBytesSize, hostPort);
-    }
 
     final int numBatches = batches.size();
     final Integer[] partitionIds = new Integer[numBatches];
