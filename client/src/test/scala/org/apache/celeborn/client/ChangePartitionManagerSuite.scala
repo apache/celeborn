@@ -18,6 +18,8 @@
 package org.apache.celeborn.client
 
 import java.util
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 
@@ -145,6 +147,224 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
       anyBoolean(),
       anyBoolean())
     verify(lifecycleManager, never()).incClientCounter(anyString(), anyLong())
+  }
+
+  test("batch handle change partition does not allocate duplicate epoch from stale request set") {
+    val conf = new CelebornConf()
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_ENABLED, true)
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_INTERVAL, 20L)
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_THREADS, 4)
+
+    val lifecycleManager = mock(classOf[LifecycleManager])
+    val statusTracker = new WorkerStatusTracker(conf, lifecycleManager)
+    val latestLocations =
+      JavaUtils.newConcurrentHashMap[Int, ConcurrentHashMap[Int, PartitionLocation]]()
+    val w1 = worker("w1")
+    when(lifecycleManager.workerStatusTracker).thenReturn(statusTracker)
+    when(lifecycleManager.latestPartitionLocation).thenReturn(latestLocations)
+    when(lifecycleManager.commitManager).thenReturn(mock(classOf[CommitManager]))
+    when(lifecycleManager.workerSnapshots(1)).thenReturn(snapshot(w1))
+
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        val shuffleId = invocation.getArgument[Int](0)
+        val locations = invocation.getArgument[util.List[PartitionLocation]](1)
+        val map = latestLocations.computeIfAbsent(
+          shuffleId,
+          new util.function.Function[Int, ConcurrentHashMap[Int, PartitionLocation]] {
+            override def apply(k: Int): ConcurrentHashMap[Int, PartitionLocation] =
+              JavaUtils.newConcurrentHashMap[Int, PartitionLocation]()
+          })
+        locations.asScala.foreach(loc => map.put(loc.getId, loc))
+      }
+    }).when(lifecycleManager).updateLatestPartitionLocations(
+      anyInt(),
+      any[util.List[PartitionLocation]]())
+
+    val allocatedEpochs = new ConcurrentLinkedQueue[Int]()
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        val partitionId = invocation.getArgument[Int](0)
+        val oldEpoch = invocation.getArgument[Int](1)
+        val slots = invocation.getArgument[WorkerResource](3)
+        val nextEpoch = oldEpoch + 1
+        allocatedEpochs.add(nextEpoch)
+        val replacement = new PartitionLocation(
+          partitionId,
+          nextEpoch,
+          w1.host,
+          w1.rpcPort,
+          w1.pushPort,
+          w1.fetchPort,
+          w1.replicatePort,
+          PartitionLocation.Mode.PRIMARY)
+        slots.put(
+          w1,
+          (util.Collections.singletonList(replacement), new util.ArrayList[PartitionLocation]()))
+      }
+    }).when(lifecycleManager).allocateFromCandidates(
+      anyInt(),
+      anyInt(),
+      any[List[WorkerInfo]](),
+      any[WorkerResource](),
+      anyBoolean())
+
+    val epoch0InReserve = new CountDownLatch(1)
+    val allowEpoch0Finish = new CountDownLatch(1)
+    val reserveCount = new AtomicInteger(0)
+    when(lifecycleManager.reserveSlotsWithRetry(
+      anyInt(),
+      any[util.HashSet[WorkerInfo]](),
+      any[WorkerResource](),
+      anyBoolean(),
+      anyBoolean())).thenAnswer(new Answer[Boolean] {
+      override def answer(invocation: InvocationOnMock): Boolean = {
+        if (reserveCount.incrementAndGet() == 1) {
+          epoch0InReserve.countDown()
+          allowEpoch0Finish.await(10, TimeUnit.SECONDS)
+        }
+        true
+      }
+    })
+
+    val staleIterCaptured = new CountDownLatch(1)
+    val allowStaleIterProceed = new CountDownLatch(1)
+    val iterCallCount = new AtomicInteger(0)
+    val customRequests = new ConcurrentHashMap[Integer, util.Set[ChangePartitionRequest]]() {
+      override def keys(): util.Enumeration[Integer] = {
+        val delegate = super.keys()
+        val callIdx = iterCallCount.incrementAndGet()
+        if (callIdx == 2) {
+          new util.Enumeration[Integer] {
+            override def hasMoreElements: Boolean = delegate.hasMoreElements
+            override def nextElement(): Integer = {
+              val elem = delegate.nextElement()
+              // Pause Thread 2 right after reading the key outside the lock.
+              staleIterCaptured.countDown()
+              allowStaleIterProceed.await(10, TimeUnit.SECONDS)
+              elem
+            }
+          }
+        } else if (callIdx >= 3 && allowStaleIterProceed.getCount > 0) {
+          util.Collections.emptyEnumeration[Integer]()
+        } else {
+          delegate
+        }
+      }
+
+      override def entrySet()
+          : util.Set[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] = {
+        val delegateSet = super.entrySet()
+        new util.AbstractSet[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] {
+          override def size(): Int = delegateSet.size()
+          override def iterator()
+              : util.Iterator[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] = {
+            val delegate = delegateSet.iterator()
+            val callIdx = iterCallCount.incrementAndGet()
+            if (callIdx == 2) {
+              new util.Iterator[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] {
+                override def hasNext: Boolean = delegate.hasNext
+                override def next(): util.Map.Entry[Integer, util.Set[ChangePartitionRequest]] = {
+                  val entry = delegate.next()
+                  staleIterCaptured.countDown()
+                  allowStaleIterProceed.await(10, TimeUnit.SECONDS)
+                  entry
+                }
+              }
+            } else if (callIdx >= 3 && allowStaleIterProceed.getCount > 0) {
+              util.Collections.emptyIterator()
+            } else {
+              delegate
+            }
+          }
+        }
+      }
+    }
+
+    val manager = new ChangePartitionManager(conf, lifecycleManager)
+    manager.changePartitionRequests.put(1, customRequests)
+
+    val epoch0Replied = new CountDownLatch(1)
+    val context0 = mock(classOf[RequestLocationCallContext])
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        epoch0Replied.countDown()
+      }
+    }).when(context0).reply(
+      anyInt(),
+      any[StatusCode](),
+      any[Option[PartitionLocation]](),
+      anyBoolean())
+
+    manager.handleRequestPartitionLocation(
+      context0,
+      1,
+      0,
+      0,
+      new PartitionLocation(
+        0,
+        0,
+        w1.host,
+        w1.rpcPort,
+        w1.pushPort,
+        w1.fetchPort,
+        w1.replicatePort,
+        PartitionLocation.Mode.PRIMARY),
+      Some(StatusCode.HARD_SPLIT),
+      isSegmentGranularityVisible = false)
+
+    manager.start()
+    try {
+      // Wait until Thread 1 is reserving epoch 0 -> 1 and Thread 2 has captured outside the lock.
+      assert(epoch0InReserve.await(10, TimeUnit.SECONDS))
+      assert(staleIterCaptured.await(10, TimeUnit.SECONDS))
+
+      // Let Thread 1 finish epoch 0 -> 1 and clear partition 0 from requests and inBatchPartitions.
+      allowEpoch0Finish.countDown()
+      assert(epoch0Replied.await(10, TimeUnit.SECONDS))
+
+      // Enqueue a new request with epoch 1 before releasing Thread 2 to enter the lock.
+      val epoch1Replied = new CountDownLatch(1)
+      val context1 = mock(classOf[RequestLocationCallContext])
+      doAnswer(new Answer[Unit] {
+        override def answer(invocation: InvocationOnMock): Unit = {
+          epoch1Replied.countDown()
+        }
+      }).when(context1).reply(
+        anyInt(),
+        any[StatusCode](),
+        any[Option[PartitionLocation]](),
+        anyBoolean())
+
+      manager.handleRequestPartitionLocation(
+        context1,
+        1,
+        0,
+        1,
+        new PartitionLocation(
+          0,
+          1,
+          w1.host,
+          w1.rpcPort,
+          w1.pushPort,
+          w1.fetchPort,
+          w1.replicatePort,
+          PartitionLocation.Mode.PRIMARY),
+        Some(StatusCode.HARD_SPLIT),
+        isSegmentGranularityVisible = false)
+
+      // Release Thread 2; it must read the latest epoch=1 request and allocate epoch 2, not 1.
+      allowStaleIterProceed.countDown()
+      assert(epoch1Replied.await(10, TimeUnit.SECONDS))
+
+      assert(allocatedEpochs.asScala.toList === List(1, 2))
+      assertReplacementReply(context0, nextEpoch = 1)
+      assertReplacementReply(context1, nextEpoch = 2)
+    } finally {
+      allowEpoch0Finish.countDown()
+      allowStaleIterProceed.countDown()
+      manager.stop()
+    }
   }
 
   private def reviveFixture(reserveResult: Boolean): (LifecycleManager, ChangePartitionManager) = {
