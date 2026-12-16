@@ -18,6 +18,7 @@
 package org.apache.celeborn.common.write;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.apache.celeborn.common.protocol.PartitionLocation;
@@ -46,6 +47,10 @@ public class DataBatches {
 
   public int getTotalSize() {
     return totalSize;
+  }
+
+  public List<DataBatch> getBatches() {
+    return Collections.unmodifiableList(batches);
   }
 
   public ArrayList<DataBatch> requireBatches() {

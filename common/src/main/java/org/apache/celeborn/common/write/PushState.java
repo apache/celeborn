@@ -78,6 +78,40 @@ public class PushState {
     inFlightRequestTracker.removeBatch(batchId, hostAndPushPort);
   }
 
+  // All pending/in-flight transitions use the tracker monitor, including mapperEnd's zero check.
+  public void beginMergedRevive(int groupId, String address, int bytes) {
+    synchronized (inFlightRequestTracker) {
+      addPendingMergedRetry(null, bytes);
+      removeBatch(groupId, address);
+    }
+  }
+
+  public void finishMergedRevive(
+      int bytes, int failedBytes, int pendingBytes, Map<Pair<String, String>, DataBatches> ready) {
+    synchronized (inFlightRequestTracker) {
+      removePendingMergedRetry(null, bytes);
+      if (pendingBytes > 0) {
+        addPendingMergedRetry(null, pendingBytes);
+      }
+      if (failedBytes > 0) {
+        addPendingMergedRetry(null, failedBytes);
+      }
+      ready.forEach(
+          (address, group) -> addPendingMergedRetry(address.getLeft(), group.getTotalSize()));
+    }
+  }
+
+  public void regroupMergedRetries(
+      Map<Pair<String, String>, DataBatches> previous,
+      Map<Pair<String, String>, DataBatches> updated) {
+    synchronized (inFlightRequestTracker) {
+      previous.forEach(
+          (address, group) -> removePendingMergedRetry(address.getLeft(), group.getTotalSize()));
+      updated.forEach(
+          (address, group) -> addPendingMergedRetry(address.getLeft(), group.getTotalSize()));
+    }
+  }
+
   public void addPendingMergedRetry(String address, int bytes) {
     inFlightRequestTracker.addPendingMergedRetry(address, bytes);
   }
