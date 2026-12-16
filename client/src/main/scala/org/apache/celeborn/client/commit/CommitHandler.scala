@@ -70,6 +70,8 @@ abstract class CommitHandler(
     val sharedRpcPool: ThreadPoolExecutor,
     commitRetryScheduler: ScheduledExecutorService) extends Logging {
 
+  protected def onCommitFilesFailure(): Unit = {}
+
   private val pushReplicateEnabled = conf.clientPushReplicateEnabled
   private val clientRpcCommitFilesAskTimeout = conf.clientRpcCommitFilesAskTimeout
 
@@ -355,6 +357,7 @@ abstract class CommitHandler(
                       s"$shuffleKey from worker ${worker.readableAddress()}")
                     if (res.status != StatusCode.WORKER_EXCLUDED) {
                       commitFilesFailedWorkers.put(worker, (res.status, System.currentTimeMillis()))
+                      onCommitFilesFailure()
                     }
                   }
                   processResponse(res, worker)
@@ -371,6 +374,7 @@ abstract class CommitHandler(
                     commitFilesFailedWorkers.put(
                       worker,
                       (StatusCode.COMMIT_FILES_MOCK_FAILURE, System.currentTimeMillis()))
+                    onCommitFilesFailure()
                     val res = createFailResponse(status)
                     processResponse(res, worker)
                     iter.remove()
@@ -394,6 +398,7 @@ abstract class CommitHandler(
                 commitFilesFailedWorkers.put(
                   worker,
                   (StatusCode.WORKER_UNRESPONSIVE, System.currentTimeMillis()))
+                onCommitFilesFailure()
                 val res = createFailResponse(status)
                 processResponse(res, status.workerInfo)
                 iter.remove()
@@ -427,6 +432,7 @@ abstract class CommitHandler(
       val status = iter.next()
       logError(
         s"Ask worker(${status.workerInfo.readableAddress()}) CommitFiles for $shuffleId timed out")
+      onCommitFilesFailure()
       val res = createFailResponse(status)
       processResponse(res, status.workerInfo)
       iter.remove()
