@@ -18,7 +18,6 @@
 package org.apache.celeborn.common.write;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -28,6 +27,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.ArrayListMultimap;
+import org.apache.commons.lang3.tuple.Pair;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,11 +60,8 @@ public class InFlightRequestTracker {
   private final LongAdder totalInflightReqs = new LongAdder();
   private LongAdder totalInflightBytes = null;
 
-  // A merged RPC can revive into several independently admitted requests.
-  private final Map<String, Integer> waitingMergedRetries = new HashMap<>();
-  private volatile int pendingMergedRetries;
-  private int pendingRevives;
-  private long pendingMergedBytes;
+  // A null destination denotes an unresolved revive that still holds its global reservation.
+  private final ArrayListMultimap<String, Integer> waiting = ArrayListMultimap.create();
 
   private volatile boolean cleaned = false;
 
@@ -117,68 +115,95 @@ public class InFlightRequestTracker {
     }
   }
 
-  // All pending groups count for mapperEnd. A null address denotes an unresolved revive.
+  public synchronized void beginMergedRevive(int id, String address, int bytes) {
+    removeBatch(id, address);
+    waiting.put(null, bytes);
+  }
+
+  // Replace the parent before any I/O, without letting mapperEnd observe an empty tracker.
+  public synchronized void finishMergedRevive(
+      int bytes, int pending, int failed, Map<Pair<String, String>, DataBatches> ready) {
+    waiting.remove(null, bytes);
+    if (pending > 0) {
+      waiting.put(null, pending);
+    }
+    if (failed > 0) {
+      waiting.put(null, failed);
+    }
+    ready.forEach((pair, group) -> addPendingMergedRetry(pair.getLeft(), group.getTotalSize()));
+  }
+
+  public synchronized void regroupMergedRetries(
+      Map<Pair<String, String>, DataBatches> previous,
+      Map<Pair<String, String>, DataBatches> updated) {
+    previous.forEach((pair, group) -> waiting.remove(pair.getLeft(), group.getTotalSize()));
+    updated.forEach((pair, group) -> addPendingMergedRetry(pair.getLeft(), group.getTotalSize()));
+  }
+
   public synchronized void addPendingMergedRetry(String address, int bytes) {
-    pendingMergedRetries++;
-    pendingMergedBytes += bytes;
-    if (address == null) {
-      pendingRevives++;
-    } else {
-      waitingMergedRetries.merge(address, 1, Integer::sum);
-    }
+    waiting.put(address, bytes);
   }
 
-  public synchronized void removePendingMergedRetry(String address, int bytes) {
-    pendingMergedRetries--;
-    pendingMergedBytes -= bytes;
-    if (address == null) {
-      pendingRevives--;
-    } else {
-      waitingMergedRetries.compute(address, (key, count) -> count == 1 ? null : count - 1);
-    }
-  }
-
-  // Return the reserved group id, or null if this group still has to wait.
   public synchronized Integer tryReserveMergedRetry(String address, int bytes) {
     if (cleaned
         || pushState.exception.get() != null
-        || !waitingMergedRetries.containsKey(address)) {
-      return null;
-    }
-    if (!hasCapacity(address, bytes, true)) {
+        || !waiting.containsEntry(address, bytes)
+        || !hasCapacity(address, bytes, true)) {
       return null;
     }
     int id = nextBatchId();
     addBatch(id, bytes, address);
-    removePendingMergedRetry(address, bytes);
+    waiting.remove(address, bytes);
     return id;
   }
 
-  private synchronized boolean hasPendingPushes() {
-    return pendingMergedRetries > 0 || totalInflightReqs.sum() != 0;
+  private synchronized int pendingMergedRetries() {
+    return waiting.size();
   }
 
-  // Called under the tracker lock. Only the headroom at a retry's worker can be used
-  // by its waiting groups. An unresolved revive still holds its original global slot.
+  private synchronized boolean hasPendingPushes() {
+    return !waiting.isEmpty() || totalInflightReqs.sum() != 0;
+  }
+
+  // Only reserve headroom a waiting retry can use. A saturated worker must not block another
+  // worker via either the request budget or the optional byte budget.
   private boolean hasCapacity(String address, int bytes, boolean retry) {
-    long requests = totalInflightReqs.sum();
-    if (!retry) {
-      if (waitingMergedRetries.containsKey(address)) {
+    long slots = maxInFlightReqsTotal - totalInflightReqs.sum();
+    long space =
+        maxInFlightBytesSizeEnabled ? maxInFlightBytesSizeTotal - totalInflightBytes.sum() : 0;
+    if (!retry && !waiting.isEmpty()) {
+      if (waiting.containsKey(address)) {
         return false;
       }
-      requests += pendingRevives;
-      for (Map.Entry<String, Integer> waiting : waitingMergedRetries.entrySet()) {
-        requests += Math.min(waiting.getValue(), Math.max(0, workerCapacity(waiting.getKey())));
-        if (requests >= maxInFlightReqsTotal) {
-          break;
+      slots -= waiting.get(null).size();
+      if (maxInFlightBytesSizeEnabled) {
+        for (int size : waiting.get(null)) {
+          space -= size;
+        }
+      }
+      for (String worker : waiting.keySet()) {
+        if (slots <= 0 && (!maxInFlightBytesSizeEnabled || space < bytes)) {
+          return false;
+        }
+        if (worker == null) {
+          continue;
+        }
+        slots -= Math.min(waiting.get(worker).size(), Math.max(0, workerCapacity(worker)));
+        if (maxInFlightBytesSizeEnabled && space >= bytes) {
+          long available =
+              maxInFlightBytesSizePerWorker - getBatchBytesSizeByAddressPair(worker).sum();
+          for (int size : waiting.get(worker)) {
+            if (size <= available && size <= space) {
+              available -= size;
+              space -= size;
+            }
+          }
         }
       }
     }
-    // Either the request budget or the byte budget can admit the complete payload.
-    return (requests < maxInFlightReqsTotal && workerCapacity(address) > 0)
+    return (slots > 0 && workerCapacity(address) > 0)
         || (maxInFlightBytesSizeEnabled
-            && totalInflightBytes.sum() + (retry ? 0 : pendingMergedBytes) + bytes
-                <= maxInFlightBytesSizeTotal
+            && space >= bytes
             && getBatchBytesSizeByAddressPair(address).sum() + bytes
                 <= maxInFlightBytesSizePerWorker);
   }
@@ -203,71 +228,89 @@ public class InFlightRequestTracker {
   }
 
   public boolean limitMaxInFlight(String hostAndPushPort) throws IOException {
-    return !awaitCapacity(hostAndPushPort, null, 0);
+    return limitMaxInFlight(hostAndPushPort, null, 0);
   }
 
-  public boolean reserveBatch(int batchId, int bytes, String address) throws IOException {
-    return awaitCapacity(address, batchId, bytes);
+  public boolean reserveBatch(int id, int bytes, String address) throws IOException {
+    return !limitMaxInFlight(address, id, bytes);
   }
 
-  // A null batch id is a capacity probe for callers that manage their own registration.
-  private boolean awaitCapacity(String address, Integer id, int bytes) throws IOException {
+  private boolean limitMaxInFlight(String hostAndPushPort, Integer id, int bytes)
+      throws IOException {
     if (pushState.exception.get() != null) {
       throw pushState.exception.get();
     }
-    pushStrategy.limitPushSpeed(pushState, address);
+
+    pushStrategy.limitPushSpeed(pushState, hostAndPushPort);
+    int currentMaxReqsInFlight = pushStrategy.getCurrentMaxReqsInFlight(hostAndPushPort);
+
+    Set<Integer> batchIdSet = getBatchIdSetByAddressPair(hostAndPushPort);
+    LongAdder batchBytesSize = getBatchBytesSizeByAddressPair(hostAndPushPort);
     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitInflightTimeoutMs);
-    do {
-      synchronized (this) {
-        if (pushState.exception.get() != null) {
-          throw pushState.exception.get();
-        }
-        if (cleaned) {
-          if (id == null) {
-            return true;
+    try {
+      do {
+        synchronized (this) {
+          if (cleaned) {
+            if (id != null) {
+              throw new CelebornIOException("Push state already cleaned for " + hostAndPushPort);
+            }
+            return false;
           }
-          throw new CelebornIOException("Push state already cleaned for " + address);
-        }
-        if (hasCapacity(address, bytes, false)) {
-          if (id != null) {
-            addBatch(id, bytes, address);
+          if (pushState.exception.get() != null) {
+            throw pushState.exception.get();
           }
-          return true;
+          if (hasCapacity(hostAndPushPort, bytes, false)) {
+            if (id != null) {
+              addBatch(id, bytes, hostAndPushPort);
+            }
+            return false;
+          }
         }
-      }
-      try {
         TimeUnit.NANOSECONDS.sleep(
             Math.min(TimeUnit.MILLISECONDS.toNanos(delta), deadline - System.nanoTime()));
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        pushState.exception.compareAndSet(null, new CelebornIOException(e));
-        throw pushState.exception.get();
+      } while (System.nanoTime() - deadline < 0);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      pushState.exception.compareAndSet(null, new CelebornIOException(e));
+    }
+
+    if (pushState.exception.get() == null) {
+      if (totalInflightReqs.sum() >= maxInFlightReqsTotal
+          || batchIdSet.size() >= currentMaxReqsInFlight) {
+        logger.warn(
+            "After waiting for {} ms, "
+                + "there are still {} requests in flight (limit: {}): "
+                + "{} batches for hostAndPushPort {}, "
+                + "which leaves insufficient capacity under the current limit {}.",
+            waitInflightTimeoutMs,
+            totalInflightReqs.sum(),
+            maxInFlightReqsTotal,
+            batchIdSet.size(),
+            hostAndPushPort,
+            currentMaxReqsInFlight);
       }
-    } while (System.nanoTime() - deadline < 0);
+      if (maxInFlightBytesSizeEnabled
+          && (totalInflightBytes.sum() + bytes > maxInFlightBytesSizeTotal
+              || batchBytesSize.sum() + bytes > maxInFlightBytesSizePerWorker)) {
+        logger.warn(
+            "After waiting for {} ms, "
+                + "there are still {} bytes in flight (limit: {}): "
+                + "{} bytes for hostAndPushPort {}, "
+                + "which leaves insufficient capacity under the current limit {}.",
+            waitInflightTimeoutMs,
+            totalInflightBytes.sum(),
+            maxInFlightBytesSizeTotal,
+            batchBytesSize.sum(),
+            hostAndPushPort,
+            maxInFlightBytesSizePerWorker);
+      }
+    }
+
     if (pushState.exception.get() != null) {
       throw pushState.exception.get();
     }
-    logger.warn(
-        "After waiting for {} ms to push {} bytes to {}, {} requests are in flight (limit: {}), "
-            + "{} at this worker (limit: {}), and {} merged retries are pending.",
-        waitInflightTimeoutMs,
-        bytes,
-        address,
-        totalInflightReqs.sum(),
-        maxInFlightReqsTotal,
-        getBatchIdSetByAddressPair(address).size(),
-        pushStrategy.getCurrentMaxReqsInFlight(address),
-        pendingMergedRetries);
-    if (maxInFlightBytesSizeEnabled) {
-      logger.warn(
-          "In-flight bytes: {} total (limit: {}), {} at {} (limit: {}).",
-          totalInflightBytes.sum(),
-          maxInFlightBytesSizeTotal,
-          getBatchBytesSizeByAddressPair(address).sum(),
-          address,
-          maxInFlightBytesSizePerWorker);
-    }
-    return false;
+
+    return true;
   }
 
   public boolean limitZeroInFlight() throws IOException {
@@ -303,7 +346,7 @@ public class InFlightRequestTracker {
               + "which exceeds the current limit 0.",
           waitInflightTimeoutMs,
           totalInflightReqs.sum(),
-          pendingMergedRetries,
+          pendingMergedRetries(),
           inflightBatchesPerAddress.entrySet().stream()
               .filter(c -> !c.getValue().isEmpty())
               .map(c -> c.getValue().size() + " batches for hostAndPushPort " + c.getKey())
@@ -318,7 +361,7 @@ public class InFlightRequestTracker {
   }
 
   public synchronized int remainingAllowPushes(String hostAndPushPort) {
-    return waitingMergedRetries.containsKey(hostAndPushPort) ? 0 : workerCapacity(hostAndPushPort);
+    return waiting.containsKey(hostAndPushPort) ? 0 : workerCapacity(hostAndPushPort);
   }
 
   private int workerCapacity(String hostAndPushPort) {

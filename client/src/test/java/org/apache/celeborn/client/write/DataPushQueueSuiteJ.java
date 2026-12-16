@@ -42,6 +42,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
+import org.apache.celeborn.common.write.InFlightRequestTracker;
 import org.apache.celeborn.common.write.PushState;
 
 public class DataPushQueueSuiteJ {
@@ -315,9 +316,10 @@ public class DataPushQueueSuiteJ {
       String busy = locations.get(0).hostAndPushPort();
       String idle = locations.get(1).hostAndPushPort();
       int id = state.nextBatchId();
+      InFlightRequestTracker tracker = state.getInFlightRequestTracker();
       state.addBatch(id, 1, busy);
-      state.addPendingMergedRetry(busy, 1);
-      state.addPendingMergedRetry(busy, 1);
+      tracker.addPendingMergedRetry(busy, 1);
+      tracker.addPendingMergedRetry(busy, 1);
       Assert.assertFalse(state.limitMaxInFlight(idle));
       state.removeBatch(id, busy);
 
@@ -331,10 +333,14 @@ public class DataPushQueueSuiteJ {
       queue.addPushTask(first);
       queue.addPushTask(second);
       Assert.assertEquals(Collections.singletonList(second), queue.takePushTasks());
-      Integer retry = state.tryReserveMergedRetry(busy, 1);
+      Assert.assertTrue(state.limitMaxInFlight(busy));
+      Integer retry = tracker.tryReserveMergedRetry(busy, 1);
       Assert.assertNotNull(retry);
       state.removeBatch(retry, busy);
-      state.removePendingMergedRetry(busy, 1);
+      retry = tracker.tryReserveMergedRetry(busy, 1);
+      Assert.assertNotNull(retry);
+      Assert.assertTrue(state.limitMaxInFlight(busy));
+      state.removeBatch(retry, busy);
       Assert.assertEquals(Collections.singletonList(first), queue.takePushTasks());
     } finally {
       client.shutdown();

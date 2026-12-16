@@ -69,6 +69,8 @@ import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.unsafe.Platform;
 import org.apache.celeborn.common.util.*;
 import org.apache.celeborn.common.write.DataBatches;
+import org.apache.celeborn.common.write.DataBatches.DataBatch;
+import org.apache.celeborn.common.write.InFlightRequestTracker;
 import org.apache.celeborn.common.write.LocationPushFailedBatches;
 import org.apache.celeborn.common.write.PushState;
 
@@ -473,6 +475,7 @@ public class ShuffleClientImpl extends ShuffleClient {
   // Each branch owns its pending entry until it hands it off or terminates.
   private final class MergedRetry {
     private final PushState state;
+    private final InFlightRequestTracker tracker;
     private final int shuffleId;
     private final int mapId;
     private final int attemptId;
@@ -482,6 +485,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     MergedRetry(
         PushState state, int shuffleId, int mapId, int attemptId, int groupId, StatusCode cause) {
       this.state = state;
+      this.tracker = state.getInFlightRequestTracker();
       this.shuffleId = shuffleId;
       this.mapId = mapId;
       this.attemptId = attemptId;
@@ -489,131 +493,191 @@ public class ShuffleClientImpl extends ShuffleClient {
       this.cause = cause;
     }
 
-    private int size(ArrayList<DataBatches.DataBatch> batches) {
-      return batches.stream().mapToInt(batch -> batch.body.length).sum();
+    private boolean active() {
+      return canRetryMergedPush(state, shuffleId, mapId, attemptId);
     }
 
-    void start(ArrayList<DataBatches.DataBatch> batches, int remaining, long delayMs) {
-      int bytes = size(batches);
-      state.beginMergedRevive(groupId, batches.get(0).loc.hostAndPushPort(), bytes);
+    void start(ArrayList<DataBatch> batches, int remaining, long delayMs) {
+      int bytes = batches.stream().mapToInt(batch -> batch.body.length).sum();
+      tracker.beginMergedRevive(groupId, batches.get(0).loc.hostAndPushPort(), bytes);
       revive(batches, bytes, remaining, delayMs);
     }
 
-    private void revive(
-        ArrayList<DataBatches.DataBatch> batches, int bytes, int remaining, long delayMs) {
-      if (!canRetryMergedPush(state, shuffleId, mapId, attemptId)) {
-        state.removePendingMergedRetry(null, bytes);
+    private void revive(ArrayList<DataBatch> batches, int bytes, int remaining, long delayMs) {
+      if (!active()) {
+        abortRevive(bytes, null);
         return;
       }
       try {
         ReviveRequest[] requests =
             addAndGetReviveRequests(shuffleId, mapId, attemptId, batches, cause);
-        scheduleRetry(
-            () ->
-                poll(
-                    batches,
-                    bytes,
-                    Arrays.asList(requests),
-                    remaining,
-                    retryNanoTime()
-                        + conf.clientRpcRequestPartitionLocationAskTimeout().duration().toNanos()),
-            delayMs);
+        Map<ReviveRequest, DataBatch> pending = new LinkedHashMap<>();
+        for (int i = 0; i < requests.length; i++) {
+          pending.put(requests[i], batches.get(i));
+        }
+        long timeout = conf.clientRpcRequestPartitionLocationAskTimeout().duration().toNanos();
+        scheduleRetry(() -> poll(pending, bytes, remaining, retryNanoTime() + timeout), delayMs);
       } catch (RuntimeException e) {
-        state.exception.compareAndSet(
-            null, new CelebornIOException("Failed to schedule merged revive", e));
-        state.removePendingMergedRetry(null, bytes);
+        abortRevive(bytes, e);
       }
     }
 
+    private void abortRevive(int bytes, Exception failure) {
+      if (failure != null) {
+        state.exception.compareAndSet(
+            null, new CelebornIOException("Merged revive failed", failure));
+      }
+      tracker.finishMergedRevive(bytes, 0, 0, Collections.emptyMap());
+    }
+
+    private void group(
+        Map<Pair<String, String>, DataBatches> groups, DataBatch batch, PartitionLocation loc) {
+      groups
+          .computeIfAbsent(genAddressPair(loc), key -> new DataBatches())
+          .addDataBatch(loc, batch.batchId, batch.body);
+    }
+
     private void poll(
-        ArrayList<DataBatches.DataBatch> batches,
-        int bytes,
-        List<ReviveRequest> requests,
-        int remaining,
-        long deadline) {
-      if (!canRetryMergedPush(state, shuffleId, mapId, attemptId)) {
-        state.removePendingMergedRetry(null, bytes);
+        Map<ReviveRequest, DataBatch> pending, int bytes, int remaining, long deadline) {
+      if (!active()) {
+        abortRevive(bytes, null);
         return;
       }
       Map<Pair<String, String>, DataBatches> ready = new HashMap<>();
-      ArrayList<DataBatches.DataBatch> failed = new ArrayList<>();
-      ArrayList<DataBatches.DataBatch> pending = new ArrayList<>();
-      List<ReviveRequest> unresolved = new ArrayList<>();
-      int failedBytes;
-      int pendingBytes;
+      ArrayList<DataBatch> failed = new ArrayList<>();
+      int failedBytes = 0;
+      int pendingBytes = bytes;
       try {
-        for (int i = 0; i < requests.size(); i++) {
-          ReviveRequest request = requests.get(i);
-          DataBatches.DataBatch batch = batches.get(i);
+        Iterator<Map.Entry<ReviveRequest, DataBatch>> it = pending.entrySet().iterator();
+        while (it.hasNext()) {
+          Map.Entry<ReviveRequest, DataBatch> entry = it.next();
+          ReviveRequest request = entry.getKey();
+          DataBatch batch = entry.getValue();
           int status = request.reviveStatus;
-          if (status == StatusCode.SUCCESS.getValue()) {
-            PartitionLocation loc = reducePartitionMap.get(shuffleId).get(request.partitionId);
-            ready
-                .computeIfAbsent(genAddressPair(loc), ignored -> new DataBatches())
-                .addDataBatch(loc, batch.batchId, batch.body);
-          } else if (status == StatusCode.REVIVE_INITIALIZED.getValue()
+          if (status == StatusCode.REVIVE_INITIALIZED.getValue()
               && retryNanoTime() - deadline < 0) {
-            pending.add(batch);
-            unresolved.add(request);
+            continue;
+          }
+          if (status == StatusCode.SUCCESS.getValue()) {
+            group(ready, batch, reducePartitionMap.get(shuffleId).get(request.partitionId));
           } else if (remaining > 0) {
             failed.add(batch);
+            failedBytes += batch.body.length;
           } else {
             throw new CelebornIOException(
                 String.format(
-                    "Revive failed while pushing merged for shuffle %d map %d attempt %d partition %d batch %d location %s.",
-                    shuffleId, mapId, attemptId, request.partitionId, groupId, batch.loc),
-                new CelebornIOException(
-                    cause
-                        + " then revive but "
-                        + status
-                        + "("
-                        + StatusCode.fromValue(status)
-                        + ")"));
+                    "Revive failed for %s partition %d group %d after %s (status %d).",
+                    Utils.makeMapKey(shuffleId, mapId, attemptId),
+                    request.partitionId,
+                    groupId,
+                    cause,
+                    status));
           }
+          pendingBytes -= batch.body.length;
+          it.remove();
         }
-        failedBytes = size(failed);
-        pendingBytes = size(pending);
-        state.finishMergedRevive(bytes, failedBytes, pendingBytes, ready);
       } catch (IOException | RuntimeException e) {
-        state.exception.compareAndSet(null, new CelebornIOException("Merged revive failed", e));
-        state.removePendingMergedRetry(null, bytes);
+        abortRevive(bytes, e);
         return;
       }
-      // Keep the original deadline and requests. Neither a retry thread nor completed siblings
-      // should wait for the slowest location lookup.
+      tracker.finishMergedRevive(bytes, pendingBytes, failedBytes, ready);
+      // Unresolved requests keep their original deadline and yield the retry thread.
       if (!pending.isEmpty()) {
+        final int left = pendingBytes;
         try {
-          long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - retryNanoTime());
-          if (canRetryMergedPush(state, shuffleId, mapId, attemptId)) {
+          long waitMs = TimeUnit.NANOSECONDS.toMillis(deadline - retryNanoTime());
+          if (active()) {
             scheduleRetry(
-                () -> poll(pending, pendingBytes, unresolved, remaining, deadline),
-                Math.min(50, Math.max(1, leftMs)));
+                () -> poll(pending, left, remaining, deadline), Math.min(50, Math.max(1, waitMs)));
           } else {
-            state.removePendingMergedRetry(null, pendingBytes);
+            abortRevive(left, null);
           }
         } catch (RuntimeException e) {
-          state.exception.compareAndSet(
-              null, new CelebornIOException("Failed to poll merged revive", e));
-          state.removePendingMergedRetry(null, pendingBytes);
+          abortRevive(left, e);
         }
       }
       if (!failed.isEmpty()) {
         revive(
-            failed,
-            failedBytes,
-            remaining - 1,
-            pushRetryBackoffMs(maxReviveTimes - (remaining - 1)));
+            failed, failedBytes, remaining - 1, pushRetryBackoffMs(maxReviveTimes - remaining + 1));
       }
       if (!ready.isEmpty()) {
-        dispatchMergedRetries(
-            state,
-            shuffleId,
-            mapId,
-            attemptId,
-            ready,
-            remaining,
-            retryNanoTime()
-                + TimeUnit.MILLISECONDS.toNanos(conf.clientPushLimitInFlightTimeoutMs()));
+        long timeout = TimeUnit.MILLISECONDS.toNanos(conf.clientPushLimitInFlightTimeoutMs());
+        dispatch(ready, remaining, retryNanoTime() + timeout);
+      }
+    }
+
+    private void refresh(
+        Map<Pair<String, String>, DataBatches> ready, Map<Integer, PartitionLocation> locations) {
+      Map<Pair<String, String>, DataBatches> updated = new HashMap<>();
+      for (DataBatches batches : ready.values()) {
+        for (DataBatch batch : batches.getBatches()) {
+          PartitionLocation loc = locations.get(batch.loc.getId());
+          group(
+              updated,
+              batch,
+              loc != null && loc.getEpoch() > batch.loc.getEpoch() ? loc : batch.loc);
+        }
+      }
+      tracker.regroupMergedRetries(ready, updated);
+      ready.clear();
+      ready.putAll(updated);
+    }
+
+    private void dispatch(
+        Map<Pair<String, String>, DataBatches> ready, int remaining, long deadline) {
+      try {
+        Iterator<Map.Entry<Pair<String, String>, DataBatches>> it = ready.entrySet().iterator();
+        while (it.hasNext() && active()) {
+          Map.Entry<Pair<String, String>, DataBatches> entry = it.next();
+          Pair<String, String> address = entry.getKey();
+          DataBatches batches = entry.getValue();
+          Map<Integer, PartitionLocation> locations = reducePartitionMap.get(shuffleId);
+          if (batches.getBatches().stream()
+              .anyMatch(
+                  b ->
+                      newerPartitionLocationExists(
+                          locations, b.loc.getId(), b.loc.getEpoch(), false))) {
+            // Only unsent batches can move or split. Keep the original capacity deadline.
+            refresh(ready, locations);
+            it = ready.entrySet().iterator();
+            continue;
+          }
+          if (retryNanoTime() - deadline >= 0) {
+            throw new CelebornIOException(
+                "Waiting timeout for merged push retry capacity at " + ready.keySet());
+          }
+          Integer id = tracker.tryReserveMergedRetry(address.getLeft(), batches.getTotalSize());
+          if (id != null) {
+            it.remove();
+            try {
+              doPushMergedData(
+                  address,
+                  shuffleId,
+                  mapId,
+                  attemptId,
+                  batches.requireBatches(),
+                  state,
+                  remaining,
+                  id);
+            } catch (RuntimeException e) {
+              state.exception.compareAndSet(
+                  null, new CelebornIOException("Failed to send merged retry", e));
+              state.removeBatch(id, address.getLeft());
+              break;
+            }
+          }
+        }
+        if (!ready.isEmpty() && active()) {
+          scheduleRetry(
+              () -> dispatch(ready, remaining, deadline),
+              Math.max(1, conf.clientPushLimitInFlightSleepDeltaMs()));
+          return;
+        }
+      } catch (IOException | RuntimeException e) {
+        state.exception.compareAndSet(null, new CelebornIOException("Merged push retry failed", e));
+      }
+      if (!ready.isEmpty()) {
+        tracker.regroupMergedRetries(ready, Collections.emptyMap());
       }
     }
   }
@@ -628,101 +692,6 @@ public class ShuffleClientImpl extends ShuffleClient {
     return state.exception.get() == null
         && !mapperEnded(shuffleId, mapId)
         && pushStates.get(Utils.makeMapKey(shuffleId, mapId, attemptId)) == state;
-  }
-
-  private void refreshMergedRetries(
-      PushState state,
-      Map<Integer, PartitionLocation> locations,
-      Map<Pair<String, String>, DataBatches> ready) {
-    Map<Pair<String, String>, DataBatches> updated = new HashMap<>();
-    for (DataBatches group : ready.values()) {
-      for (DataBatches.DataBatch batch : group.getBatches()) {
-        PartitionLocation loc = locations.get(batch.loc.getId());
-        if (loc == null || loc.getEpoch() <= batch.loc.getEpoch()) {
-          loc = batch.loc;
-        }
-        updated
-            .computeIfAbsent(genAddressPair(loc), ignored -> new DataBatches())
-            .addDataBatch(loc, batch.batchId, batch.body);
-      }
-    }
-    state.regroupMergedRetries(ready, updated);
-    ready.clear();
-    ready.putAll(updated);
-  }
-
-  private void dispatchMergedRetries(
-      PushState pushState,
-      int shuffleId,
-      int mapId,
-      int attemptId,
-      Map<Pair<String, String>, DataBatches> ready,
-      int remainReviveTimes,
-      long deadline) {
-    try {
-      Iterator<Map.Entry<Pair<String, String>, DataBatches>> iterator = ready.entrySet().iterator();
-      while (iterator.hasNext()) {
-        if (!canRetryMergedPush(pushState, shuffleId, mapId, attemptId)) {
-          break;
-        }
-        Map.Entry<Pair<String, String>, DataBatches> entry = iterator.next();
-        Pair<String, String> address = entry.getKey();
-        DataBatches group = entry.getValue();
-        Map<Integer, PartitionLocation> locations = reducePartitionMap.get(shuffleId);
-        if (group.getBatches().stream()
-            .anyMatch(
-                batch ->
-                    newerPartitionLocationExists(
-                        locations, batch.loc.getId(), batch.loc.getEpoch(), false))) {
-          // A deferred group can split or join another group. Already sent groups are absent.
-          refreshMergedRetries(pushState, locations, ready);
-          iterator = ready.entrySet().iterator();
-          continue;
-        }
-        if (retryNanoTime() - deadline >= 0) {
-          throw new CelebornIOException(
-              "Waiting timeout for merged push retry capacity at " + ready.keySet());
-        }
-        Integer groupId = pushState.tryReserveMergedRetry(address.getLeft(), group.getTotalSize());
-        if (groupId != null) {
-          iterator.remove();
-          try {
-            doPushMergedData(
-                address,
-                shuffleId,
-                mapId,
-                attemptId,
-                group.requireBatches(),
-                pushState,
-                remainReviveTimes,
-                groupId);
-          } catch (RuntimeException e) {
-            pushState.exception.compareAndSet(
-                null, new CelebornIOException("Failed to send merged retry", e));
-            pushState.removeBatch(groupId, address.getLeft());
-            break;
-          }
-        }
-      }
-      if (ready.isEmpty()) {
-        return;
-      }
-      if (canRetryMergedPush(pushState, shuffleId, mapId, attemptId)) {
-        // Do not occupy a retry thread while another RPC owns the last slot.
-        scheduleRetry(
-            () ->
-                dispatchMergedRetries(
-                    pushState, shuffleId, mapId, attemptId, ready, remainReviveTimes, deadline),
-            Math.max(1, conf.clientPushLimitInFlightSleepDeltaMs()));
-        return;
-      }
-    } catch (IOException | RuntimeException e) {
-      pushState.exception.compareAndSet(
-          null, new CelebornIOException("Merged push retry failed", e));
-    }
-    ready.forEach(
-        (address, group) ->
-            pushState.removePendingMergedRetry(address.getLeft(), group.getTotalSize()));
   }
 
   private Pair<String, String> genAddressPair(PartitionLocation loc) {
@@ -1649,25 +1618,30 @@ public class ShuffleClientImpl extends ShuffleClient {
     if (buffer == null) {
       return false;
     }
-    int groupId = state.nextBatchId();
-    ArrayList<DataBatches.DataBatch> batches;
-    boolean more;
-    // Only serialize flushes/appends for this address pair. Callbacks never need the buffer lock.
+    // Reserve only the selected prefix. Appends can proceed during a capacity wait.
+    DataBatch first;
+    int bytes;
     synchronized (buffer) {
       if (buffer.getTotalSize() == 0) {
         return false;
       }
-      reserveBatch(
-          Utils.makeMapKey(shuffleId, mapId, attemptId),
-          state,
-          address.getLeft(),
-          groupId,
-          buffer.requestSize(maxBytes));
-      batches = buffer.requireBatches(maxBytes);
-      more = buffer.getTotalSize() > 0;
+      first = buffer.getBatches().get(0);
+      bytes = buffer.requestSize(maxBytes);
+    }
+    int groupId = state.nextBatchId();
+    String worker = address.getLeft();
+    reserveBatch(Utils.makeMapKey(shuffleId, mapId, attemptId), state, worker, groupId, bytes);
+    ArrayList<DataBatch> batches;
+    synchronized (buffer) {
+      // Another flush may already have claimed this prefix.
+      if (buffer.getTotalSize() == 0 || buffer.getBatches().get(0) != first) {
+        state.removeBatch(groupId, worker);
+        return buffer.getTotalSize() > 0;
+      }
+      batches = buffer.requireBatches(bytes);
     }
     doPushMergedData(address, shuffleId, mapId, attemptId, batches, state, maxReviveTimes, groupId);
-    return more;
+    return buffer.getTotalSize() > 0;
   }
 
   private void doPushMergedData(
