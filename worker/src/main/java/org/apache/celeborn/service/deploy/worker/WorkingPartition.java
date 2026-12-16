@@ -18,6 +18,7 @@
 package org.apache.celeborn.service.deploy.worker;
 
 import org.apache.celeborn.common.protocol.PartitionLocation;
+import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter;
 
 public class WorkingPartition extends PartitionLocation {
@@ -27,6 +28,24 @@ public class WorkingPartition extends PartitionLocation {
       PartitionLocation partitionLocation, PartitionDataWriter partitionDataWriter) {
     super(partitionLocation);
     this.partitionDataWriter = partitionDataWriter;
+    String mountPoint =
+        partitionDataWriter == null ? null : partitionDataWriter.getLocalMountPoint();
+    if (mountPoint != null) {
+      StorageInfo hint = getStorageInfo();
+      // Keep the mount used to reserve the slot for its eventual release. The writer
+      // still uses the original storage hint for storage selection and eviction.
+      if (!mountPoint.equals(hint.getMountPoint())) {
+        setStorageInfo(
+            new StorageInfo(
+                hint.getType(),
+                mountPoint,
+                hint.isFinalResult(),
+                hint.getFilePath(),
+                hint.availableStorageTypes,
+                hint.getFileSize(),
+                hint.getChunkOffsets()));
+      }
+    }
   }
 
   public PartitionDataWriter getFileWriter() {

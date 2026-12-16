@@ -17,11 +17,15 @@
 
 package org.apache.spark.shuffle.celeborn
 
+import scala.annotation.meta.getter
 import scala.collection.JavaConverters._
 
 import com.fasterxml.jackson.annotation.JsonIgnore
+import org.apache.spark.status.StageDataWrapper
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.{KVIndex, KVStore}
+
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 
 private[celeborn] case class AggregatedTaskInfoUIData(
     shuffleWriteBytes: Long,
@@ -55,9 +59,70 @@ private[celeborn] class CelebornBuildInfoUIData(
   def id: String = classOf[CelebornBuildInfoUIData].getName
 }
 
+private[celeborn] case class RegisteredShuffleUIData(
+    appShuffleId: Int,
+    mappers: Int,
+    partitions: Int,
+    fallback: Boolean,
+    stageRerun: Boolean) {
+  @JsonIgnore
+  @KVIndex
+  def id: Int = appShuffleId
+}
+
+private[celeborn] case class ShuffleStageUIData(
+    @(KVIndex @getter)("appShuffleId") appShuffleId: Int,
+    stageId: Int,
+    attempt: Int,
+    shuffleId: Option[Int],
+    available: Option[Boolean] = None,
+    observedOrder: Long = 0L) {
+  @JsonIgnore
+  @KVIndex
+  def id: Array[Int] = Array(stageId, attempt, appShuffleId, physicalShuffleId)
+
+  @JsonIgnore
+  @KVIndex(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
+  def physicalShuffleId: Int = shuffleId.getOrElse(-1)
+
+  @JsonIgnore
+  @KVIndex(ShuffleStageUIData.OBSERVED_ORDER)
+  def observedOrderIndex: Long = observedOrder
+}
+
+private[celeborn] object ShuffleStageUIData {
+  final val PHYSICAL_SHUFFLE_ID = "physicalShuffleId"
+  final val OBSERVED_ORDER = "observedOrder"
+
+  // The legacy flag recorded the mapping without checking mapper completion.
+  def legacyFetchStatus(available: Boolean): FetchStatus =
+    if (available) FetchStatus.PENDING else FetchStatus.UNAVAILABLE
+}
+
+private[celeborn] case class ShuffleFetchStatusUIData(
+    appShuffleId: Int,
+    shuffleId: Int,
+    status: FetchStatus,
+    fromReducerResponse: Boolean = false) {
+  @JsonIgnore
+  @KVIndex
+  def id: Array[Int] = Array(appShuffleId, shuffleId)
+}
+
+private[celeborn] case class RegisteredShuffleRow(
+    appShuffleId: Int,
+    registration: Option[RegisteredShuffleUIData],
+    stage: Option[ShuffleStageUIData],
+    assignment: Option[ShuffleAssignmentUIData],
+    fetchStatus: Option[FetchStatus] = None) {
+  def shuffleId: Option[Int] = stage.flatMap(_.shuffleId)
+    .orElse(assignment.map(_.shuffleId))
+    .orElse(registration.filter(r => !r.fallback && !r.stageRerun).map(_.appShuffleId))
+}
+
 private[celeborn] case class ShuffleAssignmentUIData(
     shuffleId: Int,
-    appShuffleId: Int,
+    @(KVIndex @getter)("appShuffleId") appShuffleId: Int,
     workers: Int,
     slots: Int,
     minWorkerSlots: Int,
@@ -128,6 +193,60 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
     } catch {
       case _: NoSuchElementException => new CelebornBuildInfoUIData(Seq.empty)
     }
+  }
+
+  def hasStageAttempt(stageId: Int, attempt: Int): Boolean = {
+    // Spark also retains result stages, so it can evict a producer before Celeborn does.
+    try {
+      store.read(classOf[StageDataWrapper], Array(stageId, attempt))
+      true
+    } catch {
+      case _: NoSuchElementException => false
+    }
+  }
+
+  def registeredShuffles(): Seq[RegisteredShuffleRow] = {
+    val stages =
+      Utils.tryWithResource(store.view(classOf[ShuffleStageUIData]).closeableIterator()) {
+        iter => iter.asScala.toList
+      }
+    val registrations = Utils.tryWithResource(
+      store.view(classOf[RegisteredShuffleUIData]).closeableIterator()) { iter =>
+      iter.asScala.map(r => r.appShuffleId -> r).toMap
+    }
+    val assignments = shuffleAssignments()
+    val assignmentsById = assignments.map(a => (a.appShuffleId, a.shuffleId) -> a).toMap
+
+    val stageRows = stages.map { stage =>
+      val row = RegisteredShuffleRow(
+        stage.appShuffleId,
+        registrations.get(stage.appShuffleId),
+        Some(stage),
+        None)
+      row.copy(assignment =
+        row.shuffleId.flatMap(id => assignmentsById.get((row.appShuffleId, id))))
+    }
+    val stageAssignments =
+      stageRows.flatMap(_.assignment).map(a => (a.appShuffleId, a.shuffleId)).toSet
+    val assignmentRows = assignments.collect {
+      case a if !stageAssignments.contains((a.appShuffleId, a.shuffleId)) =>
+        RegisteredShuffleRow(a.appShuffleId, registrations.get(a.appShuffleId), None, Some(a))
+    }
+    val represented = (stageRows.iterator ++ assignmentRows.iterator).map(_.appShuffleId).toSet
+    val registrationRows =
+      registrations.valuesIterator.filterNot(r => represented.contains(r.appShuffleId))
+        .map(r => RegisteredShuffleRow(r.appShuffleId, Some(r), None, None)).toList
+
+    val statusesById = Utils.tryWithResource(
+      store.view(classOf[ShuffleFetchStatusUIData]).closeableIterator()) { iter =>
+      iter.asScala.map(s => (s.appShuffleId, s.shuffleId) -> s.status).toMap
+    }
+    (stageRows ++ assignmentRows ++ registrationRows).map { row =>
+      val status = row.shuffleId.flatMap(id => statusesById.get((row.appShuffleId, id)))
+        .orElse(row.stage.flatMap(_.available).map(ShuffleStageUIData.legacyFetchStatus))
+      row.copy(fetchStatus = status)
+    }.sortBy(row =>
+      (row.appShuffleId, row.stage.map(_.stageId), row.stage.map(_.attempt), row.shuffleId)).reverse
   }
 
   def shuffleAssignments(): Seq[ShuffleAssignmentUIData] = {

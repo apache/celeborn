@@ -312,6 +312,9 @@ function sbt_build_service {
   if [[ $@ == *"aliyun"* ]]; then
      export SBT_MAVEN_PROFILES="aliyun"
   fi
+  if [[ $@ == *"azure"* ]]; then
+     export SBT_MAVEN_PROFILES="${SBT_MAVEN_PROFILES} azure"
+  fi
   BUILD_COMMAND=("$SBT" clean package)
 
   # Actually build the jar
