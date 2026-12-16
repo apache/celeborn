@@ -36,7 +36,8 @@ class CelebornClientSource(conf: CelebornConf) extends AbstractSource(conf, Role
     STAGE_RERUN_COUNT,
     SHUFFLE_DATA_LOST_COUNT,
     RESERVE_SLOTS_FAILURE_COUNT,
-    REQUEST_SLOTS_FAILURE_COUNT).foreach(name => addCounter(name))
+    REQUEST_SLOTS_FAILURE_COUNT,
+    COMMIT_FILES_FAILURE_COUNT).foreach(name => addCounter(name))
 
   def getMetricsSnapshot(): Map[String, ClientMetric] = {
     val snapshot = Map.newBuilder[String, ClientMetric]
@@ -66,4 +67,5 @@ object CelebornClientSource {
   val SHUFFLE_DATA_LOST_COUNT = "ClientShuffleDataLostCount"
   val RESERVE_SLOTS_FAILURE_COUNT = "ClientReserveSlotsFailureCount"
   val REQUEST_SLOTS_FAILURE_COUNT = "ClientRequestSlotsFailureCount"
+  val COMMIT_FILES_FAILURE_COUNT = "ClientCommitFilesFailureCount"
 }
