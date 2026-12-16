@@ -770,6 +770,10 @@ public class HARaftServer {
     return raftGroup.getGroupId();
   }
 
+  public long getLastCommittedIndex() throws IOException {
+    return server.getDivision(raftGroup.getGroupId()).getRaftLog().getLastCommittedIndex();
+  }
+
   public String getLocalAddress() {
     return localNode.ratisEndpoint();
   }
