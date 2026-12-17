@@ -329,6 +329,9 @@ private[celeborn] class Master(
     masterSource.addGauge(MasterSource.RATIS_APPLY_COMPLETED_INDEX) { () =>
       getRatisApplyCompletedIndex
     }
+    masterSource.addGauge(MasterSource.RATIS_APPLY_LAG) { () =>
+      getRatisApplyLag
+    }
   }
 
   private val lifecycleLock = new Object
@@ -1762,6 +1765,22 @@ private[celeborn] class Master(
       ratisServer.getMasterStateMachine.getLastAppliedTermIndex.getIndex
     } else {
       0
+    }
+  }
+
+  private def getRatisApplyLag: Long = {
+    val ratisServer = statusSystem.asInstanceOf[HAMasterMetaManager].getRatisServer
+    if (ratisServer != null) {
+      try {
+        val applied = ratisServer.getMasterStateMachine.getLastAppliedTermIndex.getIndex
+        math.max(0L, ratisServer.getLastCommittedIndex - applied)
+      } catch {
+        case e: Exception =>
+          logDebug("Failed to get Ratis commit index.", e)
+          0L
+      }
+    } else {
+      0L
     }
   }
 

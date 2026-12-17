@@ -122,6 +122,7 @@ These metrics are exposed by Celeborn master.
     | IsActiveMaster               | Whether the current master is active.                                                     |
     | RatisApplyCompletedIndex     | The ApplyCompletedIndex of the current master node in HA mode.                            |
     | RatisApplyCompletedIndexDiff | The difference value of ApplyCompletedIndex of the master nodes in HA mode.               |
+    | RatisApplyLag                | The number of log entries committed but not yet applied on the current master in HA mode. |
     | PartitionSize                | The size of estimated shuffle partition.                                                  |
     | OfferSlotsTime               | The time for masters to handle `RequestSlots` request when registering shuffle.           |
     | RequestSlotsFailed           | The count of failed `RequestSlots` requests, labeled by the failure status code.           |
