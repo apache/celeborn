@@ -21,6 +21,7 @@ import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.BDDMockito.willAnswer;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -31,11 +32,16 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -50,6 +56,8 @@ import io.netty.channel.ChannelFuture;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 import org.apache.commons.lang3.RandomStringUtils;
+import org.apache.commons.lang3.tuple.Pair;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -63,8 +71,10 @@ import org.apache.celeborn.common.network.client.RpcResponseCallback;
 import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.protocol.SerdeVersion;
+import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.CompressionCodec;
 import org.apache.celeborn.common.protocol.PartitionLocation;
+import org.apache.celeborn.common.protocol.PbPushMergedDataSplitPartitionInfo;
 import org.apache.celeborn.common.protocol.PbReadReducerPartitionEnd;
 import org.apache.celeborn.common.protocol.PbReadReducerPartitionEndResponse;
 import org.apache.celeborn.common.protocol.ReviveRequest;
@@ -74,6 +84,7 @@ import org.apache.celeborn.common.protocol.message.StatusCode;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
 import org.apache.celeborn.common.rpc.RpcTimeoutException;
 import org.apache.celeborn.common.util.Utils;
+import org.apache.celeborn.common.write.InFlightRequestTracker;
 import org.apache.celeborn.common.write.PushState;
 
 public class ShuffleClientSuiteJ {
@@ -282,6 +293,9 @@ public class ShuffleClientSuiteJ {
   @Test
   public void testHardSplitMergedPushSchedulesRetryAfterRevive() throws Exception {
     CelebornConf conf = retryIntegrationTestConf();
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_TOTAL().key(), "1");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT().key(), "20ms");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_SLEEP_INTERVAL().key(), "1ms");
     setupEnv(conf, CompressionCodec.NONE, StatusCode.SUCCESS, false);
     shuffleClient = spy(shuffleClient);
 
@@ -316,11 +330,449 @@ public class ShuffleClientSuiteJ {
         .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.HARD_SPLIT.getValue()}));
 
     assertEquals(100, scheduledDelay.get());
+    PushState state =
+        shuffleClient.getPushState(Utils.makeMapKey(TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID));
+    assertEquals(32, state.remainingAllowPushes(primaryLocation.hostAndPushPort()));
+    assertTrue(state.limitZeroInFlight());
+    assertTrue(state.limitMaxInFlight("other:1235"));
     ReviveRequest reviveRequest = takeReviveRequest(shuffleClient);
     reviveRequest.reviveStatus = StatusCode.SUCCESS.getValue();
     scheduledRetry.get().run();
 
     verify(client, times(2)).pushMergedData(any(), anyLong(), any());
+  }
+
+  private static final String WORKER = "localhost:20000";
+  private static final String OTHER = "localhost:20001";
+  private final Queue<Runnable> mergedRetries = new ArrayDeque<>();
+  private final Queue<RpcResponseCallback> mergedCallbacks = new ArrayDeque<>();
+
+  private PartitionLocation location(int partition, int epoch, int pushPort) {
+    return new PartitionLocation(
+        partition,
+        epoch,
+        "localhost",
+        PRIMARY_RPC_PORT,
+        pushPort,
+        PRIMARY_FETCH_PORT,
+        PRIMARY_REPLICATE_PORT,
+        PartitionLocation.Mode.PRIMARY);
+  }
+
+  private void flush() throws IOException {
+    shuffleClient.pushMergedData(TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID);
+  }
+
+  private IOException expectMapperEndFailure() {
+    return assertThrows(
+        IOException.class,
+        () -> shuffleClient.mapperEnd(TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID, 1, 1));
+  }
+
+  private void failMergedPush() {
+    mergedCallbacks.remove().onFailure(new IOException("push failed"));
+  }
+
+  private void revived(int partition, int port) throws Exception {
+    shuffleClient
+        .reducePartitionMap
+        .get(TEST_SHUFFLE_ID)
+        .put(partition, location(partition, 2, port));
+    takeReviveRequest(shuffleClient).reviveStatus = StatusCode.SUCCESS.getValue();
+  }
+
+  private PushState startMergedPush(CelebornConf conf, int partitions) throws Exception {
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "1");
+    setupEnv(conf, CompressionCodec.NONE, StatusCode.SUCCESS, false);
+    shuffleClient = spy(shuffleClient);
+    doAnswer(
+            invocation -> {
+              mergedRetries.add(invocation.getArgument(0));
+              return null;
+            })
+        .when(shuffleClient)
+        .scheduleRetry(any(Runnable.class), anyLong());
+    when(clientFactory.createClient(eq("localhost"), anyInt())).thenReturn(client);
+    when(client.pushMergedData(any(), anyLong(), any()))
+        .thenAnswer(
+            invocation -> {
+              mergedCallbacks.add(invocation.getArgument(2));
+              return null;
+            });
+    PushState state =
+        shuffleClient.getPushState(Utils.makeMapKey(TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID));
+    Pair<String, String> source = Pair.of(primaryLocation.hostAndPushPort(), null);
+    for (int i = 0; i < partitions; i++) {
+      state.addBatchData(source, location(i, 1, PRIMARY_PUSH_PORT), state.nextBatchId(), TEST_BUF1);
+    }
+    shuffleClient.reducePartitionMap.put(TEST_SHUFFLE_ID, new ConcurrentHashMap<>());
+    flush();
+    return state;
+  }
+
+  private void completeMergedRetries(PushState state, int expected) throws IOException {
+    assertTrue(mergedRetries.isEmpty());
+    assertEquals(expected, mergedCallbacks.size());
+    for (RpcResponseCallback callback : mergedCallbacks) {
+      callback.onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.SUCCESS.getValue()}));
+    }
+    assertFalse(state.limitZeroInFlight());
+  }
+
+  @Test
+  public void testMergedRetryFanOutHonorsTotalAndWorkerCapacity() throws Exception {
+    CelebornConf conf = retryIntegrationTestConf();
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_TOTAL().key(), "256");
+    int fanOut = 30;
+    PushState state = startMergedPush(conf, fanOut + 1);
+    int busyWorkerBatch = state.nextBatchId();
+    state.addBatch(busyWorkerBatch, 1, WORKER);
+    Map<Integer, String> otherInFlight = new HashMap<>();
+    for (int i = 0; i < 254; i++) {
+      int id = state.nextBatchId();
+      String address = "busy-" + i + ":1235";
+      state.addBatch(id, 1, address);
+      otherInFlight.put(id, address);
+    }
+    // The last partition succeeded and must not be sent again.
+    PbPushMergedDataSplitPartitionInfo.Builder split =
+        PbPushMergedDataSplitPartitionInfo.newBuilder();
+    for (int i = 0; i < fanOut; i++) {
+      split.addSplitPartitionIndexes(i).addStatusCodes(StatusCode.HARD_SPLIT.getValue());
+    }
+    ByteBuffer payload =
+        ((TransportMessage) Utils.toTransportMessage(split.build())).toByteBuffer();
+    ByteBuffer response = ByteBuffer.allocate(1 + payload.remaining());
+    response.put(StatusCode.HARD_SPLIT.getValue()).put(payload);
+    response.flip();
+    mergedCallbacks.remove().onSuccess(response);
+    for (int i = 0; i < fanOut; i++) {
+      revived(i, 20000 + i);
+    }
+
+    mergedRetries.remove().run();
+    assertEquals(1, mergedCallbacks.size());
+    verify(clientFactory, times(0)).createClient("localhost", 20000);
+    otherInFlight.forEach(state::removeBatch);
+    mergedRetries.remove().run();
+    assertEquals(fanOut - 1, mergedCallbacks.size());
+    verify(clientFactory, times(0)).createClient("localhost", 20000);
+
+    state.removeBatch(busyWorkerBatch, WORKER);
+    mergedRetries.remove().run();
+    verify(clientFactory).createClient("localhost", 20000);
+    completeMergedRetries(state, fanOut);
+  }
+
+  @Test(timeout = 10000)
+  public void testReadyGroupProceedsWhileSiblingsWaitForRevive() throws Exception {
+    PushState state = startMergedPush(retryIntegrationTestConf(), 3);
+    failMergedPush();
+    int busy = state.nextBatchId();
+    state.addBatch(busy, 1, WORKER);
+    revived(0, 20000);
+    takeReviveRequest(shuffleClient).reviveStatus = StatusCode.REVIVE_FAILED.getValue();
+    ReviveRequest pending = takeReviveRequest(shuffleClient);
+    mergedRetries.remove().run();
+    ReviveRequest retry = takeReviveRequest(shuffleClient);
+    assertEquals(1, retry.partitionId);
+    // Run a full round serially. Neither pending lookup can hold the retry thread.
+    assertEquals(3, mergedRetries.size());
+    state.removeBatch(busy, WORKER);
+    for (int i = 0; i < 3; i++) {
+      mergedRetries.remove().run();
+    }
+    verify(clientFactory).createClient("localhost", 20000);
+    for (ReviveRequest request : new ReviveRequest[] {pending, retry}) {
+      int id = request.partitionId;
+      shuffleClient.reducePartitionMap.get(TEST_SHUFFLE_ID).put(id, location(id, 2, 20000 + id));
+      request.reviveStatus = StatusCode.SUCCESS.getValue();
+    }
+    mergedRetries.remove().run();
+    mergedRetries.remove().run();
+    verify(shuffleClient, times(2))
+        .addAndGetReviveRequests(anyInt(), anyInt(), anyInt(), any(), any());
+    completeMergedRetries(state, 3);
+  }
+
+  private CelebornConf limitedPushConf(int total) {
+    CelebornConf conf = retryIntegrationTestConf();
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_TOTAL().key(), Integer.toString(total));
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "1");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT().key(), "100ms");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_SLEEP_INTERVAL().key(), "1ms");
+    return conf;
+  }
+
+  private PushState queueMergedRetry(CelebornConf conf, int partitions) throws Exception {
+    PushState state = startMergedPush(conf, partitions);
+    failMergedPush();
+    for (int i = 0; i < partitions; i++) {
+      revived(i, 20000);
+    }
+    return state;
+  }
+
+  @Test
+  public void testDeferredGroupFollowsNewEpochAndSplitsByReplica() throws Exception {
+    CelebornConf conf = limitedPushConf(3);
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REVIVE_TIMES().key(), "1");
+    conf.set(CelebornConf.CLIENT_PUSH_EXCLUDE_WORKER_ON_FAILURE_ENABLED().key(), "true");
+    PushState state = queueMergedRetry(conf, 2);
+    int busy = state.nextBatchId();
+    state.addBatch(busy, 1, WORKER);
+    mergedRetries.remove().run();
+    assertTrue(mergedCallbacks.isEmpty());
+
+    shuffleClient.excludeWorkerByCause(StatusCode.PUSH_DATA_TIMEOUT_PRIMARY, location(0, 2, 20000));
+    for (int i = 0; i < 2; i++) {
+      PartitionLocation latest = location(i, 3, 20001);
+      latest.setPeer(location(i, 3, 21000 + i));
+      shuffleClient.reducePartitionMap.get(TEST_SHUFFLE_ID).put(i, latest);
+    }
+    state.removeBatch(busy, WORKER);
+    mergedRetries.remove().run();
+    assertEquals(1, state.remainingAllowPushes(WORKER));
+    assertEquals(1, mergedCallbacks.size());
+    mergedCallbacks.remove().onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.SUCCESS.getValue()}));
+    mergedRetries.remove().run();
+    verify(clientFactory, times(0)).createClient("localhost", 20000);
+    verify(clientFactory, times(2)).createClient("localhost", 20001);
+    for (int i = 0; i < 2; i++) {
+      String id = location(i, 3, 20001).getUniqueId();
+      verify(client)
+          .pushMergedData(
+              argThat(r -> r.partitionUniqueIds.length == 1 && id.equals(r.partitionUniqueIds[0])),
+              anyLong(),
+              any());
+    }
+    completeMergedRetries(state, 1);
+  }
+
+  @Test
+  public void testMergedRetryCapacityTimeoutReachesMapperEnd() throws Exception {
+    PushState state = queueMergedRetry(limitedPushConf(2), 1);
+    AtomicLong clock = new AtomicLong();
+    doAnswer(invocation -> clock.get()).when(shuffleClient).retryNanoTime();
+    int busy = state.nextBatchId();
+    state.addBatch(busy, 1, WORKER);
+    mergedRetries.remove().run();
+    clock.set(TimeUnit.MILLISECONDS.toNanos(80));
+    mergedRetries.remove().run();
+    clock.set(TimeUnit.MILLISECONDS.toNanos(110));
+    state.removeBatch(busy, WORKER);
+    mergedRetries.remove().run();
+    assertTrue(mergedRetries.isEmpty());
+    assertTrue(mergedCallbacks.isEmpty());
+    assertEquals(1, state.remainingAllowPushes(WORKER));
+    IOException failure = expectMapperEndFailure();
+    assertTrue(failure.getCause().getMessage().contains("retry capacity"));
+  }
+
+  @Test
+  public void testReviveHandsOffBeforeConnectAndCancelsWhenAttemptEnds() throws Exception {
+    PushState state = queueMergedRetry(limitedPushConf(2), 1);
+    when(clientFactory.createClient("localhost", 20000))
+        .thenAnswer(
+            invocation -> {
+              int other = state.nextBatchId();
+              assertTrue(state.reserveBatch(other, 1, OTHER));
+              state.removeBatch(other, OTHER);
+              expectMapperEndFailure();
+              return client;
+            });
+    mergedRetries.remove().run();
+    assertTrue(mergedCallbacks.isEmpty());
+    assertFalse(state.limitZeroInFlight());
+  }
+
+  @Test
+  public void testEndedAttemptDoesNotRequeueFailedRevive() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 1);
+    failMergedPush();
+    takeReviveRequest(shuffleClient).reviveStatus = StatusCode.REVIVE_FAILED.getValue();
+    expectMapperEndFailure();
+    mergedRetries.remove().run();
+    verify(shuffleClient, times(1))
+        .addAndGetReviveRequests(anyInt(), anyInt(), anyInt(), any(), any());
+    assertTrue(mergedRetries.isEmpty());
+    assertFalse(state.limitZeroInFlight());
+  }
+
+  @Test
+  public void testFinalFlushSkipsBufferedDataAfterMapEnded() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 1);
+    state.addBatchData(
+        Pair.of(WORKER, null), location(1, 1, 20000), state.nextBatchId(), TEST_BUF1);
+    mergedCallbacks
+        .remove()
+        .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+
+    // The writer may still merge another partition after a speculative attempt finishes.
+    assertEquals(
+        0,
+        shuffleClient.mergeDataWithCRC(
+            TEST_SHUFFLE_ID,
+            TEST_MAP_ID,
+            TEST_ATTEMPT_ID,
+            2,
+            TEST_BUF1,
+            0,
+            TEST_BUF1.length,
+            1,
+            3));
+    flush();
+    verify(clientFactory, times(0)).createClient("localhost", 20000);
+    assertTrue(mergedCallbacks.isEmpty());
+  }
+
+  @Test(timeout = 10000)
+  public void testMapEndedWhileFlushWaitsForCapacity() throws Exception {
+    CelebornConf conf = limitedPushConf(2);
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT().key(), "5s");
+    PushState state = startMergedPush(conf, 1);
+    state.addBatchData(
+        Pair.of(WORKER, null), location(1, 1, 20000), state.nextBatchId(), TEST_BUF1);
+    int busy = state.nextBatchId();
+    state.addBatch(busy, 1, WORKER);
+    FutureTask<Void> flushing =
+        new FutureTask<>(
+            () -> {
+              flush();
+              return null;
+            });
+    Thread writer = new Thread(flushing);
+    writer.start();
+    try {
+      // Wait until the writer is sleeping in the capacity loop.
+      while (!flushing.isDone() && writer.getState() != Thread.State.TIMED_WAITING) {
+        Thread.sleep(1);
+      }
+      mergedCallbacks
+          .remove()
+          .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+      flushing.get(2, TimeUnit.SECONDS);
+      verify(clientFactory, times(0)).createClient("localhost", 20000);
+    } finally {
+      state.removeBatch(busy, WORKER);
+      flushing.cancel(true);
+    }
+  }
+
+  @Test
+  public void testBusyRetryPreservesBothFlushPaths() throws Exception {
+    PushState state = queueMergedRetry(limitedPushConf(1), 1);
+    Pair<String, String> address = Pair.of(WORKER, null);
+    state.addBatchData(address, location(0, 2, 20000), state.nextBatchId(), TEST_BUF1);
+    mergedRetries.remove().run();
+    assertThrows(IOException.class, this::flush);
+    byte[] large = new byte[1024];
+    assertThrows(
+        IOException.class,
+        () ->
+            shuffleClient.mergeData(
+                TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID, 0, large, 0, large.length, 1, 1));
+    assertEquals(
+        TEST_BUF1.length + BATCH_HEADER_SIZE + large.length,
+        state.batchesMap.get(address).getTotalSize());
+    assertThrows(
+        IOException.class,
+        () ->
+            shuffleClient.pushData(
+                TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID, 0, large, 0, large.length, 1, 1));
+    assertEquals(0, state.remainingAllowPushes(WORKER));
+    assertEquals(1, mergedCallbacks.size());
+    mergedCallbacks.remove().onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.SUCCESS.getValue()}));
+    flush();
+    assertEquals(0, state.batchesMap.get(address).getTotalSize());
+    completeMergedRetries(state, 1);
+  }
+
+  @Test(timeout = 10000)
+  public void testRetryCannotSlipBetweenAdmissionAndRegistration() throws Exception {
+    CelebornConf conf = limitedPushConf(1);
+    class Tracker extends InFlightRequestTracker {
+      final FutureTask<Integer> retry =
+          new FutureTask<>(
+              () -> {
+                addPendingMergedRetry(WORKER, 1);
+                return tryReserveMergedRetry(WORKER, 1);
+              });
+
+      Tracker() {
+        super(conf, new PushState(conf));
+      }
+
+      @Override
+      public void addBatch(int id, int bytes, String worker) {
+        if (id == 0) {
+          // Pause exactly after the normal capacity check. A competing retry cannot register yet.
+          Thread contender = new Thread(retry);
+          contender.start();
+          while (!retry.isDone() && contender.getState() != Thread.State.BLOCKED) {
+            assertFalse(Thread.currentThread().isInterrupted());
+            Thread.yield();
+          }
+        }
+        super.addBatch(id, bytes, worker);
+      }
+    }
+    Tracker tracker = new Tracker();
+    assertTrue(tracker.reserveBatch(0, 1, WORKER));
+    assertNull(tracker.retry.get());
+    tracker.removeBatch(0, WORKER);
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 1));
+  }
+
+  @Test
+  public void testMergedRetrySchedulingFailureReachesMapperEnd() throws Exception {
+    startMergedPush(retryIntegrationTestConf(), 1);
+    RejectedExecutionException rejected = new RejectedExecutionException("retry pool closed");
+    doThrow(rejected).when(shuffleClient).scheduleRetry(any(), anyLong());
+
+    mergedCallbacks
+        .remove()
+        .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.HARD_SPLIT.getValue()}));
+    IOException failure = expectMapperEndFailure();
+    assertSame(rejected, failure.getCause());
+  }
+
+  @Test
+  public void testConcurrentRetriesCannotReserveTheSameLastSlot() throws Exception {
+    InFlightRequestTracker tracker = new PushState(limitedPushConf(1)).getInFlightRequestTracker();
+    tracker.addPendingMergedRetry(WORKER, 1);
+    tracker.addPendingMergedRetry(OTHER, 1);
+    CountDownLatch start = new CountDownLatch(1);
+    FutureTask<Integer> first =
+        new FutureTask<>(
+            () -> {
+              start.await();
+              return tracker.tryReserveMergedRetry(WORKER, 1);
+            });
+    new Thread(first).start();
+    start.countDown();
+    Integer second = tracker.tryReserveMergedRetry(OTHER, 1);
+    assertNotEquals(first.get(5, TimeUnit.SECONDS) == null, second == null);
+  }
+
+  @Test
+  public void testByteCapacityIncludesTheNewRequest() throws IOException {
+    CelebornConf conf = limitedPushConf(1);
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_ENABLED().key(), "true");
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_TOTAL().key(), "10b");
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_PERWORKER().key(), "6b");
+    InFlightRequestTracker tracker = new PushState(conf).getInFlightRequestTracker();
+    tracker.addBatch(0, 4, WORKER);
+    tracker.addPendingMergedRetry(WORKER, 3);
+    assertNull(tracker.tryReserveMergedRetry(WORKER, 3));
+    // A blocked retry must not consume the six bytes available at the other worker.
+    assertFalse(tracker.reserveBatch(2, 7, OTHER));
+    assertTrue(tracker.reserveBatch(2, 6, OTHER));
+    tracker.removeBatch(2, OTHER);
+    tracker.addPendingMergedRetry(WORKER, 2);
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 2));
+    tracker.addPendingMergedRetry(WORKER, 1);
+    assertNull(tracker.tryReserveMergedRetry(WORKER, 1));
   }
 
   private CelebornConf retryIntegrationTestConf() {
@@ -473,6 +925,14 @@ public class ShuffleClientSuiteJ {
             .contains("Register shuffle failed for shuffle 1, reason: " + statusCode.name()));
   }
 
+  @After
+  public void closeShuffleClient() {
+    if (shuffleClient != null) {
+      shuffleClient.shutdown();
+      shuffleClient = null;
+    }
+  }
+
   private CelebornConf setupEnv(CompressionCodec codec) throws IOException, InterruptedException {
     return setupEnv(codec, StatusCode.SUCCESS);
   }
@@ -494,6 +954,8 @@ public class ShuffleClientSuiteJ {
       StatusCode statusCode,
       boolean interruptWhenPushData)
       throws IOException, InterruptedException {
+    // Codec and registration tests call setupEnv more than once.
+    closeShuffleClient();
     conf.set(CelebornConf.SHUFFLE_COMPRESSION_CODEC().key(), codec.name());
     conf.set(CelebornConf.CLIENT_PUSH_RETRY_THREADS().key(), "1");
     conf.set(CelebornConf.CLIENT_PUSH_BUFFER_MAX_SIZE().key(), "1K");
@@ -658,6 +1120,9 @@ public class ShuffleClientSuiteJ {
     when(clientFactory.createClient(primaryLocation.getHost(), primaryLocation.getPushPort()))
         .thenAnswer(t -> client);
 
+    if (shuffleClient.dataClientFactory != null) {
+      shuffleClient.dataClientFactory.close();
+    }
     shuffleClient.dataClientFactory = clientFactory;
     return conf;
   }

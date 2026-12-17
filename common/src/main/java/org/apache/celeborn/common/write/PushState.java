@@ -70,12 +70,20 @@ public class PushState {
     return inFlightRequestTracker.nextBatchId();
   }
 
+  public boolean reserveBatch(int batchId, int bytes, String address) throws IOException {
+    return inFlightRequestTracker.reserveBatch(batchId, bytes, address);
+  }
+
   public void addBatch(int batchId, int batchBytesSize, String hostAndPushPort) {
     inFlightRequestTracker.addBatch(batchId, batchBytesSize, hostAndPushPort);
   }
 
   public void removeBatch(int batchId, String hostAndPushPort) {
     inFlightRequestTracker.removeBatch(batchId, hostAndPushPort);
+  }
+
+  public InFlightRequestTracker getInFlightRequestTracker() {
+    return inFlightRequestTracker;
   }
 
   public void onSuccess(String hostAndPushPort) {

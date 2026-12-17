@@ -18,12 +18,13 @@
 package org.apache.celeborn.common.write;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.apache.celeborn.common.protocol.PartitionLocation;
 
 public class DataBatches {
-  private int totalSize = 0;
+  private volatile int totalSize = 0;
   private ArrayList<DataBatch> batches = new ArrayList<>();
 
   public static class DataBatch {
@@ -48,11 +49,30 @@ public class DataBatches {
     return totalSize;
   }
 
+  public List<DataBatch> getBatches() {
+    return Collections.unmodifiableList(batches);
+  }
+
   public ArrayList<DataBatch> requireBatches() {
     totalSize = 0;
     ArrayList<DataBatch> allBatches = batches;
     batches = null;
     return allBatches;
+  }
+
+  // Include the entire last batch, just as requireBatches does, without draining on timeout.
+  public synchronized int requestSize(int limit) {
+    if (limit >= totalSize) {
+      return totalSize;
+    }
+    int bytes = 0;
+    for (DataBatch batch : batches) {
+      if (bytes >= limit) {
+        break;
+      }
+      bytes += batch.body.length;
+    }
+    return bytes;
   }
 
   public ArrayList<DataBatch> requireBatches(int requestSize) {
