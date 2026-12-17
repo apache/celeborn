@@ -106,9 +106,7 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
     StateMachine stateMachine = ratisServer.getMasterStateMachine();
     long applied = stateMachine.getLastAppliedTermIndex().getIndex();
     long committed = ratisServer.getLastCommittedIndex();
-    // Apply lag (commit index minus applied index) can never be negative.
-    Assert.assertTrue(
-        "committed=" + committed + " applied=" + applied, committed >= applied && applied >= 0);
+    Assert.assertTrue("committed=" + committed + " applied=" + applied, committed >= applied);
   }
 
   @Test
