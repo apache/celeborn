@@ -1597,7 +1597,7 @@ public class ShuffleClientImpl extends ShuffleClient {
       return;
     }
     ArrayList<Pair<String, String>> addresses = new ArrayList<>(pushState.batchesMap.keySet());
-    while (!addresses.isEmpty()) {
+    while (!addresses.isEmpty() && !mapperEnded(shuffleId, mapId)) {
       int index = RND.nextInt(addresses.size());
       if (!flushMergedData(
           addresses.get(index), shuffleId, mapId, attemptId, pushState, pushBufferMaxSize)) {
@@ -1630,7 +1630,18 @@ public class ShuffleClientImpl extends ShuffleClient {
     }
     int groupId = state.nextBatchId();
     String worker = address.getLeft();
-    reserveBatch(Utils.makeMapKey(shuffleId, mapId, attemptId), state, worker, groupId, bytes);
+    InFlightRequestTracker tracker = state.getInFlightRequestTracker();
+    boolean reserved =
+        tracker.reserveBatch(groupId, bytes, worker, () -> mapperEnded(shuffleId, mapId));
+    if (mapperEnded(shuffleId, mapId)) {
+      if (reserved) {
+        state.removeBatch(groupId, worker);
+      }
+      return false;
+    }
+    if (!reserved) {
+      throw inFlightTimeout(Utils.makeMapKey(shuffleId, mapId, attemptId), worker);
+    }
     ArrayList<DataBatch> batches;
     synchronized (buffer) {
       // Another flush may already have claimed this prefix.
@@ -1692,12 +1703,13 @@ public class ShuffleClientImpl extends ShuffleClient {
                 Arrays.toString(partitionIds),
                 groupedBatchId,
                 Arrays.toString(batchIds));
-            pushState.removeBatch(groupedBatchId, hostPort);
             if (response.remaining() > 0 && response.get() == StatusCode.MAP_ENDED.getValue()) {
               mapperEndMap
                   .computeIfAbsent(shuffleId, (id) -> ConcurrentHashMap.newKeySet())
                   .add(mapId);
             }
+            // Publish MAP_ENDED before releasing capacity to a waiting flush.
+            pushState.removeBatch(groupedBatchId, hostPort);
           }
 
           @Override

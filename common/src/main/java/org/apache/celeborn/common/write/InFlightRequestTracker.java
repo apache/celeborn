@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ArrayListMultimap;
@@ -228,15 +229,21 @@ public class InFlightRequestTracker {
   }
 
   public boolean limitMaxInFlight(String hostAndPushPort) throws IOException {
-    return limitMaxInFlight(hostAndPushPort, null, 0);
+    return limitMaxInFlight(hostAndPushPort, null, 0, () -> false);
   }
 
   public boolean reserveBatch(int id, int bytes, String address) throws IOException {
-    return !limitMaxInFlight(address, id, bytes);
+    return reserveBatch(id, bytes, address, () -> false);
   }
 
-  private boolean limitMaxInFlight(String hostAndPushPort, Integer id, int bytes)
+  // A cancelled or timed-out reservation leaves the batch unregistered.
+  public boolean reserveBatch(int id, int bytes, String address, BooleanSupplier cancelled)
       throws IOException {
+    return !limitMaxInFlight(address, id, bytes, cancelled);
+  }
+
+  private boolean limitMaxInFlight(
+      String hostAndPushPort, Integer id, int bytes, BooleanSupplier cancelled) throws IOException {
     if (pushState.exception.get() != null) {
       throw pushState.exception.get();
     }
@@ -250,6 +257,9 @@ public class InFlightRequestTracker {
     try {
       do {
         synchronized (this) {
+          if (cancelled.getAsBoolean()) {
+            return true;
+          }
           if (cleaned) {
             if (id != null) {
               throw new CelebornIOException("Push state already cleaned for " + hostAndPushPort);

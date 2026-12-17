@@ -600,6 +600,66 @@ public class ShuffleClientSuiteJ {
   }
 
   @Test
+  public void testFinalFlushSkipsBufferedDataAfterMapEnded() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 1);
+    state.addBatchData(
+        Pair.of(WORKER, null), location(1, 1, 20000), state.nextBatchId(), TEST_BUF1);
+    mergedCallbacks
+        .remove()
+        .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+
+    // The writer may still merge another partition after a speculative attempt finishes.
+    assertEquals(
+        0,
+        shuffleClient.mergeDataWithCRC(
+            TEST_SHUFFLE_ID,
+            TEST_MAP_ID,
+            TEST_ATTEMPT_ID,
+            2,
+            TEST_BUF1,
+            0,
+            TEST_BUF1.length,
+            1,
+            3));
+    flush();
+    verify(clientFactory, times(0)).createClient("localhost", 20000);
+    assertTrue(mergedCallbacks.isEmpty());
+  }
+
+  @Test(timeout = 10000)
+  public void testMapEndedWhileFlushWaitsForCapacity() throws Exception {
+    CelebornConf conf = limitedPushConf(2);
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT().key(), "5s");
+    PushState state = startMergedPush(conf, 1);
+    state.addBatchData(
+        Pair.of(WORKER, null), location(1, 1, 20000), state.nextBatchId(), TEST_BUF1);
+    int busy = state.nextBatchId();
+    state.addBatch(busy, 1, WORKER);
+    FutureTask<Void> flushing =
+        new FutureTask<>(
+            () -> {
+              flush();
+              return null;
+            });
+    Thread writer = new Thread(flushing);
+    writer.start();
+    try {
+      // Wait until the writer is sleeping in the capacity loop.
+      while (!flushing.isDone() && writer.getState() != Thread.State.TIMED_WAITING) {
+        Thread.sleep(1);
+      }
+      mergedCallbacks
+          .remove()
+          .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+      flushing.get(2, TimeUnit.SECONDS);
+      verify(clientFactory, times(0)).createClient("localhost", 20000);
+    } finally {
+      state.removeBatch(busy, WORKER);
+      flushing.cancel(true);
+    }
+  }
+
+  @Test
   public void testBusyRetryPreservesBothFlushPaths() throws Exception {
     PushState state = queueMergedRetry(limitedPushConf(1), 1);
     Pair<String, String> address = Pair.of(WORKER, null);
