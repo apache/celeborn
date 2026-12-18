@@ -258,9 +258,13 @@ public class PartitionDataWriter implements DeviceObserver {
   }
 
   public void destroy(IOException ioException) {
+    destroy(ioException, true);
+  }
+
+  private void destroy(IOException ioException, boolean waitForFlush) {
     stopWriteAdmission();
     synchronized (this) {
-      currentTierWriter.destroy(ioException);
+      currentTierWriter.destroy(ioException, waitForFlush);
     }
   }
 
@@ -347,6 +351,8 @@ public class PartitionDataWriter implements DeviceObserver {
     if (!isOnDeviceOf(mountPoint)) {
       return;
     }
+    // The device monitor notifies writers serially, including writers on other mounts of this
+    // device.
     destroy(
         new IOException(
             "Destroy FileWriter "
@@ -355,7 +361,8 @@ public class PartitionDataWriter implements DeviceObserver {
                 + " Disk: "
                 + mountPoint
                 + " Status: "
-                + diskStatus));
+                + diskStatus),
+        diskStatus != DiskStatus.CRITICAL_ERROR);
   }
 
   /**

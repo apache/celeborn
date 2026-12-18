@@ -20,7 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{ByteArrayOutputStream, DataOutputStream, File, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters.asScalaBufferConverter
@@ -37,7 +37,6 @@ import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MemoryFileInfo}
 import org.apache.celeborn.common.metrics.source.AbstractSource
 import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.FileChannelUtils
 import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.server.common.service.mpu.MultipartUploadHandler
 import org.apache.celeborn.service.deploy.worker.WorkerSource
@@ -147,7 +146,7 @@ abstract class TierWriterBase(
   // The partition writer drains admitted pushes before locking to close the current tier.
   def close(waitForPendingWrites: Boolean): Long = {
     ensureNotClosed()
-    var closeStreamsError: IOException = null
+    var failure: Throwable = null
     try {
       if (waitForPendingWrites) {
         waitOnNoPendingWrites()
@@ -158,25 +157,23 @@ abstract class TierWriterBase(
       finalFlush()
       metaHandler.afterClose()
       waitOnNoPending(notifier.numPendingFlushes, true)
+    } catch {
+      case t: Throwable =>
+        failure = t
+        throw t
     } finally {
-      returnBuffer(false)
-      try {
-        closeStreams()
-      } catch {
-        case e: IOException =>
-          logWarning(s"close file writer $this failed", e)
-          if (failCommitOnCloseStreamsError) {
-            closeStreamsError = e
-          }
-      }
+      val cleanup = new CleanupSteps
+      cleanup.attempt(returnBuffer(false))
+      cleanup.attempt(closeStreams())
+      if (failure == null) cleanup.throwIfFailed() else cleanup.addSuppressedTo(failure)
     }
-    if (closeStreamsError != null) {
-      throw closeStreamsError
-    }
+    commitFile()
+    fileInfo.getFileLength
+  }
+
+  protected def commitFile(): Unit = {
     committed = true
     notifyFileCommitted()
-
-    fileInfo.getFileLength
   }
 
   private def ensureNotClosed(): Unit = {
@@ -221,8 +218,6 @@ abstract class TierWriterBase(
   }
 
   def closeStreams(): Unit
-
-  protected def failCommitOnCloseStreamsError: Boolean = false
 
   def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask
 
@@ -335,20 +330,20 @@ abstract class TierWriterBase(
 
   def takeBufferInternal(): CompositeByteBuf
 
-  def destroy(ioException: IOException): Unit = {
+  def destroy(ioException: IOException, waitForFlush: Boolean = true): Unit = {
     if (!closed) {
       closed = true
       if (!notifier.hasException) {
         notifier.setException(ioException)
       }
-      metaHandler.beforeDestroy()
+      Utils.tryLogNonFatalError(metaHandler.beforeDestroy())
       returnBuffer(true)
-      closeResource()
+      closeResource(waitForFlush)
     }
 
     if (!destroyed) {
       destroyed = true
-      cleanLocalOrDfsFiles()
+      cleanLocalOrDfsFiles(deferRollback = !waitForFlush)
     }
   }
 
@@ -368,10 +363,7 @@ abstract class TierWriterBase(
     discardFiles(cleanup)
     cleanup.attempt {
       val diskFileInfo = fileInfo.asInstanceOf[DiskFileInfo]
-      if (!StorageManager.deleteDiscardedFiles(diskFileInfo)) {
-        storageManager.keepUndeletedDiscardedFile(shuffleKey, diskFileInfo)
-        throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
-      }
+      StorageManager.DiscardedFile(shuffleKey, diskFileInfo).deleteOrKeep(storageManager)
     }
     cleanup.throwIfFailed()
   }
@@ -387,9 +379,9 @@ abstract class TierWriterBase(
     }
   }
 
-  def closeResource(): Unit = {}
+  def closeResource(waitForFlush: Boolean): Unit = {}
 
-  def cleanLocalOrDfsFiles(): Unit = {}
+  def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {}
 
   def returnBufferInternal(destroy: Boolean): Unit
 
@@ -548,14 +540,23 @@ class LocalTierWriter(
   assert(storageType == StorageInfo.Type.HDD || storageType == StorageInfo.Type.SSD)
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
-  private val workingDir: File = partitionDataWriterContext.getWorkingDir
+  private val localWorkingDir: File = partitionDataWriterContext.getWorkingDir
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
-    workingDir,
+    localWorkingDir,
     fileInfo.asInstanceOf[DiskFileInfo])
 
-  private lazy val channel: FileChannel =
-    FileChannelUtils.createWritableFileChannel(diskFileInfo.getFilePath)
+  private var channel: FileChannel = _
+
+  private def reservation: LocalFileReservation =
+    LocalFileReservation.requireReservation(diskFileInfo)
+
+  private def openChannel(): FileChannel = {
+    if (channel == null) {
+      channel = reservation.openDataFile()
+    }
+    channel
+  }
 
   val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
   val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
@@ -564,9 +565,54 @@ class LocalTierWriter(
     false
   }
 
+  // All tasks use one queue. Once closing starts only the running task may use the channel.
+  private var flushing = false
+  private var closing = false
+  private var pendingClose: CountDownLatch = _
+  private var pendingRollback: StorageManager.DiscardedFile = _
+
+  private[storage] def writeToChannel(write: FileChannel => Unit): Unit = {
+    synchronized {
+      if (closing || notifier.hasException) return
+      flushing = true
+    }
+    try reservation.writeData(write(channel))
+    finally {
+      val released = synchronized {
+        flushing = false
+        pendingClose
+      }
+      if (released != null) {
+        // Keep the close pending through the final snapshot without holding the monitor.
+        try Utils.tryLogNonFatalError(reservation.closeDataFile(channel))
+        finally {
+          val rollback = synchronized {
+            pendingClose = null
+            released.countDown()
+            pendingRollback
+          }
+          if (rollback != null) storageManager.deferRollback(rollback)
+        }
+      }
+    }
+  }
+
+  // Ordinary rollback waits for immediate reuse. Timed-out commits and device errors cannot wait.
+  private def closeChannel(waitForFlush: Boolean): Unit = {
+    val released = synchronized {
+      if (closing) return
+      closing = true
+      if (flushing) pendingClose = new CountDownLatch(1)
+      pendingClose
+    }
+    if (released == null) reservation.closeDataFile(channel)
+    else if (waitForFlush) released.await(writerCloseTimeoutMs, TimeUnit.MILLISECONDS)
+  }
+
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
+    openChannel()
     val flushTask =
-      new LocalFlushTask(flushBuffer, channel, notifier, true, source, gatherApiEnabled)
+      new LocalFlushTask(flushBuffer, this, notifier, true, source, gatherApiEnabled)
     // Count the pending flush once the task is created, so that a failure to create it, e.g. to
     // open the channel, leaves no pending flush behind.
     notifier.numPendingFlushes.incrementAndGet()
@@ -593,45 +639,71 @@ class LocalTierWriter(
     flushLock.synchronized {
       if (flushBuffer != null && flushBuffer.readableBytes() > 0) {
         flush(true)
+      } else {
+        // An empty partition must still own its reservation before it can be committed.
+        openChannel()
       }
     }
   }
 
   override def closeStreams(): Unit = {
+    val cleanup = new CleanupSteps
     if (channel != null) {
-      try {
-        if (commitFilesFsync) {
-          channel.force(false)
-        }
-      } finally {
-        channel.close()
+      if (commitFilesFsync && !notifier.hasException && notifier.numPendingFlushes.get() == 0) {
+        cleanup.attempt(reservation.writeData(channel.force(false)))
       }
+      cleanup.attempt(closeChannel(waitForFlush = false))
     }
+    // A failed final flush also leaves the MAP index to be closed here.
+    cleanup.attempt(metaHandler.beforeDestroy())
+    cleanup.throwIfFailed()
   }
+
+  override protected def commitFile(): Unit =
+    reservation.commit(super.commitFile())
 
   override def notifyFileCommitted(): Unit =
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, diskFileInfo)
 
-  override def closeResource(): Unit = {
-    try if (channel != null) channel.close()
-    catch {
+  override def closeResource(waitForFlush: Boolean): Unit = {
+    try {
+      if (channel != null) closeChannel(waitForFlush)
+    } catch {
+      case _: InterruptedException => Thread.currentThread().interrupt()
       case e: IOException =>
         logWarning(
           s"Close channel failed for file ${diskFileInfo.getFilePath} caused by ${e.getMessage}.")
     }
   }
 
-  override def cleanLocalOrDfsFiles(): Unit = {
-    diskFileInfo.deleteAllFiles(null)
-    partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
-      partitionDataWriterContext.getPartitionDataWriter)
+  override def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {
+    try {
+      if (committed) {
+        reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
+      } else {
+        // Rollback must leave pre-existing index and sorted files untouched.
+        val rollback = StorageManager.DiscardedFile(shuffleKey, reservation)
+        val waitingForClose = synchronized {
+          if (pendingClose != null) pendingRollback = rollback
+          pendingClose != null
+        }
+        if (!waitingForClose) {
+          // Device notifications run under the device monitor, even for an idle writer.
+          if (deferRollback) storageManager.deferRollback(rollback)
+          else rollback.deleteOrKeep(storageManager, failOnError = false)
+        }
+      }
+    } finally {
+      partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
+        partitionDataWriterContext.getPartitionDataWriter)
+    }
   }
 
   override protected def discardFiles(cleanup: CleanupSteps): Unit = {
-    cleanup.attempt(closeResource())
+    cleanup.attempt(closeResource(waitForFlush = true))
     cleanup.attempt(storageManager.unregisterDiskFilePartitionWriter(
       partitionDataWriterContext.getPartitionDataWriter,
-      workingDir,
+      localWorkingDir,
       shuffleKey,
       filename,
       diskFileInfo))
@@ -854,10 +926,6 @@ class DfsTierWriter(
     }
   }
 
-  // A copy whose data stream or index failed to close is unreadable, so it must not count as
-  // committed. S3/OSS upload completion failures are unchecked and already fail the commit.
-  override protected def failCommitOnCloseStreamsError: Boolean = true
-
   // .success goes last, after the index and the upload are complete.
   override def closeStreams(): Unit = {
     closeHdfsStream()
@@ -910,7 +978,7 @@ class DfsTierWriter(
   override def notifyFileCommitted(): Unit =
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, dfsFileInfo)
 
-  override def closeResource(): Unit = {
+  override def closeResource(waitForFlush: Boolean): Unit = {
     if (s3MultipartUploadHandler != null) {
       s3MultipartUploadHandler.close()
     }
@@ -919,7 +987,7 @@ class DfsTierWriter(
     }
   }
 
-  override def cleanLocalOrDfsFiles(): Unit = {
+  override def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {
     dfsFileInfo.deleteAllFiles(hadoopFs)
   }
 

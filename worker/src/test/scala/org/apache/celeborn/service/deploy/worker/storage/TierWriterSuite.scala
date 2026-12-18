@@ -22,6 +22,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.locks.StampedLock
 
 import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
@@ -256,9 +257,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     celebornConf.set("celeborn.client.shuffle.rangeReadFilter.enabled", rangeFilter.toString)
     val reduceFileMeta = new ReduceFileMeta(celebornConf.shuffleChunkSize)
     val userIdentifier = UserIdentifier("`aa`.`bb`")
-    val tmpFile = Files.createTempFile("celeborn", "local-test").toString
-    val diskFileInfo =
-      new DiskFileInfo(userIdentifier, false, reduceFileMeta, tmpFile, StorageInfo.Type.HDD)
+    val root = Files.createTempDirectory("celeborn-tier")
+    val diskFileInfo = new LocalFileReservation(
+      userIdentifier,
+      false,
+      reduceFileMeta,
+      root.resolve("data").toString,
+      StorageInfo.Type.HDD,
+      root.toFile,
+      new LocalFileReservation.Shuffle(new StampedLock()))
     val numPendingWriters = new AtomicInteger()
     val flushNotifier = new FlushNotifier()
     val source = new WorkerSource(celebornConf)
@@ -283,6 +290,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       PartitionType.REDUCE,
       false,
       false)
+    writerContext.setWorkingDir(diskFileInfo.getFile.getParentFile)
     writerContext.setDeviceMonitor(DeviceMonitor.EmptyMonitor())
 
     val flusher = new LocalFlusher(
@@ -402,19 +410,21 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       false,
       false)
     val dir = Files.createTempDirectory("celeborn-evict")
+    writerContext.setWorkingDir(dir.toFile)
     val filePath = dir.resolve("1-0-0").toString
 
     // Like StoragePolicy, creates the file to evict to on the only disk, and shares the notifier
     // and the pending writes of the memory file, like PartitionDataWriter.
     def createEvictionTarget(): LocalTierWriter = {
       // StorageManager.createDiskFile fails when the file already exists.
-      assert(new File(filePath).createNewFile())
-      val fileInfo = new DiskFileInfo(
+      val fileInfo = new LocalFileReservation(
         userIdentifier,
         false,
         new ReduceFileMeta(conf.shuffleChunkSize),
         filePath,
-        StorageInfo.Type.HDD)
+        StorageInfo.Type.HDD,
+        dir.toFile,
+        new LocalFileReservation.Shuffle(new StampedLock()))
       new LocalTierWriter(
         conf,
         new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled, fileInfo),
@@ -495,7 +505,9 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       assert(fileInfo.getFile.exists())
       assert(failure.getSuppressed.exists(_.getMessage.startsWith("Failed to delete")))
       // StorageManagerSuite covers the retried deletion.
-      Mockito.verify(storageManager).keepUndeletedDiscardedFile(target.shuffleKey, fileInfo)
+      Mockito.verify(storageManager).keepUndeletedDiscardedFile(StorageManager.DiscardedFile(
+        target.shuffleKey,
+        fileInfo))
 
       fileInfo.getFile.getParentFile.setWritable(true)
       assert(fileInfo.getFile.delete())

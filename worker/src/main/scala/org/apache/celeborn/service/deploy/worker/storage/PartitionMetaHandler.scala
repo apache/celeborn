@@ -32,7 +32,6 @@ import org.slf4j.{Logger, LoggerFactory}
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MapFileMeta, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PbPushDataHandShake, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo}
 import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.FileChannelUtils
 
 /**
  * It's the specific logic for reduce partition writer, map partition writer and map segment partition writer
@@ -192,7 +191,7 @@ class MapPartitionMetaHandler(
 
   private def createIndexFile(): FileChannel = {
     if (!diskFileInfo.isDFS) {
-      FileChannelUtils.createWritableFileChannel(diskFileInfo.getIndexPath)
+      LocalFileReservation.requireReservation(diskFileInfo).createIndexFile()
     } else {
       try {
         val hdfsPath = diskFileInfo.getDfsIndexPath
@@ -242,8 +241,11 @@ class MapPartitionMetaHandler(
       try {
         if (indexBuffer.hasRemaining) {
           // map partition synchronously writes file index
-          if (indexChannel != null) while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
-          else if (diskFileInfo.isDFS) {
+          if (indexChannel != null) {
+            LocalFileReservation.requireReservation(diskFileInfo).writeIndex {
+              while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
+            }
+          } else if (diskFileInfo.isDFS) {
             val dfsStream = hadoopFs.append(diskFileInfo.getDfsIndexPath)
             val indexBytes = new Array[Byte](indexBuffer.remaining)
             indexBuffer.get(indexBytes)
@@ -326,12 +328,8 @@ class MapPartitionMetaHandler(
   }
 
   override def beforeDestroy(): Unit = {
-    try if (indexChannel != null) indexChannel.close()
-    catch {
-      case e: IOException =>
-        logger.warn(
-          s"Close channel failed for file ${diskFileInfo.getIndexPath} caused by {}.",
-          e.getMessage)
+    if (indexChannel != null) {
+      LocalFileReservation.requireReservation(diskFileInfo).closeIndexFile(indexChannel)
     }
   }
 
@@ -397,7 +395,9 @@ class ReducePartitionMetaHandler(val rangeReadFilter: Boolean, val fileInfo: Fil
   }
 }
 
-class SegmentMapPartitionMetaHandler(diskFileInfo: DiskFileInfo, notifier: FlushNotifier)
+class SegmentMapPartitionMetaHandler(
+    diskFileInfo: DiskFileInfo,
+    notifier: FlushNotifier)
   extends MapPartitionMetaHandler(diskFileInfo, notifier) {
 
   @VisibleForTesting
