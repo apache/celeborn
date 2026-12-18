@@ -42,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.Mockito;
 
 public class LocalShuffleFileOperationsSuiteJ {
   @Rule public final TemporaryFolder temp = new TemporaryFolder();
@@ -92,6 +93,54 @@ public class LocalShuffleFileOperationsSuiteJ {
     Files.setLastModifiedTime(
         file, FileTime.fromMillis(Files.getLastModifiedTime(file).toMillis() + 10000L));
     assertThrows(IOException.class, () -> LocalShuffleFileOperations.verifyFile(root, file, owner));
+    LocalShuffleFileOperations.deleteFile(root, file, owner);
+    assertTrue(Files.exists(file));
+  }
+
+  @Test
+  public void closeRetriesATransientLookupBeforeReleasingTheChannel() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path file = root.resolve("app/0/data");
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, file);
+    // Make only the first lookup miss, without relying on a race with another thread.
+    Path path = Mockito.mock(Path.class);
+    Mockito.when(path.toAbsolutePath()).thenReturn(root.resolve("missing/data"), file);
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, file, owner)) {
+      channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+      LocalShuffleFileOperations.closeFile(root, path, owner, channel);
+      assertFalse(channel.isOpen());
+    }
+    assertEquals(3, LocalShuffleFileOperations.verifyFile(root, file, owner));
+    LocalShuffleFileOperations.deleteFile(root, file, owner);
+    assertTrue(Files.notExists(file));
+  }
+
+  @Test
+  public void rollbackAfterFailedLookupKeepsFilesCreatedInTheSameClockTick() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path file = root.resolve("app/0/data");
+    Path dir = file.getParent();
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, file);
+    FileTime created = (FileTime) Files.getAttribute(file, "creationTime");
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, file, owner)) {
+      channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+      Path hidden = Files.move(dir, dir.resolveSibling("hidden"));
+      try {
+        NoSuchFileException failure =
+            assertThrows(
+                NoSuchFileException.class,
+                () -> LocalShuffleFileOperations.closeFile(root, file, owner, channel));
+        assertEquals(1, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[0] instanceof NoSuchFileException);
+      } finally {
+        Files.move(hidden, dir);
+      }
+      assertFalse(channel.isOpen());
+    }
+    // A replacement can reuse the key and birth time while its write lands one tick later.
+    Files.setLastModifiedTime(file, FileTime.fromMillis(created.toMillis() + 1));
     LocalShuffleFileOperations.deleteFile(root, file, owner);
     assertTrue(Files.exists(file));
   }
@@ -239,6 +288,14 @@ public class LocalShuffleFileOperationsSuiteJ {
         LocalShuffleFileOperations.createDataFile(root, data);
     Path alias = Files.createSymbolicLink(root.resolve("alias"), root.resolve("app"));
     Path indirect = alias.resolve("0/data");
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, data, owner)) {
+      IOException invalid =
+          assertThrows(
+              LocalShuffleFileOperations.InvalidStoragePathException.class,
+              () -> LocalShuffleFileOperations.closeFile(root, indirect, owner, channel));
+      assertEquals(0, invalid.getSuppressed().length);
+      assertFalse(channel.isOpen());
+    }
     assertThrows(
         IOException.class, () -> LocalShuffleFileOperations.openFile(root, indirect, owner));
     assertThrows(

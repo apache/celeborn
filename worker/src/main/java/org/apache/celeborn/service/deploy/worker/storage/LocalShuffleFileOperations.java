@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -103,6 +104,8 @@ public final class LocalShuffleFileOperations {
   /** Identity saved at exclusive creation and refreshed only while the writer holds the file. */
   static final class FileIdentity {
     private BasicFileAttributes snapshot;
+    private long sizeOnLookupFailure;
+    private long lookupFailureMillis;
 
     private FileIdentity(BasicFileAttributes attrs) {
       snapshot = attrs;
@@ -123,6 +126,21 @@ public final class LocalShuffleFileOperations {
           && snapshot.size() == attrs.size()
           && snapshot.lastModifiedTime().equals(attrs.lastModifiedTime())
           && snapshot.creationTime().equals(attrs.creationTime());
+    }
+
+    private boolean ownsForRollback(BasicFileAttributes attrs) {
+      if (lookupFailureMillis == 0) return matches(attrs);
+      // A recycled file key can also have the same creation time within a filesystem
+      // clock tick. Leave recent files and files without a distinct birth time for expiry.
+      long created = attrs.creationTime().toMillis();
+      return attrs.fileKey() != null
+          && sameFile(attrs)
+          && attrs.size() == sizeOnLookupFailure
+          && snapshot.creationTime().equals(attrs.creationTime())
+          && created > 0
+          && lookupFailureMillis - created >= TimeUnit.SECONDS.toMillis(1)
+          && attrs.creationTime().compareTo(attrs.lastModifiedTime()) < 0
+          && attrs.lastModifiedTime().toMillis() <= lookupFailureMillis;
     }
   }
 
@@ -176,13 +194,29 @@ public final class LocalShuffleFileOperations {
       throws IOException {
     if (!channel.isOpen()) return;
     try (FileChannel open = channel) {
-      BasicFileAttributes attrs = attributes(checkedPath(root, file, false));
-      // Some JDKs expose mtime as creationTime. An open handle pins the file key through the
-      // last write. Once closed, neither commit nor rollback may accept a new timestamp.
+      long size = open.size();
+      BasicFileAttributes attrs;
+      try {
+        attrs = attributes(checkedPath(root, file, false));
+      } catch (InvalidStoragePathException invalid) {
+        throw invalid;
+      } catch (IOException lookupFailure) {
+        // Retry the entire lookup once while the channel still pins the file key.
+        try {
+          attrs = attributes(checkedPath(root, file, false));
+        } catch (IOException retryFailure) {
+          owner.sizeOnLookupFailure = size;
+          owner.lookupFailureMillis = System.currentTimeMillis();
+          lookupFailure.addSuppressed(retryFailure);
+          throw lookupFailure;
+        }
+      }
+      // An open handle pins the file key through the last write. A successful snapshot
+      // requires an exact match on both commit and rollback.
       if (!owner.sameFile(attrs)
           || (attrs.fileKey() == null
               && !owner.snapshot.creationTime().equals(attrs.creationTime()))
-          || attrs.size() != open.size()) {
+          || attrs.size() != size) {
         throw new InvalidStoragePathException("Shuffle file reservation changed at " + file);
       }
       owner.snapshot = attrs;
@@ -201,7 +235,7 @@ public final class LocalShuffleFileOperations {
     try {
       Path path = checkedPath(root, file, false);
       BasicFileAttributes attrs = attributes(path);
-      if (owner.matches(attrs)) {
+      if (owner.ownsForRollback(attrs)) {
         Files.delete(path);
       }
     } catch (NoSuchFileException missing) {

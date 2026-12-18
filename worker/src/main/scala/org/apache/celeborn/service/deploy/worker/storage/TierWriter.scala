@@ -343,7 +343,7 @@ abstract class TierWriterBase(
 
     if (!destroyed) {
       destroyed = true
-      cleanLocalOrDfsFiles()
+      cleanLocalOrDfsFiles(deferRollback = !waitForFlush)
     }
   }
 
@@ -381,7 +381,7 @@ abstract class TierWriterBase(
 
   def closeResource(waitForFlush: Boolean): Unit = {}
 
-  def cleanLocalOrDfsFiles(): Unit = {}
+  def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {}
 
   def returnBufferInternal(destroy: Boolean): Unit
 
@@ -565,36 +565,48 @@ class LocalTierWriter(
     false
   }
 
-  // All flushes for this writer use one flusher queue. Only the running task can
-  // own the channel once the notifier has failed. Never wait for disk I/O on timeout.
+  // All tasks use one queue. Once closing starts only the running task may use the channel.
   private var flushing = false
+  private var closing = false
   private var pendingClose: CountDownLatch = _
   private var pendingRollback: StorageManager.DiscardedFile = _
 
   private[storage] def writeToChannel(write: FileChannel => Unit): Unit = {
     synchronized {
-      if (notifier.hasException || pendingClose != null) return
+      if (closing || notifier.hasException) return
       flushing = true
     }
     try reservation.writeData(write(channel))
-    finally synchronized {
-      flushing = false
-      if (pendingClose != null) {
-        try Utils.tryLogNonFatalError(reservation.closeDataFile(channel))
-        finally pendingClose.countDown()
+    finally {
+      val released = synchronized {
+        flushing = false
+        pendingClose
       }
-      if (pendingRollback != null) storageManager.deferRollback(pendingRollback)
+      if (released != null) {
+        // Keep the close pending through the final snapshot without holding the monitor.
+        try Utils.tryLogNonFatalError(reservation.closeDataFile(channel))
+        finally {
+          val rollback = synchronized {
+            pendingClose = null
+            released.countDown()
+            pendingRollback
+          }
+          if (rollback != null) storageManager.deferRollback(rollback)
+        }
+      }
     }
   }
 
   // Ordinary rollback waits for immediate reuse. Timed-out commits and device errors cannot wait.
   private def closeChannel(waitForFlush: Boolean): Unit = {
     val released = synchronized {
-      if (!flushing) return reservation.closeDataFile(channel)
-      if (pendingClose == null) pendingClose = new CountDownLatch(1)
+      if (closing) return
+      closing = true
+      if (flushing) pendingClose = new CountDownLatch(1)
       pendingClose
     }
-    if (waitForFlush) released.await(writerCloseTimeoutMs, TimeUnit.MILLISECONDS)
+    if (released == null) reservation.closeDataFile(channel)
+    else if (waitForFlush) released.await(writerCloseTimeoutMs, TimeUnit.MILLISECONDS)
   }
 
   override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
@@ -637,7 +649,9 @@ class LocalTierWriter(
   override def closeStreams(): Unit = {
     val cleanup = new CleanupSteps
     if (channel != null) {
-      if (commitFilesFsync && !notifier.hasException) cleanup.attempt(channel.force(false))
+      if (commitFilesFsync && !notifier.hasException && notifier.numPendingFlushes.get() == 0) {
+        cleanup.attempt(reservation.writeData(channel.force(false)))
+      }
       cleanup.attempt(closeChannel(waitForFlush = false))
     }
     // A failed final flush also leaves the MAP index to be closed here.
@@ -662,18 +676,22 @@ class LocalTierWriter(
     }
   }
 
-  override def cleanLocalOrDfsFiles(): Unit = {
+  override def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {
     try {
       if (committed) {
         reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
       } else {
         // Rollback must leave pre-existing index and sorted files untouched.
         val rollback = StorageManager.DiscardedFile(shuffleKey, reservation)
-        val deferred = synchronized {
-          if (flushing) pendingRollback = rollback
-          flushing
+        val waitingForClose = synchronized {
+          if (pendingClose != null) pendingRollback = rollback
+          pendingClose != null
         }
-        if (!deferred) rollback.deleteOrKeep(storageManager, failOnError = false)
+        if (!waitingForClose) {
+          // Device notifications run under the device monitor, even for an idle writer.
+          if (deferRollback) storageManager.deferRollback(rollback)
+          else rollback.deleteOrKeep(storageManager, failOnError = false)
+        }
       }
     } finally {
       partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
@@ -969,7 +987,7 @@ class DfsTierWriter(
     }
   }
 
-  override def cleanLocalOrDfsFiles(): Unit = {
+  override def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {
     dfsFileInfo.deleteAllFiles(hadoopFs)
   }
 

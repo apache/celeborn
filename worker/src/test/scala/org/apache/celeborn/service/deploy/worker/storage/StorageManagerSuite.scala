@@ -20,9 +20,9 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.{lang, util}
 import java.io.{File, IOException}
 import java.nio.ByteBuffer
-import java.nio.channels.{ClosedByInterruptException, FileChannel}
+import java.nio.channels.{ClosedByInterruptException, ClosedChannelException, FileChannel}
 import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException}
-import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.{BasicFileAttributes, FileTime}
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
@@ -579,6 +579,111 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     checkRunningFlush(timeout = false)
   }
 
+  test("rollback skips a queued data flush after the final MAP index write fails") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val blocker = localWriter(manager, "blocker", PartitionType.REDUCE)
+      val flusher = localTier(blocker).getFlusher()
+      // Advance the round-robin selection so both writers use the same queue.
+      (1 until flusher.threadCount).foreach(_ => flusher.getWorkerIndex)
+      val writer = localWriter(manager, "queued", PartitionType.MAP)
+      val tier = localTier(writer)
+      val flushing = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      try {
+        flushBlock(blocker) {
+          flushing.countDown()
+          assert(resume.await(20, TimeUnit.SECONDS))
+        }
+        assert(flushing.await(10, TimeUnit.SECONDS))
+        val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
+        handler.pushDataHandShake(2, 32)
+        writeMapRegion(writer, handler, 0)
+        handler.handleEvent(PbRegionFinish.newBuilder().build())
+        handler.indexChannel.close()
+        intercept[ClosedChannelException](writer.close())
+        assert(tier.notifier.numPendingFlushes.get() == 1)
+        manager.cleanFile("queued-1", "0-0-0")
+      } finally resume.countDown()
+      Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
+        assert(tier.notifier.numPendingFlushes.get() == 0)
+      }
+      assert(writer.getException == null)
+      assert(!writer.getDiskFileInfo.getFile.exists())
+    }
+  }
+
+  test("rollback after a flush timeout does not wait for the final size lookup") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val writer = localWriter(manager, "snapshot", PartitionType.REDUCE)
+      val tier = localTier(writer)
+      val file = writer.getDiskFileInfo.getFile
+      val flushing = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val lookup = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        val (real, channel) = mockFlushedChannel(writer)
+        Mockito.doAnswer { _: InvocationOnMock =>
+          lookup.countDown()
+          assert(release.await(20, TimeUnit.SECONDS))
+          real.size()
+        }.when(channel).size()
+        flushBlock(writer) {
+          flushing.countDown()
+          assert(resume.await(20, TimeUnit.SECONDS))
+        }
+        assert(flushing.await(10, TimeUnit.SECONDS))
+        tier.writerCloseTimeoutMs = 100
+        assert(intercept[IOException](writer.close()).getMessage.contains("timeout"))
+        resume.countDown()
+        assert(lookup.await(10, TimeUnit.SECONDS))
+        executor.submit(new Runnable {
+          override def run(): Unit = manager.cleanFile("snapshot-1", "0-0-0")
+        }).get(5, TimeUnit.SECONDS)
+        assert(real.isOpen && file.isFile)
+        release.countDown()
+        Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
+          assert(!real.isOpen && !file.exists() && manager.undeletedDiscardedFiles.isEmpty)
+        }
+      } finally {
+        resume.countDown()
+        release.countDown()
+        executor.shutdownNow()
+      }
+    }
+  }
+
+  test(
+    "critical disk error defers idle writer rollback while a reservation holds the shuffle lock") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val writer = localWriter(manager, "idle", PartitionType.REDUCE)
+      val file = writer.getDiskFileInfo.getFile
+      val root = manager.healthyLocalWorkingDirs().head
+      val disk = manager.localDisksSnapshot().head
+      val device = new ObservedDevice(disk.deviceInfo, conf, new WorkerSource(conf))
+      device.diskInfos.put(disk.mountPoint, disk)
+      device.addObserver(manager)
+      device.addObserver(writer)
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        manager.localFileLocks.shuffle(root, "idle", 1).withFiles {
+          executor.submit(new Runnable {
+            override def run(): Unit =
+              device.notifyObserversOnError(List(disk.mountPoint), DiskStatus.CRITICAL_ERROR)
+          }).get(5, TimeUnit.SECONDS)
+          assert(file.isFile && manager.undeletedDiscardedFiles.containsKey(file.getPath))
+        }
+      } finally {
+        device.notifyObserversOnHealthy(disk.mountPoint)
+        executor.shutdownNow()
+      }
+      manager.cleanFile("idle-1", "0-0-0")
+      val next = localWriter(manager, "idle", PartitionType.REDUCE)
+      assert(next.getDiskFileInfo.getFile == file && manager.undeletedDiscardedFiles.isEmpty)
+    }
+  }
+
   test("critical disk error notification does not wait for a running flush") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val writer = localWriter(manager, "device", PartitionType.REDUCE)
@@ -787,27 +892,134 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  private def mockFlushedChannel(writer: PartitionDataWriter): (FileChannel, FileChannel) = {
+    val tier = localTier(writer)
+    flushBlock(writer) {}
+    Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
+      assert(tier.notifier.numPendingFlushes.get() == 0)
+    }
+    val field = classOf[LocalTierWriter].getDeclaredField("channel")
+    field.setAccessible(true)
+    val real = field.get(tier).asInstanceOf[FileChannel]
+    val channel = Mockito.mock(
+      classOf[FileChannel],
+      org.mockito.AdditionalAnswers.delegatesTo[FileChannel](real))
+    field.set(tier, channel)
+    (real, channel)
+  }
+
   test("a local fsync failure closes the channel and prevents publication") {
     withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, conf) =>
       conf.set("celeborn.worker.commitFiles.fsync", "true")
       val writer = localWriter(manager, "sync", PartitionType.REDUCE)
+      val (real, channel) = mockFlushedChannel(writer)
+      val failure = new IOException("fsync failure")
+      Mockito.doThrow(failure).when(channel).force(false)
+      assert(intercept[IOException](writer.close()) eq failure)
+      assert(!real.isOpen && !localTier(writer).committed)
+      assert(!manager.committedFileInfos.containsKey("sync-1"))
+    }
+  }
+
+  test("rollback after an interrupted fsync preserves only a replacement") {
+    checkFailedClose(interruptSync = true)
+  }
+
+  test("rollback after a transient lookup failure only removes an identifiable file") {
+    checkFailedClose(interruptSync = false)
+  }
+
+  test("a failed lookup on a quick close leaves the file for shuffle expiry") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      val writer = localWriter(manager, "quick", PartitionType.REDUCE)
+      val file = writer.getDiskFileInfo.getFile.toPath
       val tier = localTier(writer)
+      // Keep the write distinct from creation so equal timestamps cannot mask the age check.
+      val writeMillis = Files.getLastModifiedTime(file).toMillis + 1
       flushBlock(writer) {}
       Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
         assert(tier.notifier.numPendingFlushes.get() == 0)
+        assert(System.currentTimeMillis() >= writeMillis)
       }
-      val field = classOf[LocalTierWriter].getDeclaredField("channel")
-      field.setAccessible(true)
-      val real = field.get(tier).asInstanceOf[FileChannel]
-      val channel = Mockito.mock(
-        classOf[FileChannel],
-        org.mockito.AdditionalAnswers.delegatesTo[FileChannel](real))
-      val failure = new IOException("fsync failure")
-      Mockito.doThrow(failure).when(channel).force(false)
-      field.set(tier, channel)
-      assert(intercept[IOException](writer.close()) eq failure)
-      assert(!real.isOpen && !tier.committed)
-      assert(!manager.committedFileInfos.containsKey("sync-1"))
+      Files.setLastModifiedTime(file, FileTime.fromMillis(writeMillis))
+      closeWithHiddenDirectory(writer)
+      assert(!manager.committedFileInfos.containsKey("quick-1"))
+
+      manager.cleanFile("quick-1", "0-0-0")
+      assert(manager.getFileInfo("quick-1", "0-0-0") == null)
+      assert(manager.undeletedDiscardedFiles.isEmpty)
+      def reserve(): DiskFileInfo = manager.createDiskFile(
+        localSlotLocation(0),
+        "quick",
+        1,
+        "0-0-0",
+        UserIdentifier("tenant", "user"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)._2
+      intercept[FileAlreadyExistsException](reserve())
+      assert(Files.readAllBytes(file).sameElements(Array.fill[Byte](1024)(5)))
+
+      manager.cleanupExpiredShuffleKey(new util.HashSet(Seq("quick-1").asJava), cleanDB = false)
+      Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
+        assert(Files.notExists(file.getParent))
+      }
+      assert(reserve().getFile.toPath == file)
+    }
+  }
+
+  private def closeWithHiddenDirectory(writer: PartitionDataWriter): Unit = {
+    // Make the path inaccessible during close even when the test runs as root.
+    val dir = writer.getDiskFileInfo.getFile.toPath.getParent
+    val hidden = Files.move(dir, dir.resolveSibling("hidden"))
+    try intercept[NoSuchFileException](writer.close())
+    finally Files.move(hidden, dir)
+  }
+
+  private def checkFailedClose(interruptSync: Boolean): Unit = {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, conf) =>
+      conf.set("celeborn.worker.commitFiles.fsync", interruptSync.toString)
+      for (replace <- Seq(false, true)) {
+        val app = s"close-$replace"
+        val writer = localWriter(manager, app, PartitionType.REDUCE)
+        val file = writer.getDiskFileInfo.getFile.toPath
+        if (!interruptSync && !replace) {
+          // Exercise recovery of a file older than the filesystem timestamp guard.
+          TimeUnit.SECONDS.sleep(1)
+        }
+        val (real, channel) = mockFlushedChannel(writer)
+        val attrs = Files.readAttributes(file, classOf[BasicFileAttributes])
+        assert(attrs.size() == 1024)
+        if (interruptSync) {
+          Mockito.doAnswer { _: InvocationOnMock =>
+            Thread.currentThread().interrupt()
+            real.force(false)
+          }.when(channel).force(false)
+          try intercept[ClosedByInterruptException](writer.close())
+          finally Thread.interrupted()
+        } else {
+          closeWithHiddenDirectory(writer)
+        }
+        assert(!real.isOpen && !manager.committedFileInfos.containsKey(s"$app-1"))
+        val replacement = Array.fill[Byte](1024)(8)
+        if (replace) {
+          Files.move(file, file.resolveSibling("original"))
+          Files.write(file, replacement)
+        }
+        manager.cleanFile(s"$app-1", "0-0-0")
+        assert(manager.undeletedDiscardedFiles.isEmpty)
+        if (replace) assert(Files.readAllBytes(file).sameElements(replacement))
+        else if (!interruptSync && (attrs.fileKey() == null || attrs.creationTime().toMillis == 0 ||
+            attrs.creationTime() == attrs.lastModifiedTime())) {
+          // No independent creation time to distinguish a recycled file key.
+          assert(Files.size(file) == 1024)
+        } else {
+          assert(!Files.exists(file))
+          assert(localWriter(
+            manager,
+            app,
+            PartitionType.REDUCE).getDiskFileInfo.getFile.toPath == file)
+        }
+      }
     }
   }
 
