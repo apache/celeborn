@@ -496,6 +496,16 @@ KEDA has settled, or pass `--set worker.replicas=<current>` when upgrading.
 For a continuous-delivery tool, tell it to ignore the field - in Argo CD, `ignoreDifferences`
 on `/spec/replicas` for the worker statefulsets, with `RespectIgnoreDifferences=true`.
 
+### KEDA or the master's scale manager, not both
+
+Celeborn's master can also scale workers itself, through a scale manager set in
+`celeborn.scale.manager.class` (CIP-13). It writes the same `replicas` field, so the chart refuses
+to render a ScaledObject when that class is set. Use one or the other.
+
+The two share their disk measure: `DeviceCelebornEffectiveCapacityBytes`, which the disk trigger
+divides by, is computed the same way as the capacity in the worker's scale metric collector, so both
+measure disk usage against the same capacity.
+
 ## Documentation
 
 For additional details on deploying the Celeborn Kubernetes Helm chart, please refer to the [Celeborn on Kubernetes](https://celeborn.apache.org/docs/latest/deploy_on_k8s/) documentation.

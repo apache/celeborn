@@ -777,3 +777,23 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: worker.autoscaling.diskUsage.threshold must be a positive number, got "0"
+
+  - it: Should fail when the master's scale manager is also configured
+    set:
+      celeborn:
+        celeborn.scale.manager.class: org.example.MyScaleManager
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+    asserts:
+      - failedTemplate:
+          errorMessage: "worker.autoscaling.enabled cannot be combined with celeborn.scale.manager.class (org.example.MyScaleManager): both would set the worker statefulsets' replicas. Use one of them"
+
+  - it: Should render when the scale manager class is set without KEDA autoscaling
+    set:
+      celeborn:
+        celeborn.scale.manager.class: org.example.MyScaleManager
+    asserts:
+      - hasDocuments:
+          count: 0
