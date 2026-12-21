@@ -263,7 +263,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       false,
       reduceFileMeta,
       root.resolve("data").toString,
-      StorageInfo.Type.HDD,
+      new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
       root.toFile,
       new LocalFileReservation.Shuffle(new StampedLock()))
     val numPendingWriters = new AtomicInteger()
@@ -422,7 +422,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
         false,
         new ReduceFileMeta(conf.shuffleChunkSize),
         filePath,
-        StorageInfo.Type.HDD,
+        new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
         dir.toFile,
         new LocalFileReservation.Shuffle(new StampedLock()))
       new LocalTierWriter(

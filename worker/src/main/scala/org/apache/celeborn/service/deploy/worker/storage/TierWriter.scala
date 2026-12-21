@@ -331,20 +331,17 @@ abstract class TierWriterBase(
   def takeBufferInternal(): CompositeByteBuf
 
   def destroy(ioException: IOException, waitForFlush: Boolean = true): Unit = {
-    if (!closed) {
+    if (destroyed) return
+    val needsClose = !closed
+    if (needsClose) {
       closed = true
       if (!notifier.hasException) {
         notifier.setException(ioException)
       }
-      Utils.tryLogNonFatalError(metaHandler.beforeDestroy())
       returnBuffer(true)
-      closeResource(waitForFlush)
     }
-
-    if (!destroyed) {
-      destroyed = true
-      cleanLocalOrDfsFiles(deferRollback = !waitForFlush)
-    }
+    destroyed = true
+    destroyResources(needsClose, waitForFlush)
   }
 
   /**
@@ -381,7 +378,12 @@ abstract class TierWriterBase(
 
   def closeResource(waitForFlush: Boolean): Unit = {}
 
-  def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {}
+  protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
+    if (needsClose) {
+      Utils.tryLogNonFatalError(metaHandler.beforeDestroy())
+      closeResource(waitForFlush)
+    }
+  }
 
   def returnBufferInternal(destroy: Boolean): Unit
 
@@ -676,8 +678,9 @@ class LocalTierWriter(
     }
   }
 
-  override def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {
-    try {
+  override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
+    def finish(): Unit = {
+      super.destroyResources(needsClose, waitForFlush)
       if (committed) {
         reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
       } else {
@@ -688,11 +691,15 @@ class LocalTierWriter(
           pendingClose != null
         }
         if (!waitingForClose) {
-          // Device notifications run under the device monitor, even for an idle writer.
-          if (deferRollback) storageManager.deferRollback(rollback)
+          if (!waitForFlush) storageManager.deferRollback(rollback)
           else rollback.deleteOrKeep(storageManager, failOnError = false)
         }
       }
+    }
+    try {
+      // Even an idle writer can block on the final data or index snapshot. Keep both
+      // channels and the reservation together until close completes off the device monitor.
+      if (waitForFlush) finish() else storageManager.deferClose(finish())
     } finally {
       partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
         partitionDataWriterContext.getPartitionDataWriter)
@@ -987,7 +994,8 @@ class DfsTierWriter(
     }
   }
 
-  override def cleanLocalOrDfsFiles(deferRollback: Boolean): Unit = {
+  override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
+    super.destroyResources(needsClose, waitForFlush)
     dfsFileInfo.deleteAllFiles(hadoopFs)
   }
 

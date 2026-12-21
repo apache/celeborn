@@ -249,8 +249,14 @@ public class PartitionDataWriter implements DeviceObserver {
     if (newTierWriter == null) {
       throw new CelebornIOException("No evict policy for " + this);
     }
+    boolean committed = currentTierWriter.committed();
     currentTierWriter.evict(newTierWriter);
     currentTierWriter = newTierWriter;
+    if (committed) {
+      // Graceful shutdown must finish the new tier before checkpointing the memory file.
+      // Its pushes have already drained when the memory tier was committed.
+      newTierWriter.close(false);
+    }
   }
 
   private void stopWriteAdmission() {

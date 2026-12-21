@@ -32,6 +32,7 @@ import org.mockito.Mockito;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.DiskFileInfo;
+import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.MapFileMeta;
 import org.apache.celeborn.common.meta.MemoryFileInfo;
 import org.apache.celeborn.common.meta.ReduceFileMeta;
@@ -48,7 +49,7 @@ public class PartitionDataWriterSuiteUtils {
         true,
         new ReduceFileMeta(conf.shuffleChunkSize()),
         new File(dir, UUID.randomUUID().toString()).getAbsolutePath(),
-        StorageInfo.Type.HDD,
+        new DiskInfo("/", Long.MAX_VALUE, 0L, 0L, 0L, StorageInfo.Type.HDD),
         dir,
         new LocalFileReservation.Shuffle(new StampedLock()));
   }

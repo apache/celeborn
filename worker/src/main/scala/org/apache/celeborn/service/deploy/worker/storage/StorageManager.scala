@@ -125,7 +125,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     localDisksSnapshot().filter(_.isHealthy).flatMap(_.dirs)
 
   private def canClean(disk: DiskInfo): Boolean =
-    disk != null && (disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE)
+    disk != null && disk.synchronized {
+      disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE
+    }
 
   private val applicationDirectoryLock = new Object
   private[worker] val localFileLocks = new LocalFileReservation.Locks
@@ -631,14 +633,20 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (shuffleDiskFileInfos != null) {
       shuffleDiskFileInfos.remove(fileName, fileInfo)
     }
-    DiscardedFile(shuffleKey, fileInfo).deleteOrKeep(this)
+    val entry = DiscardedFile(shuffleKey, fileInfo)
+    fileInfo match {
+      case local: LocalFileReservation
+          if Thread.currentThread().isInterrupted || !canClean(local.disk) =>
+        deferRollback(entry)
+      case _ => entry.deleteOrKeep(this)
+    }
   }
 
   def keepUndeletedDiscardedFile(entry: DiscardedFile): Unit = {
     undeletedDiscardedFiles.put(entry.fileInfo.getFilePath, entry)
   }
 
-  // Never make a shared flusher wait for the shuffle cleanup lock. Keep the entry
+  // Never make a shared flusher or creator wait for the shuffle cleanup lock. Keep the entry
   // available for same-name reuse and expiry even if the disk cleaner has stopped.
   private[storage] def deferRollback(entry: DiscardedFile): Unit = {
     val path = entry.fileInfo.getFilePath
@@ -665,17 +673,19 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   private def retryDelete(path: String, entry: DiscardedFile): Unit = {
     // Keep the reservation for a later sweep or same-name retry after the disk recovers.
-    if (!entry.fileInfo.isDFS) {
-      val mountPoint = DeviceInfo.getMountPoint(path, mountPoints)
-      if (!canClean(diskInfos.get(mountPoint))) return
-    }
-    entry.withCleanup {
-      if (entry.fileInfo.isDFS) {
+    if (entry.fileInfo.isDFS) {
+      entry.synchronized {
         // Claim a shared path only once at expiry. Another Worker may reuse it afterwards.
         if (undeletedDiscardedFiles.remove(path, entry)) entry.delete()
-      } else if (undeletedDiscardedFiles.get(path) eq entry) {
-        entry.delete()
-        undeletedDiscardedFiles.remove(path, entry)
+      }
+    } else {
+      val mountPoint = DeviceInfo.getMountPoint(path, mountPoints)
+      if (!canClean(diskInfos.get(mountPoint))) return
+      LocalFileReservation.requireReservation(entry.fileInfo).withRetryCleanup {
+        if ((undeletedDiscardedFiles.get(path) eq entry) && canClean(diskInfos.get(mountPoint))) {
+          entry.delete()
+          undeletedDiscardedFiles.remove(path, entry)
+        }
       }
     }
   }
@@ -914,6 +924,14 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   private val storageScheduler =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-storage-manager-scheduler")
 
+  // The disk operator may already be stopped by the same critical device notification.
+  private[storage] def deferClose(close: => Unit): Unit = {
+    try storageScheduler.execute(() => Utils.tryLogNonFatalError(close))
+    catch {
+      case _: RejectedExecutionException => Utils.tryLogNonFatalError(close)
+    }
+  }
+
   storageScheduler.scheduleWithFixedDelay(
     new Runnable {
       override def run(): Unit = {
@@ -1142,10 +1160,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           conf.workerGracefulShutdownFlusherShutdownTimeoutMs.milliseconds)
       }
     }
-    storageScheduler.shutdownNow()
     if (null != deviceMonitor) {
       deviceMonitor.close()
     }
+    // Let already submitted channel closes finish.
+    storageScheduler.shutdown()
 
     if (s3MultipartUploadHandlerSharedState != null)
       s3MultipartUploadHandlerSharedState.close()
@@ -1481,29 +1500,38 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           try {
             retryDeleteDiscardedFile(filePath)
             val fileMeta = getFileMeta(partitionType, mountPoint, conf.shuffleChunkSize)
-            val storageType = diskInfos.get(mountPoint).storageType
-            val diskFileInfo = new LocalFileReservation(
-              userIdentifier,
-              partitionSplitEnabled,
-              fileMeta,
-              filePath,
-              storageType,
-              dir,
-              localFileLocks.shuffle(dir, appId, shuffleId))
-            logInfo(s"created file at $filePath")
-            diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-              fileName,
-              diskFileInfo)
-            return (
-              localFlushers.get(mountPoint),
-              diskFileInfo,
-              dir)
+            val directory = localFileLocks.shuffle(dir, appId, shuffleId)
+            val reserved = directory.withReservation {
+              // The selected disk may have failed while we waited for cleanup.
+              Option(diskInfos.get(mountPoint)).filter(d => d.synchronized(d.isHealthy)).map {
+                disk =>
+                  val info = new LocalFileReservation(
+                    userIdentifier,
+                    partitionSplitEnabled,
+                    fileMeta,
+                    filePath,
+                    disk,
+                    dir,
+                    directory)
+                  diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, info)
+                  info
+              }
+            }
+            reserved match {
+              case Some(info) =>
+                logInfo(s"created file at $filePath")
+                return (localFlushers.get(mountPoint), info, dir)
+              case None =>
+                exception =
+                  new IOException(s"Disk $mountPoint became unavailable during reservation")
+            }
           } catch {
             // StoragePolicy logs the failure, or aggregates it for an eviction.
             case fe: FileAlreadyExistsException =>
               logDebug("Failed to create fileWriter because of existed file", fe)
               throw fe
             case invalid: LocalShuffleFileOperations.InvalidStoragePathException => throw invalid
+            case interrupted: InterruptedException => throw interrupted
             case t: Throwable =>
               logDebug(
                 s"Create FileWriter for ${file.getAbsolutePath} of mount $mountPoint " +
@@ -1560,12 +1588,14 @@ object StorageManager extends Logging {
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
 
   final private[worker] case class DiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo) {
-    def withCleanup[T](f: => T): T = fileInfo match {
-      case local: LocalFileReservation => local.withCleanup(f)
-      case _ => synchronized(f)
+    def deleteOrKeep(manager: StorageManager, failOnError: Boolean = true): Unit = fileInfo match {
+      case local: LocalFileReservation =>
+        // A creator or a device notification may be waiting for this writer.
+        if (!local.tryRollback(deleteNow(manager, failOnError))) manager.deferRollback(this)
+      case _ => synchronized(deleteNow(manager, failOnError))
     }
 
-    def deleteOrKeep(manager: StorageManager, failOnError: Boolean = true): Unit = withCleanup {
+    private def deleteNow(manager: StorageManager, failOnError: Boolean): Unit = {
       try delete()
       catch {
         case NonFatal(e) =>

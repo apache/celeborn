@@ -31,8 +31,7 @@ import scala.util.control.NonFatal
 import com.google.common.collect.MapMaker
 
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, FileMeta}
-import org.apache.celeborn.common.protocol.StorageInfo
+import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, FileMeta}
 
 /** Only live local writers need file identities. Recovered metadata never authorizes rollback. */
 final private[worker] class LocalFileReservation(
@@ -40,38 +39,42 @@ final private[worker] class LocalFileReservation(
     split: Boolean,
     meta: FileMeta,
     path: String,
-    storage: StorageInfo.Type,
+    val disk: DiskInfo,
     workingDir: File,
     directory: LocalFileReservation.Shuffle)
-  extends DiskFileInfo(user, split, meta, path, storage) {
+  extends DiskFileInfo(user, split, meta, path, disk.storageType) {
 
-  private val data = directory.withFiles {
-    LocalShuffleFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
-  }
+  // The caller holds the reservation locks through registration in StorageManager.
+  private val data = LocalShuffleFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
   private var index: LocalShuffleFileOperations.FileIdentity = _
 
   def openDataFile(): FileChannel = directory.withFiles {
     LocalShuffleFileOperations.openFile(workingDir.toPath, getFile.toPath, data)
   }
 
-  def createIndexFile(): FileChannel = directory.withFiles {
+  def createIndexFile(): FileChannel = directory.withReservation {
+    // The disk can fail between data file creation and acquiring the index reservation.
+    if (!disk.synchronized(disk.isHealthy)) {
+      throw new IOException(
+        s"Disk ${disk.mountPoint} became unavailable before creating $getIndexPath")
+    }
     val file = Paths.get(getIndexPath)
     index = LocalShuffleFileOperations.createIndexFile(workingDir.toPath, file)
     LocalShuffleFileOperations.openFile(workingDir.toPath, file, index)
   }
 
-  def writeData(write: => Unit): Unit = writeFile(getFile.toPath, data)(write)
+  def writeData(write: => Unit): Unit = withChannel(getFile.toPath, data)(write)
 
-  def writeIndex(write: => Unit): Unit = writeFile(Paths.get(getIndexPath), index)(write)
+  def writeIndex(write: => Unit): Unit = withChannel(Paths.get(getIndexPath), index)(write)
 
-  private def writeFile(
+  private def withChannel(
       path: => Path,
-      owner: LocalShuffleFileOperations.FileIdentity)(write: => Unit): Unit = {
+      owner: LocalShuffleFileOperations.FileIdentity)(operation: => Unit): Unit = {
     // An interrupt closes the channel before we can take the usual snapshot. An optimistic
-    // stamp detects cleanup during the write without blocking it on disk I/O.
+    // stamp detects cleanup during a write, force or size lookup without blocking disk I/O.
     val appStamp = directory.application.tryOptimisticRead()
     val shuffleStamp = directory.tryOptimisticRead()
-    try write
+    try operation
     catch {
       case e: ClosedByInterruptException =>
         try {
@@ -87,13 +90,29 @@ final private[worker] class LocalFileReservation(
     }
   }
 
-  def closeDataFile(channel: FileChannel): Unit =
+  def closeDataFile(channel: FileChannel): Unit = withChannel(getFile.toPath, data) {
     LocalShuffleFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
+  }
 
-  def closeIndexFile(channel: FileChannel): Unit =
+  def closeIndexFile(channel: FileChannel): Unit = withChannel(Paths.get(getIndexPath), index) {
     LocalShuffleFileOperations.closeFile(workingDir.toPath, Paths.get(getIndexPath), index, channel)
+  }
 
   def withCleanup[T](f: => T): T = directory.withCleanup(f)
+
+  def tryRollback(f: => Unit): Boolean = {
+    val app = directory.application.tryReadLock()
+    if (app == 0L) return false
+    try {
+      val shuffle = directory.tryWriteLock()
+      if (shuffle == 0L) return false
+      try f
+      finally directory.unlockWrite(shuffle)
+      true
+    } finally directory.application.unlockRead(app)
+  }
+
+  def withRetryCleanup[T](f: => T): T = directory.withReservation(f, exclusive = true)
 
   def commit(publish: => Unit): Unit = directory.withFiles {
     // Earlier flushes may have used open handles whose paths have since disappeared or changed.
@@ -126,6 +145,13 @@ private[worker] object LocalFileReservation {
   // Cache the lock itself. The read/write views must retain the weakly cached value
   // through unlock, even when a cleanup task has no live reservation.
   final class Shuffle(val application: StampedLock) extends StampedLock {
+    // ReserveSlots can cancel a creator waiting to reserve a file or retry its old rollback.
+    def withReservation[T](f: => T, exclusive: Boolean = false): T = {
+      val lock = if (exclusive) asWriteLock() else asReadLock()
+      withLock(application.asReadLock(), interruptible = true)(
+        withLock(lock, interruptible = true)(f))
+    }
+
     def withFiles[T](f: => T): T =
       withLock(application.asReadLock())(withLock(asReadLock())(f))
 
@@ -169,8 +195,15 @@ private[worker] object LocalFileReservation {
     case _ => throw new IOException(s"Missing local reservation for ${info.getFilePath}")
   }
 
-  private def withLock[T](lock: Lock)(f: => T): T = {
-    lock.lock()
+  private def withLock[T](lock: Lock, interruptible: Boolean = false)(f: => T): T = {
+    if (interruptible) {
+      try lock.lockInterruptibly()
+      catch {
+        case e: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw e
+      }
+    } else lock.lock()
     try f
     finally lock.unlock()
   }

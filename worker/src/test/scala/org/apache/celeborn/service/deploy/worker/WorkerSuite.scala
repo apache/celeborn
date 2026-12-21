@@ -84,7 +84,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
           false,
           new ReduceFileMeta(conf.shuffleChunkSize),
           file.toString,
-          StorageInfo.Type.HDD,
+          storage.localDisksSnapshot().find(_.dirs.contains(workingDir.toFile)).get,
           workingDir.toFile,
           storage.localFileLocks.shuffle(workingDir.toFile, appId, shuffleId))
         storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(key, info))
