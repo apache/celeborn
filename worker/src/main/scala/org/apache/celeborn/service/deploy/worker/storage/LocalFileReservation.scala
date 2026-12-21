@@ -18,7 +18,7 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
-import java.nio.channels.{ClosedByInterruptException, FileChannel}
+import java.nio.channels.{ClosedByInterruptException, ClosedChannelException, FileChannel}
 import java.nio.file.{Files, Path, Paths}
 import java.nio.file.attribute.BasicFileAttributes
 import java.text.Normalizer
@@ -46,7 +46,9 @@ final private[worker] class LocalFileReservation(
 
   // The caller holds the reservation locks through registration in StorageManager.
   private val data = LocalShuffleFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
-  private var index: LocalShuffleFileOperations.FileIdentity = _
+  @volatile private var index: LocalShuffleFileOperations.FileIdentity = _
+  private var indexClosing = false
+  private var indexWrites = 0
 
   def openDataFile(): FileChannel = directory.withFiles {
     LocalShuffleFileOperations.openFile(workingDir.toPath, getFile.toPath, data)
@@ -65,7 +67,15 @@ final private[worker] class LocalFileReservation(
 
   def writeData(write: => Unit): Unit = withChannel(getFile.toPath, data)(write)
 
-  def writeIndex(write: => Unit): Unit = withChannel(Paths.get(getIndexPath), index)(write)
+  def writeIndex(write: => Unit): Unit = {
+    val owner = synchronized {
+      if (indexClosing || index == null) throw new ClosedChannelException()
+      indexWrites += 1
+      index
+    }
+    try withChannel(Paths.get(getIndexPath), owner)(write)
+    finally synchronized { indexWrites -= 1 }
+  }
 
   private def withChannel(
       path: => Path,
@@ -94,13 +104,28 @@ final private[worker] class LocalFileReservation(
     LocalShuffleFileOperations.closeFile(workingDir.toPath, getFile.toPath, data, channel)
   }
 
-  def closeIndexFile(channel: FileChannel): Unit = withChannel(Paths.get(getIndexPath), index) {
-    LocalShuffleFileOperations.closeFile(workingDir.toPath, Paths.get(getIndexPath), index, channel)
+  def closeIndexFile(channel: FileChannel): Unit = {
+    val owner = synchronized {
+      indexClosing = true
+      index
+    }
+    withChannel(Paths.get(getIndexPath), owner) {
+      LocalShuffleFileOperations.closeFile(
+        workingDir.toPath,
+        Paths.get(getIndexPath),
+        owner,
+        channel)
+    }
   }
 
   def withCleanup[T](f: => T): T = directory.withCleanup(f)
 
+  // An interrupt closes the index channel before the event thread refreshes its snapshot.
+  // Leave the reservation available for retry instead of waiting with the shuffle lock held.
+  private def indexWritePending: Boolean = synchronized { indexWrites != 0 }
+
   def tryRollback(f: => Unit): Boolean = {
+    if (indexWritePending) return false
     val app = directory.application.tryReadLock()
     if (app == 0L) return false
     try {
@@ -112,7 +137,9 @@ final private[worker] class LocalFileReservation(
     } finally directory.application.unlockRead(app)
   }
 
-  def withRetryCleanup[T](f: => T): T = directory.withReservation(f, exclusive = true)
+  def withRetryCleanup(f: => Unit): Unit = {
+    if (!indexWritePending) directory.withReservation(f, exclusive = true)
+  }
 
   def commit(publish: => Unit): Unit = directory.withFiles {
     // Earlier flushes may have used open handles whose paths have since disappeared or changed.

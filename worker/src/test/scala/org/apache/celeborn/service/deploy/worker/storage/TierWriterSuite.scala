@@ -32,8 +32,8 @@ import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.util.Progressable
+import org.mockito.{ArgumentCaptor, Mockito}
 import org.mockito.ArgumentMatchersSugar.{any, eqTo}
-import org.mockito.Mockito
 import org.mockito.MockitoSugar
 import org.mockito.MockitoSugar.when
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
@@ -607,6 +607,28 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
           localTierWriter.close()
         }
     }
+  }
+
+  test("a delayed device notification cannot destroy a later eviction to the same disk") {
+    val manager = Mockito.mock(classOf[StorageManager])
+    val policy = Mockito.mock(classOf[StoragePolicy])
+    val writer = partitionDataWriterOver(prepareMemoryWriter, policy, manager)
+    val previous = Mockito.mock(classOf[DiskFileInfo])
+    when(manager.getDiskFileInfo(any[String], any[String])).thenReturn(previous)
+    writer.notifyError("disk1", DiskStatus.CRITICAL_ERROR)
+    val close = ArgumentCaptor.forClass(classOf[Runnable])
+    Mockito.verify(manager).deferClose(close.capture())
+
+    val retry = prepareLocalTierWriter(false)
+    when(policy.getEvictedFileWriter(
+      any[TierWriterBase],
+      any[PartitionDataWriterContext],
+      any[AtomicInteger],
+      any[FlushNotifier])).thenReturn(retry)
+    writer.evict(false)
+    close.getValue.run()
+    assert(!writer.isClosed && writer.getException == null)
+    writer.close()
   }
 
   test("a device error does not destroy a memory file") {

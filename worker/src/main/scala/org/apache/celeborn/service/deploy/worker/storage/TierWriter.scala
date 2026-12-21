@@ -64,7 +64,9 @@ abstract class TierWriterBase(
   private val chunkSize: Long = conf.shuffleChunkSize
   val flushLock: AnyRef = new AnyRef
 
-  @volatile var closed: Boolean = false
+  @volatile private var closeStarted = false
+  @volatile private var deviceFailed = false
+  def closed: Boolean = closeStarted || deviceFailed
   @volatile private var destroyed: Boolean = false
   @volatile var committed: Boolean = false
 
@@ -148,12 +150,11 @@ abstract class TierWriterBase(
     ensureNotClosed()
     var failure: Throwable = null
     try {
-      if (waitForPendingWrites) {
-        waitOnNoPendingWrites()
-      } else {
+      if (waitForPendingWrites) waitOnNoPendingWrites()
+      synchronized {
         notifier.checkException()
+        closeStarted = true
       }
-      closed = true
       finalFlush()
       metaHandler.afterClose()
       waitOnNoPending(notifier.numPendingFlushes, true)
@@ -330,11 +331,20 @@ abstract class TierWriterBase(
 
   def takeBufferInternal(): CompositeByteBuf
 
+  // Stop new writes on the monitor thread, without waiting for the writer's I/O. A close
+  // already in progress owns the commit decision. The deferred task rechecks it under the writer lock.
+  def markDeviceFailed(error: IOException): Boolean = synchronized {
+    if (committed || destroyed || deviceFailed) return false
+    deviceFailed = true
+    if (!closeStarted) notifier.exception.compareAndSet(null, error)
+    true
+  }
+
   def destroy(ioException: IOException, waitForFlush: Boolean = true): Unit = {
     if (destroyed) return
-    val needsClose = !closed
+    val needsClose = !closeStarted
     if (needsClose) {
-      closed = true
+      closeStarted = true
       if (!notifier.hasException) {
         notifier.setException(ioException)
       }
@@ -352,7 +362,7 @@ abstract class TierWriterBase(
    * attempted, even when an earlier one fails.
    */
   def discard(): Unit = {
-    closed = true
+    closeStarted = true
     destroyed = true
     val cleanup = new CleanupSteps
     cleanup.attempt(metaHandler.beforeDestroy())
@@ -679,7 +689,7 @@ class LocalTierWriter(
   }
 
   override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
-    def finish(): Unit = {
+    try {
       super.destroyResources(needsClose, waitForFlush)
       if (committed) {
         reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
@@ -695,11 +705,6 @@ class LocalTierWriter(
           else rollback.deleteOrKeep(storageManager, failOnError = false)
         }
       }
-    }
-    try {
-      // Even an idle writer can block on the final data or index snapshot. Keep both
-      // channels and the reservation together until close completes off the device monitor.
-      if (waitForFlush) finish() else storageManager.deferClose(finish())
     } finally {
       partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
         partitionDataWriterContext.getPartitionDataWriter)

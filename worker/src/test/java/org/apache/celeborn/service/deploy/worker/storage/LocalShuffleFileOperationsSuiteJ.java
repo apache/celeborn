@@ -117,6 +117,50 @@ public class LocalShuffleFileOperationsSuiteJ {
   }
 
   @Test
+  public void rollbackAfterFailedLookupsReleasesOnlyTheOriginalEmptyFile() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path data = root.resolve("app/0/data");
+    Path index = data.resolveSibling("data.index");
+    for (boolean replace : new boolean[] {false, true}) {
+      for (Path file : new Path[] {data, index}) {
+        LocalShuffleFileOperations.FileIdentity owner =
+            file.equals(data)
+                ? LocalShuffleFileOperations.createDataFile(root, file)
+                : LocalShuffleFileOperations.createIndexFile(root, file);
+        try (FileChannel channel = LocalShuffleFileOperations.openFile(root, file, owner)) {
+          assertThrows(
+              NoSuchFileException.class,
+              () ->
+                  LocalShuffleFileOperations.closeFile(
+                      root, root.resolve("missing"), owner, channel));
+        }
+        if (replace) {
+          Files.move(file, file.resolveSibling(file.getFileName() + ".old"));
+          Files.createFile(file);
+        }
+        LocalShuffleFileOperations.deleteFile(root, file, owner);
+        assertEquals(replace, Files.exists(file));
+      }
+    }
+  }
+
+  @Test
+  public void invalidPathOnCloseRetryIsNotATransientLookupFailure() throws IOException {
+    Path root = temp.newFolder("disk").toPath();
+    Path file = root.resolve("app/0/data");
+    LocalShuffleFileOperations.FileIdentity owner =
+        LocalShuffleFileOperations.createDataFile(root, file);
+    Path path = Mockito.mock(Path.class);
+    Mockito.when(path.toAbsolutePath()).thenReturn(root.resolve("missing"), root);
+    try (FileChannel channel = LocalShuffleFileOperations.openFile(root, file, owner)) {
+      assertThrows(
+          LocalShuffleFileOperations.InvalidStoragePathException.class,
+          () -> LocalShuffleFileOperations.closeFile(root, path, owner, channel));
+      assertFalse(channel.isOpen());
+    }
+  }
+
+  @Test
   public void rollbackAfterFailedLookupKeepsFilesCreatedInTheSameClockTick() throws IOException {
     Path root = temp.newFolder("disk").toPath();
     Path file = root.resolve("app/0/data");

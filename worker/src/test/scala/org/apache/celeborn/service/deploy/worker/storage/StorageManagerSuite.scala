@@ -44,6 +44,7 @@ import org.scalatest.time.{Millis, Span}
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
+import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.source.Role
@@ -179,7 +180,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         val writers =
           try {
             singleton.when[MemoryManager](() => MemoryManager.instance()).thenReturn(memory)
-            (1 to 3).map { id =>
+            (1 to 4).map { id =>
               localWriter(manager, "app", PartitionType.REDUCE, id = id, memory = true)
             }
           } finally singleton.close()
@@ -192,6 +193,17 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         // The second eviction will fail to reserve its path. The third writer is still open.
         assert(writers(1).close() == 0)
         Files.createFile(manager.healthyLocalWorkingDirs().head.toPath.resolve("app/1/2-0-0"))
+
+        // The memory tier and the target share the notifier. Fail the target's final close.
+        val last = writers(3)
+        assert(last.close() == 0)
+        val error = new IOException("eviction flush failed")
+        currentTier(last).notifier.setException(error)
+        assert(intercept[CelebornIOException](last.evict(false)).getCause eq error)
+        val target = last.getDiskFileInfo.getFile
+        assert(!target.exists())
+        assert(manager.getFileInfo("app-1", "4-0-0") == null)
+        assert(!manager.workingDirWriters.values().asScala.exists(_.containsKey(target.getPath)))
       }
       withWorker { manager =>
         assert(manager.getFileInfo("app-1", "0-0-0") != null)
@@ -199,6 +211,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(Files.readAllBytes(evicted.getFile.toPath).sameElements(bytes))
         assert(manager.getFileInfo("app-1", "2-0-0") == null)
         assert(manager.getFileInfo("app-1", "3-0-0") == null)
+        assert(manager.getFileInfo("app-1", "4-0-0") == null)
       }
     } finally {
       if (initialize) {
@@ -616,11 +629,14 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  private def localTier(writer: PartitionDataWriter): LocalTierWriter = {
+  private def currentTier(writer: PartitionDataWriter): TierWriterBase = {
     val field = classOf[PartitionDataWriter].getDeclaredField("currentTierWriter")
     field.setAccessible(true)
-    field.get(writer).asInstanceOf[LocalTierWriter]
+    field.get(writer).asInstanceOf[TierWriterBase]
   }
+
+  private def localTier(writer: PartitionDataWriter): LocalTierWriter =
+    currentTier(writer).asInstanceOf[LocalTierWriter]
 
   private def flushBlock(writer: PartitionDataWriter)(beforeWrite: => Unit): Unit = {
     val buffer = new CompositeByteBuf(UnpooledByteBufAllocator.DEFAULT, false, 16) {
@@ -744,9 +760,10 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test(
-    "a stalled idle writer snapshot does not block critical or healthy notifications") {
+    "a stalled snapshot does not block device notifications, periodic cleanup or another close") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val writer = localWriter(manager, "idle", PartitionType.REDUCE)
+      val other = localWriter(manager, "second", PartitionType.REDUCE)
       val file = writer.getDiskFileInfo.getFile
       val root = manager.healthyLocalWorkingDirs().head
       val disk = manager.localDisksSnapshot().head
@@ -770,6 +787,14 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
               device.notifyObserversOnError(List(disk.mountPoint), DiskStatus.CRITICAL_ERROR)
           }).get(5, TimeUnit.SECONDS)
           assert(lookup.await(5, TimeUnit.SECONDS))
+          other.notifyError(disk.mountPoint, DiskStatus.CRITICAL_ERROR)
+          assert(other.isClosed && !other.tryIncrementPendingWrites())
+          manager.storageScheduler.submit(new Runnable {
+            override def run(): Unit = manager.cleanupExpiredAppDirs(0L)
+          }).get(5, TimeUnit.SECONDS)
+          Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+            assert(manager.undeletedDiscardedFiles.containsKey(other.getFilePath))
+          }
           executor.submit(new Runnable {
             override def run(): Unit = device.notifyObserversOnHealthy(disk.mountPoint)
           }).get(5, TimeUnit.SECONDS)
@@ -785,9 +810,44 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         if (!disk.isHealthy) device.notifyObserversOnHealthy(disk.mountPoint)
         executor.shutdownNow()
       }
+      manager.cleanFile("second-1", "0-0-0")
+      localWriter(manager, "second", PartitionType.REDUCE)
       manager.cleanFile("idle-1", "0-0-0")
       val next = localWriter(manager, "idle", PartitionType.REDUCE)
       assert(next.getDiskFileInfo.getFile == file && manager.undeletedDiscardedFiles.isEmpty)
+    }
+  }
+
+  test("device errors do not wait for a writer or roll back its successful commit") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      val mount = manager.localDisksSnapshot().head.mountPoint
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        for (commit <- Seq(false, true)) {
+          val writer = localWriter(manager, s"busy-$commit", PartitionType.REDUCE)
+          val file = writer.getDiskFileInfo.getFile
+          val (real, channel) = mockFlushedChannel(writer)
+          def notifyDevice(): Unit = executor.submit(new Runnable {
+            override def run(): Unit = writer.notifyError(mount, DiskStatus.CRITICAL_ERROR)
+          }).get(5, TimeUnit.SECONDS)
+          if (commit) {
+            Mockito.doAnswer { _: InvocationOnMock =>
+              notifyDevice()
+              real.size()
+            }.when(channel).size()
+            assert(writer.close() > 0)
+            assert(file.exists() && localTier(writer).committed && writer.getException == null)
+          } else {
+            writer.synchronized {
+              notifyDevice()
+              assert(writer.isClosed && !writer.tryIncrementPendingWrites())
+            }
+            Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+              assert(!real.isOpen && !file.exists())
+            }
+          }
+        }
+      } finally executor.shutdownNow()
     }
   }
 
@@ -1162,6 +1222,49 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
   test("rollback of an interrupted MAP index write only removes the original index") {
     checkInterruptedIndex(interruptSync = false)
+  }
+
+  test("rollback leaves an interrupted MAP index retryable until its snapshot is recorded") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        for (segment <- Seq(false, true)) {
+          val app = s"concurrent-index-$segment"
+          val writer = localWriter(manager, app, PartitionType.MAP, segment)
+          val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
+          handler.pushDataHandShake(256, 32)
+          if (segment) handler.handleEvent(
+            PbSegmentStart.newBuilder().setSubPartitionId(0).setSegmentId(0).build())
+          val finish = PbRegionFinish.newBuilder().build()
+          writeMapRegion(writer, handler, 0)
+          writer.handleEvents(finish)
+          val index = new File(writer.getDiskFileInfo.getIndexPath)
+          assert(index.length() == 4096)
+          writeMapRegion(writer, handler, 1)
+          val real = handler.indexChannel
+          handler.indexChannel = Mockito.mock(
+            classOf[FileChannel],
+            org.mockito.AdditionalAnswers.delegatesTo[FileChannel](real))
+          Mockito.doAnswer { invocation: InvocationOnMock =>
+            Thread.currentThread().interrupt()
+            try Int.box(real.write(invocation.getArgument[ByteBuffer](0)))
+            catch {
+              case error: ClosedByInterruptException =>
+                Thread.interrupted()
+                // The channel is already closed, but writeIndex has not seen the exception yet.
+                executor.submit(new Runnable {
+                  override def run(): Unit = manager.cleanFile(s"$app-1", "0-0-0")
+                }).get(5, TimeUnit.SECONDS)
+                assert(manager.undeletedDiscardedFiles.containsKey(writer.getFilePath))
+                throw error
+            }
+          }.when(handler.indexChannel).write(any[ByteBuffer])
+          intercept[ClosedByInterruptException](writer.handleEvents(finish))
+          val next = localWriter(manager, app, PartitionType.MAP, segment)
+          assert(index.length() == 0 && next.close() == 0)
+        }
+      } finally executor.shutdownNow()
+    }
   }
 
   test("an interrupted data fsync also closes and rolls back the MAP index") {

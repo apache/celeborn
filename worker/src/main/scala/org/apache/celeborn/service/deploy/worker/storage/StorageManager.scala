@@ -714,15 +714,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       }
     }
 
-    val diskShuffleMap = diskFileInfos.get(shuffleKey)
-    if (diskShuffleMap != null) {
-      val diskFileInfo = diskShuffleMap.get(fileName)
-      if (diskFileInfo != null) {
-        return diskFileInfo
-      }
-    }
+    getDiskFileInfo(shuffleKey, fileName)
+  }
 
-    null
+  private[storage] def getDiskFileInfo(shuffleKey: String, fileName: String): DiskFileInfo = {
+    val files = diskFileInfos.get(shuffleKey)
+    if (files == null) null else files.get(fileName)
   }
 
   // The writer ignores delete failures and is destroyed only once, so check and retry here.
@@ -921,16 +918,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
-  private val storageScheduler =
+  @VisibleForTesting
+  private[storage] val storageScheduler =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-storage-manager-scheduler")
 
-  // The disk operator may already be stopped by the same critical device notification.
-  private[storage] def deferClose(close: => Unit): Unit = {
-    try storageScheduler.execute(() => Utils.tryLogNonFatalError(close))
-    catch {
-      case _: RejectedExecutionException => Utils.tryLogNonFatalError(close)
-    }
-  }
+  private[storage] def deferClose(close: Runnable): Unit =
+    StorageManager.fileClosers.execute(() => Utils.tryLogNonFatalError(close.run()))
 
   storageScheduler.scheduleWithFixedDelay(
     new Runnable {
@@ -1034,7 +1027,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (dir.exists()) {
       threadPool.submit(new Runnable {
         override def run(): Unit = {
-          localFileLocks.shuffle(root, appId, shuffleId).withCleanup(deleteDirectoryWithRetry(dir))
+          try {
+            localFileLocks.shuffle(root, appId, shuffleId).withCleanup(deleteDirectoryWithRetry(
+              dir))
+          } catch {
+            case NonFatal(e) => logWarning(s"Failed to clean shuffle directory $dir", e)
+          }
         }
       })
     }
@@ -1163,7 +1161,6 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (null != deviceMonitor) {
       deviceMonitor.close()
     }
-    // Let already submitted channel closes finish.
     storageScheduler.shutdown()
 
     if (s3MultipartUploadHandlerSharedState != null)
@@ -1585,6 +1582,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 }
 
 object StorageManager extends Logging {
+  // Disk operators can already be stopped when a device error reaches the writers. Keep closes
+  // off the scheduler even during shutdown. Both daemon threads time out when idle.
+  private lazy val fileClosers =
+    ThreadUtils.newDaemonCachedThreadPool("worker-storage-file-closer", 2)
+
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
 
   final private[worker] case class DiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo) {

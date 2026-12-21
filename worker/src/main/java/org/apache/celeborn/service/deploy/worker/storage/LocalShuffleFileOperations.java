@@ -111,7 +111,7 @@ public final class LocalShuffleFileOperations {
       snapshot = attrs;
     }
 
-    void release() {
+    synchronized void release() {
       snapshot = null;
     }
 
@@ -121,15 +121,16 @@ public final class LocalShuffleFileOperations {
           && Objects.equals(snapshot.fileKey(), attrs.fileKey());
     }
 
-    private boolean matches(BasicFileAttributes attrs) {
+    private synchronized boolean matches(BasicFileAttributes attrs) {
       return sameFile(attrs)
           && snapshot.size() == attrs.size()
           && snapshot.lastModifiedTime().equals(attrs.lastModifiedTime())
           && snapshot.creationTime().equals(attrs.creationTime());
     }
 
-    private boolean ownsForRollback(BasicFileAttributes attrs) {
-      if (lookupFailureMillis == 0) return matches(attrs);
+    private synchronized boolean ownsForRollback(BasicFileAttributes attrs) {
+      // An unchanged empty reservation needs no timestamp inference after a failed lookup.
+      if (lookupFailureMillis == 0 || sizeOnLookupFailure == 0) return matches(attrs);
       // A recycled file key can also have the same creation time within a filesystem
       // clock tick. Leave recent files and files without a distinct birth time for expiry.
       long created = attrs.creationTime().toMillis();
@@ -181,12 +182,14 @@ public final class LocalShuffleFileOperations {
     BasicFileAttributes attrs = attributes(checkedPath(root, file, false));
     // Older providers can report mtime as creation time. Only the interrupted write may
     // refresh such a snapshot, and only if neither directory was cleaned in the meantime.
-    if (attrs.fileKey() != null
-        && owner.sameFile(attrs)
-        && (owner.snapshot.creationTime().equals(attrs.creationTime())
-            || (attrs.creationTime().equals(attrs.lastModifiedTime())
-                && noCleanupDuringWrite.getAsBoolean()))) {
-      owner.snapshot = attrs;
+    synchronized (owner) {
+      if (attrs.fileKey() != null
+          && owner.sameFile(attrs)
+          && (owner.snapshot.creationTime().equals(attrs.creationTime())
+              || (attrs.creationTime().equals(attrs.lastModifiedTime())
+                  && noCleanupDuringWrite.getAsBoolean()))) {
+        owner.snapshot = attrs;
+      }
     }
   }
 
@@ -204,22 +207,28 @@ public final class LocalShuffleFileOperations {
         // Retry the entire lookup once while the channel still pins the file key.
         try {
           attrs = attributes(checkedPath(root, file, false));
+        } catch (InvalidStoragePathException invalid) {
+          throw invalid;
         } catch (IOException retryFailure) {
-          owner.sizeOnLookupFailure = size;
-          owner.lookupFailureMillis = System.currentTimeMillis();
+          synchronized (owner) {
+            owner.sizeOnLookupFailure = size;
+            owner.lookupFailureMillis = System.currentTimeMillis();
+          }
           lookupFailure.addSuppressed(retryFailure);
           throw lookupFailure;
         }
       }
       // An open handle pins the file key through the last write. A successful snapshot
       // requires an exact match on both commit and rollback.
-      if (!owner.sameFile(attrs)
-          || (attrs.fileKey() == null
-              && !owner.snapshot.creationTime().equals(attrs.creationTime()))
-          || attrs.size() != size) {
-        throw new InvalidStoragePathException("Shuffle file reservation changed at " + file);
+      synchronized (owner) {
+        if (!owner.sameFile(attrs)
+            || (attrs.fileKey() == null
+                && !owner.snapshot.creationTime().equals(attrs.creationTime()))
+            || attrs.size() != size) {
+          throw new InvalidStoragePathException("Shuffle file reservation changed at " + file);
+        }
+        owner.snapshot = attrs;
       }
-      owner.snapshot = attrs;
     }
   }
 
