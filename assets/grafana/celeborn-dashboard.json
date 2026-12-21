@@ -19481,7 +19481,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Slot requests to the master that failed after retry: per minute (left axis) and total count (right axis).",
+          "description": "Failed CommitFiles requests to workers per minute (left axis) and cumulative failures (right axis).",
           "fieldConfig": {
             "defaults": {
               "color": {

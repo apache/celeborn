@@ -19,6 +19,8 @@ package org.apache.celeborn.client.commit
 
 import java.nio.ByteBuffer
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, FutureTask, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.LongAdder
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
@@ -33,7 +35,7 @@ import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.time.SpanSugar.convertIntToGrainOfTime
 
 import org.apache.celeborn.CelebornFunSuite
-import org.apache.celeborn.client.{CommitManager, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
+import org.apache.celeborn.client.{CelebornClientSource, CommitManager, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
 import org.apache.celeborn.client.CommitManager.CommittedPartitionInfo
 import org.apache.celeborn.client.LifecycleManager.ShuffleAllocatedWorkers
 import org.apache.celeborn.client.listener.ShuffleCommitListener
@@ -492,6 +494,94 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
     val messages = ArgumentCaptor.forClass(classOf[Any])
     verify(remote.nettyEnv, times(count)).serialize(messages.capture())
     messages.getAllValues.asScala.toList
+  }
+
+  test("commit files failure is counted once per request, not once per retry") {
+    assert(commitFilesFailureCount(Seq(failedAsk, successAsk)) == 0)
+    assert(commitFilesFailureCount(Seq(failedAsk, failedAsk, failedAsk)) == 1)
+  }
+
+  private def failedAsk: () => Future[CommitFilesResponse] =
+    () => Future.failed(new RuntimeException("mock commit files failure"))
+
+  private def successAsk: () => Future[CommitFilesResponse] =
+    () => Future.successful(commitFilesResponse(StatusCode.SUCCESS))
+
+  private def commitFilesResponse(status: StatusCode): CommitFilesResponse =
+    CommitFilesResponse(
+      status,
+      List.empty[String].asJava,
+      List.empty[String].asJava,
+      List.empty[String].asJava,
+      List.empty[String].asJava)
+
+  private def commitFilesFailureCount(asks: Seq[() => Future[CommitFilesResponse]]): Int = {
+    val conf = new CelebornConf()
+      .set(CelebornConf.CLIENT_COMMIT_FILE_REQUEST_MAX_RETRY, 3)
+      .set(CelebornConf.CLIENT_COMMIT_FILE_REQUEST_RETRY_WAIT, 10L)
+    val rpcPool = ThreadUtils.newDaemonCachedThreadPool("test-commit-rpc")
+    val retryScheduler = ThreadUtils.newDaemonSingleThreadScheduledExecutor("test-commit-retry")
+    try {
+      val lifecycleManager = mock(classOf[LifecycleManager])
+      val handler = new ReducePartitionCommitHandler(
+        "test-app",
+        conf,
+        new ShuffleAllocatedWorkers(),
+        new CommittedPartitionInfo(),
+        new WorkerStatusTracker(conf, null),
+        rpcPool,
+        retryScheduler,
+        lifecycleManager)
+
+      val endpoint = mock(classOf[RpcEndpointRef])
+      val asked =
+        new java.util.concurrent.ConcurrentLinkedQueue[() => Future[CommitFilesResponse]]()
+      asks.foreach(asked.add)
+      when(endpoint.ask[CommitFilesResponse](any(), any())(any())).thenAnswer(
+        new Answer[Future[CommitFilesResponse]] {
+          override def answer(invocation: InvocationOnMock): Future[CommitFilesResponse] =
+            asked.poll().apply()
+        })
+      val workerInfo = worker("commit-target")
+      workerInfo.endpoint = endpoint
+
+      val committedInfo = ShuffleCommittedInfo(
+        JavaUtils.newConcurrentHashMap(),
+        JavaUtils.newConcurrentHashMap(),
+        JavaUtils.newConcurrentHashMap(),
+        JavaUtils.newConcurrentHashMap(),
+        JavaUtils.newConcurrentHashMap(),
+        JavaUtils.newConcurrentHashMap(),
+        JavaUtils.newConcurrentHashMap(),
+        new LongAdder,
+        new java.util.HashSet(),
+        new java.util.HashSet(),
+        new AtomicInteger(),
+        JavaUtils.newConcurrentHashMap())
+      val params = ArrayBuffer(CommitFilesParam(
+        workerInfo,
+        List("0-0").asJava,
+        List.empty[String].asJava))
+
+      handler.doParallelCommitFiles(
+        shuffleId,
+        committedInfo,
+        params,
+        JavaUtils.newConcurrentHashMap())
+
+      assert(asked.isEmpty, "every scripted ask should have been consumed")
+      mockitoCount(lifecycleManager)
+    } finally {
+      rpcPool.shutdownNow()
+      retryScheduler.shutdownNow()
+    }
+  }
+
+  private def mockitoCount(lifecycleManager: LifecycleManager): Int = {
+    val captor = ArgumentCaptor.forClass(classOf[String])
+    verify(lifecycleManager, org.mockito.Mockito.atLeast(0))
+      .incClientCounter(captor.capture(), any[Long]())
+    captor.getAllValues.asScala.count(_ == CelebornClientSource.COMMIT_FILES_FAILURE_COUNT)
   }
 
   private def newHandler(
