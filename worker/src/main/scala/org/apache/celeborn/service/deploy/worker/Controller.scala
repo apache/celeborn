@@ -240,13 +240,17 @@ private[deploy] class Controller(
 
     val pendingWriterCreations = ArrayBuffer.empty[CompletableFuture[Void]]
     val executor = if (reserveSlots) deferredPartitionOperationPool else cleanThreadPool
-    def run(): Unit = {
+    def checkRunning(): Unit = {
       if (deferredPartitionOperationPool.isShutdown || executor.isShutdown) {
         throw new RejectedExecutionException("Worker partition operations have stopped")
       }
+    }
+    def run(): Unit = {
+      checkRunning()
       operation(pendingWriterCreations)
     }
     val runWhenReady: java.util.function.Function[Void, CompletionStage[Void]] = _ => {
+      checkRunning()
       // An open or commit can start while destroy is queued or deleting an earlier file.
       // Stop admission for the entire batch on the cleaner, then yield until active I/O finishes.
       val pending =

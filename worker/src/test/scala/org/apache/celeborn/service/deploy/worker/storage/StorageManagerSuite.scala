@@ -23,7 +23,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ClosedByInterruptException, ClosedChannelException, FileChannel}
 import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException}
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
-import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, ExecutionException, Executor, Executors, LinkedBlockingQueue, RejectedExecutionException, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.JavaConverters._
@@ -1305,6 +1305,46 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("MAP index write and deferred close failures prevent commit but allow retry") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      for (segment <- Seq(false, true); failWrite <- Seq(true, false)) {
+        val app = s"index-handoff-$segment-$failWrite"
+        val writer = localWriter(manager, app, PartitionType.MAP, segment)
+        val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
+        handler.pushDataHandShake(256, 32)
+        if (segment) handler.handleEvent(
+          PbSegmentStart.newBuilder().setSubPartitionId(0).setSegmentId(0).build())
+        writeMapRegion(writer, handler, 0)
+        val real = handler.indexChannel
+        val failure = new IOException(if (failWrite) "index write failed" else "index close failed")
+        handler.indexChannel = Mockito.mock(
+          classOf[FileChannel],
+          org.mockito.AdditionalAnswers.delegatesTo[FileChannel](real))
+        Mockito.doAnswer { invocation: InvocationOnMock =>
+          // Request close while RegionFinish still owns the index write.
+          handler.beforeDestroy()
+          if (failWrite) throw failure
+          Int.box(real.write(invocation.getArgument[ByteBuffer](0)))
+        }.when(handler.indexChannel).write(any[ByteBuffer])
+        val finish = PbRegionFinish.newBuilder().build()
+        if (failWrite) {
+          assert(intercept[IOException](writer.handleEvents(finish)) eq failure)
+        } else {
+          Mockito.doAnswer { _: InvocationOnMock =>
+            real.close()
+            throw failure
+          }.when(handler.indexChannel).close()
+          writer.handleEvents(finish)
+        }
+        assert(!real.isOpen)
+        assert(intercept[IOException](writer.close()).getCause eq failure)
+        assert(!localTier(writer).committed && !manager.committedFileInfos.containsKey(s"$app-1"))
+        manager.cleanFile(s"$app-1", "0-0-0")
+        assert(localWriter(manager, app, PartitionType.MAP, segment).close() == 0)
+      }
+    }
+  }
+
   test("an interrupted data fsync also closes and rolls back the MAP index") {
     checkInterruptedIndex(interruptSync = true)
   }
@@ -2010,6 +2050,31 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           pool.shutdown()
           assert(pool.awaitTermination(20, TimeUnit.SECONDS))
         }
+      }
+    }
+  }
+
+  test("slot destruction rejected during shutdown does not prepare the writer") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val controller = newSlotController(manager, conf)
+      val writer = localWriter(manager, "stopping", PartitionType.REDUCE)
+      val primary = new WorkingPartition(localSlotLocation(0), writer)
+      controller.partitionLocationInfo.addPrimaryPartitions(
+        "stopping-1",
+        List[PartitionLocation](primary).asJava)
+      controller.deferredPartitionOperationPool =
+        ThreadUtils.newDaemonFixedThreadPool(1, "test-reserve")
+      controller.cleanThreadPool = ThreadUtils.newDaemonFixedThreadPool(1, "test-clean")
+      try {
+        controller.shutdown.set(true)
+        controller.deferredPartitionOperationPool.shutdown()
+        val context = mock[RpcCallContext]
+        controller.receiveAndReply(context)(destroySlot("stopping-1", primary))
+        Mockito.verify(context, Mockito.timeout(5000)).sendFailure(any[RejectedExecutionException])
+        assert(writer.close() == 0)
+      } finally {
+        controller.cleanThreadPool.shutdown()
+        assert(controller.cleanThreadPool.awaitTermination(5, TimeUnit.SECONDS))
       }
     }
   }

@@ -50,6 +50,7 @@ final private[worker] class LocalFileReservation(
   @volatile private var index: LocalShuffleFileOperations.FileIdentity = _
   private var indexClosing = false
   private var indexWrites = 0
+  private var indexFailure: Throwable = _
   private var pendingIndexClose: FileChannel = _
   private var pendingRollback: () => Unit = _
 
@@ -76,7 +77,7 @@ final private[worker] class LocalFileReservation(
       indexWrites += 1
       index
     }
-    try withChannel(Paths.get(getIndexPath), owner)(write)
+    try withIndexChannel(owner)(write)
     finally {
       val close = synchronized {
         indexWrites -= 1
@@ -94,6 +95,20 @@ final private[worker] class LocalFileReservation(
           if (retry != null) retry()
         }
       }
+    }
+  }
+
+  // A deferred close can snapshot a partial index. Keep the first error even after
+  // the last writer clears pendingIndexClose and rollback becomes safe.
+  private def withIndexChannel(owner: LocalShuffleFileOperations.FileIdentity)(
+      operation: => Unit): Unit = {
+    try withChannel(Paths.get(getIndexPath), owner)(operation)
+    catch {
+      case error: Throwable =>
+        synchronized {
+          if (indexFailure == null) indexFailure = error
+        }
+        throw error
     }
   }
 
@@ -142,7 +157,7 @@ final private[worker] class LocalFileReservation(
   private def finishIndexClose(
       channel: FileChannel,
       owner: LocalShuffleFileOperations.FileIdentity): Unit = {
-    withChannel(Paths.get(getIndexPath), owner) {
+    withIndexChannel(owner) {
       LocalShuffleFileOperations.closeFile(
         workingDir.toPath,
         Paths.get(getIndexPath),
@@ -157,8 +172,12 @@ final private[worker] class LocalFileReservation(
 
   private def indexClosePending: Boolean = synchronized { pendingIndexClose != null }
 
-  private def requireIndexClosed(): Unit = {
-    if (indexClosePending) throw new IOException(s"Index close still pending for $getIndexPath")
+  private def requireIndexClosed(forCommit: Boolean): Unit = synchronized {
+    if (pendingIndexClose != null)
+      throw new IOException(s"Index close still pending for $getIndexPath")
+    if (forCommit && indexFailure != null) {
+      throw new IOException(s"Failed to write or close $getIndexPath", indexFailure)
+    }
   }
 
   // Schedule deletion only after the final snapshot. Never wait for an event thread
@@ -187,12 +206,12 @@ final private[worker] class LocalFileReservation(
   }
 
   def withRetryCleanup(f: => Unit): Unit = {
-    requireIndexClosed()
+    requireIndexClosed(forCommit = false)
     directory.withReservation(f, exclusive = true)
   }
 
   def commit(publish: => Unit): Unit = directory.withFiles {
-    requireIndexClosed()
+    requireIndexClosed(forCommit = true)
     // Earlier flushes may have used open handles whose paths have since disappeared or changed.
     val size = LocalShuffleFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
     if (size != getFileLength) {
