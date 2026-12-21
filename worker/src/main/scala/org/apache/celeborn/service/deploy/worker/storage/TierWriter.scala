@@ -20,7 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{ByteArrayOutputStream, DataOutputStream, File, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters.asScalaBufferConverter
@@ -331,8 +331,7 @@ abstract class TierWriterBase(
 
   def takeBufferInternal(): CompositeByteBuf
 
-  // Stop new writes on the monitor thread, without waiting for the writer's I/O. A close
-  // already in progress owns the commit decision. The deferred task rechecks it under the writer lock.
+  // A close already in progress owns the commit decision.
   def markDeviceFailed(error: IOException): Boolean = synchronized {
     if (committed || destroyed || deviceFailed) return false
     deviceFailed = true
@@ -351,7 +350,9 @@ abstract class TierWriterBase(
       returnBuffer(true)
     }
     destroyed = true
-    destroyResources(needsClose, waitForFlush)
+    // A slot destroy or expiry can arrive before the device cleanup task. It must
+    // hand off the same failed channels instead of doing disk I/O on its caller.
+    destroyResources(needsClose, waitForFlush && !deviceFailed)
   }
 
   /**
@@ -563,12 +564,57 @@ class LocalTierWriter(
   private def reservation: LocalFileReservation =
     LocalFileReservation.requireReservation(diskFileInfo)
 
+  // Only allocate a signal if cleanup races the first open or commit. A final flush
+  // can open the channel inside close. A failed operation must also release cleanup.
+  private var fileOperations = 0
+  private var completion: CompletableFuture[Void] = _
+  private var slotDestroying = false
+
+  private[worker] def prepareForSlotDestroy(): CompletableFuture[Void] = synchronized {
+    slotDestroying = true
+    pendingFileIO
+  }
+
+  private[worker] def pendingFileIO: CompletableFuture[Void] = synchronized {
+    if (fileOperations == 0) return null
+    if (completion == null) completion = new CompletableFuture[Void]
+    completion
+  }
+
+  private def withFileIO[T](operation: => T): T = {
+    synchronized {
+      // A close already in progress may still open its channel for the final flush.
+      if (slotDestroying && fileOperations == 0) {
+        throw new AlreadyClosedException(s"Destroying partition file $filename")
+      }
+      fileOperations += 1
+    }
+    try operation
+    finally {
+      val done = synchronized {
+        fileOperations -= 1
+        if (fileOperations == 0) {
+          val signal = completion
+          completion = null
+          signal
+        } else null
+      }
+      if (done != null) done.complete(null)
+    }
+  }
+
   private def openChannel(): FileChannel = {
     if (channel == null) {
-      channel = reservation.openDataFile()
+      withFileIO {
+        notifier.checkException()
+        channel = reservation.openDataFile()
+      }
     }
     channel
   }
+
+  override def close(waitForPendingWrites: Boolean): Long =
+    withFileIO(super.close(waitForPendingWrites))
 
   val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
   val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
@@ -689,7 +735,7 @@ class LocalTierWriter(
   }
 
   override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
-    try {
+    def finish(): Unit = {
       super.destroyResources(needsClose, waitForFlush)
       if (committed) {
         reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
@@ -705,6 +751,13 @@ class LocalTierWriter(
           else rollback.deleteOrKeep(storageManager, failOnError = false)
         }
       }
+    }
+    try {
+      // Even an idle channel can stall on size or attributes. Hand off the I/O so it
+      // cannot hold the writer lock. Writers without channels can record rollback now.
+      if (needsClose && !waitForFlush && (channel != null || reservation.hasIndex)) {
+        storageManager.deferClose(reservation.disk.mountPoint, () => finish())
+      } else finish()
     } finally {
       partitionDataWriterContext.getDeviceMonitor.unregisterFileWriter(
         partitionDataWriterContext.getPartitionDataWriter)

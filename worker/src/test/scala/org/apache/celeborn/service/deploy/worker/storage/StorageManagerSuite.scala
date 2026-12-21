@@ -44,7 +44,7 @@ import org.scalatest.time.{Millis, Span}
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
-import org.apache.celeborn.common.exception.CelebornIOException
+import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.source.Role
@@ -53,7 +53,7 @@ import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles,
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
-import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource}
+import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource, WorkingPartition}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 trait MockitoHelper extends MockitoSugar {
@@ -759,50 +759,73 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
-  test(
-    "a stalled snapshot does not block device notifications, periodic cleanup or another close") {
+  test("stalled snapshots do not block device notifications, slot cleanup or buffer release") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
-      val writer = localWriter(manager, "idle", PartitionType.REDUCE)
       val other = localWriter(manager, "second", PartitionType.REDUCE)
-      val file = writer.getDiskFileInfo.getFile
+      val buffer = Unpooled.directBuffer(1024).writeZero(1024)
+      assert(other.tryIncrementPendingWrites())
+      try other.write(buffer)
+      finally buffer.release()
+      assert(buffer.refCnt() == 1)
       val root = manager.healthyLocalWorkingDirs().head
       val disk = manager.localDisksSnapshot().head
       val device = new ObservedDevice(disk.deviceInfo, conf, new WorkerSource(conf))
       device.diskInfos.put(disk.mountPoint, disk)
       device.addObserver(manager)
-      device.addObserver(writer)
       val executor = Executors.newSingleThreadExecutor()
-      val (real, channel) = mockFlushedChannel(writer)
-      val lookup = new CountDownLatch(1)
+      val lookup = new CountDownLatch(2)
       val release = new CountDownLatch(1)
-      Mockito.doAnswer { _: InvocationOnMock =>
-        lookup.countDown()
-        assert(release.await(20, TimeUnit.SECONDS))
-        real.size()
-      }.when(channel).size()
+      val writers =
+        (0 until 2).map(id => localWriter(manager, "idle", PartitionType.REDUCE, id = id))
+      val stalled = writers.map { writer =>
+        device.addObserver(writer)
+        val (real, channel) = mockFlushedChannel(writer)
+        Mockito.doAnswer { _: InvocationOnMock =>
+          assert(!Thread.holdsLock(writer))
+          lookup.countDown()
+          assert(release.await(20, TimeUnit.SECONDS))
+          real.size()
+        }.when(channel).size()
+        (writer.getDiskFileInfo.getFile, real)
+      }
       try {
         manager.localFileLocks.shuffle(root, "idle", 1).withFiles {
-          executor.submit(new Runnable {
-            override def run(): Unit =
-              device.notifyObserversOnError(List(disk.mountPoint), DiskStatus.CRITICAL_ERROR)
-          }).get(5, TimeUnit.SECONDS)
+          // Slot cleanup wins the race for one writer. The deferred task wins for the other.
+          writers.head.synchronized {
+            executor.submit(new Runnable {
+              override def run(): Unit =
+                device.notifyObserversOnError(List(disk.mountPoint), DiskStatus.CRITICAL_ERROR)
+            }).get(5, TimeUnit.SECONDS)
+            manager.cleanFile("idle-1", stalled.head._1.getName)
+          }
           assert(lookup.await(5, TimeUnit.SECONDS))
+          val otherMount = new CountDownLatch(1)
+          manager.deferClose("/other", () => otherMount.countDown())
+          assert(otherMount.await(5, TimeUnit.SECONDS))
           other.notifyError(disk.mountPoint, DiskStatus.CRITICAL_ERROR)
           assert(other.isClosed && !other.tryIncrementPendingWrites())
           manager.storageScheduler.submit(new Runnable {
             override def run(): Unit = manager.cleanupExpiredAppDirs(0L)
           }).get(5, TimeUnit.SECONDS)
           Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+            assert(buffer.refCnt() == 0)
             assert(manager.undeletedDiscardedFiles.containsKey(other.getFilePath))
           }
           executor.submit(new Runnable {
-            override def run(): Unit = device.notifyObserversOnHealthy(disk.mountPoint)
+            override def run(): Unit = {
+              manager.cleanFile("idle-1", stalled.last._1.getName)
+              device.notifyObserversOnHealthy(disk.mountPoint)
+            }
           }).get(5, TimeUnit.SECONDS)
-          assert(real.isOpen && file.isFile)
-          assert(!manager.undeletedDiscardedFiles.containsKey(file.getPath))
+          stalled.foreach { case (file, real) =>
+            assert(real.isOpen && file.isFile)
+            assert(!manager.undeletedDiscardedFiles.containsKey(file.getPath))
+          }
           release.countDown()
           Eventually.eventually(Eventually.timeout(Span(10000, Millis))) {
-            assert(!real.isOpen && manager.undeletedDiscardedFiles.containsKey(file.getPath))
+            stalled.foreach { case (file, real) =>
+              assert(!real.isOpen && manager.undeletedDiscardedFiles.containsKey(file.getPath))
+            }
           }
         }
       } finally {
@@ -812,9 +835,11 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       }
       manager.cleanFile("second-1", "0-0-0")
       localWriter(manager, "second", PartitionType.REDUCE)
-      manager.cleanFile("idle-1", "0-0-0")
-      val next = localWriter(manager, "idle", PartitionType.REDUCE)
-      assert(next.getDiskFileInfo.getFile == file && manager.undeletedDiscardedFiles.isEmpty)
+      stalled.zipWithIndex.foreach { case ((file, _), id) =>
+        val next = localWriter(manager, "idle", PartitionType.REDUCE, id = id)
+        assert(next.getDiskFileInfo.getFile == file)
+      }
+      assert(manager.undeletedDiscardedFiles.isEmpty)
     }
   }
 
@@ -1224,12 +1249,12 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     checkInterruptedIndex(interruptSync = false)
   }
 
-  test("rollback leaves an interrupted MAP index retryable until its snapshot is recorded") {
+  test("the last MAP index write completes pending close and rollback even after interruption") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
       val executor = Executors.newSingleThreadExecutor()
       try {
-        for (segment <- Seq(false, true)) {
-          val app = s"concurrent-index-$segment"
+        for (segment <- Seq(false, true); interrupt <- Seq(false, true)) {
+          val app = s"concurrent-index-$segment-$interrupt"
           val writer = localWriter(manager, app, PartitionType.MAP, segment)
           val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
           handler.pushDataHandShake(256, 32)
@@ -1245,21 +1270,34 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           handler.indexChannel = Mockito.mock(
             classOf[FileChannel],
             org.mockito.AdditionalAnswers.delegatesTo[FileChannel](real))
+          def clean(): Unit = {
+            executor.submit(new Runnable {
+              override def run(): Unit = manager.cleanFile(s"$app-1", "0-0-0")
+            }).get(5, TimeUnit.SECONDS)
+            assert(manager.undeletedDiscardedFiles.containsKey(writer.getFilePath))
+          }
           Mockito.doAnswer { invocation: InvocationOnMock =>
-            Thread.currentThread().interrupt()
+            if (interrupt) Thread.currentThread().interrupt()
+            else {
+              clean()
+              assert(real.isOpen)
+            }
             try Int.box(real.write(invocation.getArgument[ByteBuffer](0)))
             catch {
               case error: ClosedByInterruptException =>
                 Thread.interrupted()
                 // The channel is already closed, but writeIndex has not seen the exception yet.
-                executor.submit(new Runnable {
-                  override def run(): Unit = manager.cleanFile(s"$app-1", "0-0-0")
-                }).get(5, TimeUnit.SECONDS)
-                assert(manager.undeletedDiscardedFiles.containsKey(writer.getFilePath))
+                clean()
                 throw error
             }
           }.when(handler.indexChannel).write(any[ByteBuffer])
-          intercept[ClosedByInterruptException](writer.handleEvents(finish))
+          if (interrupt) intercept[ClosedByInterruptException](writer.handleEvents(finish))
+          else writer.handleEvents(finish)
+          // A same-name creation must not be needed to trigger the retry.
+          Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+            assert(!real.isOpen && !index.exists() && !writer.getDiskFileInfo.getFile.exists())
+            assert(!manager.undeletedDiscardedFiles.containsKey(writer.getFilePath))
+          }
           val next = localWriter(manager, app, PartitionType.MAP, segment)
           assert(index.length() == 0 && next.close() == 0)
         }
@@ -1930,6 +1968,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         }
       }
       val deferred = ThreadUtils.newDaemonFixedThreadPool(2, "test-partition-operations")
+      controller.cleanThreadPool = ThreadUtils.newDaemonFixedThreadPool(1, "test-slot-cleaner")
       controller.createWriterThreadPool = creators
       controller.deferredPartitionOperationPool = deferred
       try {
@@ -1967,9 +2006,115 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         finishCreation.countDown()
         rpcEnv.shutdown()
         rpcEnv.awaitTermination()
-        Seq(creators, deferred).foreach { pool =>
+        Seq(creators, deferred, controller.cleanThreadPool).foreach { pool =>
           pool.shutdown()
           assert(pool.awaitTermination(20, TimeUnit.SECONDS))
+        }
+      }
+    }
+  }
+
+  test("slot destruction waits for active commits without blocking unrelated RPCs or cleanup") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      conf.set("celeborn.worker.commitFiles.fsync", "true")
+      val rpcEnv = newSlotRpcEnv(conf)
+      val controller = newSlotController(manager, conf, rpcEnv)
+      controller.deferredPartitionOperationPool =
+        ThreadUtils.newDaemonFixedThreadPool(2, "test-reserve")
+      controller.cleanThreadPool = ThreadUtils.newDaemonFixedThreadPool(1, "test-clean")
+      val commits = Executors.newFixedThreadPool(2)
+      val entered = new CountDownLatch(2)
+      val startCleanup = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      try {
+        val worker = rpcEnv.setupEndpoint("busy-commits", controller)
+        val locations = (0 until 3).map(localSlotLocation)
+        val key = Utils.makeShuffleKey("busy", 1)
+        val mount = manager.localDisksSnapshot().head.mountPoint
+        assert(ThreadUtils.awaitResult(
+          worker.ask[ReserveSlotsResponse](
+            reserveSlots("busy", 1, locations: _*)),
+          5.seconds).status == StatusCode.SUCCESS)
+        val writers = locations.map { location =>
+          controller.partitionLocationInfo.getPrimaryLocation(key, location.getUniqueId)
+            .asInstanceOf[WorkingPartition].getFileWriter
+        }
+        val mockFailure = destroySlot(key, locations.last).copy(mockFailure = true)
+        assert(ThreadUtils.awaitResult(
+          worker.ask[DestroyWorkerSlotsResponse](mockFailure),
+          5.seconds).status == StatusCode.DESTROY_SLOTS_MOCK_FAILURE)
+        assert(writers.last.tryIncrementPendingWrites())
+        writers.last.decrementPendingWrites()
+
+        def destroy(batch: Seq[PartitionLocation]): RpcCallContext = {
+          val context = mock[RpcCallContext]
+          controller.receiveAndReply(context)(DestroyWorkerSlots(
+            key,
+            batch.map(_.getUniqueId).asJava,
+            util.Collections.emptyList[String]()))
+          context
+        }
+        // Cover both orders. One destroy is already queued when the commit starts.
+        controller.cleanThreadPool.execute(() => {
+          startCleanup.await(20, TimeUnit.SECONDS)
+          ()
+        })
+        val queued = destroy(locations.take(1))
+        val active = writers.take(2)
+        val pending = active.map { writer =>
+          val (real, channel) = mockFlushedChannel(writer)
+          val fail = writer eq active.last
+          if (fail) Mockito.doThrow(new IOException("fsync failed")).when(channel).force(false)
+          Mockito.doAnswer { _: InvocationOnMock =>
+            entered.countDown()
+            assert(resume.await(20, TimeUnit.SECONDS))
+            real.size()
+          }.when(channel).size()
+          commits.submit(new Runnable {
+            override def run(): Unit = {
+              if (fail) intercept[IOException](writer.close())
+              else assert(writer.close() > 0)
+            }
+          })
+        }
+        assert(entered.await(5, TimeUnit.SECONDS))
+        active.foreach(_.notifyError(mount, DiskStatus.CRITICAL_ERROR))
+        val destroys = Seq(queued, destroy(locations.tail))
+        startCleanup.countDown()
+        val other = localSlotLocation(0)
+        assert(ThreadUtils.awaitResult(
+          worker.ask[ReserveSlotsResponse](
+            reserveSlots("other", 1, other)),
+          5.seconds).status == StatusCode.SUCCESS)
+        assert(ThreadUtils.awaitResult(
+          worker.ask[DestroyWorkerSlotsResponse](
+            destroySlot("other-1", other)),
+          5.seconds).status == StatusCode.SUCCESS)
+        val available = new CountDownLatch(1)
+        manager.deferWriterCleanup(mount, () => available.countDown())
+        assert(available.await(5, TimeUnit.SECONDS))
+        // A later writer in the same batch cannot start a commit during cleanup of the first.
+        assert(!writers.last.tryIncrementPendingWrites())
+        intercept[AlreadyClosedException](writers.last.close())
+        assert(controller.workerInfo.usedSlots() == 3)
+        resume.countDown()
+        pending.foreach(_.get(5, TimeUnit.SECONDS))
+        destroys.foreach(context =>
+          Mockito.verify(context, Mockito.timeout(5000)).reply(
+            DestroyWorkerSlotsResponse(StatusCode.SUCCESS, List.empty.asJava, List.empty.asJava)))
+        assert(controller.workerInfo.usedSlots() == 0)
+      } finally {
+        startCleanup.countDown()
+        resume.countDown()
+        rpcEnv.shutdown()
+        rpcEnv.awaitTermination()
+        Seq(
+          commits,
+          controller.cleanThreadPool,
+          controller.deferredPartitionOperationPool).foreach {
+          pool =>
+            pool.shutdown()
+            assert(pool.awaitTermination(20, TimeUnit.SECONDS))
         }
       }
     }
@@ -2000,6 +2145,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       }
       val deferred = ThreadUtils.newDaemonFixedThreadPool(2, "test-distinct-reservations")
       controller.deferredPartitionOperationPool = deferred
+      controller.cleanThreadPool = ThreadUtils.newDaemonFixedThreadPool(1, "test-slot-cleaner")
       controller.commitThreadPool = ThreadUtils.newDaemonFixedThreadPool(1, "test-slot-committer")
       controller.asyncReplyPool = Executors.newSingleThreadScheduledExecutor()
       controller.timer =
@@ -2058,7 +2204,12 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         unblock.countDown()
         rpcEnv.shutdown()
         rpcEnv.awaitTermination()
-        Seq(deferred, creators, controller.commitThreadPool, controller.asyncReplyPool).foreach {
+        Seq(
+          deferred,
+          creators,
+          controller.commitThreadPool,
+          controller.cleanThreadPool,
+          controller.asyncReplyPool).foreach {
           pool =>
             pool.shutdown()
             assert(pool.awaitTermination(20, TimeUnit.SECONDS))

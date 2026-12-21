@@ -651,12 +651,14 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   private[storage] def deferRollback(entry: DiscardedFile): Unit = {
     val path = entry.fileInfo.getFilePath
     undeletedDiscardedFiles.putIfAbsent(path, entry)
-    val cleaner = diskOperators.get(DeviceInfo.getMountPoint(path, mountPoints))
-    if (cleaner != null) {
-      try cleaner.execute(() => Utils.tryLogNonFatalError(retryDelete(path, entry)))
-      catch {
-        case _: RejectedExecutionException =>
-          logDebug(s"Disk cleaner stopped before rolling back $path")
+    LocalFileReservation.requireReservation(entry.fileInfo).afterIndexClose {
+      val cleaner = diskOperators.get(DeviceInfo.getMountPoint(path, mountPoints))
+      if (cleaner != null) {
+        try cleaner.execute(() => Utils.tryLogNonFatalError(retryDelete(path, entry)))
+        catch {
+          case _: RejectedExecutionException =>
+            logDebug(s"Disk cleaner stopped before rolling back $path")
+        }
       }
     }
   }
@@ -922,8 +924,23 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   private[storage] val storageScheduler =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-storage-manager-scheduler")
 
-  private[storage] def deferClose(close: Runnable): Unit =
-    StorageManager.fileClosers.execute(() => Utils.tryLogNonFatalError(close.run()))
+  // Disk operators may already be stopped. Keep writer cleanup independent of slow channel
+  // closes on the same mount, and isolate both queues from failures on other mounts.
+  private val deviceCleanupPools = new ConcurrentHashMap[String, ThreadPoolExecutor]()
+
+  private def deferCleanup(name: String, task: Runnable): Unit = {
+    val pool = deviceCleanupPools.computeIfAbsent(
+      name,
+      prefix => ThreadUtils.newDaemonCachedThreadPool(prefix, 2))
+    if (storageScheduler.isShutdown) ThreadPoolSource.unregisterSource(name)
+    pool.execute(() => Utils.tryLogNonFatalError(task.run()))
+  }
+
+  private[storage] def deferWriterCleanup(mount: String, task: Runnable): Unit =
+    deferCleanup(s"worker-writer-cleanup-$mount", task)
+
+  private[storage] def deferClose(mount: String, task: Runnable): Unit =
+    deferCleanup(s"worker-storage-file-closer-$mount", task)
 
   storageScheduler.scheduleWithFixedDelay(
     new Runnable {
@@ -1162,6 +1179,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       deviceMonitor.close()
     }
     storageScheduler.shutdown()
+    // A final writer cleanup can still submit a close. Let these daemon threads time out
+    // after draining, but release the metrics references to their pools.
+    deviceCleanupPools.keySet().asScala.foreach(ThreadPoolSource.unregisterSource)
 
     if (s3MultipartUploadHandlerSharedState != null)
       s3MultipartUploadHandlerSharedState.close()
@@ -1582,11 +1602,6 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 }
 
 object StorageManager extends Logging {
-  // Disk operators can already be stopped when a device error reaches the writers. Keep closes
-  // off the scheduler even during shutdown. Both daemon threads time out when idle.
-  private lazy val fileClosers =
-    ThreadUtils.newDaemonCachedThreadPool("worker-storage-file-closer", 2)
-
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
 
   final private[worker] case class DiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo) {

@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -293,6 +294,16 @@ public class PartitionDataWriter implements DeviceObserver {
     destroy(ioException, true);
   }
 
+  /** Stop new local I/O before a batch starts deleting files. Already admitted I/O can finish. */
+  public CompletableFuture<Void> prepareForSlotDestroy() {
+    TierWriterBase tier = currentTierWriter;
+    if (!(tier instanceof LocalTierWriter)) {
+      return null;
+    }
+    stopWriteAdmission();
+    return ((LocalTierWriter) tier).prepareForSlotDestroy();
+  }
+
   private void destroy(IOException ioException, boolean waitForFlush) {
     stopWriteAdmission();
     synchronized (this) {
@@ -400,17 +411,24 @@ public class PartitionDataWriter implements DeviceObserver {
       return;
     }
     // Device notifications are serial. Never wait here for a flush, commit or cleanup.
-    storageManager.deferClose(
+    Runnable cleanup =
         () -> {
           synchronized (this) {
             if (currentTierWriter != null
                 && currentTierWriter.fileInfo() == target
                 && !currentTierWriter.committed()
                 && (!creating || isOnDeviceOf(mountPoint))) {
-              destroy(failure, diskStatus != DiskStatus.CRITICAL_ERROR);
+              destroy(failure, false);
             }
           }
-        });
+        };
+    CompletableFuture<Void> pending =
+        tier instanceof LocalTierWriter ? ((LocalTierWriter) tier).pendingFileIO() : null;
+    if (pending == null) {
+      storageManager.deferWriterCleanup(mountPoint, cleanup);
+    } else {
+      pending.thenRun(() -> storageManager.deferWriterCleanup(mountPoint, cleanup));
+    }
   }
 
   /**

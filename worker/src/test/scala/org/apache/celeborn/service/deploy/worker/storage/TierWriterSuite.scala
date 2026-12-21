@@ -617,7 +617,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     when(manager.getDiskFileInfo(any[String], any[String])).thenReturn(previous)
     writer.notifyError("disk1", DiskStatus.CRITICAL_ERROR)
     val close = ArgumentCaptor.forClass(classOf[Runnable])
-    Mockito.verify(manager).deferClose(close.capture())
+    Mockito.verify(manager).deferWriterCleanup(eqTo("disk1"), close.capture())
 
     val retry = prepareLocalTierWriter(false)
     when(policy.getEvictedFileWriter(

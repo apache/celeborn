@@ -32,6 +32,7 @@ import com.google.common.collect.MapMaker
 
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, FileMeta}
+import org.apache.celeborn.common.util.Utils
 
 /** Only live local writers need file identities. Recovered metadata never authorizes rollback. */
 final private[worker] class LocalFileReservation(
@@ -49,6 +50,8 @@ final private[worker] class LocalFileReservation(
   @volatile private var index: LocalShuffleFileOperations.FileIdentity = _
   private var indexClosing = false
   private var indexWrites = 0
+  private var pendingIndexClose: FileChannel = _
+  private var pendingRollback: () => Unit = _
 
   def openDataFile(): FileChannel = directory.withFiles {
     LocalShuffleFileOperations.openFile(workingDir.toPath, getFile.toPath, data)
@@ -74,7 +77,24 @@ final private[worker] class LocalFileReservation(
       index
     }
     try withChannel(Paths.get(getIndexPath), owner)(write)
-    finally synchronized { indexWrites -= 1 }
+    finally {
+      val close = synchronized {
+        indexWrites -= 1
+        if (indexWrites == 0) pendingIndexClose else null
+      }
+      if (close != null) {
+        try Utils.tryLogNonFatalError(finishIndexClose(close, owner))
+        finally {
+          val retry = synchronized {
+            pendingIndexClose = null
+            val task = pendingRollback
+            pendingRollback = null
+            task
+          }
+          if (retry != null) retry()
+        }
+      }
+    }
   }
 
   private def withChannel(
@@ -106,9 +126,22 @@ final private[worker] class LocalFileReservation(
 
   def closeIndexFile(channel: FileChannel): Unit = {
     val owner = synchronized {
+      if (indexClosing) return
       indexClosing = true
+      // RegionFinish does not take the partition writer lock. The last admitted write
+      // must finish before we measure and close the index, even if rollback races it.
+      if (indexWrites != 0) {
+        pendingIndexClose = channel
+        return
+      }
       index
     }
+    finishIndexClose(channel, owner)
+  }
+
+  private def finishIndexClose(
+      channel: FileChannel,
+      owner: LocalShuffleFileOperations.FileIdentity): Unit = {
     withChannel(Paths.get(getIndexPath), owner) {
       LocalShuffleFileOperations.closeFile(
         workingDir.toPath,
@@ -120,12 +153,28 @@ final private[worker] class LocalFileReservation(
 
   def withCleanup[T](f: => T): T = directory.withCleanup(f)
 
-  // An interrupt closes the index channel before the event thread refreshes its snapshot.
-  // Leave the reservation available for retry instead of waiting with the shuffle lock held.
-  private def indexWritePending: Boolean = synchronized { indexWrites != 0 }
+  def hasIndex: Boolean = index != null
+
+  private def indexClosePending: Boolean = synchronized { pendingIndexClose != null }
+
+  private def requireIndexClosed(): Unit = {
+    if (indexClosePending) throw new IOException(s"Index close still pending for $getIndexPath")
+  }
+
+  // Schedule deletion only after the final snapshot. Never wait for an event thread
+  // while holding a directory lock or run the disk cleaner on the event thread.
+  def afterIndexClose(submit: => Unit): Unit = {
+    synchronized {
+      if (pendingIndexClose != null) {
+        pendingRollback = () => submit
+        return
+      }
+    }
+    submit
+  }
 
   def tryRollback(f: => Unit): Boolean = {
-    if (indexWritePending) return false
+    if (indexClosePending) return false
     val app = directory.application.tryReadLock()
     if (app == 0L) return false
     try {
@@ -138,10 +187,12 @@ final private[worker] class LocalFileReservation(
   }
 
   def withRetryCleanup(f: => Unit): Unit = {
-    if (!indexWritePending) directory.withReservation(f, exclusive = true)
+    requireIndexClosed()
+    directory.withReservation(f, exclusive = true)
   }
 
   def commit(publish: => Unit): Unit = directory.withFiles {
+    requireIndexClosed()
     // Earlier flushes may have used open handles whose paths have since disappeared or changed.
     val size = LocalShuffleFileOperations.verifyFile(workingDir.toPath, getFile.toPath, data)
     if (size != getFileLength) {
