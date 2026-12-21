@@ -245,38 +245,10 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
               elem
             }
           }
-        } else if (callIdx >= 3 && allowStaleIterProceed.getCount > 0) {
+        } else if (callIdx >= 3) {
           util.Collections.emptyEnumeration[Integer]()
         } else {
           delegate
-        }
-      }
-
-      override def entrySet()
-          : util.Set[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] = {
-        val delegateSet = super.entrySet()
-        new util.AbstractSet[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] {
-          override def size(): Int = delegateSet.size()
-          override def iterator()
-              : util.Iterator[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] = {
-            val delegate = delegateSet.iterator()
-            val callIdx = iterCallCount.incrementAndGet()
-            if (callIdx == 2) {
-              new util.Iterator[util.Map.Entry[Integer, util.Set[ChangePartitionRequest]]] {
-                override def hasNext: Boolean = delegate.hasNext
-                override def next(): util.Map.Entry[Integer, util.Set[ChangePartitionRequest]] = {
-                  val entry = delegate.next()
-                  staleIterCaptured.countDown()
-                  allowStaleIterProceed.await(10, TimeUnit.SECONDS)
-                  entry
-                }
-              }
-            } else if (callIdx >= 3 && allowStaleIterProceed.getCount > 0) {
-              util.Collections.emptyIterator()
-            } else {
-              delegate
-            }
-          }
         }
       }
     }
