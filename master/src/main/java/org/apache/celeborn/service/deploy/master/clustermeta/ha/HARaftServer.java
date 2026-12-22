@@ -21,6 +21,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ScheduledExecutorService;
@@ -63,6 +64,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.network.ssl.SSLFactory;
+import org.apache.celeborn.common.rpc.RpcAddress;
 import org.apache.celeborn.common.util.ThreadUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
@@ -649,12 +651,14 @@ public class HARaftServer {
         if (leaderNodeId != null && !leaderNodeId.isEmpty()) {
           RaftProtos.RaftPeerProto leaderPeer =
               roleInfoProto.getFollowerInfo().getLeaderInfo().getId();
-          MasterNode leaderNode = configuredNodes.get(leaderNodeId.toStringUtf8());
+          MasterNode leaderNode =
+              currentConfiguredNode(
+                  configuredNodes, leaderNodeId.toStringUtf8(), leaderPeer.getAddress());
           leaderPeerRpcEndpoint =
               leaderClientEndpointPair(conf, leaderNode, leaderPeer.getClientAddress());
           leaderPeerInternalRpcEndpoint =
               leaderInternalEndpointPair(
-                  leaderNode, leaderPeer.getAdminAddress(), leaderPeer.getClientAddress());
+                  conf, leaderNode, leaderPeer.getAdminAddress(), leaderPeer.getClientAddress());
         }
 
         setServerRole(thisNodeRole, leaderPeerRpcEndpoint, leaderPeerInternalRpcEndpoint);
@@ -669,6 +673,36 @@ public class HARaftServer {
           RaftProtos.RaftPeerRole.UNRECOGNIZED,
           e);
       setServerRole(null, null, null);
+    }
+  }
+
+  /**
+   * The configured node for the Raft member with this id, or null when this node's HA configuration
+   * does not describe that member. The Ratis peer API can replace a peer under the same id at a new
+   * address, so the configuration applies only while its Raft address matches the current member.
+   */
+  @VisibleForTesting
+  @Nullable
+  static MasterNode currentConfiguredNode(
+      Map<String, MasterNode> configuredNodes, String nodeId, String raftAddress) {
+    MasterNode node = configuredNodes.get(nodeId);
+    if (node == null) {
+      return null;
+    }
+    RpcAddress address = RpcAddress.fromHostAndPort(raftAddress);
+    if (address.port() != node.ratisPort()) {
+      return null;
+    }
+    if (address.host().equalsIgnoreCase(node.ratisHost())) {
+      return node;
+    }
+    // Ratis stores the address with InetSocketAddress#getHostName, which can differ in form from
+    // the configured host, e.g. a hostname for a configured IP.
+    try {
+      InetAddress raftHost = InetAddress.getByName(address.host());
+      return raftHost.equals(InetAddress.getByName(node.ratisHost())) ? node : null;
+    } catch (UnknownHostException e) {
+      return null;
     }
   }
 
@@ -699,17 +733,21 @@ public class HARaftServer {
    * node's HA configuration is suggested from that configuration (the internal port, or the rpc
    * port when the internal port is disabled), so the persisted Raft peer metadata cannot point
    * workers at a port the leader no longer listens on. A leader that is not configured is suggested
-   * from its admin address, which hosts the internal rpc address, falling back to its client
-   * address when the admin address is absent: the peer-add API and Ratis shell allow omitting it.
+   * from its client address when the internal port is disabled, since workers then share the rpc
+   * port, and otherwise from its admin address, which hosts the internal rpc address, falling back
+   * to its client address when the admin address is absent: the peer-add API and Ratis shell allow
+   * omitting it.
    */
   @VisibleForTesting
   static Tuple2<String, String> leaderInternalEndpointPair(
-      @Nullable MasterNode leader, String adminAddress, String clientAddress) {
+      CelebornConf conf, @Nullable MasterNode leader, String adminAddress, String clientAddress) {
     if (leader != null) {
       return Utils.addressToIpHostAddressPair(leader.internalRpcEndpoint());
     }
-    String address = adminAddress == null || adminAddress.isEmpty() ? clientAddress : adminAddress;
-    return Utils.addressToIpHostAddressPair(address);
+    if (!conf.internalPortEnabled() || adminAddress == null || adminAddress.isEmpty()) {
+      return Utils.addressToIpHostAddressPair(clientAddress);
+    }
+    return Utils.addressToIpHostAddressPair(adminAddress);
   }
 
   /** Set the current server role and the leader peer rpc endpoint. */

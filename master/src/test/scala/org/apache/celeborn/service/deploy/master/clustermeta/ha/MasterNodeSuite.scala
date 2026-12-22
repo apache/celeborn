@@ -21,6 +21,7 @@ import scala.collection.JavaConverters._
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.rpc.RpcAddress
 
 class MasterNodeSuite extends CelebornFunSuite {
 
@@ -52,6 +53,17 @@ class MasterNodeSuite extends CelebornFunSuite {
     assert(local.ratisHost === "clb-1")
     // Peers without a client host keep advertising their rpc endpoint.
     assert(info.peerNodes.asScala.head.clientEndpoint === "clb-2:9097")
+  }
+
+  test("an IPv6 client host is formatted as a parseable [host]:port endpoint") {
+    Seq("2001:db8::7", "[2001:db8::7]").foreach { clientHost =>
+      val conf = haConf().set("celeborn.master.ha.node.1.client.host", clientHost)
+      val local = MasterClusterInfo.loadHAConfig(conf).localNode
+      assert(local.clientEndpoint === "[2001:db8::7]:9097")
+      val address = RpcAddress.fromHostAndPort(local.clientEndpoint)
+      assert(address.host === "[2001:db8::7]")
+      assert(address.port === 9097)
+    }
   }
 
   test("builder seeds client host from setHost and allows overriding it") {

@@ -44,8 +44,12 @@ case class MasterNode(
 
   // Client-facing leader-redirect address. Falls back to rpcHost when clientHost is unset, so
   // Raft peer traffic is unaffected; only the external redirect hint handed to clients changes.
-  def clientEndpoint: String =
-    (if (clientHost == null || clientHost.isEmpty) rpcHost else clientHost) + ":" + rpcPort
+  def clientEndpoint: String = {
+    val host = if (clientHost == null || clientHost.isEmpty) rpcHost else clientHost
+    // An IPv6 literal must be enclosed in [] to be parsed back as host:port.
+    val formattedHost = if (host.contains(":") && !host.startsWith("[")) s"[$host]" else host
+    formattedHost + ":" + rpcPort
+  }
 
   def internalRpcEndpoint: String = rpcHost + ":" + internalRpcPort
 

@@ -2919,7 +2919,8 @@ object CelebornConf extends Logging {
       .categories("ha")
       .doc("Externally-reachable host advertised to clients as the leader-redirect address for " +
         s"master node <id> in HA mode. Only the client-facing redirect hint uses it; Raft peer " +
-        s"traffic keeps using ${HA_MASTER_NODE_RATIS_HOST.key} / ${HA_MASTER_NODE_HOST.key}. If " +
+        s"traffic keeps using ${HA_MASTER_NODE_RATIS_HOST.key} / ${HA_MASTER_NODE_HOST.key}. " +
+        "Accepts a hostname, an IPv4 address or an IPv6 address, with or without []. If " +
         s"not provided, fallback to ${HA_MASTER_NODE_HOST.key}.")
       .version("1.0.0")
       .stringConf
