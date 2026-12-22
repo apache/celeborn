@@ -1772,8 +1772,9 @@ private[celeborn] class Master(
     val ratisServer = statusSystem.asInstanceOf[HAMasterMetaManager].getRatisServer
     if (ratisServer != null) {
       try {
+        val committed = ratisServer.getLastCommittedIndex
         val applied = ratisServer.getMasterStateMachine.getLastFullyAppliedIndex
-        math.max(0L, ratisServer.getLastCommittedIndex - applied)
+        math.max(0L, committed - applied)
       } catch {
         case e: Exception =>
           logDebug("Failed to get Ratis commit index.", e)

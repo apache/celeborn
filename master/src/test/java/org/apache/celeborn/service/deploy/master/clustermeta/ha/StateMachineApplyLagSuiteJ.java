@@ -39,6 +39,7 @@ import org.junit.Test;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.protocol.PbMetaRequest;
 import org.apache.celeborn.common.protocol.PbMetaRequestResponse;
+import org.apache.celeborn.common.util.JavaUtils;
 
 public class StateMachineApplyLagSuiteJ {
   private static final int NUM_WRITES = 5;
@@ -48,6 +49,7 @@ public class StateMachineApplyLagSuiteJ {
   private HAMasterMetaManager metaSystem;
   private BlockingMetaHandler handler;
   private ExecutorService submitters;
+  private File tmpDir;
 
   /** Blocks the first write applied after {@link #blockNextWrite} is set, until released. */
   private static class BlockingMetaHandler extends MetaHandler {
@@ -82,7 +84,7 @@ public class StateMachineApplyLagSuiteJ {
     CelebornConf conf = new CelebornConf();
     metaSystem = new HAMasterMetaManager(null, conf);
     handler = new BlockingMetaHandler(metaSystem);
-    File tmpDir = File.createTempFile("celeborn-ratis-tmp", "for-test-only");
+    tmpDir = File.createTempFile("celeborn-ratis-tmp", "for-test-only");
     tmpDir.delete();
     tmpDir.mkdirs();
     conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir.getAbsolutePath());
@@ -101,7 +103,7 @@ public class StateMachineApplyLagSuiteJ {
   }
 
   @After
-  public void shutdown() {
+  public void shutdown() throws IOException {
     // Never leave the apply executor blocked, or stopping the server could hang.
     if (handler != null) {
       handler.release.countDown();
@@ -111,6 +113,9 @@ public class StateMachineApplyLagSuiteJ {
     }
     if (ratisServer != null) {
       ratisServer.stop();
+    }
+    if (tmpDir != null) {
+      JavaUtils.deleteRecursively(tmpDir);
     }
   }
 
@@ -142,8 +147,10 @@ public class StateMachineApplyLagSuiteJ {
     // sure that never moves the applied index past the write that is still blocked.
     long deadline = System.currentTimeMillis() + 1_000;
     while (System.currentTimeMillis() < deadline) {
-      long applied = fullyAppliedIndex();
+      // Same read order as applyLag(): committed first, then applied.
       long committed = ratisServer.getLastCommittedIndex();
+      long applied = fullyAppliedIndex();
+      long lag = Math.max(0L, committed - applied);
       Assert.assertTrue(
           "Applied index moved past a write that has not finished: applied="
               + applied
@@ -153,8 +160,7 @@ public class StateMachineApplyLagSuiteJ {
               + committed,
           applied <= baseIndex);
       Assert.assertTrue(
-          "Apply lag should cover all pending entries, but was " + applyLag(),
-          applyLag() >= NUM_WRITES + 1);
+          "Apply lag should cover all pending entries, but was " + lag, lag >= NUM_WRITES + 1);
       Assert.assertEquals("No write should be visible yet.", 0, metaSystem.workersMap.size());
       Thread.sleep(50);
     }
@@ -188,7 +194,9 @@ public class StateMachineApplyLagSuiteJ {
 
   /** Same calculation as the RatisApplyLag gauge in Master. */
   private long applyLag() throws IOException {
-    return Math.max(0L, ratisServer.getLastCommittedIndex() - fullyAppliedIndex());
+    long committed = ratisServer.getLastCommittedIndex();
+    long applied = fullyAppliedIndex();
+    return Math.max(0L, committed - applied);
   }
 
   /** Waits until every entry in the log is committed and applied. */
