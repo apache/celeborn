@@ -37,7 +37,7 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.WorkerInfo
+import org.apache.celeborn.common.meta.{ReduceFileMeta, WorkerInfo}
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
@@ -45,7 +45,7 @@ import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
-import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
+import org.apache.celeborn.service.deploy.worker.storage.{LocalFileReservation, PartitionDataWriter, StorageManager}
 
 class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFeature {
   private var worker: Worker = _
@@ -74,26 +74,28 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       val storage = currentWorker.storageManager
       val user = UserIdentifier("tenant", "user")
       val waitForCleanup = Eventually.timeout(Span(15, Seconds))
-      val location =
-        new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)
-      def existingFile(appId: String, shuffleId: Int): java.nio.file.Path = {
-        val (_, fileInfo, _) = storage.createDiskFile(
-          location,
-          appId,
-          shuffleId,
-          location.getFileName,
+      val workingDir = Files.createDirectories(storage.healthyLocalWorkingDirs().head.toPath)
+      def pendingFile(key: String): java.nio.file.Path = {
+        val (appId, shuffleId) = Utils.splitShuffleKey(key)
+        val file = workingDir.resolve(util.UUID.randomUUID().toString)
+        val info = new LocalFileReservation(
           user,
-          PartitionType.REDUCE,
-          partitionSplitEnabled = false)
-        fileInfo.getFile.toPath
+          false,
+          new ReduceFileMeta(conf.shuffleChunkSize),
+          file.toString,
+          storage.localDisksSnapshot().find(_.dirs.contains(workingDir.toFile)).get,
+          workingDir.toFile,
+          storage.localFileLocks.shuffle(workingDir.toFile, appId, shuffleId))
+        storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(key, info))
+        file
       }
 
       val legacyId = "legacy:batch"
       val validId = "valid-app"
       val legacyKey = Utils.makeShuffleKey(legacyId, 1)
       val validKey = Utils.makeShuffleKey(validId, 1)
-      val legacyFile = existingFile(legacyId, 1)
-      val validFile = existingFile(validId, 1)
+      val legacyFile = pendingFile(legacyKey)
+      val validFile = pendingFile(validKey)
       Seq(legacyId, validId).foreach { id =>
         master.statusSystem.registeredAppAndShuffles.put(
           id,
@@ -126,13 +128,17 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(Files.exists(legacyFile))
 
       // An older Master can include both identifiers in the same reply.
-      val nextFile = existingFile(validId, 2)
-      val mixed = new JHashSet[String](Set(legacyKey, Utils.makeShuffleKey(validId, 2)).asJava)
+      val nextFile = pendingFile(validKey)
+      val mixed = new JHashSet[String](Set(legacyKey, validKey).asJava)
       currentWorker.handleHeartbeatResponse(HeartbeatFromWorkerResponse(mixed, registered = true))
       Eventually.eventually(waitForCleanup) { assert(!Files.exists(nextFile)) }
       // Local shutdown can also call storage cleanup without a Master reply.
       storage.cleanupExpiredShuffleKey(mixed, cleanDB = false)
       assert(Files.exists(legacyFile))
+      val pendingValid = pendingFile(validKey)
+      storage.cleanupExpiredAppDirs(0L)
+      assert(Files.exists(legacyFile))
+      assert(!Files.exists(pendingValid))
     } finally {
       shutdownMiniCluster()
     }
