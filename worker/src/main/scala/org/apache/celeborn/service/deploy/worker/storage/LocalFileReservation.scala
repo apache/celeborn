@@ -31,7 +31,7 @@ import scala.util.control.NonFatal
 import com.google.common.collect.MapMaker
 
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, FileMeta}
+import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, FileMeta}
 import org.apache.celeborn.common.util.Utils
 
 /** Only live local writers need file identities. Recovered metadata never authorizes rollback. */
@@ -53,6 +53,13 @@ final private[worker] class LocalFileReservation(
   private var indexFailure: Throwable = _
   private var pendingIndexClose: FileChannel = _
   private var pendingRollback: () => Unit = _
+
+  // A notification during construction belongs only to this target, never to its memory source.
+  @volatile private var failed = false
+
+  def markDeviceFailed(): Unit = failed = true
+
+  def deviceFailed: Boolean = failed || disk.synchronized(disk.status == DiskStatus.CRITICAL_ERROR)
 
   def openDataFile(): FileChannel = directory.withFiles {
     LocalShuffleFileOperations.openFile(workingDir.toPath, getFile.toPath, data)

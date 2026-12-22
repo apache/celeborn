@@ -20,7 +20,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{ByteArrayOutputStream, DataOutputStream, File, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters.asScalaBufferConverter
@@ -30,7 +30,7 @@ import io.netty.buffer.{ByteBuf, CompositeByteBuf}
 import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream}
 
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.exception.AlreadyClosedException
+import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MemoryFileInfo}
@@ -84,7 +84,7 @@ abstract class TierWriterBase(
     ensureNotClosed()
     if (notifier.hasException) {
       handleException()
-      return
+      notifier.checkException()
     }
 
     flushLock.synchronized {
@@ -145,8 +145,16 @@ abstract class TierWriterBase(
 
   def waitOnNoPendingWrites(): Unit = waitOnNoPending(numPendingWrites, false)
 
+  final protected def withFileIO[T](operation: => T): T = {
+    if (!notifier.tryBeginFileIO()) {
+      throw new AlreadyClosedException(s"Destroying partition file $filename")
+    }
+    try operation
+    finally notifier.endFileIO()
+  }
+
   // The partition writer drains admitted pushes before locking to close the current tier.
-  def close(waitForPendingWrites: Boolean): Long = {
+  def close(waitForPendingWrites: Boolean): Long = withFileIO {
     ensureNotClosed()
     var failure: Throwable = null
     try {
@@ -440,6 +448,13 @@ class MemoryTierWriter(
       logDebug(s"Evict ${Utils.bytesToString(
         numBytes)} from memory to other tier ${file.filename} on ${file.storageType} for ${file.shuffleKey}")
       try {
+        // The target registered its device observer before the memory tier was handed off.
+        file.fileInfo match {
+          case local: LocalFileReservation if local.deviceFailed =>
+            throw new CelebornIOException(
+              s"Disk ${local.disk.mountPoint} failed before evicting $filename")
+          case _ =>
+        }
         file.metaHandler.inheritFrom(metaHandler)
         // swap tier writer's flush buffer to memory tier writer's
         // and handle its release
@@ -564,45 +579,6 @@ class LocalTierWriter(
   private def reservation: LocalFileReservation =
     LocalFileReservation.requireReservation(diskFileInfo)
 
-  // Only allocate a signal if cleanup races the first open or commit. A final flush
-  // can open the channel inside close. A failed operation must also release cleanup.
-  private var fileOperations = 0
-  private var completion: CompletableFuture[Void] = _
-  private var slotDestroying = false
-
-  private[worker] def prepareForSlotDestroy(): CompletableFuture[Void] = synchronized {
-    slotDestroying = true
-    pendingFileIO
-  }
-
-  private[worker] def pendingFileIO: CompletableFuture[Void] = synchronized {
-    if (fileOperations == 0) return null
-    if (completion == null) completion = new CompletableFuture[Void]
-    completion
-  }
-
-  private def withFileIO[T](operation: => T): T = {
-    synchronized {
-      // A close already in progress may still open its channel for the final flush.
-      if (slotDestroying && fileOperations == 0) {
-        throw new AlreadyClosedException(s"Destroying partition file $filename")
-      }
-      fileOperations += 1
-    }
-    try operation
-    finally {
-      val done = synchronized {
-        fileOperations -= 1
-        if (fileOperations == 0) {
-          val signal = completion
-          completion = null
-          signal
-        } else null
-      }
-      if (done != null) done.complete(null)
-    }
-  }
-
   private def openChannel(): FileChannel = {
     if (channel == null) {
       withFileIO {
@@ -612,9 +588,6 @@ class LocalTierWriter(
     }
     channel
   }
-
-  override def close(waitForPendingWrites: Boolean): Long =
-    withFileIO(super.close(waitForPendingWrites))
 
   val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
   val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
@@ -735,10 +708,13 @@ class LocalTierWriter(
   }
 
   override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
+    val synchronous = waitForFlush && StorageManager.canClean(reservation.disk)
     def finish(): Unit = {
-      super.destroyResources(needsClose, waitForFlush)
+      super.destroyResources(needsClose, synchronous)
       if (committed) {
-        reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
+        // Committed files have released their rollback snapshots. Leave them for directory
+        // cleanup after recovery instead of scheduling a delayed deletion by name.
+        if (synchronous) reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
       } else {
         // Rollback must leave pre-existing index and sorted files untouched.
         val rollback = StorageManager.DiscardedFile(shuffleKey, reservation)
@@ -747,7 +723,7 @@ class LocalTierWriter(
           pendingClose != null
         }
         if (!waitingForClose) {
-          if (!waitForFlush) storageManager.deferRollback(rollback)
+          if (!synchronous) storageManager.deferRollback(rollback)
           else rollback.deleteOrKeep(storageManager, failOnError = false)
         }
       }
@@ -755,7 +731,7 @@ class LocalTierWriter(
     try {
       // Even an idle channel can stall on size or attributes. Hand off the I/O so it
       // cannot hold the writer lock. Writers without channels can record rollback now.
-      if (needsClose && !waitForFlush && (channel != null || reservation.hasIndex)) {
+      if (needsClose && !synchronous && (channel != null || reservation.hasIndex)) {
         storageManager.deferClose(reservation.disk.mountPoint, () => finish())
       } else finish()
     } finally {

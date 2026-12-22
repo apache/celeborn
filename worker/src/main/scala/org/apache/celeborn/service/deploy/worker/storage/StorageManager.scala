@@ -50,7 +50,7 @@ import org.apache.celeborn.service.deploy.worker._
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.MemoryPressureListener
 import org.apache.celeborn.service.deploy.worker.shuffledb.{DB, DBBackend, DBProvider}
-import org.apache.celeborn.service.deploy.worker.storage.StorageManager.{hadoopFs, DiscardedFile}
+import org.apache.celeborn.service.deploy.worker.storage.StorageManager.{canClean, hadoopFs, DiscardedFile}
 
 final private[worker] class StorageManager(conf: CelebornConf, workerSource: AbstractSource)
   extends ShuffleRecoverHelper with DeviceObserver with Logging with MemoryPressureListener {
@@ -123,11 +123,6 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   def healthyLocalWorkingDirs(): List[File] =
     localDisksSnapshot().filter(_.isHealthy).flatMap(_.dirs)
-
-  private def canClean(disk: DiskInfo): Boolean =
-    disk != null && disk.synchronized {
-      disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE
-    }
 
   private val applicationDirectoryLock = new Object
   private[worker] val localFileLocks = new LocalFileReservation.Locks
@@ -633,13 +628,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (shuffleDiskFileInfos != null) {
       shuffleDiskFileInfos.remove(fileName, fileInfo)
     }
-    val entry = DiscardedFile(shuffleKey, fileInfo)
-    fileInfo match {
-      case local: LocalFileReservation
-          if Thread.currentThread().isInterrupted || !canClean(local.disk) =>
-        deferRollback(entry)
-      case _ => entry.deleteOrKeep(this)
-    }
+    DiscardedFile(shuffleKey, fileInfo).deleteOrKeep(this)
   }
 
   def keepUndeletedDiscardedFile(entry: DiscardedFile): Unit = {
@@ -1519,6 +1508,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             val fileMeta = getFileMeta(partitionType, mountPoint, conf.shuffleChunkSize)
             val directory = localFileLocks.shuffle(dir, appId, shuffleId)
             val reserved = directory.withReservation {
+              // A retry can skip an unavailable disk. Don't let an old rollback claim
+              // the name of a new file if the disk recovers before we get the lock.
+              if (undeletedDiscardedFiles.containsKey(filePath)) {
+                throw new FileAlreadyExistsException(filePath, null, "Rollback still pending")
+              }
               // The selected disk may have failed while we waited for cleanup.
               Option(diskInfos.get(mountPoint)).filter(d => d.synchronized(d.isHealthy)).map {
                 disk =>
@@ -1602,13 +1596,20 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 }
 
 object StorageManager extends Logging {
+  private[storage] def canClean(disk: DiskInfo): Boolean =
+    !Thread.currentThread().isInterrupted && disk != null && disk.synchronized {
+      disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE
+    }
+
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
 
   final private[worker] case class DiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo) {
     def deleteOrKeep(manager: StorageManager, failOnError: Boolean = true): Unit = fileInfo match {
       case local: LocalFileReservation =>
         // A creator or a device notification may be waiting for this writer.
-        if (!local.tryRollback(deleteNow(manager, failOnError))) manager.deferRollback(this)
+        if (!canClean(local.disk) || !local.tryRollback(deleteNow(manager, failOnError))) {
+          manager.deferRollback(this)
+        }
       case _ => synchronized(deleteNow(manager, failOnError))
     }
 

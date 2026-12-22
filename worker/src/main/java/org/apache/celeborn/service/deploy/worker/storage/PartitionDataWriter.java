@@ -97,10 +97,20 @@ public class PartitionDataWriter implements DeviceObserver {
     writerContext.setDeviceMonitor(deviceMonitor);
     // The local tier registers its observer during construction.
     synchronized (this) {
-      currentTierWriter =
+      installTier(
           storageManager
               .storagePolicy()
-              .createFileWriter(writerContext, numPendingWrites, notifier);
+              .createFileWriter(writerContext, numPendingWrites, notifier));
+    }
+  }
+
+  private void installTier(TierWriterBase tier) {
+    currentTierWriter = tier;
+    if (tier.fileInfo() instanceof LocalFileReservation) {
+      LocalFileReservation local = (LocalFileReservation) tier.fileInfo();
+      if (local.deviceFailed()) {
+        notifyError(local.disk().mountPoint(), DiskStatus.CRITICAL_ERROR);
+      }
     }
   }
 
@@ -243,9 +253,17 @@ public class PartitionDataWriter implements DeviceObserver {
     }
     // Only memory files can be evicted. The memory manager works on a snapshot of memory writers,
     // so it may reach a writer that a push has already evicted to disk.
-    if (!(currentTierWriter.fileInfo() instanceof MemoryFileInfo)) {
+    if (!(currentTierWriter.fileInfo() instanceof MemoryFileInfo) || !notifier.tryBeginFileIO()) {
       return;
     }
+    try {
+      evictMemoryFile();
+    } finally {
+      notifier.endFileIO();
+    }
+  }
+
+  private void evictMemoryFile() throws CelebornIOException {
     // Returns null when there is no evict policy for memory files, and throws a
     // CelebornIOException when no storage in the evict policy is available.
     TierWriterBase newTierWriter =
@@ -257,7 +275,7 @@ public class PartitionDataWriter implements DeviceObserver {
     }
     boolean committed = currentTierWriter.committed();
     currentTierWriter.evict(newTierWriter);
-    currentTierWriter = newTierWriter;
+    installTier(newTierWriter);
     if (committed) {
       // Graceful shutdown must finish the new tier before checkpointing the memory file.
       // Its pushes have already drained when the memory tier was committed.
@@ -296,12 +314,8 @@ public class PartitionDataWriter implements DeviceObserver {
 
   /** Stop new local I/O before a batch starts deleting files. Already admitted I/O can finish. */
   public CompletableFuture<Void> prepareForSlotDestroy() {
-    TierWriterBase tier = currentTierWriter;
-    if (!(tier instanceof LocalTierWriter)) {
-      return null;
-    }
     stopWriteAdmission();
-    return ((LocalTierWriter) tier).prepareForSlotDestroy();
+    return notifier.prepareForSlotDestroy();
   }
 
   private void destroy(IOException ioException, boolean waitForFlush) {
@@ -389,15 +403,27 @@ public class PartitionDataWriter implements DeviceObserver {
     TierWriterBase tier = currentTierWriter;
     // A local tier registers its observer before construction or eviction finishes. Bind the
     // notification to that reservation so a delayed callback cannot destroy a later retry.
-    boolean creating = tier == null || tier instanceof MemoryTierWriter;
-    FileInfo target =
-        creating
-            ? storageManager.getDiskFileInfo(
-                writerContext.getShuffleKey(), writerContext.getPartitionLocation().getFileName())
-            : tier.fileInfo();
-    if (target == null || (!creating && (tier.committed() || !isOnDeviceOf(mountPoint)))) {
+    if (tier == null || tier instanceof MemoryTierWriter) {
+      DiskFileInfo target =
+          storageManager.getDiskFileInfo(
+              writerContext.getShuffleKey(), writerContext.getPartitionLocation().getFileName());
+      if (!(target instanceof LocalFileReservation)) {
+        return;
+      }
+      LocalFileReservation local = (LocalFileReservation) target;
+      if (!isOnDeviceOf(mountPoint, local.disk().mountPoint())) {
+        return;
+      }
+      local.markDeviceFailed();
+      // Either installTier observes the failure or we observe the newly installed tier.
+      tier = currentTierWriter;
+      if (tier == null || tier.fileInfo() != target) {
+        return;
+      }
+    } else if (tier.committed() || !isOnDeviceOf(mountPoint, getLocalMountPoint())) {
       return;
     }
+    FileInfo target = tier.fileInfo();
     IOException failure =
         new IOException(
             "Destroy FileWriter "
@@ -407,7 +433,7 @@ public class PartitionDataWriter implements DeviceObserver {
                 + mountPoint
                 + " Status: "
                 + diskStatus);
-    if (!creating && !tier.markDeviceFailed(failure)) {
+    if (!tier.markDeviceFailed(failure)) {
       return;
     }
     // Device notifications are serial. Never wait here for a flush, commit or cleanup.
@@ -416,14 +442,12 @@ public class PartitionDataWriter implements DeviceObserver {
           synchronized (this) {
             if (currentTierWriter != null
                 && currentTierWriter.fileInfo() == target
-                && !currentTierWriter.committed()
-                && (!creating || isOnDeviceOf(mountPoint))) {
+                && !currentTierWriter.committed()) {
               destroy(failure, false);
             }
           }
         };
-    CompletableFuture<Void> pending =
-        tier instanceof LocalTierWriter ? ((LocalTierWriter) tier).pendingFileIO() : null;
+    CompletableFuture<Void> pending = notifier.pendingFileIO();
     if (pending == null) {
       storageManager.deferWriterCleanup(mountPoint, cleanup);
     } else {
@@ -435,8 +459,7 @@ public class PartitionDataWriter implements DeviceObserver {
    * Whether the current file is on the device of {@code mountPoint}. The error may be for a
    * discarded eviction target, while the current file is in memory or on another disk.
    */
-  private boolean isOnDeviceOf(String mountPoint) {
-    String currentMountPoint = getLocalMountPoint();
+  private boolean isOnDeviceOf(String mountPoint, String currentMountPoint) {
     if (currentMountPoint == null) {
       return false;
     }

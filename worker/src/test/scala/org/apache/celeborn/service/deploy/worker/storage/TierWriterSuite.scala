@@ -32,8 +32,8 @@ import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.util.Progressable
-import org.mockito.{ArgumentCaptor, Mockito}
 import org.mockito.ArgumentMatchersSugar.{any, eqTo}
+import org.mockito.Mockito
 import org.mockito.MockitoSugar
 import org.mockito.MockitoSugar.when
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
@@ -613,11 +613,16 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     val manager = Mockito.mock(classOf[StorageManager])
     val policy = Mockito.mock(classOf[StoragePolicy])
     val writer = partitionDataWriterOver(prepareMemoryWriter, policy, manager)
-    val previous = Mockito.mock(classOf[DiskFileInfo])
-    when(manager.getDiskFileInfo(any[String], any[String])).thenReturn(previous)
-    writer.notifyError("disk1", DiskStatus.CRITICAL_ERROR)
-    val close = ArgumentCaptor.forClass(classOf[Runnable])
-    Mockito.verify(manager).deferWriterCleanup(eqTo("disk1"), close.capture())
+    val previous = prepareLocalTierWriter(false)
+    val target = previous.fileInfo.asInstanceOf[LocalFileReservation]
+    when(manager.getDiskFileInfo(any[String], any[String])).thenReturn(target)
+    when(manager.diskInfos).thenReturn(new ConcurrentHashMap[String, DiskInfo]())
+    writer.notifyError("other", DiskStatus.CRITICAL_ERROR)
+    assert(!target.deviceFailed)
+    writer.notifyError(target.disk.mountPoint, DiskStatus.CRITICAL_ERROR)
+    assert(target.deviceFailed)
+    Mockito.verify(manager, Mockito.never()).deferWriterCleanup(any[String], any[Runnable])
+    previous.discard()
 
     val retry = prepareLocalTierWriter(false)
     when(policy.getEvictedFileWriter(
@@ -626,7 +631,6 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       any[AtomicInteger],
       any[FlushNotifier])).thenReturn(retry)
     writer.evict(false)
-    close.getValue.run()
     assert(!writer.isClosed && writer.getException == null)
     writer.close()
   }

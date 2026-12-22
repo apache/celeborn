@@ -22,6 +22,8 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.FileChannel
 import java.util
 
+import scala.util.control.NonFatal
+
 import com.google.common.annotations.VisibleForTesting
 import com.google.protobuf.GeneratedMessageV3
 import io.netty.buffer.ByteBuf
@@ -32,6 +34,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MapFileMeta, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PbPushDataHandShake, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo}
 import org.apache.celeborn.common.unsafe.Platform
+import org.apache.celeborn.common.util.Utils
 
 /**
  * It's the specific logic for reduce partition writer, map partition writer and map segment partition writer
@@ -246,14 +249,22 @@ class MapPartitionMetaHandler(
               while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
             }
           } else if (diskFileInfo.isDFS) {
-            val dfsStream = hadoopFs.append(diskFileInfo.getDfsIndexPath)
-            val indexBytes = new Array[Byte](indexBuffer.remaining)
-            indexBuffer.get(indexBytes)
-            dfsStream.write(indexBytes)
-            dfsStream.close()
+            Utils.tryWithResources(hadoopFs.append(diskFileInfo.getDfsIndexPath)) { dfsStream =>
+              val indexBytes = new Array[Byte](indexBuffer.remaining)
+              indexBuffer.get(indexBytes)
+              dfsStream.write(indexBytes)
+            }
           }
         }
         indexBuffer.clear
+      } catch {
+        case NonFatal(error) =>
+          val failure = error match {
+            case e: IOException => e
+            case _ => new IOException(s"Failed to write index ${diskFileInfo.getIndexPath}", error)
+          }
+          notifier.exception.compareAndSet(null, failure)
+          throw error
       } finally logger.debug(
         s"flushIndex end:${diskFileInfo.getIndexPath}, " +
           s"cost:${System.currentTimeMillis - startTime}")
