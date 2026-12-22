@@ -1597,7 +1597,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
 object StorageManager extends Logging {
   private[storage] def canClean(disk: DiskInfo): Boolean =
-    !Thread.currentThread().isInterrupted && disk != null && disk.synchronized {
+    disk != null && disk.synchronized {
       disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE
     }
 
@@ -1607,7 +1607,8 @@ object StorageManager extends Logging {
     def deleteOrKeep(manager: StorageManager, failOnError: Boolean = true): Unit = fileInfo match {
       case local: LocalFileReservation =>
         // A creator or a device notification may be waiting for this writer.
-        if (!canClean(local.disk) || !local.tryRollback(deleteNow(manager, failOnError))) {
+        if (Thread.currentThread().isInterrupted || !canClean(local.disk) ||
+          !local.tryRollback(deleteNow(manager, failOnError))) {
           manager.deferRollback(this)
         }
       case _ => synchronized(deleteNow(manager, failOnError))

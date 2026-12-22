@@ -708,13 +708,14 @@ class LocalTierWriter(
   }
 
   override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
-    val synchronous = waitForFlush && StorageManager.canClean(reservation.disk)
+    val diskAvailable = StorageManager.canClean(reservation.disk)
+    val synchronous = waitForFlush && !Thread.currentThread().isInterrupted && diskAvailable
     def finish(): Unit = {
       super.destroyResources(needsClose, synchronous)
       if (committed) {
         // Committed files have released their rollback snapshots. Leave them for directory
         // cleanup after recovery instead of scheduling a delayed deletion by name.
-        if (synchronous) reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
+        if (diskAvailable) reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
       } else {
         // Rollback must leave pre-existing index and sorted files untouched.
         val rollback = StorageManager.DiscardedFile(shuffleKey, reservation)

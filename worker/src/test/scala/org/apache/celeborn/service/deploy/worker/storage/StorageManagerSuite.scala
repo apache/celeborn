@@ -929,23 +929,29 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
 
   test("device errors do not wait for a writer or roll back its successful commit") {
     withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
-      val mount = manager.localDisksSnapshot().head.mountPoint
+      val disk = manager.localDisksSnapshot().head
       val executor = Executors.newSingleThreadExecutor()
       try {
         for (commit <- Seq(false, true)) {
-          val writer = localWriter(manager, s"busy-$commit", PartitionType.REDUCE)
+          val app = s"busy-$commit"
+          val writer = localWriter(manager, app, PartitionType.REDUCE)
           val file = writer.getDiskFileInfo.getFile
           val (real, channel) = mockFlushedChannel(writer)
           def notifyDevice(): Unit = executor.submit(new Runnable {
-            override def run(): Unit = writer.notifyError(mount, DiskStatus.CRITICAL_ERROR)
+            override def run(): Unit =
+              writer.notifyError(disk.mountPoint, DiskStatus.CRITICAL_ERROR)
           }).get(5, TimeUnit.SECONDS)
           if (commit) {
             Mockito.doAnswer { _: InvocationOnMock =>
+              disk.setStatus(DiskStatus.CRITICAL_ERROR)
               notifyDevice()
               real.size()
             }.when(channel).size()
-            assert(writer.close() > 0)
+            try assert(writer.close() > 0)
+            finally disk.setStatus(DiskStatus.HEALTHY)
             assert(file.exists() && localTier(writer).committed && writer.getException == null)
+            manager.cleanFile(s"$app-1", file.getName)
+            assert(!file.exists())
           } else {
             writer.synchronized {
               notifyDevice()
@@ -1628,6 +1634,25 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
     assert(!result.isDone)
     result
+  }
+
+  test("interrupted cleanup defers rollback but still expires a shuffle on a healthy disk") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, info, _) =>
+      val writer = localWriter(manager, "expired", PartitionType.REDUCE)
+      val file = writer.getDiskFileInfo.getFile
+      assert(writer.close() == 0 && file.exists())
+      withQueuedDiskOperations(manager) { queued =>
+        try {
+          Thread.currentThread().interrupt()
+          manager.discardCreatedDiskFile("app-1-0", "0-0-0", info)
+          manager.cleanupExpiredShuffleKey(new util.HashSet(Seq("expired-1").asJava))
+          assert(Thread.currentThread().isInterrupted)
+        } finally Thread.interrupted()
+        assert(info.getFile.exists() && !file.exists())
+        queued.toList.foreach(_.run())
+        assert(!info.getFile.exists() && !file.getParentFile.exists())
+      }
+    }
   }
 
   test("cleanup on a stalled disk defers channel close and rollback without holding the writer") {
