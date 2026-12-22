@@ -46,7 +46,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
 import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
+import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MapFileMeta, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo, TransportModuleConstants}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, DestroyWorkerSlotsResponse, ReserveSlots, ReserveSlotsResponse}
@@ -144,6 +144,96 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(recovered.getFileInfo("app-1", "0-0-0") != null)
         assert(recovered.getFileInfo("app-1", "1-0-0") == null)
       } finally recovered.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("restart only restores files matching the configured root, shuffle and partition") {
+    val root = Files.createTempDirectory("shuffle-path-recovery")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(
+        WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH,
+        Files.createDirectory(root.resolve("db")).toString)
+    val user = UserIdentifier("tenant", "user")
+    def withWorker(run: StorageManager => Unit): Unit = {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      try run(manager)
+      finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+    try {
+      val outside = Files.createDirectories(root.resolve("old/app/1"))
+      val original = Files.write(outside.resolve("0-0-0"), Array[Byte](42))
+      withWorker { manager =>
+        val work = manager.localDisksSnapshot().head.dirs.head.toPath
+        val dir = Files.createDirectories(work.resolve("app/1"))
+        def record(id: Int, info: DiskFileInfo): Unit =
+          manager.notifyFileInfoCommitted("app-1", s"$id-0-0", info)
+        def local(path: java.nio.file.Path): DiskFileInfo =
+          new DiskFileInfo(path.toFile, user, conf)
+
+        record(0, local(original))
+        val data = Files.createFile(dir.resolve("1-0-0"))
+        record(1, local(data))
+        record(2, local(data))
+        record(3, local(Files.createSymbolicLink(dir.resolve("3-0-0"), original)))
+        record(
+          4,
+          local(Files.createFile(Files.createDirectory(work.resolve("app/2")).resolve("4-0-0"))))
+        val linked = Files.createSymbolicLink(work.resolve("app/3"), outside)
+        manager.notifyFileInfoCommitted("app-3", "0-0-0", local(linked.resolve("0-0-0")))
+        manager.notifyFileInfoCommitted("app-1", "../1/1-0-0", local(data))
+        manager.notifyFileInfoCommitted(
+          "dfs-1",
+          "0-0-0",
+          new DiskFileInfo(
+            user,
+            false,
+            new ReduceFileMeta(1024),
+            "hdfs://old/dfs/1/0-0-0",
+            StorageInfo.Type.HDFS))
+
+        for (id <- Seq(5, 6, 9)) {
+          val info = local(dir.resolve(s"$id-0-0"))
+          Files.write(new File(info.getSortedPath).toPath, Array[Byte](42))
+          info.updateBytesFlushed(if (id == 9) 2L else 1L)
+          if (id != 6) {
+            val index = ByteBuffer.allocate(24).putInt(0).putInt(1).putLong(0L).putLong(1L)
+            Files.write(new File(info.getIndexPath).toPath, index.array())
+          }
+          record(id, info)
+        }
+        for (id <- Seq(7, 8)) {
+          val path = Files.createFile(dir.resolve(s"$id-0-0"))
+          val info = new DiskFileInfo(user, new MapFileMeta(), path.toString)
+          val index = new File(info.getIndexPath).toPath
+          if (id == 7) Files.createFile(index)
+          else Files.createSymbolicLink(index, original)
+          record(id, info)
+        }
+      }
+
+      // Saving a second checkpoint must not reintroduce skipped files.
+      for (_ <- 1 to 2) withWorker { manager =>
+        assert(manager.shuffleKeySet().asScala == Set("app-1"))
+        val files = manager.committedFileInfos.get("app-1")
+        assert(files.keySet().asScala == Set("1-0-0", "5-0-0", "7-0-0"))
+        assert(manager.getFileInfo("app-1", "0-0-0") == null)
+        val recovered = manager.getFileInfo("app-1", "5-0-0")
+        assert(!recovered.addStream(1L))
+        // The sorter's own checkpoint can be absent even when its two outputs survived.
+        val sorter =
+          new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+        try {
+          val sorted = sorter.getSortedFileInfo("app-1", "5-0-0", recovered, 0, Int.MaxValue)
+          assert(sorted.getReduceFileMeta.getLastChunkOffset == 1L)
+          assert(
+            Files.readAllBytes(new File(sorted.getFilePath).toPath).sameElements(Array[Byte](42)))
+        } finally sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        assert(Files.readAllBytes(original).sameElements(Array[Byte](42)))
+      }
     } finally JavaUtils.deleteRecursively(root.toFile)
   }
 
@@ -1839,6 +1929,103 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(info.getFile.isFile && manager.undeletedDiscardedFiles.size() == 1)
         manager.cleanupExpiredAppDirs(0L)
         assert(!info.getFile.exists() && manager.undeletedDiscardedFiles.isEmpty)
+      }
+    }
+  }
+
+  test("individual release checks the committed data and MAP index independently") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      for (replaceData <- Seq(true, false)) {
+        val app = s"committed-$replaceData"
+        val writer = localWriter(manager, app, PartitionType.MAP)
+        val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
+        handler.pushDataHandShake(256, 32)
+        writeMapRegion(writer, handler, 0)
+        writer.handleEvents(PbRegionFinish.newBuilder().build())
+        assert(writer.close() > 0)
+        val info = writer.getDiskFileInfo
+        val file = info.getFile.toPath
+        val index = new File(info.getIndexPath).toPath
+        val (replaced, owned) = if (replaceData) (file, index) else (index, file)
+        Files.move(replaced, replaced.resolveSibling("original"))
+        val bytes = Array[Byte](4, 5, 6)
+        Files.write(replaced, bytes)
+        val sorted = Files.write(new File(info.getSortedPath).toPath, bytes)
+        manager.cleanFile(s"$app-1", file.getFileName.toString)
+        assert(!Files.exists(owned))
+        assert(Files.readAllBytes(replaced).sameElements(bytes))
+        assert(Files.readAllBytes(sorted).sameElements(bytes))
+        assert(manager.getFileInfo(s"$app-1", file.getFileName.toString) == null)
+      }
+    }
+  }
+
+  test("a queued shuffle cleanup rechecks ownership after a new writer commits") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      for (app <- Seq("reuse", "ALIAS")) {
+        val old = app.toLowerCase(java.util.Locale.ROOT)
+        val first = localWriter(manager, old, PartitionType.REDUCE)
+        assert(first.close() == 0)
+        val dir = first.getDiskFileInfo.getFile.getParentFile.toPath
+        withQueuedDiskOperations(manager) { queued =>
+          manager.cleanupExpiredShuffleKey(new util.HashSet[String](Set(s"$old-1").asJava))
+          assert(queued.nonEmpty)
+          val writer = localWriter(manager, app, PartitionType.REDUCE)
+          val bytes = Array.fill[Byte](1024)(5)
+          val data = Unpooled.wrappedBuffer(bytes)
+          assert(writer.tryIncrementPendingWrites())
+          try writer.write(data)
+          finally data.release()
+          assert(writer.close() == bytes.length)
+          queued.synchronized(queued.toList).foreach(_.run())
+          assert(manager.getFileInfo(s"$app-1", "0-0-0") eq writer.getDiskFileInfo)
+          assert(Files.readAllBytes(writer.getDiskFileInfo.getFile.toPath).sameElements(bytes))
+          // Also exercise the alias guard on a case-sensitive test filesystem.
+          assert(Files.isDirectory(dir))
+        }
+      }
+    }
+  }
+
+  test("queued shuffle cleanup cannot follow a replaced application directory") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val app = info.getFile.toPath.getParent.getParent
+      val other = Files.createDirectories(app.resolveSibling("other").resolve("0"))
+      val saved = Files.write(other.resolve("0-0-0"), Array[Byte](1))
+      withQueuedDiskOperations(manager) { queued =>
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        assert(queued.nonEmpty)
+        Files.move(app, app.resolveSibling("retired"))
+        Files.createSymbolicLink(app, other.getParent)
+        queued.synchronized(queued.toList).foreach(_.run())
+        assert(Files.isSymbolicLink(app))
+        assert(Files.readAllBytes(saved).sameElements(Array[Byte](1)))
+      }
+    }
+  }
+
+  test("application cleanup respects active and newly registered directory aliases") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val root = info.getFile.toPath.getParent.getParent.getParent
+      val active = Files.createDirectories(root.resolve("APP-1"))
+      val pending = Files.createDirectory(root.resolve("PENDING"))
+      val orphan = Files.createDirectory(root.resolve("orphan"))
+      Seq(active, pending, orphan).foreach(Files.setLastModifiedTime(_, FileTime.fromMillis(1)))
+      withQueuedDiskOperations(manager) { queued =>
+        manager.cleanupExpiredAppDirs(System.currentTimeMillis())
+        val (_, fresh, _) = manager.createDiskFile(
+          localSlotLocation(0),
+          "pending",
+          1,
+          "0-0-0",
+          UserIdentifier("tenant", "user"),
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        Files.setLastModifiedTime(pending, FileTime.fromMillis(1))
+        queued.synchronized(queued.toList).foreach(_.run())
+        assert(Files.isDirectory(active) && Files.isDirectory(pending))
+        assert(info.getFile.isFile && fresh.getFile.isFile)
+        assert(!Files.exists(orphan))
       }
     }
   }

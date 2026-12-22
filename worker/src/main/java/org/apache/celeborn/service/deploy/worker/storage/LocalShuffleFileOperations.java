@@ -24,14 +24,17 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
+import org.apache.celeborn.common.meta.DiskFileInfo;
+
 /**
- * Local shuffle writers use a configured root, which may be a symbolic link. Only the Worker and
+ * Local shuffle files use a configured root, which may be a symbolic link. Only the Worker and
  * trusted administrators may modify the directory tree during these path-based operations.
  */
 public final class LocalShuffleFileOperations {
@@ -99,6 +102,45 @@ public final class LocalShuffleFileOperations {
       checkDirectory(directory, createParents);
     }
     return path;
+  }
+
+  static boolean cleanupDirectoryExists(Path root, Path directory) throws IOException {
+    try {
+      checkDirectory(checkedPath(root, directory, false), false);
+      return true;
+    } catch (NoSuchFileException missing) {
+      return false;
+    }
+  }
+
+  private static long regularFileSize(Path file) throws IOException {
+    BasicFileAttributes attrs = attributes(file);
+    if (!attrs.isRegularFile()) {
+      throw new InvalidStoragePathException("Expected a regular shuffle file at " + file);
+    }
+    return attrs.size();
+  }
+
+  static void checkRecoveredFile(Path root, DiskFileInfo info) throws IOException {
+    Path file = checkedPath(root, info.getFile().toPath(), false);
+    // The index and sorted names only append a suffix to this checked file name.
+    try {
+      regularFileSize(file);
+    } catch (NoSuchFileException missing) {
+      if (!info.isReduceFileMeta()) throw missing;
+      // The sorter reorders the blocks without changing their total size, then
+      // removes the original once all its readers have finished.
+      long size = regularFileSize(Paths.get(info.getSortedPath()));
+      long indexSize = regularFileSize(Paths.get(info.getIndexPath()));
+      if (size != info.getFileLength() || (size > 0 && indexSize == 0)) {
+        throw new InvalidStoragePathException("Incomplete sorted shuffle file at " + file);
+      }
+      info.getReduceFileMeta().setSorted();
+      return;
+    }
+    if (!info.isReduceFileMeta()) {
+      regularFileSize(Paths.get(info.getIndexPath()));
+    }
   }
 
   /** Identity saved at exclusive creation and refreshed only while the writer holds the file. */

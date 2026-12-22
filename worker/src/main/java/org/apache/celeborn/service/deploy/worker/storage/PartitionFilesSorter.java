@@ -246,7 +246,10 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       String indexFilePath = Utils.getIndexFilePath(diskFileInfo.getFilePath());
       boolean fileSorting = true;
       synchronized (sorting) {
-        if (sorted.contains(fileId)) {
+        // Recovery can verify the only remaining sorted pair even if the sorter's
+        // checkpoint was not saved. Starting a new sort would discard that pair.
+        if (sorted.contains(fileId)
+            || (!diskFileInfo.isDFS() && diskFileInfo.getReduceFileMeta().getSorted().get())) {
           fileSorting = false;
         } else if (!sorting.contains(fileId)) {
           try {

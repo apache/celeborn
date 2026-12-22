@@ -30,24 +30,27 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
   private val pending = mutable.Map.empty[String, mutable.Map[File, Runnable]]
   private val deleting = mutable.Set.empty[File]
 
+  private def directoryKey(dir: File): File =
+    new File(dir.getParentFile, LocalFileReservation.directoryName(dir.getName))
+
   def cancelPending(appId: String): Unit = lock.synchronized {
-    pending.remove(appId)
+    pending.remove(LocalFileReservation.directoryName(appId))
   }
 
   def isDeleting(dir: File): Boolean = lock.synchronized {
-    deleting.contains(dir)
+    deleting.nonEmpty && deleting.contains(directoryKey(dir))
   }
 
   def awaitAvailableDirectory(dirs: => List[File], waitNanos: Long): Option[File] =
     lock.synchronized {
       val deadline = System.nanoTime() + waitNanos
       var candidates = dirs
-      var available = candidates.find(dir => !deleting.contains(dir))
+      var available = candidates.find(dir => !isDeleting(dir))
       var remaining = deadline - System.nanoTime()
       while (candidates.nonEmpty && available.isEmpty && remaining > 0) {
         TimeUnit.NANOSECONDS.timedWait(lock, remaining)
         candidates = dirs
-        available = candidates.find(dir => !deleting.contains(dir))
+        available = candidates.find(dir => !isDeleting(dir))
         remaining = deadline - System.nanoTime()
       }
       available
@@ -60,10 +63,11 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
       canDelete: => Boolean = true)(delete: File => Unit): Unit = {
     if (candidates.isEmpty) return
     val tasks = lock.synchronized {
-      val active = activeApplications
+      val active = activeApplications.map(LocalFileReservation.directoryName)
       candidates.flatMap { case (dir, executor) =>
-        val appId = dir.getName
-        if (active.contains(appId) || deleting.contains(dir)) {
+        val key = directoryKey(dir)
+        val appId = key.getName
+        if (active.contains(appId) || deleting.contains(key)) {
           None
         } else {
           val appTasks = pending.getOrElseUpdate(appId, mutable.Map.empty)
@@ -73,7 +77,7 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
             val task = new Runnable {
               override def run(): Unit = {
                 val claimed = lock.synchronized {
-                  removePending(dir, this) && canDelete && deleting.add(dir)
+                  removePending(dir, this) && canDelete && deleting.add(key)
                 }
                 if (claimed) {
                   try {
@@ -85,7 +89,7 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
                     case NonFatal(e) =>
                       logWarning(s"Failed to clean up application directory $dir.", e)
                   } finally lock.synchronized {
-                    deleting -= dir
+                    deleting -= key
                     lock.notifyAll()
                   }
                 }
@@ -109,7 +113,7 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
   }
 
   private def removePending(dir: File, task: Runnable): Boolean = {
-    val appId = dir.getName
+    val appId = LocalFileReservation.directoryName(dir.getName)
     pending.get(appId).exists { appTasks =>
       if (appTasks.get(dir).contains(task)) {
         appTasks.remove(dir)

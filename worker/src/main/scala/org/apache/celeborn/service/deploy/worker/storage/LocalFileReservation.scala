@@ -227,10 +227,9 @@ final private[worker] class LocalFileReservation(
     if (index != null) {
       LocalShuffleFileOperations.verifyFile(workingDir.toPath, Paths.get(getIndexPath), index)
     }
+    // Keep the verified identities until individual release. A replacement may already
+    // occupy the same name by the time the release gets the directory lock.
     publish
-    // Committed files no longer need rollback snapshots.
-    data.release()
-    index = null
   }
 
   // Keep the data name reserved until the index acquired by this writer is gone.
@@ -244,6 +243,10 @@ final private[worker] class LocalFileReservation(
 }
 
 private[worker] object LocalFileReservation {
+  // Use the same key for cleanup and locks on case-insensitive and normalizing filesystems.
+  def directoryName(appId: String): String =
+    Normalizer.normalize(appId, Normalizer.Form.NFD).toLowerCase(Locale.ROOT)
+
   // Whole-application cleanup takes the parent write lock. Deleting one shuffle only needs
   // exclusive access to that shuffle, so other shuffles can still create and commit files.
   // Cache the lock itself. The read/write views must retain the weakly cached value
@@ -289,8 +292,7 @@ private[worker] object LocalFileReservation {
         identity = if (key != null) key else path.toRealPath()
         roots.put(root, identity)
       }
-      val name = Normalizer.normalize(appId, Normalizer.Form.NFD).toLowerCase(Locale.ROOT)
-      applications.computeIfAbsent((identity, name), _ => new StampedLock())
+      applications.computeIfAbsent((identity, directoryName(appId)), _ => new StampedLock())
     }
   }
 
