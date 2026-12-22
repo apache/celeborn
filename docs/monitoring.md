@@ -196,6 +196,7 @@ These metrics are exposed by Celeborn master.
     | ClientShuttingWorkerCount        | The number of workers in shutting-down state as seen by the client.                                                         |
     | ClientRegisteredShuffleCount     | The count of shuffles registered by the client.                                                                             |
     | ClientReviveCount                | The count of partitions revived by the client because of push failures or partition splits.                                 |
+    | ClientReviveFailureCount         | The count of partition revives that failed on the client because no workers were available or reserving slots failed.       |
     | ClientShuffleFetchFailureCount   | The count of shuffle fetch failures accepted by the client.                                                                 |
     | ClientStageRerunCount            | The count of stage reruns triggered by the client from fetch failures or barrier stage failures.                            |
     | ClientShuffleDataLostCount       | The count of shuffle data loss events detected by the client during commit.                                                 |
