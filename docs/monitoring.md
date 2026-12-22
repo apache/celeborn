@@ -314,6 +314,8 @@ These metrics are exposed by Celeborn worker.
     | OssFlushSize                           | The number of bytes flushed to OSS.                                                                             |
     | S3FlushCount                           | The number of flushes to S3.                                                                                    |
     | S3FlushSize                            | The number of bytes flushed to S3.                                                                              |
+    | DfsStagedPartCount                     | The number of S3/OSS buffers staged on local disk under memory pressure.                                        |
+    | DfsStagedPartSize                      | The number of S3/OSS bytes staged on local disk under memory pressure.                                          |
     | MetadataOperationStatusCount           | The count of metadata DB operations performed by the worker |
     | push_usedHeapMemory                    |                                                                                                                 |
     | push_usedDirectMemory                  |                                                                                                                 |
