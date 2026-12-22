@@ -414,7 +414,7 @@ worker:
     #   metricType: Value
     #   metadata:
     #     serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
-    #     query: max(1 - metrics_DeviceCelebornFreeBytes_Value{role="Worker",zone="{{ .zone.name }}"} / metrics_DeviceCelebornEffectiveCapacityBytes_Value{role="Worker",zone="{{ .zone.name }}"})
+    #     query: max(1 - metrics_DeviceCelebornHealthyFreeBytes_Value{role="Worker",zone="{{ .zone.name }}"} / metrics_DeviceCelebornEffectiveCapacityBytes_Value{role="Worker",zone="{{ .zone.name }}"})
     #     threshold: "0.7"
 
   # -- Annotations for Celeborn worker pods.

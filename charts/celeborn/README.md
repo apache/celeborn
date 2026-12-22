@@ -339,7 +339,8 @@ pushes. It scales on the average use of the statefulset's disks, as a fraction o
 capacity:
 
 ```promql
-avg((1 - metrics_DeviceCelebornFreeBytes_Value{...}
+avg((1 - (metrics_DeviceCelebornHealthyFreeBytes_Value{...}
+           or metrics_DeviceCelebornFreeBytes_Value{...})
         / ((metrics_DeviceCelebornEffectiveCapacityBytes_Value{...} > 0)
            or metrics_DeviceCelebornTotalBytes_Value{...}))
     and on (instance) metrics_IsDecommissioningWorker_Value{...} == 0)
@@ -362,6 +363,13 @@ export `DeviceCelebornEffectiveCapacityBytes` yet fall back to `DeviceCelebornTo
 filesystem's size. That overstates use on a capped disk - a 600Gi capacity on a 1.7Ti disk reads
 as 65% used while empty, and holds the statefulset at that size - so upgrade the workers before
 relying on this trigger with `capacity=` below the disk size.
+
+Only healthy disks count as free. A disk that hangs or fails stops having its free space
+refreshed, so `DeviceCelebornFreeBytes` keeps its last healthy value, and one hung empty disk
+next to a full one would read as 50% used - low enough to scale in at the default threshold
+although nothing is writable. `DeviceCelebornHealthyFreeBytes` leaves out disks that are not
+healthy while their capacity stays in the denominator, so a failed disk counts as full until it
+recovers. Workers that do not export it yet fall back to `DeviceCelebornFreeBytes`.
 
 This trigger is also the slot utilization target. Celeborn sizes a disk's slot capacity from
 its space - `maxSlots = totalSpace / estimatedPartitionSize` in `WorkerInfo` - so slots and
@@ -406,6 +414,10 @@ pause; the 0.70 default leaves the gap between scaling out and throttling.
 All built-in triggers exclude decommissioning workers. A worker that is draining still holds its
 disk and its slots for as long as it takes, and counting it would have the fleet scale out to
 replace capacity it has not released yet.
+
+Every threshold must be at least 0.001, and anything smaller fails the render: KEDA keeps a
+trigger's target in whole milli-units, so a smaller one becomes zero, which Kubernetes rejects as
+an HPA target - stopping every trigger of the ScaledObject, not just that one.
 
 Disable any of them with `diskUsage.enabled: false`, `memoryUsage.enabled: false` or
 `activeSlots.enabled: false`, and add your own with `worker.autoscaling.triggers`, which are
@@ -476,9 +488,13 @@ below the size it was deployed at unless you set it explicitly.
 
 Scaling to zero bypasses the scale-in pacing below. Once every trigger is inactive for
 `cooldownPeriod` (300 seconds by default), KEDA sets the statefulset straight to zero rather
-than going through the HPA, so neither the stabilization window nor the one-pod policy applies:
-the statefulset deletes its pods one at a time, highest ordinal first, and each drains as soon as
-the one before it is gone. If you need paced drains, keep `minReplicaCount` at 1 or more.
+than going through the HPA, so neither the stabilization window nor the one-pod policy applies.
+Under the default `OrderedReady` pod management the statefulset then deletes its pods one at a
+time, highest ordinal first, and each drains as soon as the one before it is gone. With
+`worker.podManagementPolicy: Parallel` it deletes them all at once, so every remaining worker
+starts draining together - see
+[Readiness and pod management policy](#readiness-and-pod-management-policy). If you need paced
+drains, keep `minReplicaCount` at 1 or more.
 
 Scaling to zero also needs a trigger that does not come from the workers. The built-in queries read
 metrics the statefulset's own workers emit, so once the last one is gone they return nothing and
@@ -540,9 +556,10 @@ Celeborn's master can also scale workers itself, through a scale manager set in
 `celeborn.scale.manager.class` (CIP-13). It writes the same `replicas` field, so the chart refuses
 to render a ScaledObject when that class is set. Use one or the other.
 
-The two share their disk measure: `DeviceCelebornEffectiveCapacityBytes`, which the disk trigger
-divides by, is computed the same way as the capacity in the worker's scale metric collector, so both
-measure disk usage against the same capacity.
+The two share their disk measure. `DeviceCelebornHealthyFreeBytes` and
+`DeviceCelebornEffectiveCapacityBytes`, the disk trigger's numerator and denominator, are computed
+the same way as the usable space and capacity in the worker's scale metric collector: free space on
+healthy disks only, over the capacity of all of them.
 
 ## Health probes
 

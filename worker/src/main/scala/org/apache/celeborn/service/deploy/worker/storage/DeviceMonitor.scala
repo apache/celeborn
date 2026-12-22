@@ -114,6 +114,10 @@ class LocalDeviceMonitor(
               conf.workerDiskReserveSize,
               conf.workerDiskReserveRatio)).sum
         }
+        // A failed disk stops refreshing its usable space, so only healthy ones count as free.
+        workerSource.addGauge(WorkerSource.DEVICE_CELEBORN_HEALTHY_FREE_CAPACITY, deviceLabel) {
+          () => diskInfos.filter(_.isHealthy).map(_.actualUsableSpace).sum
+        }
       }
     workerSource.addGauge(WorkerSource.UNHEALTHY_DISK_COUNT) { () =>
       diskInfos.values().asScala.count(_.status != DiskStatus.HEALTHY)

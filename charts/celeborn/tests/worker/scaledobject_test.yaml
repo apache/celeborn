@@ -414,7 +414,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: 1 - avg_over_time\(metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\[5m\]\) / \(\(avg_over_time\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\}\[5m\]\) > 0\) or avg_over_time\(metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\[5m\]\)\)
+          pattern: 1 - \(avg_over_time\(metrics_DeviceCelebornHealthyFreeBytes_Value\{[^}]*\}\[5m\]\) or avg_over_time\(metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\[5m\]\)\) / \(\(avg_over_time\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\}\[5m\]\) > 0\) or avg_over_time\(metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\[5m\]\)\)
       - matchRegex:
           path: spec.triggers[1].metadata.query
           pattern: max\(avg_over_time\(metrics_DirectMemoryUsageRatio_Value\{[^}]*\}\[5m\]\) and on
@@ -644,7 +644,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: ^avg\(\(1 - metrics_DeviceCelebornFreeBytes_Value
+          pattern: ^avg\(\(1 - \(metrics_DeviceCelebornHealthyFreeBytes_Value
       - matchRegex:
           path: spec.triggers[1].metadata.query
           pattern: ^max\(
@@ -660,7 +660,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: ^max\(\(1 - metrics_DeviceCelebornFreeBytes_Value
+          pattern: ^max\(\(1 - \(metrics_DeviceCelebornHealthyFreeBytes_Value
 
   - it: Should fail on an unknown disk aggregation
     set:
@@ -674,7 +674,7 @@ tests:
       - failedTemplate:
           errorMessage: worker.autoscaling.diskUsage.aggregation must be max or avg, got "sum"
 
-  - it: Should divide each device's free bytes by its effective capacity, else its total
+  - it: Should divide each device's healthy free bytes, else its free bytes, by its effective capacity, else its total
     set:
       celeborn:
         celeborn.worker.storage.dirs: /mnt/disk1:disktype=SSD:capacity=100Gi,/mnt/disk2:capacity=1T
@@ -685,7 +685,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.triggers[0].metadata.query
-          pattern: ^avg\(\(1 - metrics_DeviceCelebornFreeBytes_Value\{[^}]*\} / \(\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\} > 0\) or metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\)\) and on \(instance\) metrics_IsDecommissioningWorker_Value\{[^}]*\} == 0\)$
+          pattern: ^avg\(\(1 - \(metrics_DeviceCelebornHealthyFreeBytes_Value\{[^}]*\} or metrics_DeviceCelebornFreeBytes_Value\{[^}]*\}\) / \(\(metrics_DeviceCelebornEffectiveCapacityBytes_Value\{[^}]*\} > 0\) or metrics_DeviceCelebornTotalBytes_Value\{[^}]*\}\)\) and on \(instance\) metrics_IsDecommissioningWorker_Value\{[^}]*\} == 0\)$
       - notMatchRegex:
           path: spec.triggers[0].metadata.query
           pattern: clamp_max
@@ -738,7 +738,7 @@ tests:
             threshold: 0
     asserts:
       - failedTemplate:
-          errorMessage: worker.autoscaling.activeSlots.threshold must be a positive number, got "0"
+          errorMessage: worker.autoscaling.activeSlots.threshold must be a number of at least 0.001, got "0"
 
   - it: Should fail on a negative active slots threshold
     set:
@@ -751,7 +751,7 @@ tests:
             threshold: "-5"
     asserts:
       - failedTemplate:
-          errorMessage: worker.autoscaling.activeSlots.threshold must be a positive number, got "-5"
+          errorMessage: worker.autoscaling.activeSlots.threshold must be a number of at least 0.001, got "-5"
 
   - it: Should fail on a non-numeric active slots threshold
     set:
@@ -764,7 +764,7 @@ tests:
             threshold: "NaN"
     asserts:
       - failedTemplate:
-          errorMessage: worker.autoscaling.activeSlots.threshold must be a positive number, got "NaN"
+          errorMessage: worker.autoscaling.activeSlots.threshold must be a number of at least 0.001, got "NaN"
 
   - it: Should fail on a non-positive disk usage threshold
     set:
@@ -776,7 +776,7 @@ tests:
             threshold: "0"
     asserts:
       - failedTemplate:
-          errorMessage: worker.autoscaling.diskUsage.threshold must be a positive number, got "0"
+          errorMessage: worker.autoscaling.diskUsage.threshold must be a number of at least 0.001, got "0"
 
   - it: Should fail when the master's scale manager is also configured
     set:
@@ -797,3 +797,93 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: Should fail on a threshold below KEDA's 0.001 precision
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          diskUsage:
+            threshold: "0.0001"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.autoscaling.diskUsage.threshold must be a number of at least 0.001, got "0.0001"
+
+  - it: Should fail on a threshold below KEDA's 0.001 precision in exponent form
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          memoryUsage:
+            threshold: "1e-4"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.autoscaling.memoryUsage.threshold must be a number of at least 0.001, got "1e-4"
+
+  - it: Should accept a threshold of exactly 0.001
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          diskUsage:
+            threshold: "0.001"
+          memoryUsage:
+            threshold: "1e-3"
+    asserts:
+      - equal:
+          path: spec.triggers[0].metadata.threshold
+          value: "0.001"
+      - equal:
+          path: spec.triggers[1].metadata.threshold
+          value: "1e-3"
+
+  - it: Should render the built-in triggers when the `activeSlots` block is absent, as after an upgrade with --reuse-values
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+          activeSlots: null
+    asserts:
+      - lengthEqual:
+          path: spec.triggers
+          count: 2
+
+  - it: Should render custom-only triggers when the built-in trigger blocks are absent
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          diskUsage: null
+          memoryUsage: null
+          activeSlots: null
+          triggers:
+            - type: cron
+              metadata:
+                timezone: UTC
+                start: 0 8 * * *
+                end: 0 20 * * *
+                desiredReplicas: "3"
+    asserts:
+      - lengthEqual:
+          path: spec.triggers
+          count: 1
+      - equal:
+          path: spec.triggers[0].type
+          value: cron
+
+  - it: Should still fail with no trigger when every built-in block is absent
+    set:
+      worker:
+        autoscaling:
+          enabled: true
+          diskUsage: null
+          memoryUsage: null
+          activeSlots: null
+    asserts:
+      - failedTemplate:
+          errorMessage: "worker.autoscaling.enabled is true but no trigger is: enable worker.autoscaling.diskUsage, memoryUsage or activeSlots, or set worker.autoscaling.triggers"
+

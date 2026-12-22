@@ -141,14 +141,14 @@ One gauge as the built-in triggers read it: the instant value, or its average ov
 {{- end }}
 
 {{/*
-A trigger threshold as KEDA reads it: a positive, finite decimal. Kubernetes rejects a zero or
-negative HPA target, and an invalid one stops the ScaledObject's HPA - every trigger with it.
-Takes a dict with `name` and `value`.
+A trigger threshold as KEDA reads it: a finite decimal of at least 0.001. KEDA keeps the target
+in whole milli-units, so anything smaller becomes zero, Kubernetes rejects a zero HPA target, and
+an invalid one stops the ScaledObject's HPA - every trigger with it. Takes `name` and `value`.
 */}}
 {{- define "celeborn.worker.autoscaling.threshold" -}}
 {{- $value := ternary "" (.value | toString | trim) (kindIs "invalid" .value) -}}
-{{- if not (and (regexMatch "^([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$" $value) (gt (float64 $value) 0.0)) -}}
-{{- fail (printf "%s must be a positive number, got %q" .name $value) -}}
+{{- if not (and (regexMatch "^([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$" $value) (ge (float64 $value) 0.001)) -}}
+{{- fail (printf "%s must be a number of at least 0.001, got %q" .name $value) -}}
 {{- end -}}
 {{ $value | quote }}
 {{- end }}
@@ -161,6 +161,10 @@ instant value even with a window, so a worker drops out as soon as its drain sta
 */}}
 {{- define "celeborn.worker.autoscaling.defaultTriggers" -}}
 {{- $autoscaling := .Values.worker.autoscaling -}}
+{{- /* Absent after `helm upgrade --reuse-values` from a chart without the block, or null from an overlay. */ -}}
+{{- $diskUsage := $autoscaling.diskUsage | default dict -}}
+{{- $memoryUsage := $autoscaling.memoryUsage | default dict -}}
+{{- $activeSlots := $autoscaling.activeSlots | default dict -}}
 {{- $selector := include "celeborn.worker.autoscaling.selector" . -}}
 {{- $window := ternary "" ($autoscaling.window | toString | trim) (kindIs "invalid" $autoscaling.window) -}}
 {{- /* A PromQL range: units largest first, each at most once (1m30s), and not zero. */ -}}
@@ -169,8 +173,8 @@ instant value even with a window, so a worker drops out as soon as its drain sta
 {{- end -}}
 {{- $gauge := dict "selector" $selector "window" $window -}}
 {{- $live := printf "and on (instance) metrics_IsDecommissioningWorker_Value{%s} == 0" $selector -}}
-{{- if $autoscaling.diskUsage.enabled }}
-{{- $aggregation := $autoscaling.diskUsage.aggregation | default "avg" | toString -}}
+{{- if $diskUsage.enabled }}
+{{- $aggregation := $diskUsage.aggregation | default "avg" | toString -}}
 {{- if not (has $aggregation (list "max" "avg")) -}}
 {{- fail (printf "worker.autoscaling.diskUsage.aggregation must be max or avg, got %q" $aggregation) -}}
 {{- end }}
@@ -179,31 +183,34 @@ instant value even with a window, so a worker drops out as soon as its drain sta
   metricType: Value
   metadata:
     serverAddress: {{ required "worker.autoscaling.prometheusAddress is required by the built-in triggers" $autoscaling.prometheusAddress }}
+    {{- /* Free space on healthy disks only: a failed disk keeps reporting its last free space. */}}
+    {{- $healthyFree := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornHealthyFreeBytes") $gauge) }}
+    {{- /* Workers without the healthy free gauge fall back to the free space of all disks. */}}
     {{- $free := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornFreeBytes") $gauge) }}
     {{- /* Workers without the effective capacity gauge fall back to the filesystem total. */}}
     {{- $capacity := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornEffectiveCapacityBytes") $gauge) }}
     {{- $total := include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DeviceCelebornTotalBytes") $gauge) }}
-    query: {{ printf "%s((1 - %s / ((%s > 0) or %s)) %s)" $aggregation $free $capacity $total $live | quote }}
-    threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.diskUsage.threshold" "value" $autoscaling.diskUsage.threshold) }}
+    query: {{ printf "%s((1 - (%s or %s) / ((%s > 0) or %s)) %s)" $aggregation $healthyFree $free $capacity $total $live | quote }}
+    threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.diskUsage.threshold" "value" $diskUsage.threshold) }}
 {{- end }}
-{{- if $autoscaling.memoryUsage.enabled }}
+{{- if $memoryUsage.enabled }}
 - type: prometheus
   {{- /* Value, not KEDA's AverageValue default: a ratio must not be divided by the replicas. */}}
   metricType: Value
   metadata:
     serverAddress: {{ required "worker.autoscaling.prometheusAddress is required by the built-in triggers" $autoscaling.prometheusAddress }}
     query: {{ printf "max(%s %s)" (include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "DirectMemoryUsageRatio") $gauge)) $live | quote }}
-    threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.memoryUsage.threshold" "value" $autoscaling.memoryUsage.threshold) }}
+    threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.memoryUsage.threshold" "value" $memoryUsage.threshold) }}
 {{- end }}
-{{- if $autoscaling.activeSlots.enabled }}
+{{- if $activeSlots.enabled }}
 - type: prometheus
   {{- /* AverageValue: a count, so KEDA divides the total by the replicas and compares it per worker. */}}
   metricType: AverageValue
   metadata:
     serverAddress: {{ required "worker.autoscaling.prometheusAddress is required by the built-in triggers" $autoscaling.prometheusAddress }}
     query: {{ printf "sum(%s %s)" (include "celeborn.worker.autoscaling.gauge" (merge (dict "metric" "ActiveSlotsCount") $gauge)) $live | quote }}
-    {{- $_ := required "worker.autoscaling.activeSlots.threshold is required when the active slots trigger is enabled" $autoscaling.activeSlots.threshold }}
-    threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.activeSlots.threshold" "value" $autoscaling.activeSlots.threshold) }}
+    {{- $_ := required "worker.autoscaling.activeSlots.threshold is required when the active slots trigger is enabled" $activeSlots.threshold }}
+    threshold: {{ include "celeborn.worker.autoscaling.threshold" (dict "name" "worker.autoscaling.activeSlots.threshold" "value" $activeSlots.threshold) }}
 {{- end }}
 {{- end }}
 

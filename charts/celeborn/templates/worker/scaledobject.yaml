@@ -16,7 +16,8 @@ limitations under the License.
 */ -}}
 
 {{- if .Values.worker.autoscaling.enabled }}
-{{- if not (or .Values.worker.autoscaling.diskUsage.enabled .Values.worker.autoscaling.memoryUsage.enabled .Values.worker.autoscaling.activeSlots.enabled .Values.worker.autoscaling.triggers) }}
+{{- $autoscaling := .Values.worker.autoscaling }}
+{{- if not (or ($autoscaling.diskUsage | default dict).enabled ($autoscaling.memoryUsage | default dict).enabled ($autoscaling.activeSlots | default dict).enabled $autoscaling.triggers) }}
 {{- fail "worker.autoscaling.enabled is true but no trigger is: enable worker.autoscaling.diskUsage, memoryUsage or activeSlots, or set worker.autoscaling.triggers" }}
 {{- end }}
 {{- /* The built-in triggers read metrics from the workers themselves, so at zero replicas nothing can wake the statefulset. */}}

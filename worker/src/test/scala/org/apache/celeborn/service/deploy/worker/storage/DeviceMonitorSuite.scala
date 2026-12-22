@@ -540,4 +540,55 @@ class DeviceMonitorSuite extends AnyFunSuite {
       assertEquals(0, unhealthyDiskCountMetrics.head.gauge.getValue)
     }
   }
+
+  test("count only healthy disks in the healthy free capacity metric") {
+    withObjectMocked[org.apache.celeborn.service.deploy.worker.storage.DeviceMonitor.type] {
+      when(DeviceMonitor.getDiskUsageInfos(diskInfos2.get("/mnt/disk1"))).thenReturn(
+        dfBOut1DiskUsageInfo)
+      when(DeviceMonitor.getDiskUsageInfos(diskInfos2.get("/mnt/disk2"))).thenReturn(
+        dfBOut2DiskUsageInfo)
+      when(DeviceMonitor.getDiskUsageInfos(diskInfos2.get("/mnt/disk3"))).thenReturn(
+        dfBOut3DiskUsageInfo)
+      when(DeviceMonitor.getDiskUsageInfos(diskInfos2.get("/mnt/disk4"))).thenReturn(
+        dfBOut4DiskUsageInfo)
+      when(DeviceMonitor.getDiskUsageInfos(diskInfos2.get("/mnt/disk5"))).thenReturn(
+        dfBOut5DiskUsageInfo)
+
+      deviceMonitor2.init()
+
+      val healthyFree = workerSource2.gauges()
+        .filter(_.name == WorkerSource.DEVICE_CELEBORN_HEALTHY_FREE_CAPACITY)
+        .sortBy(_.labels("device"))
+      val free = workerSource2.gauges()
+        .filter(_.name == WorkerSource.DEVICE_CELEBORN_FREE_CAPACITY)
+        .sortBy(_.labels("device"))
+      assertEquals(List("vda", "vdb"), healthyFree.map(_.labels("device")).toList)
+
+      val disks = diskInfos2.values().asScala.toList
+      val saved = disks.map(disk => (disk, disk.actualUsableSpace, disk.status))
+      try {
+        disks.foreach(_.setUsableSpace(1024))
+        assertEquals(1024L * 2, healthyFree.head.gauge.getValue)
+        assertEquals(1024L * 3, healthyFree.last.gauge.getValue)
+
+        // A hung disk keeps its last usable space: the free gauge still counts it, this one not.
+        diskInfos2.get("/mnt/disk1").setStatus(DiskStatus.IO_HANG)
+        assertEquals(1024L, healthyFree.head.gauge.getValue)
+        assertEquals(1024L * 2, free.head.gauge.getValue)
+        assertEquals(1024L * 3, healthyFree.last.gauge.getValue)
+
+        diskInfos2.get("/mnt/disk1").setStatus(DiskStatus.READ_OR_WRITE_FAILURE)
+        assertEquals(1024L, healthyFree.head.gauge.getValue)
+
+        // Recovery counts the disk again.
+        diskInfos2.get("/mnt/disk1").setStatus(DiskStatus.HEALTHY)
+        assertEquals(1024L * 2, healthyFree.head.gauge.getValue)
+      } finally {
+        saved.foreach { case (disk, usable, status) =>
+          disk.setUsableSpace(usable)
+          disk.setStatus(status)
+        }
+      }
+    }
+  }
 }
