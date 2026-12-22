@@ -510,10 +510,13 @@ private[deploy] class Controller(
 
   private def rollbackWriter(shuffleKey: String, location: PartitionLocation): Unit = {
     try {
-      storageManager.rollbackPartitionWriter(
-        shuffleKey,
-        location.getFileName,
-        location.asInstanceOf[WorkingPartition].getFileWriter)
+      val workingPartition = location.asInstanceOf[WorkingPartition]
+      if (workingPartition.tryClaimWriter()) {
+        storageManager.rollbackPartitionWriter(
+          shuffleKey,
+          location.getFileName,
+          workingPartition.getFileWriter)
+      }
     } catch {
       case NonFatal(e) =>
         logWarning(s"Failed to roll back writer ${location.getFileName} for $shuffleKey.", e)
@@ -569,7 +572,13 @@ private[deploy] class Controller(
                   return
                 }
 
-                val fileWriter = location.asInstanceOf[WorkingPartition].getFileWriter
+                val workingPartition = location.asInstanceOf[WorkingPartition]
+                if (!workingPartition.tryClaimWriter()) {
+                  // Another epoch owns this writer; do not close or clean up its file.
+                  failedIds.add(uniqueId)
+                  return
+                }
+                val fileWriter = workingPartition.getFileWriter
                 waitMapPartitionRegionFinished(fileWriter, shuffleCommitTimeout)
                 val bytes = fileWriter.close()
                 if (bytes > 0L) {

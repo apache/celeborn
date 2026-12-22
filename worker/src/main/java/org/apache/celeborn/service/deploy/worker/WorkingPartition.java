@@ -17,12 +17,17 @@
 
 package org.apache.celeborn.service.deploy.worker;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter;
 
 public class WorkingPartition extends PartitionLocation {
   private final transient PartitionDataWriter partitionDataWriter;
+  // Commit tasks from different epochs can capture the same location. Only the first task may
+  // commit or roll back its writer.
+  private final transient AtomicBoolean writerClaimed = new AtomicBoolean(false);
 
   public WorkingPartition(
       PartitionLocation partitionLocation, PartitionDataWriter partitionDataWriter) {
@@ -50,5 +55,9 @@ public class WorkingPartition extends PartitionLocation {
 
   public PartitionDataWriter getFileWriter() {
     return partitionDataWriter;
+  }
+
+  public boolean tryClaimWriter() {
+    return writerClaimed.compareAndSet(false, true);
   }
 }

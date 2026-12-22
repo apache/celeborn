@@ -18,6 +18,7 @@
 package org.apache.celeborn.service.deploy.worker
 
 import java.io.{File, IOException}
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
 
+import io.netty.buffer.Unpooled
 import io.netty.util.{HashedWheelTimer, Timeout, TimerTask}
 import org.junit.Assert
 import org.mockito.{ArgumentCaptor, ArgumentMatchers, MockedConstruction, Mockito}
@@ -708,6 +710,130 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     } finally {
       unblock.countDown()
       finishCleanup.countDown()
+      ThreadUtils.shutdown(worker.cleanThreadPool)
+    }
+  }
+
+  test("queued cleanup from another epoch does not delete a committed partition") {
+    val storageDir = Files.createTempDirectory("celeborn-commit-epoch-race")
+    val workerConf = new CelebornConf()
+      .set(CelebornConf.WORKER_STORAGE_DIRS.key, storageDir.toString)
+      .set(CelebornConf.WORKER_COMMIT_THREADS.key, "1")
+    worker = new Worker(workerConf, new WorkerArguments(Array(), workerConf))
+    val controller = worker.controller
+    controller.init(worker)
+    ThreadUtils.shutdown(controller.commitFinishedChecker)
+    controller.timer = mock[HashedWheelTimer]
+    val timeoutTasks = new util.ArrayList[TimerTask]()
+    Mockito.when(controller.timer.newTimeout(
+      ArgumentMatchers.any(classOf[TimerTask]),
+      ArgumentMatchers.anyLong(),
+      ArgumentMatchers.any(classOf[TimeUnit]))).thenAnswer(new Answer[Timeout] {
+      override def answer(invocation: InvocationOnMock): Timeout = {
+        timeoutTasks.add(invocation.getArgument[TimerTask](0))
+        mock[Timeout]
+      }
+    })
+
+    val shuffleKey = "app-1"
+    val location =
+      new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)
+    val writer = worker.storageManager.createPartitionDataWriter(
+      "app",
+      1,
+      location,
+      100000,
+      PartitionSplitMode.SOFT,
+      PartitionType.REDUCE,
+      false,
+      UserIdentifier("tenant", "user"),
+      false,
+      false)
+    val payload = "published partition data".getBytes(StandardCharsets.UTF_8)
+    writer.incrementPendingWrites()
+    writer.write(Unpooled.wrappedBuffer(payload))
+    // Keep a pending write so epoch A blocks in close until the test releases it.
+    writer.incrementPendingWrites()
+    val workingPartition = new WorkingPartition(location, writer)
+    val released = new AtomicBoolean(false)
+    def releasePendingWrite(): Unit = {
+      if (released.compareAndSet(false, true)) {
+        writer.decrementPendingWrites()
+      }
+    }
+    controller.partitionLocationInfo.addPrimaryPartitions(
+      shuffleKey,
+      List(workingPartition.asInstanceOf[PartitionLocation]).asJava)
+    val mountPoint = workingPartition.getStorageInfo.getMountPoint
+    assert(mountPoint != null)
+    worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(1)).asJava)
+
+    val ids = List("0-0").asJava
+    val request = CommitFiles("app", 1, ids, List.empty[String].asJava, Array(0), 0L)
+    val epochAContext = mock[RpcCallContext]
+    val blockerStarted = new CountDownLatch(1)
+    val releaseBlocker = new CountDownLatch(1)
+    val blockerDone = new CountDownLatch(1)
+    try {
+      controller.receiveAndReply(epochAContext)(request)
+      val waitFor = Eventually.timeout(Span(15, Seconds))
+      Eventually.eventually(waitFor) {
+        assert(controller.commitThreadPool.getActiveCount == 1)
+      }
+      assert(timeoutTasks.size() == 1)
+
+      // Keep the single commit thread busy so epoch B's task for P stays queued.
+      controller.commitThreadPool.execute(new Runnable {
+        override def run(): Unit = {
+          blockerStarted.countDown()
+          releaseBlocker.await(30, TimeUnit.SECONDS)
+          blockerDone.countDown()
+        }
+      })
+      val epochBContext = mock[RpcCallContext]
+      controller.receiveAndReply(epochBContext)(request.copy(epoch = 1L))
+      assert(controller.commitThreadPool.getQueue.size() == 2)
+      assert(timeoutTasks.size() == 2)
+
+      // Epoch A closes and publishes P before epoch B times out.
+      releasePendingWrite()
+      val epochACaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      verify(epochAContext, timeout(5000)).reply(epochACaptor.capture())
+      val epochAResponse = epochACaptor.getValue
+      assert(epochAResponse.status == StatusCode.SUCCESS)
+      assert(epochAResponse.committedPrimaryIds == ids)
+      assert(blockerStarted.await(5, TimeUnit.SECONDS))
+      assert(controller.commitThreadPool.getQueue.size() == 1)
+      assert(controller.partitionLocationInfo.isEmpty)
+
+      val committedFileInfo = worker.storageManager.getFileInfo(
+        shuffleKey,
+        workingPartition.getFileName)
+      assert(committedFileInfo != null)
+      val committedFile = committedFileInfo.asInstanceOf[DiskFileInfo].getFile
+      assert(Files.exists(committedFile.toPath))
+      assert(java.util.Arrays.equals(Files.readAllBytes(committedFile.toPath), payload))
+
+      val cleanupCompleted = controller.cleanThreadPool.getCompletedTaskCount
+      timeoutTasks.get(1).run(mock[Timeout])
+      val epochBCaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      verify(epochBContext, timeout(5000)).reply(epochBCaptor.capture())
+      assert(epochBCaptor.getValue.status == StatusCode.COMMIT_FILE_EXCEPTION)
+      assert(epochBCaptor.getValue.failedPrimaryIds == ids)
+      Eventually.eventually(waitFor) {
+        assert(controller.cleanThreadPool.getCompletedTaskCount > cleanupCompleted)
+      }
+
+      // Epoch B's queued cleanup must not roll back the writer published by epoch A.
+      assert(
+        worker.storageManager.getFileInfo(shuffleKey, workingPartition.getFileName)
+          eq committedFileInfo)
+      assert(Files.exists(committedFile.toPath))
+      assert(java.util.Arrays.equals(Files.readAllBytes(committedFile.toPath), payload))
+    } finally {
+      releasePendingWrite()
+      releaseBlocker.countDown()
+      blockerDone.await(5, TimeUnit.SECONDS)
       ThreadUtils.shutdown(worker.cleanThreadPool)
     }
   }
