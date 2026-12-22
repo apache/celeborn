@@ -201,37 +201,45 @@ class ReducePartitionCommitHandler(
   override def tryFinalCommit(
       shuffleId: Int,
       recordWorkerFailure: ShuffleFailedWorkers => Unit): Boolean = {
-    if (isStageEnd(shuffleId)) {
-      logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+    // Claim the shuffle before checking completion so a racing commit cannot finish
+    // and clear its in-process marker between the check and the claim.
+    if (!inProcessStageEndShuffleSet.add(shuffleId)) {
+      logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
       return false
-    } else {
-      inProcessStageEndShuffleSet.synchronized {
-        if (inProcessStageEndShuffleSet.contains(shuffleId)) {
-          logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
-          return false
-        } else {
-          inProcessStageEndShuffleSet.add(shuffleId)
-        }
-      }
     }
 
     try {
+      if (isStageEnd(shuffleId)) {
+        logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+        return false
+      }
+
       // ask allLocations workers holding partitions to commit files
       val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
-      val (dataLost, commitFailedWorkers) = handleFinalCommitFiles(shuffleId, allocatedWorkers)
-      recordWorkerFailure(commitFailedWorkers)
-      // reply
+      val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
+      val (dataLost, commitResult, commitFilesTimeMs) =
+        handleFinalCommitFiles(shuffleId, allocatedWorkers, shuffleCommittedInfo)
+      recordWorkerFailure(commitResult.commitFilesFailedWorkers)
       if (!dataLost) {
         logInfo(s"Succeed to handle stageEnd for $shuffleId.")
-        // record in stageEndShuffleSet
-        setStageEnd(shuffleId)
       } else {
         logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
         if (dataLostShuffleSet.add(shuffleId) && lifecycleManager != null) {
           lifecycleManager.incClientCounter(CelebornClientSource.SHUFFLE_DATA_LOST_COUNT)
         }
-        // record in stageEndShuffleSet
+      }
+
+      // setStageEnd marks the shuffle complete before replying to waiting reducers.
+      // Finalize both the commit and fetch status even if a reply throws.
+      try {
         setStageEnd(shuffleId)
+      } finally {
+        lifecycleManager.onShuffleCommitted(
+          shuffleId,
+          commitFilesTimeMs,
+          shuffleCommittedInfo,
+          commitResult.primaryPartitionLocationMap.values(),
+          dataLost)
       }
       true
     } finally {
@@ -243,12 +251,12 @@ class ReducePartitionCommitHandler(
 
   private def handleFinalCommitFiles(
       shuffleId: Int,
-      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo])
-      : (Boolean, ShuffleFailedWorkers) = {
-    val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
-
+      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo],
+      shuffleCommittedInfo: ShuffleCommittedInfo): (Boolean, CommitResult, Long) = {
     // commit files
+    val commitFilesStart = System.nanoTime()
     val parallelCommitResult = parallelCommitFiles(shuffleId, allocatedWorkers, None)
+    val commitFilesTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - commitFilesStart)
 
     // check all inflight request complete
     waitInflightRequestComplete(shuffleCommittedInfo)
@@ -271,7 +279,7 @@ class ReducePartitionCommitHandler(
         lifecycleManager.releaseReplicaSlotsAsync(shuffleId, _))
     }
 
-    (dataLost, parallelCommitResult.commitFilesFailedWorkers)
+    (dataLost, parallelCommitResult, commitFilesTimeMs)
   }
 
   override def getUnhandledPartitionLocations(

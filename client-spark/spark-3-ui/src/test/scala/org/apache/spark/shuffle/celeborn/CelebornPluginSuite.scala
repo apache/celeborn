@@ -19,7 +19,7 @@ package org.apache.spark.shuffle.celeborn
 
 import java.lang.ref.WeakReference
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
@@ -610,6 +610,196 @@ class CelebornPluginSuite {
     } finally {
       Utils.deleteRecursively(diskStore)
       Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def concurrentStageEndsRetainTheSameCommitsInLiveAndHistory(): Unit = {
+    val logs = Utils.createTempDir()
+    try {
+      val conf = localShuffleConf
+        .set("spark.ui.retainedStages", "2")
+        .set("spark.eventLog.enabled", "true")
+        .set("spark.eventLog.dir", logs.toURI.toString)
+        .set("spark.history.fs.logDirectory", logs.toURI.toString)
+        .set("spark.celeborn.quota.enabled", "false")
+        .set("spark.celeborn.client.shuffle.checkWorker.enabled", "false")
+      val sc = new SparkContext(conf)
+      val appId = sc.applicationId
+      val live =
+        try {
+          // Register a dependency to initialize the driver's LifecycleManager.
+          val shuffled = sc.parallelize(Seq(1 -> 2), 1).partitionBy(new HashPartitioner(1))
+          val first = shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
+          val lifecycle =
+            sc.env.shuffleManager.asInstanceOf[SparkShuffleManager].getLifecycleManager
+          val producers = 4
+          val rounds = 128
+          val ids = first until first + producers * rounds
+          ids.foreach { id =>
+            lifecycle.registeredShuffle.add(id)
+            lifecycle.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+            lifecycle.commitManager.registerShuffle(id, 1, false, 1)
+          }
+
+          // Compare the complete order too, since an inversion can be evicted before the last pair.
+          class CommitOrder extends SparkListener {
+            val seen = scala.collection.mutable.ArrayBuffer.empty[Int]
+            override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+              case e: CelebornShuffleCommitEvent => seen += e.shuffleId
+              case _ =>
+            }
+          }
+          val shared = new CommitOrder
+          val logged = new CommitOrder
+          sc.addSparkListener(shared)
+          sc.listenerBus.addToEventLogQueue(logged)
+          val start = new CyclicBarrier(producers)
+          val pool = Executors.newFixedThreadPool(producers)
+          try {
+            val tasks = (0 until producers).map { producer =>
+              pool.submit(new Runnable {
+                override def run(): Unit = {
+                  (0 until rounds).foreach { round =>
+                    start.await(10, TimeUnit.SECONDS)
+                    lifecycle.receive(StageEnd(first + round * producers + producer))
+                  }
+                }
+              })
+            }
+            tasks.foreach(_.get(30, TimeUnit.SECONDS))
+          } finally {
+            pool.shutdownNow()
+          }
+          sc.listenerBus.waitUntilEmpty()
+          assertEquals(ids, shared.seen.sorted)
+          assertEquals(shared.seen, logged.seen)
+          val rows = new CelebornStatusStore(sc.statusStore.store).shuffleCommits()
+          assertEquals(shared.seen.takeRight(2).reverse, rows.map(_.shuffleId))
+          rows
+        } finally {
+          sc.stop()
+        }
+      CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
+        assertEquals(live, new CelebornStatusStore(ui.store.store).shuffleCommits())
+      }
+    } finally {
+      Utils.deleteRecursively(logs)
+    }
+  }
+
+  @Test
+  def historyPaginatesCommitInfosAlongsideRegisteredShuffles(): Unit = {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("CelebornPluginSuite")
+      .set("spark.ui.enabled", "false")
+      .set("spark.ui.retainedStages", "2")
+    val sc = new SparkContext(conf)
+    try {
+      val plugin = new CelebornHistoryServerPlugin()
+      val listener = plugin.createListeners(
+        conf,
+        sc.statusStore.store.asInstanceOf[ElementTrackingStore]).head
+      listener.onEnvironmentUpdate(SparkListenerEnvironmentUpdate(Map(
+        "Spark Properties" -> Seq("spark.plugins" -> classOf[CelebornPlugin].getName))))
+      val ui = createUI(sc)
+      plugin.setupUI(ui)
+      assertFalse(page(ui).contains("Celeborn Commit Infos"))
+
+      val replayBus = new ReplayListenerBus()
+      val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+      replayBus.addListener(listener)
+      val events = Seq(
+        CelebornRegisteredShuffleEvent(1, 5, 4, false, true),
+        CelebornShuffleStageEvent(1, 6, 0, Some(7), Some(true)),
+        CelebornShuffleStageEvent(1, 6, 1, Some(8), Some(true)),
+        CelebornShuffleCommitEvent(9, 10L, dataLost = false))
+      val eventClass = classOf[CelebornShuffleCommitEvent].getName
+      val legacy =
+        s"""{"Event":"$eventClass","shuffleId":7,"commitFilesTimeMs":0,"dataLost":false}"""
+      val failed = CelebornShuffleCommitEvent(
+        8,
+        12L,
+        dataLost = true,
+        files = Some(2L),
+        bytes = Some(20L * 1024 * 1024),
+        minEpoch = Some(1),
+        maxEpoch = Some(3))
+      assertTrue(replayBus.replay(
+        events.iterator.map(event => mapper.writeValueAsString(event)) ++
+          Iterator(legacy, mapper.writeValueAsString(failed)),
+        "commit-events",
+        false,
+        _ => true))
+
+      val store = new CelebornStatusStore(sc.statusStore.store)
+      assertEquals(
+        Seq(
+          ShuffleCommitUIData(
+            8,
+            12L,
+            dataLost = true,
+            files = Some(2L),
+            bytes = Some(20L * 1024 * 1024),
+            minEpoch = Some(1),
+            maxEpoch = Some(3),
+            sequence = 3L),
+          ShuffleCommitUIData(7, 0L, dataLost = false, sequence = 2L)),
+        store.shuffleCommits())
+      val params = Map(
+        "sparkShuffleId" -> "1",
+        "registered.page" -> "2",
+        "registered.pageSize" -> "1",
+        "commits.page" -> "2",
+        "commits.pageSize" -> "1")
+      val second = page(ui, params)
+      val lostRow = (
+        """<td>8</td>\s*<td>12 ms</td>\s*<td>2 \(20.0 MiB\)</td>\s*<td>1</td>\s*<td>3</td>\s*""" +
+          """<td class="text-danger">\s*Failed\s*</td>""").r
+      val succeededRow = (
+        """<td>7</td>\s*<td>0 ms</td>\s*<td></td>\s*<td></td>\s*<td></td>\s*""" +
+          """<td class="text-success">\s*Success\s*</td>""").r
+      assertTrue(second.contains("<td>6-0</td>"))
+      assertFalse(second.contains("<td>6-1</td>"))
+      assertTrue(second.contains("Files (Total Size)"))
+      assertTrue(second.contains("final parallel file commit, including retries"))
+      assertTrue(second.contains("excludes the wait for earlier batches"))
+      assertTrue(second.contains("File totals include earlier batches"))
+      assertTrue(second.contains("primary and replica files"))
+      assertTrue(second.contains("Min Partition Epoch"))
+      assertTrue(second.contains("Max Partition Epoch"))
+      assertTrue(second.contains("highest primary epoch per partition in the final commit"))
+      assertTrue(second.contains("data skew or write failures"))
+      assertTrue(succeededRow.findFirstIn(second).isDefined)
+      assertFalse(lostRow.findFirstIn(second).isDefined)
+      assertTrue(second.contains("commits.page=2&amp;commits.pageSize=1&amp;sparkShuffleId=1"))
+      assertTrue(
+        second.contains("registered.page=2&amp;registered.pageSize=1&amp;sparkShuffleId=1"))
+
+      val firstCommitPage = page(ui, params + ("commits.page" -> "1"))
+      assertTrue(firstCommitPage.contains("<td>6-0</td>"))
+      assertTrue(lostRow.findFirstIn(firstCommitPage).isDefined)
+
+      val zero =
+        CelebornShuffleCommitEvent(7, 16L, dataLost = false, files = Some(0L), bytes = Some(0L))
+      assertTrue(replayBus.replay(
+        Iterator(mapper.writeValueAsString(zero)),
+        "commit-update",
+        false,
+        _ => true))
+      assertEquals(Seq(7, 8), store.shuffleCommits().map(_.shuffleId))
+      val firstWithZero = page(ui, params + ("commits.page" -> "1"))
+      assertTrue(firstWithZero.contains("<td>0 (0.0 B)</td>"))
+      val sorted = page(
+        ui,
+        params ++ Map(
+          "commits.page" -> "1",
+          "commits.sort" -> "Files (Total Size)",
+          "commits.desc" -> "true"))
+      assertTrue(lostRow.findFirstIn(sorted).isDefined)
+    } finally {
+      sc.stop()
     }
   }
 

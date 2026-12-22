@@ -20,7 +20,6 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.ListBuffer
-import scala.util.control.NonFatal
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornIOException
@@ -105,7 +104,9 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
           new ReducePartitionMetaHandler(partitionDataWriterContext.isRangeReadFilter, fileInfo)
         case PartitionType.MAP =>
           if (partitionDataWriterContext.isSegmentGranularityVisible) {
-            new SegmentMapPartitionMetaHandler(fileInfo.asInstanceOf[DiskFileInfo], notifier)
+            new SegmentMapPartitionMetaHandler(
+              fileInfo.asInstanceOf[DiskFileInfo],
+              notifier)
           } else {
             new MapPartitionMetaHandler(
               fileInfo.asInstanceOf[DiskFileInfo],
@@ -179,9 +180,10 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                 partitionDataWriterContext.getPartitionType,
                 partitionDataWriterContext.isPartitionSplitEnabled,
                 overrideType)
+              var metaHandler: PartitionMetaHandler = null
               try {
                 partitionDataWriterContext.setWorkingDir(workingDir)
-                val metaHandler = getPartitionMetaHandler(diskFileInfo)
+                metaHandler = getPartitionMetaHandler(diskFileInfo)
                 if (flusher.isInstanceOf[LocalFlusher]
                   && location.getStorageInfo.localDiskAvailable()) {
                   new LocalTierWriter(
@@ -210,16 +212,13 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                 }
               } catch {
                 case t: Throwable =>
-                  // No writer took the file, so undo createDiskFile.
-                  try {
-                    storageManager.discardCreatedDiskFile(
-                      partitionDataWriterContext.getShuffleKey,
-                      location.getFileName,
-                      diskFileInfo)
-                  } catch {
-                    case NonFatal(e) =>
-                      t.addSuppressed(e)
-                  }
+                  val cleanup = new CleanupSteps
+                  if (metaHandler != null) cleanup.attempt(metaHandler.beforeDestroy())
+                  cleanup.attempt(storageManager.discardCreatedDiskFile(
+                    partitionDataWriterContext.getShuffleKey,
+                    location.getFileName,
+                    diskFileInfo))
+                  cleanup.addSuppressedTo(t)
                   throw t
               }
             } else {
