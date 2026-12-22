@@ -250,12 +250,13 @@ class ShuffleReaderGetHookForCorruptedData(
             SparkCommonUtils.encodeAppShuffleIdentifier(handle.shuffleId, context)
           val Array(_, stageId, _) = appShuffleIdentifier.split('-')
           if (triggerStageId.isEmpty || triggerStageId.get == stageId.toInt) {
-            if (shuffleIdToBeModified.isEmpty) {
-              modifyDataFileWithSingleBitFlip(appUniqueId, celebornShuffleId)
-            } else {
-              shuffleIdToBeModified.foreach { shuffleId =>
-                modifyDataFileWithSingleBitFlip(appUniqueId, shuffleId)
-              }
+            val shuffles =
+              if (shuffleIdToBeModified.isEmpty) Seq(celebornShuffleId) else shuffleIdToBeModified
+            shuffles.foreach { shuffleId =>
+              // A reader can be created while workers are still committing their files.
+              // Inject corruption only after the reduce file group is ready.
+              shuffleClient.updateFileGroup(shuffleId, startPartition)
+              modifyDataFileWithSingleBitFlip(appUniqueId, shuffleId)
             }
             executed.set(true)
           }
