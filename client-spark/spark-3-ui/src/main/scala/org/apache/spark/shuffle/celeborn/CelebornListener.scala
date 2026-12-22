@@ -69,6 +69,7 @@ private[celeborn] class CelebornListener(
   // Only accessed from the listener bus thread.
   private var assignedShuffles = 0L
   private var lastObservedStageOrder = 0L
+  private var commitSequence = 0L
   private val workerShuffles = mutable.HashMap[String, Int]()
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
@@ -130,6 +131,18 @@ private[celeborn] class CelebornListener(
     case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
       updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, FetchStatus.UNAVAILABLE)
     case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
+    case e: CelebornShuffleCommitEvent if pluginEnabled =>
+      commitSequence += 1
+      kvstore.write(ShuffleCommitUIData(
+        e.shuffleId,
+        e.commitFilesTimeMs,
+        e.dataLost,
+        e.files,
+        e.bytes,
+        e.minEpoch,
+        e.maxEpoch,
+        commitSequence))
+      trimShuffles(classOf[ShuffleCommitUIData], ShuffleCommitUIData.COMPLETION_ORDER)(_.id)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
     case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
