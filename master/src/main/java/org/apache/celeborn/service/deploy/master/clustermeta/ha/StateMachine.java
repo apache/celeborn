@@ -27,6 +27,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.ExecutorService;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -85,6 +86,8 @@ public class StateMachine extends BaseStateMachine {
   private final HARaftServer masterRatisServer;
   private RaftGroupId raftGroupId;
   private final ExecutorService executorService;
+
+  private final ConcurrentSkipListSet<Long> pendingWriteIndices = new ConcurrentSkipListSet<>();
 
   private RaftServer mServer;
 
@@ -177,10 +180,13 @@ public class StateMachine extends BaseStateMachine {
   /** Apply a committed log entry to the state machine. */
   @Override
   public CompletableFuture<Message> applyTransaction(TransactionContext trx) {
+    long trxLogIndex = -1;
     try {
       PbMetaRequest request =
           HAHelper.convertByteStringToRequest(trx.getStateMachineLogEntry().getLogData());
-      long trxLogIndex = trx.getLogEntry().getIndex();
+      trxLogIndex = trx.getLogEntry().getIndex();
+      final long index = trxLogIndex;
+      pendingWriteIndices.add(index);
       // In the current approach we have one single global thread executor.
       // with single thread. Right now this is being done for correctness, as
       // applyTransaction will be run on multiple Master we want to execute the
@@ -189,7 +195,15 @@ public class StateMachine extends BaseStateMachine {
       // Ref: from Ozone project (OzoneManagerStateMachine)
       CompletableFuture<Message> ratisFuture = new CompletableFuture<>();
       CompletableFuture<PbMetaRequestResponse> future =
-          CompletableFuture.supplyAsync(() -> runCommand(request, trxLogIndex), executorService);
+          CompletableFuture.supplyAsync(
+              () -> {
+                try {
+                  return runCommand(request, index);
+                } finally {
+                  pendingWriteIndices.remove(index);
+                }
+              },
+              executorService);
       future.thenApply(
           response -> {
             if (!response.getSuccess()) {
@@ -205,8 +219,17 @@ public class StateMachine extends BaseStateMachine {
           });
       return ratisFuture;
     } catch (Exception e) {
+      if (trxLogIndex >= 0) {
+        pendingWriteIndices.remove(trxLogIndex);
+      }
       return completeExceptionally(e);
     }
+  }
+
+  public long getLastFullyAppliedIndex() {
+    long applied = getLastAppliedTermIndex().getIndex();
+    Long oldestPending = pendingWriteIndices.ceiling(Long.MIN_VALUE);
+    return oldestPending == null ? applied : Math.min(applied, oldestPending - 1);
   }
 
   /**

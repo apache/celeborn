@@ -1772,7 +1772,7 @@ private[celeborn] class Master(
     val ratisServer = statusSystem.asInstanceOf[HAMasterMetaManager].getRatisServer
     if (ratisServer != null) {
       try {
-        val applied = ratisServer.getMasterStateMachine.getLastAppliedTermIndex.getIndex
+        val applied = ratisServer.getMasterStateMachine.getLastFullyAppliedIndex
         math.max(0L, ratisServer.getLastCommittedIndex - applied)
       } catch {
         case e: Exception =>
