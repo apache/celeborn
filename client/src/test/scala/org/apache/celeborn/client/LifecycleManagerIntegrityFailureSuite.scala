@@ -414,6 +414,58 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
   }
 
   Seq(false, true).foreach { dataLost =>
+    test(s"interrupted commit listener preserves the final fetch status, dataLost=$dataLost") {
+      withCommitManager { (manager, commit, _) =>
+        manager.conf.set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, true)
+        val statuses = observeFetchStatus(manager)
+        val id = shuffleId(manager, 0).getShuffleId
+        val primary = new PartitionLocation(0, 0, "w1", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY)
+        val replica = new PartitionLocation(0, 0, "w2", 1, 2, 3, 4, PartitionLocation.Mode.REPLICA)
+        val primaries = new ShufflePartitionLocationInfo(primary.getWorker)
+        val replicas = new ShufflePartitionLocationInfo(replica.getWorker)
+        primaries.addPrimaryPartitions(Collections.singletonList(primary))
+        replicas.addReplicaPartitions(Collections.singletonList(replica))
+        val workers = JavaUtils.newConcurrentHashMap[String, ShufflePartitionLocationInfo]()
+        workers.put(primaries.workerInfo.toUniqueId, primaries)
+        workers.put(replicas.workerInfo.toUniqueId, replicas)
+        manager.shuffleAllocatedWorkers.put(id, workers)
+        manager.registeredShuffle.add(id)
+        commit.registerShuffle(id, 2, false, 1)
+
+        // Simulate a completed batch so the final commit needs no worker RPCs.
+        val info = commit.committedPartitionInfo.get(id)
+        info.handledPartitionLocations.add(primary)
+        info.handledPartitionLocations.add(replica)
+        if (dataLost) {
+          info.failedPrimaryPartitionIds.put(primary.getUniqueId, primaries.workerInfo)
+          info.failedReplicaPartitionIds.put(replica.getUniqueId, replicas.workerInfo)
+        }
+        mapperEnd(manager, id, 0)
+        mapperEnd(manager, id, 1)
+        assert(statuses.toList == List((10, id, PENDING)))
+        assert(primaries.getPrimaryPartitions().contains(primary))
+        assert(replicas.getReplicaPartitions().contains(replica))
+
+        val interrupted = new InterruptedException("commit listener interrupted")
+        var reports = 0
+        manager.registerShuffleCommitListener((_, _, _, _, _, _, _) => {
+          reports += 1
+          throw interrupted
+        })
+        val thrown = intercept[InterruptedException] { manager.receive(StageEnd(id)) }
+        assert(thrown eq interrupted)
+        assert(commit.isStageEnd(id))
+        val expected = if (dataLost) SHUFFLE_DATA_LOST else AVAILABLE
+        assert(statuses.toList == List((10, id, PENDING), (10, id, expected)))
+        assert(primaries.getPrimaryPartitions().isEmpty)
+        assert(replicas.getReplicaPartitions().isEmpty)
+
+        manager.receive(StageEnd(id))
+        assert(reports == 1)
+        assert(statuses.size == 2)
+      }
+    }
+
     Seq(false, true).foreach { stageRerun =>
       test(
         s"failed reducer reply preserves stage end, dataLost=$dataLost, stageRerun=$stageRerun") {

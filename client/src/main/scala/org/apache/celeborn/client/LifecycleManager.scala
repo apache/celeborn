@@ -1001,8 +1001,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       committed: ShuffleCommittedInfo,
       primaryLocations: util.Collection[PartitionLocation],
       dataLost: Boolean): Unit = {
-    shuffleCommitListener.foreach { listener =>
-      try {
+    try {
+      shuffleCommitListener.foreach { listener =>
         // A late split can advance latestPartitionLocation after the commit requests were built.
         val latestEpochs = mutable.HashMap.empty[Int, Int]
         primaryLocations.asScala.foreach { location =>
@@ -1018,16 +1018,17 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
           if (epochs.isEmpty) -1 else epochs.min,
           if (epochs.isEmpty) -1 else epochs.max,
           dataLost)
-      } catch {
-        case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
       }
-    }
-    // A failed reducer reply still leaves the stage complete. Retries skip this shuffle.
-    reportStageEnd(shuffleId)
-    // Keep the workers for reruns and speculative tasks, but release the partition locations.
-    workerSnapshots(shuffleId).values().asScala.foreach { locations =>
-      locations.removeAllPrimaryPartitions()
-      locations.removeAllReplicaPartitions()
+    } catch {
+      case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
+    } finally {
+      // Retries skip this completed stage even if the commit listener was interrupted.
+      reportStageEnd(shuffleId)
+      // Keep the workers for reruns and speculative tasks, but release the partition locations.
+      workerSnapshots(shuffleId).values().asScala.foreach { locations =>
+        locations.removeAllPrimaryPartitions()
+        locations.removeAllReplicaPartitions()
+      }
     }
   }
 
