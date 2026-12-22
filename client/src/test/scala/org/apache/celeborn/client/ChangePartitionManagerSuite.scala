@@ -17,9 +17,9 @@
 
 package org.apache.celeborn.client
 
+import java.lang.management.ManagementFactory
 import java.util
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 
@@ -27,6 +27,8 @@ import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, anyString
 import org.mockito.Mockito.{doAnswer, mock, never, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
+import org.scalatest.time.{Millis, Seconds, Span}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
@@ -152,8 +154,8 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
   test("batch handle change partition does not allocate duplicate epoch from stale request set") {
     val conf = new CelebornConf()
       .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_ENABLED, true)
-      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_INTERVAL, 20L)
-      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_THREADS, 4)
+      // Run the first batch on the test thread. Only one worker can pick up the next batch.
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_THREADS, 1)
 
     val lifecycleManager = mock(classOf[LifecycleManager])
     val statusTracker = new WorkerStatusTracker(conf, lifecycleManager)
@@ -209,132 +211,71 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
       any[WorkerResource](),
       anyBoolean())
 
-    val epoch0InReserve = new CountDownLatch(1)
-    val allowEpoch0Finish = new CountDownLatch(1)
-    val reserveCount = new AtomicInteger(0)
     when(lifecycleManager.reserveSlotsWithRetry(
       anyInt(),
       any[util.HashSet[WorkerInfo]](),
       any[WorkerResource](),
       anyBoolean(),
-      anyBoolean())).thenAnswer(new Answer[Boolean] {
-      override def answer(invocation: InvocationOnMock): Boolean = {
-        if (reserveCount.incrementAndGet() == 1) {
-          epoch0InReserve.countDown()
-          allowEpoch0Finish.await(10, TimeUnit.SECONDS)
-        }
-        true
-      }
-    })
-
-    val staleIterCaptured = new CountDownLatch(1)
-    val allowStaleIterProceed = new CountDownLatch(1)
-    val iterCallCount = new AtomicInteger(0)
-    val customRequests = new ConcurrentHashMap[Integer, util.Set[ChangePartitionRequest]]() {
-      override def keys(): util.Enumeration[Integer] = {
-        val delegate = super.keys()
-        val callIdx = iterCallCount.incrementAndGet()
-        if (callIdx == 2) {
-          new util.Enumeration[Integer] {
-            override def hasMoreElements: Boolean = delegate.hasMoreElements
-            override def nextElement(): Integer = {
-              val elem = delegate.nextElement()
-              // Pause Thread 2 right after reading the key outside the lock.
-              staleIterCaptured.countDown()
-              allowStaleIterProceed.await(10, TimeUnit.SECONDS)
-              elem
-            }
-          }
-        } else if (callIdx >= 3) {
-          util.Collections.emptyEnumeration[Integer]()
-        } else {
-          delegate
-        }
-      }
-    }
+      anyBoolean())).thenReturn(true)
 
     val manager = new ChangePartitionManager(conf, lifecycleManager)
-    manager.changePartitionRequests.put(1, customRequests)
-
-    val epoch0Replied = new CountDownLatch(1)
-    val context0 = mock(classOf[RequestLocationCallContext])
+    val context1 = mock(classOf[RequestLocationCallContext])
+    val epoch1Replied = new CountDownLatch(1)
     doAnswer(new Answer[Unit] {
       override def answer(invocation: InvocationOnMock): Unit = {
-        epoch0Replied.countDown()
+        epoch1Replied.countDown()
       }
-    }).when(context0).reply(
+    }).when(context1).reply(
       anyInt(),
       any[StatusCode](),
       any[Option[PartitionLocation]](),
       anyBoolean())
 
-    manager.handleRequestPartitionLocation(
-      context0,
-      1,
-      0,
-      0,
-      new PartitionLocation(
-        0,
-        0,
-        w1.host,
-        w1.rpcPort,
-        w1.pushPort,
-        w1.fetchPort,
-        w1.replicatePort,
-        PartitionLocation.Mode.PRIMARY),
-      Some(StatusCode.HARD_SPLIT),
-      isSegmentGranularityVisible = false)
-
-    manager.start()
-    try {
-      // Wait until Thread 1 is reserving epoch 0 -> 1 and Thread 2 has captured outside the lock.
-      assert(epoch0InReserve.await(10, TimeUnit.SECONDS))
-      assert(staleIterCaptured.await(10, TimeUnit.SECONDS))
-
-      // Let Thread 1 finish epoch 0 -> 1 and clear partition 0 from requests and inBatchPartitions.
-      allowEpoch0Finish.countDown()
-      assert(epoch0Replied.await(10, TimeUnit.SECONDS))
-
-      // Enqueue a new request with epoch 1 before releasing Thread 2 to enter the lock.
-      val epoch1Replied = new CountDownLatch(1)
-      val context1 = mock(classOf[RequestLocationCallContext])
-      doAnswer(new Answer[Unit] {
-        override def answer(invocation: InvocationOnMock): Unit = {
-          epoch1Replied.countDown()
+    val firstBatchThread = Thread.currentThread()
+    val requests = new ConcurrentHashMap[Integer, util.Set[ChangePartitionRequest]]() {
+      override def remove(key: AnyRef): util.Set[ChangePartitionRequest] = {
+        if (Thread.currentThread() ne firstBatchThread) {
+          return super.remove(key)
         }
-      }).when(context1).reply(
-        anyInt(),
-        any[StatusCode](),
-        any[Option[PartitionLocation]](),
-        anyBoolean())
 
-      manager.handleRequestPartitionLocation(
-        context1,
-        1,
-        0,
-        1,
-        new PartitionLocation(
+        // replySuccess holds the partition lock here. Start the next batch while the
+        // epoch 0 request is still visible and wait for it to reach that same lock.
+        manager.start()
+        val threads = ManagementFactory.getThreadMXBean
+        eventually(timeout(Span(10, Seconds)), interval(Span(10, Millis))) {
+          val waitingForLock = threads.getThreadInfo(threads.getAllThreadIds).exists { info =>
+            info != null && info.getThreadName.contains("change-partition-executor") &&
+            info.getThreadState == Thread.State.BLOCKED &&
+            info.getLockOwnerId == firstBatchThread.getId
+          }
+          assert(waitingForLock, "The next batch did not block on the partition lock")
+        }
+
+        // Replace the request before releasing the lock. A batch that read the old set
+        // before acquiring the lock would allocate epoch 1 twice.
+        val completed = super.remove(key)
+        manager.handleRequestPartitionLocation(
+          context1,
+          1,
           0,
           1,
-          w1.host,
-          w1.rpcPort,
-          w1.pushPort,
-          w1.fetchPort,
-          w1.replicatePort,
-          PartitionLocation.Mode.PRIMARY),
-        Some(StatusCode.HARD_SPLIT),
-        isSegmentGranularityVisible = false)
+          latestLocations.get(1).get(0),
+          Some(StatusCode.HARD_SPLIT),
+          isSegmentGranularityVisible = false)
+        completed
+      }
+    }
 
-      // Release Thread 2; it must read the latest epoch=1 request and allocate epoch 2, not 1.
-      allowStaleIterProceed.countDown()
+    manager.changePartitionRequests.put(1, requests)
+    val context0 = requestRevive(manager, epoch = 0, cause = Some(StatusCode.HARD_SPLIT))
+    val firstBatch = requests.get(0).asScala.toArray
+    try {
+      manager.handleRequestPartitions(1, firstBatch, isSegmentGranularityVisible = false)
       assert(epoch1Replied.await(10, TimeUnit.SECONDS))
-
       assert(allocatedEpochs.asScala.toList === List(1, 2))
       assertReplacementReply(context0, nextEpoch = 1)
       assertReplacementReply(context1, nextEpoch = 2)
     } finally {
-      allowEpoch0Finish.countDown()
-      allowStaleIterProceed.countDown()
       manager.stop()
     }
   }
