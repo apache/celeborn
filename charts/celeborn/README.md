@@ -131,6 +131,44 @@ its identity, so:
 
 Treat it as a maintenance-window change rather than a rolling update.
 
+## Pod disruption budgets
+
+Upgrading a node pool drains its nodes, and without a PodDisruptionBudget Kubernetes may evict
+several workers at once - or two of three masters, which loses the Raft quorum and stops the
+cluster until they come back. `master.podDisruptionBudget.enabled` and
+`worker.podDisruptionBudget.enabled` add a `policy/v1` PodDisruptionBudget for the master
+statefulset and for each worker statefulset, so an eviction that would take more pods down than
+the budget allows waits until a replacement pod is Ready.
+
+Each budget takes `minAvailable` or `maxUnavailable`. `minAvailable` wins when it is set;
+otherwise the budget uses `maxUnavailable`, which defaults to 1.
+
+Kubernetes counts a pod toward a disruption budget as soon as its `Ready` condition is true, and
+the chart leaves readiness probes disabled by default. Without a readiness probe, a restarted
+worker counts as healthy while Celeborn is still initializing or registering with the master,
+and a restarted master counts as healthy before its RPC and Ratis process is serving, so a
+second drain can start too early. On a Celeborn image that serves `/healthz`, pair the budgets
+with `master.readinessProbe` and `worker.readinessProbe` (see
+[Health probes](#health-probes)). Enabling `master.readinessProbe` with more than one master
+requires `master.podManagementPolicy: Parallel`, which is immutable on an existing statefulset -
+see [Readiness and pod management policy](#readiness-and-pod-management-policy).
+
+With zone-aware replication, every zone's worker statefulset gets its own independent budget, so
+with the default `maxUnavailable: 1` one worker per zone can be evicted at the same time (and a
+single-worker zone can lose its only worker). Because a shuffle partition's primary and replica
+can live on two of those workers in different zones, concurrent drains across zones can remove
+both copies while applications are still reading them, causing shuffle fetch failures and stage
+recomputation. When live shuffle data must survive maintenance, either serialize node drains one
+zone at a time or use the worker decommission path (`worker.drain.enabled` with
+`worker.drain.alwaysDecommission: true`, or decommissioning workers before draining - see
+[Draining a worker before it is removed](#draining-a-worker-before-it-is-removed)).
+
+A budget only applies to evictions. Deleting a pod, a rolling update and a scale-in from
+`worker.autoscaling` do not go through it. It also holds a node drain for as long as the evicted
+worker takes to come back: with `worker.drain.alwaysDecommission` that is the whole drain, so a
+node upgrade can wait up to `celeborn.worker.decommission.forceExitTimeout` per worker, and
+upgrade tooling with a shorter drain timeout may give up or force the eviction.
+
 ## Draining a worker before it is removed
 
 Deleting a worker pod - by scaling in, rolling out, or draining its node - reaches Celeborn as
@@ -505,6 +543,104 @@ to render a ScaledObject when that class is set. Use one or the other.
 The two share their disk measure: `DeviceCelebornEffectiveCapacityBytes`, which the disk trigger
 divides by, is computed the same way as the capacity in the worker's scale metric collector, so both
 measure disk usage against the same capacity.
+
+## Health probes
+
+Both the master and the worker serve `GET /healthz` on their HTTP port, returning `200` when the
+process can serve and `503` when it cannot. The chart wires probes to that endpoint through
+`master.startupProbe`, `master.livenessProbe`, `master.readinessProbe` and the matching `worker.*`
+values. Each value is a complete Kubernetes probe object, passed through as it is.
+
+All probes are off by default. `/healthz` was added after Celeborn 0.7.0, the release the chart
+deploys by default, so probes pointed at it would never pass against that image: workers would
+stay NotReady and masters would be restarted. Enable them only with an image that serves
+`/healthz`.
+
+With such an image, a working setup looks like this:
+
+```yaml
+master:
+  podManagementPolicy: Parallel   # immutable - see "Readiness and pod management policy"
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: metrics
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 30
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: metrics
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+worker:
+  readinessProbe:
+    httpGet:
+      path: /healthz
+      port: metrics
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+```
+
+The reasoning behind that shape:
+
+- The master check is shallow - it reports healthy once the master HTTP service is up - so it is
+  safe to restart on. Pair the liveness probe with a startup probe, which holds it off while a
+  master waits for the DNS records of its peers; that can take a while if one replica is slow to
+  be scheduled. The startup probe allows `failureThreshold` x `periodSeconds` - 300s above.
+- The worker readiness check is the reason the probes exist: it reports healthy only after the
+  worker has finished initializing and registered with the master, which stops a rolling update
+  from moving on to the next worker while the previous one still rejects traffic.
+- Leave the worker liveness probe off. Worker `/healthz` fails while the worker is not registered
+  with the master, so a liveness probe on it would restart every worker in the cluster during a
+  master outage or failover. If one is wanted, use a `tcpSocket` check on the RPC port.
+
+### Parked workers and rolling updates
+
+A worker parked with `DecommissionThenIdle` reports state `Idle`, which `/healthz` treats as not
+serving, because the master does not schedule to an `Idle` worker either. Its pod therefore stays
+NotReady and a rolling update will not advance past that ordinal. Recommission parked workers
+before upgrading.
+
+Setting `worker.readinessProbe: null` does not unblock a rollout that a parked worker is already
+holding. It changes only the pod template: the parked pod keeps the probe it was created with,
+and with the default `OrderedReady` policy the controller waits for that pod to become Ready
+before it updates anything. Either recommission the worker, so its readiness returns, or delete
+its pod, so the statefulset recreates it from the current template.
+
+### Readiness and pod management policy
+
+The master and worker statefulsets leave `podManagementPolicy` unset, which means
+`OrderedReady`: no replica is created until the previous one is ready. A master does not start
+serving until the DNS records of all master replicas resolve, so a ready-gated master-0 would wait for a master-1 that the
+statefulset controller will not create until master-0 is ready. A startup probe gates readiness
+as much as a readiness probe does - a container is not ready until its startup probe passes - so
+the chart refuses to render `master.startupProbe` or `master.readinessProbe` with more than one
+master unless `master.podManagementPolicy` is `Parallel`.
+
+Worker readiness has no such cycle - workers wait on master DNS, not on each other - but under
+`OrderedReady` it does serialize a cold start, since each worker is created only after the
+previous one has registered. Set `worker.podManagementPolicy: Parallel` to start them all at
+once; rolling updates stay gated by readiness either way. With zone-aware replication the policy
+applies to every zone's statefulset.
+
+`podManagementPolicy` is immutable. Changing it on an existing release makes `helm upgrade` fail,
+and the statefulset - each zone's, with zone-aware replication - has to be deleted with
+`--cascade=orphan` and re-applied first.
+
+The master headless service always sets `publishNotReadyAddresses: true`. This is
+required rather than cosmetic: a headless service only publishes the per-pod DNS record of a pod
+once it is ready, and both the startup wait and `celeborn.master.endpoints` address masters by
+those per-pod names, so a ready-gated master would withhold the very record its peers wait for.
+The worker service sets it whenever `worker.startupProbe` or `worker.readinessProbe` is set, to
+keep DNS and endpoints behaving as they did before readiness was gated, so that a worker
+recovering from deregistration stays addressable. It also sets it when `worker.drain` is enabled -
+see [Draining a worker before it is removed](#draining-a-worker-before-it-is-removed).
 
 ## Documentation
 

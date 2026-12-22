@@ -92,17 +92,19 @@ class ChangePartitionManager(
                         val distinctPartitions = {
                           val requestSet = inBatchPartitions.get(shuffleId)
                           val locksForShuffle = locks.computeIfAbsent(shuffleId, locksRegisterFunc)
-                          requests.asScala.map { case (partitionId, request) =>
+                          requests.keys().asScala.flatMap { partitionId =>
                             locksForShuffle(partitionId % locksForShuffle.length).synchronized {
-                              if (!requestSet.contains(partitionId) && requests.containsKey(
-                                  partitionId)) {
+                              // Fetch the latest request set inside the lock to avoid using
+                              // a stale set captured before acquiring the lock.
+                              val request = requests.get(partitionId)
+                              if (!requestSet.contains(partitionId) && request != null) {
                                 requestSet.add(partitionId)
                                 Some(request.asScala.toArray.maxBy(_.epoch))
                               } else {
                                 None
                               }
                             }
-                          }.filter(_.isDefined).map(_.get).toArray
+                          }.toArray
                         }
                         if (distinctPartitions.nonEmpty) {
                           handleRequestPartitions(
@@ -320,6 +322,11 @@ class ChangePartitionManager(
       return
     }
 
+    val revived = changePartitions.count(_.oldPartition != null)
+    if (revived > 0) {
+      lifecycleManager.incClientCounter(CelebornClientSource.REVIVE_COUNT, revived)
+    }
+
     val newPrimaryLocations = newlyAllocatedLocations.asScala.flatMap {
       case (workInfo, (primaryLocations, replicaLocations)) =>
         // Add all re-allocated slots to worker snapshots.
@@ -350,6 +357,7 @@ class ChangePartitionManager(
         s"shuffle $shuffleId, succeed partitions: " +
         s"$changes.")
     }
+    lifecycleManager.reportPartitionRevives(shuffleId, changePartitions)
     replySuccess(newPrimaryLocations.toArray)
   }
 

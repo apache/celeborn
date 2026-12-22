@@ -21,20 +21,27 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
+import org.mockito.Mockito;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
+import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 
 public class HeartbeatAggregatorSuiteJ {
   private HARaftServer ratisServer;
   private HAMasterMetaManager metaSystem;
+  private ApplicationMetricsSource metricsSource;
 
   @Before
   public void init() throws Exception {
@@ -43,7 +50,8 @@ public class HeartbeatAggregatorSuiteJ {
     // Use a 1s window (not shorter): on oversubscribed CI runners the handler calls below can
     // be scheduled far apart, and a short window would split the offers into several batches.
     conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), "1s");
-    metaSystem = new HAMasterMetaManager(null, conf);
+    metricsSource = Mockito.mock(ApplicationMetricsSource.class);
+    metaSystem = new HAMasterMetaManager(null, conf, null, metricsSource);
     MetaHandler handler = new MetaHandler(metaSystem);
     File tmpDir = File.createTempFile("celeborn-ratis-tmp", "for-test-only");
     tmpDir.delete();
@@ -148,6 +156,7 @@ public class HeartbeatAggregatorSuiteJ {
         time2,
         new HashMap<>(),
         new HashMap<>(),
+        new HashMap<>(),
         UUID.randomUUID().toString() + "#4");
     metaSystem.handleWorkerHeartbeat(
         "host1",
@@ -211,6 +220,7 @@ public class HeartbeatAggregatorSuiteJ {
         time1,
         gauges1,
         new HashMap<>(),
+        new HashMap<>(),
         UUID.randomUUID().toString() + "#1");
     metaSystem.handleAppHeartbeat(
         "app-merge",
@@ -223,6 +233,7 @@ public class HeartbeatAggregatorSuiteJ {
         time2,
         gauges2,
         new HashMap<>(),
+        new HashMap<>(),
         UUID.randomUUID().toString() + "#2");
 
     Thread.sleep(4000);
@@ -233,6 +244,160 @@ public class HeartbeatAggregatorSuiteJ {
     Assert.assertEquals(4, metaSystem.applicationTotalCount.sum());
     Assert.assertEquals(Long.valueOf(3), metaSystem.shuffleFallbackCounts.get("shuffle-1"));
     Assert.assertEquals(Long.valueOf(time2), metaSystem.appHeartbeatTime.get("app-merge"));
+  }
+
+  @Test
+  public void testReorderedClientCountersMergedByMax() throws Exception {
+    // Counters are cumulative: a delayed older report (5) arriving after a newer one (8) in the
+    // same window must not lower the value, and keys absent from the latest report are kept.
+    Map<String, Long> counters1 = new HashMap<>();
+    counters1.put("counter-a", 8L);
+    counters1.put("counter-b", 3L);
+    Map<String, Long> counters2 = new HashMap<>();
+    counters2.put("counter-a", 5L);
+    Map<String, String> labels = Collections.singletonMap("env", "test");
+    long time = System.currentTimeMillis();
+    for (int i = 0; i < 2; i++) {
+      metaSystem.handleAppHeartbeat(
+          "app-counters",
+          0,
+          0,
+          0,
+          0,
+          new HashMap<>(),
+          new HashMap<>(),
+          time + i,
+          new HashMap<>(),
+          i == 0 ? counters1 : counters2,
+          labels,
+          UUID.randomUUID().toString() + "#" + i);
+    }
+
+    Thread.sleep(4000);
+
+    ArgumentCaptor<Map<String, Long>> captor = ArgumentCaptor.forClass(Map.class);
+    Mockito.verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq("app-counters"), Mockito.eq(labels), Mockito.anyMap(), captor.capture());
+    Map<String, Long> forwarded = captor.getValue();
+    Assert.assertEquals(Long.valueOf(8), forwarded.get("counter-a"));
+    Assert.assertEquals(Long.valueOf(3), forwarded.get("counter-b"));
+  }
+
+  @Test
+  public void testTerminalAppHeartbeatIsCommittedBeforeReturning() throws Exception {
+    Map<String, Long> counters = Collections.singletonMap("counter-a", 7L);
+    Map<String, String> labels = Collections.singletonMap("env", "test");
+
+    metaSystem.handleTerminalAppHeartbeat(
+        "app-terminal",
+        0,
+        0,
+        0,
+        0,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        new HashMap<>(),
+        counters,
+        labels,
+        UUID.randomUUID().toString() + "#1");
+
+    Mockito.verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq("app-terminal"), Mockito.eq(labels), Mockito.anyMap(), Mockito.eq(counters));
+  }
+
+  @Test
+  public void testTerminalAppHeartbeatFailsInsteadOfBeingDroppedAfterLeaderChange()
+      throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_ENABLED().key(), "true");
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), "1h");
+    HARaftServer notLeader = Mockito.mock(HARaftServer.class);
+    Mockito.when(notLeader.isLeader()).thenReturn(false);
+    Mockito.when(notLeader.submitRequest(Mockito.any()))
+        .thenThrow(new CelebornRuntimeException("not leader"));
+    HAMasterMetaManager manager = new HAMasterMetaManager(null, conf, null, metricsSource);
+    manager.setRatisServer(notLeader);
+    try {
+      Map<String, Long> counters = Collections.singletonMap("counter-a", 7L);
+      Map<String, String> labels = Collections.singletonMap("env", "test");
+      Assert.assertThrows(
+          CelebornRuntimeException.class,
+          () ->
+              manager.handleTerminalAppHeartbeat(
+                  "app-terminal",
+                  0,
+                  0,
+                  0,
+                  0,
+                  new HashMap<>(),
+                  new HashMap<>(),
+                  System.currentTimeMillis(),
+                  new HashMap<>(),
+                  counters,
+                  labels,
+                  UUID.randomUUID().toString() + "#1"));
+      Mockito.verify(metricsSource, Mockito.never())
+          .updateApplicationMetrics(
+              Mockito.eq("app-terminal"), Mockito.any(), Mockito.any(), Mockito.any());
+    } finally {
+      manager.getHeartbeatAggregator().stop();
+    }
+  }
+
+  @Test
+  public void testTerminalHeartbeatIsReplicatedBeforeAppLost() throws Exception {
+    Map<String, Long> counters = Collections.singletonMap("counter-a", 7L);
+    Map<String, String> labels = Collections.singletonMap("env", "test");
+    String appId = "app-terminal-then-lost";
+
+    metaSystem.handleAppHeartbeat(
+        appId,
+        100,
+        10,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        new HashMap<>(),
+        Collections.singletonMap("counter-a", 3L),
+        labels,
+        UUID.randomUUID().toString() + "#1");
+    metaSystem.handleTerminalAppHeartbeat(
+        appId,
+        0,
+        0,
+        0,
+        0,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        new HashMap<>(),
+        counters,
+        labels,
+        UUID.randomUUID().toString() + "#2");
+
+    Assert.assertTrue(metaSystem.appHeartbeatTime.containsKey(appId));
+    Assert.assertEquals(100, metaSystem.partitionTotalWritten.sum());
+    InOrder inOrder = Mockito.inOrder(metricsSource);
+    inOrder
+        .verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq(appId),
+            Mockito.eq(labels),
+            Mockito.anyMap(),
+            Mockito.eq(Collections.singletonMap("counter-a", 3L)));
+    inOrder
+        .verify(metricsSource)
+        .updateApplicationMetrics(
+            Mockito.eq(appId), Mockito.eq(labels), Mockito.anyMap(), Mockito.eq(counters));
+
+    metaSystem.handleAppLost(appId, UUID.randomUUID().toString() + "#3");
+    Assert.assertFalse(metaSystem.appHeartbeatTime.containsKey(appId));
+    inOrder.verify(metricsSource).removeApplicationMetrics(appId);
   }
 
   @Test
@@ -249,6 +414,7 @@ public class HeartbeatAggregatorSuiteJ {
         new HashMap<>(),
         new HashMap<>(),
         time1,
+        new HashMap<>(),
         new HashMap<>(),
         new HashMap<>(),
         UUID.randomUUID().toString() + "#1");

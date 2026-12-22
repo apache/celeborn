@@ -356,10 +356,8 @@ class DeviceMonitorSuite extends AnyFunSuite {
   }
 
   test("tryWithTimeoutAndCallback") {
-    val pool = Option(DeviceMonitor.deviceCheckThreadPool).getOrElse {
-      // Initialize a temporary pool for test
-      ThreadUtils.newDaemonCachedThreadPool("test-worker-device-checker")
-    }
+    // Not the shared pool, which another suite may have shut down.
+    val pool = ThreadUtils.newDaemonCachedThreadPool("test-worker-device-checker")
 
     val fn = (i: Int) => {
       0 until 100 foreach (x => {

@@ -17,8 +17,20 @@
 
 package org.apache.celeborn.common.network.util;
 
+import com.google.common.base.Preconditions;
+
 public interface FrameDecoder {
   String HANDLER_NAME = "frameDecoder";
   // Message size + Msg type + Body size
   int HEADER_SIZE = 4 + 1 + 4;
+
+  /** Validate the lengths from the wire header before reserving storage for either section. */
+  static long validateFrameSize(int msgSize, int bodySize) {
+    Preconditions.checkArgument(msgSize >= 0, "Negative message size: %s", msgSize);
+    Preconditions.checkArgument(bodySize >= 0, "Negative body size: %s", bodySize);
+    long frameSize = (long) msgSize + bodySize;
+    Preconditions.checkArgument(frameSize < Integer.MAX_VALUE, "Too large frame: %s", frameSize);
+    Preconditions.checkArgument(frameSize > 0, "Frame length should be positive: %s", frameSize);
+    return frameSize;
+  }
 }

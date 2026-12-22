@@ -183,12 +183,23 @@ These metrics are exposed by Celeborn master.
     - **notes:**
         - These are client-side metrics forwarded to the master via application heartbeats. They are exposed on the master's Prometheus endpoint when `celeborn.metrics.master.clientMetrics.enabled` is true and `celeborn.client.metrics.appLabels` is set on the client.
         - Gauge values are aggregated (summed) across all reporting applications that share the same label set.
+        - Counter values are totals per label set, summed across all applications that share it. Clients report cumulative values, and the master adds only the growth since each application's last report, so duplicated or late heartbeats are not counted twice and a total never decreases when an application finishes.
+        - A counter series is dropped once the last application with its label set has finished and `celeborn.metrics.master.clientMetrics.removedApp.retention` has passed. If the label set reports again later, its total starts over. After a master restart, each running application's next report is counted in full, which can show as a one-time spike.
+        - On shutdown, applications send a final heartbeat so their last counter increments are reported.
+        - Each dashboard panel shows two series per label set: the per-minute `rate()` on the left axis and the total count on the right axis. The total count also shows increments that `rate()` misses, such as those of an application that starts and finishes between two scrapes.
     
-    | Metric Name                  | Description                                                                    |
-    |------------------------------|--------------------------------------------------------------------------------|
-    | ClientActiveShuffleCount     | The number of active shuffles on the client.                                   |
-    | ClientExcludedWorkerCount    | The number of workers excluded by the client.                                  |
-    | ClientShuttingWorkerCount    | The number of workers in shutting-down state as seen by the client.            |
+    | Metric Name                      | Description                                                                                                                 |
+    |----------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+    | ClientActiveShuffleCount         | The number of active shuffles on the client.                                                                                |
+    | ClientExcludedWorkerCount        | The number of workers excluded by the client.                                                                               |
+    | ClientShuttingWorkerCount        | The number of workers in shutting-down state as seen by the client.                                                         |
+    | ClientRegisteredShuffleCount     | The count of shuffles registered by the client.                                                                             |
+    | ClientReviveCount                | The count of partitions revived by the client because of push failures or partition splits.                                 |
+    | ClientShuffleFetchFailureCount   | The count of shuffle fetch failures accepted by the client.                                                                 |
+    | ClientStageRerunCount            | The count of stage reruns triggered by the client from fetch failures or barrier stage failures.                            |
+    | ClientShuffleDataLostCount       | The count of shuffle data loss events detected by the client during commit.                                                 |
+    | ClientReserveSlotsFailureCount   | The count of times the client failed to reserve slots on workers after all retries.                                         |
+    | ClientRequestSlotsFailureCount   | The count of slot requests from the client to the master that failed after retry.                                           |
 
 #### Worker
 These metrics are exposed by Celeborn worker.
@@ -250,12 +261,12 @@ These metrics are exposed by Celeborn worker.
     | FlushS3DataTime                        | The time for a worker to write a buffer to s3 storage.                                                          |
     | CommitFilesTime                        | The time for a worker to flush buffers and close files related to specified shuffle.                            |
     | CommitFilesFailCount                   | The count of commit files request failed in current worker.                                                     |
-    | SlotsAllocated                         | Slots allocated in last hour.                                                                                   |
+    | SlotsAllocated                         | Cumulative number of slots successfully reserved by the worker, including primary and replica slots.            |
     | ReserveSlotsFailCount                  | The count of failed slot reservation requests, counted once per request rather than per slot.                  |
     | ActiveSlotsCount                       | The number of slots currently being used in a worker.                                                           |
     | ReserveSlotsTime                       | ReserveSlots means acquire a disk buffer and record partition location.                                         |
     | ActiveConnectionCount                  | The count of active network connection.                                                                         |
-    | NettyMemory                            | The total amount of off-heap memory used by celeborn worker.                                                    |
+    | NettyMemory                            | Direct memory usage in bytes reported by Netty's `PlatformDependent.usedDirectMemory()`.                        |
     | SortTime                               | The time for a worker to sort a shuffle file.                                                                   |
     | SortMemory                             | The memory used by sorting shuffle files.                                                                       |
     | SortingFiles                           | The count of sorting shuffle files.                                                                             |
@@ -283,6 +294,7 @@ These metrics are exposed by Celeborn worker.
     | PotentialConsumeSpeed                  | The speed of potential consumption for congestion control.                                                      |
     | UserProduceSpeed                       | The speed of user production for congestion control.                                                            |
     | WorkerConsumeSpeed                     | The speed of worker consumption for congestion control.                                                         |
+    | WorkerCongested                        | 1 means worker-level congestion control is active, and 0 means it is inactive. The state is entered when either pending bytes or the total worker production rate exceeds its high watermark, and is cleared once both are below their respective low watermarks. Individual CONGESTED responses still depend on the user's production rate. This gauge is emitted only when celeborn.worker.congestionControl.enabled is enabled. |
     | IsDecommissioningWorker                | 1 means worker decommissioning, 0 means not decommissioning.                                                    |
     | IsHighWorkload                         | 1 means worker high workload, 0 means not high workload.                                                        | 
     | UnreleasedShuffleCount                 | Unreleased shuffle count when worker is decommissioning.                                                        |
@@ -295,14 +307,14 @@ These metrics are exposed by Celeborn worker.
     | DirectMemoryUsageRatio                 | Ratio of direct memory used and max direct memory.                                                              |
     | RegisterWithMasterFailCount            | The count of failures in register with master request.                                                          |
     | FlushWorkingQueueSize                  | The size of flush working queue for mount point.                                                                |
-    | LocalFlushCount                        | The amount of data flushed to local.                                                                            |
-    | LocalFlushSize                         | The size of data flushed to local.                                                                              |
-    | HdfsFlushCount                         | The amount of data flushed to HDFS.                                                                             |
-    | HdfsFlushSize                          | The size of data flushed to HDFS.                                                                               |
-    | OssFlushCount                          | The amount of data flushed to OSS.                                                                              |
-    | OssFlushSize                           | The size of data flushed to OSS.                                                                                |
-    | S3FlushCount                           | The amount of data flushed to S3.                                                                               |
-    | S3FlushSize                            | The size of data flushed to S3.                                                                                 |
+    | LocalFlushCount                        | The number of flushes to local storage.                                                                         |
+    | LocalFlushSize                         | The number of bytes flushed to local storage.                                                                   |
+    | HdfsFlushCount                         | The number of flushes to HDFS.                                                                                  |
+    | HdfsFlushSize                          | The number of bytes flushed to HDFS.                                                                            |
+    | OssFlushCount                          | The number of flushes to OSS.                                                                                   |
+    | OssFlushSize                           | The number of bytes flushed to OSS.                                                                             |
+    | S3FlushCount                           | The number of flushes to S3.                                                                                    |
+    | S3FlushSize                            | The number of bytes flushed to S3.                                                                              |
     | MetadataOperationStatusCount           | The count of metadata DB operations performed by the worker |
     | push_usedHeapMemory                    |                                                                                                                 |
     | push_usedDirectMemory                  |                                                                                                                 |

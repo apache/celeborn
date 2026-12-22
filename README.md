@@ -100,6 +100,11 @@ To build Celeborn with Aliyun OSS support MPU, please use the following command
 ./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Paliyun
 ```
 
+To build Celeborn with Azure Data Lake Storage Gen2 (`abfs://` / `abfss://`) support, please use the following command
+```shell
+./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Pazure
+```
+
 ### Package Details
 Build procedure will create a compressed package.
 
@@ -274,6 +279,35 @@ celeborn.storage.oss.secret.key <oss_secret_key>
 celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 ```
 
+Shuffle ADLS Gen2 storage related configurations (requires a distribution built with `-Pazure`):
+```properties
+# ADLS Gen2 is accessed through the Hadoop ABFS connector, so it uses the HDFS storage type.
+# The storage account must have hierarchical namespace enabled.
+celeborn.storage.availableTypes HDFS
+celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
+# Authentication, any `fs.azure.*` option of hadoop-azure can be passed with the `celeborn.hadoop.` prefix.
+# Managed identity (recommended, no secret in the configuration):
+celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or a shared key stored in a Hadoop credential provider (`hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net -provider <provider_uri>`).
+# Do not set `fs.azure.account.key.*` directly: the default Celeborn and Spark redaction rules do not mask it.
+# celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri, e.g. jceks://file/etc/celeborn/abfs.jceks>
+# Creating a file on ADLS takes a network round trip, so creating writers in parallel is recommended:
+celeborn.worker.writer.create.parallel.enabled true
+```
+
+Notes for ADLS Gen2:
+- Only `abfs://` / `abfss://` are supported. `wasb://` / `wasbs://` paths are accepted by the configuration, but the
+  legacy WASB connector does not support `append` unless `fs.azure.enable.append.support` is set, so flushes fail.
+- hadoop-azure buffers writes on local disk by default (`fs.azure.data.blocks.buffer=disk`, directory set by
+  `fs.azure.buffer.dir`), so workers still need some local scratch space even when ADLS is the only storage.
+- ABFS retries failed requests up to 30 times with backoff of up to 30 seconds (`fs.azure.io.retry.max.retries`,
+  `fs.azure.io.retry.max.backoff.interval`). Keep Celeborn RPC timeouts in line with these, or lower the retry settings.
+- Each append to ADLS has a much higher latency than a local disk write, so the default HDFS flushers may not drain pushed
+  data fast enough: off-heap memory fills up and workers get excluded for high workload. Raise
+  `celeborn.worker.flusher.hdfs.threads` (default `8`) and `celeborn.worker.flusher.hdfs.buffer.size` (default `4m`)
+  well above their defaults, for example `64` and `8m`.
+
 #### Deploy Celeborn on K8S
 Please refer to our [website](https://celeborn.apache.org/docs/latest/deploy_on_k8s/)
 
@@ -297,7 +331,7 @@ spark.shuffle.service.enabled false
 
 # options: hash, sort
 # Hash shuffle writer use (partition count) * (celeborn.push.buffer.max.size) * (spark.executor.cores) memory.
-# Sort shuffle writer uses less memory than hash shuffle writer, if your shuffle partition count is large, try to use sort hash writer.  
+# Sort shuffle writer uses less memory than hash shuffle writer, if your shuffle partition count is large, try to use sort shuffle writer.
 spark.celeborn.client.spark.shuffle.writer hash
 
 # We recommend setting `spark.celeborn.client.push.replicate.enabled` to true to enable server-side data replication
@@ -351,6 +385,21 @@ spark.celeborn.storage.oss.secret.key <oss_secret_key>
 spark.celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 ```
 
+Shuffle ADLS Gen2 storage related configurations:
+```properties
+# Shuffle readers fetch data directly from ADLS, so the `hadoop-azure` jar matching Spark's Hadoop version
+# (and its `azure-storage` dependency) must be on the Spark classpath.
+spark.celeborn.storage.availableTypes HDFS
+spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
+# Managed identity (recommended, no secret in the configuration):
+spark.celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or keep the shared key in a Hadoop credential provider instead of the Spark configuration:
+# spark.celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri>
+# Recommended during evaluation: fail fast instead of silently falling back to Spark's built-in shuffle.
+spark.celeborn.client.spark.shuffle.fallback.policy NEVER
+```
+
 ### Deploy Flink client
 
 **Important: Only Flink batch jobs are supported for now. Due to the Shuffle Service in Flink is cluster-granularity, if you want to use Celeborn in a session cluster, it will not be able to submit both streaming and batch job to the same cluster. We plan to get rid of this restriction for Hybrid Shuffle mode in a future release.**
@@ -358,7 +407,7 @@ spark.celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 Copy `$CELEBORN_HOME/flink/*.jar` to `$FLINK_HOME/lib/`.
 
 #### Flink Configuration
-Celeborn supports two Flink integration strategies: remote shuffle service (since Flink 1.16) and [hybrid shuffle](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/batch/batch_shuffle/#hybrid-shuffle) (since Flink 1.20).
+Celeborn supports two Flink integration strategies: remote shuffle service (since Flink 1.18) and [hybrid shuffle](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/batch/batch_shuffle/#hybrid-shuffle) (since Flink 1.20).
 
 To use Celeborn, you can choose one of them and add the following Flink configurations.
 

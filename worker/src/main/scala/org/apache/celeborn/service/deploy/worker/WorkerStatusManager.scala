@@ -76,7 +76,11 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     storageManager = worker.storageManager
   }
 
-  def doTransition(eventType: WorkerEventType): Unit = this.synchronized {
+  def doTransition(eventType: WorkerEventType): Unit = doTransition(eventType, None)
+
+  def doTransition(
+      eventType: WorkerEventType,
+      decommissionTimeoutMs: Option[Long]): Unit = this.synchronized {
     if (inExitStatus()) {
       logDebug(s"Worker receive event: $eventType, but in exit State: ${getWorkerState()} ")
     } else {
@@ -90,6 +94,9 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
             if currentState == State.InDecommissionThenIdle || currentState == State.Idle =>
           recommissionWorker()
         case WorkerEventType.Graceful | WorkerEventType.Immediately | WorkerEventType.Decommission =>
+          if (eventType == WorkerEventType.Decommission) {
+            worker.configureDecommissionTimeout(decommissionTimeoutMs)
+          }
           exit(eventType)
         case _ =>
           logDebug(s"Worker receive event: $eventType, and has nothing to do ")
@@ -110,10 +117,27 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     exitEventType match {
       case WorkerEventType.Immediately => transitionState(State.InExit)
       case WorkerEventType.Graceful => transitionState(State.InGraceFul)
-      case WorkerEventType.Decommission => transitionState(State.InDecommission)
+      case WorkerEventType.Decommission =>
+        transitionState(State.InDecommission)
+        startDecommission()
       case _ => // ignore
     }
 
+    startExitThread()
+  }
+
+  // Stop taking new writes and tell the master right away, instead of waiting for the shutdown
+  // hook that only starts after the exit delay. The hook reports to the master again.
+  private def startDecommission(): Unit = {
+    shutdown.set(true)
+    ThreadUtils.newDaemonThread(
+      new Runnable {
+        override def run(): Unit = worker.sendWorkerDecommissionToMaster()
+      },
+      "worker-decommission-reporter").start()
+  }
+
+  protected def startExitThread(): Unit = {
     // Compatible with current exit logic
     // trigger shutdown hook to exit
     ThreadUtils.newThread(

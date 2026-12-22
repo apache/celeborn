@@ -134,6 +134,7 @@ message AppHeartbeatRequest {
   map<string, int64> applicationFallbackCounts = 9;
   map<string, int64> clientGauges = 10;
   map<string, string> clientMetricLabels = 11;
+  map<string, int64> clientCounters = 12;
 }
 
 message AppLostRequest {
@@ -241,6 +242,7 @@ enum Status {
   UNKNOWN = 0;
   OK = 1;
   INTERNAL_ERROR= 2;
+  ALREADY_EXISTS = 3;
 }
 
 message ResourceResponse {
