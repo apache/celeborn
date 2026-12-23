@@ -23,9 +23,9 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,6 +40,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.MapMaker;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import org.apache.commons.io.IOUtils;
@@ -51,7 +52,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
-import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.protocol.StorageInfo;
@@ -78,11 +78,11 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       JavaUtils.newConcurrentHashMap();
   private final ConcurrentHashMap<String, Set<String>> sortingShuffleFiles =
       JavaUtils.newConcurrentHashMap();
-  private final Cache<String, Map<Integer, List<ShuffleBlockInfo>>> indexCache;
-  private final Map<String, Set<String>> indexCacheNames = JavaUtils.newConcurrentHashMap();
+  private final Cache<DiskFileInfo, Map<Integer, List<ShuffleBlockInfo>>> indexCache;
+  private final Map<String, Set<DiskFileInfo>> cachedFiles = JavaUtils.newConcurrentHashMap();
 
   private final LinkedBlockingQueue<FileSorter> shuffleSortTaskDeque = new LinkedBlockingQueue<>();
-  private final PartitionFilesCleaner cleaner;
+  @VisibleForTesting final PartitionFilesCleaner cleaner;
 
   private final AtomicInteger sortedFileCount = new AtomicInteger();
   private final AtomicLong sortedFilesSize = new AtomicLong();
@@ -141,6 +141,9 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
 
     indexCache =
         CacheBuilder.newBuilder()
+            // A new reservation can reuse a file name. Cache by the original file's identity
+            // without keeping a released file alive until the whole shuffle expires.
+            .weakKeys()
             .concurrencyLevel(conf.workerPartitionSorterThreads())
             .expireAfterAccess(conf.workerPartitionSorterIndexExpire(), TimeUnit.MILLISECONDS)
             .maximumWeight(indexCacheMaxWeight)
@@ -236,17 +239,14 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     } else {
       DiskFileInfo diskFileInfo = ((DiskFileInfo) fileInfo);
       String fileId = shuffleKey + "-" + fileName;
-      UserIdentifier userIdentifier = diskFileInfo.getUserIdentifier();
       Set<String> sorted =
           sortedShuffleFiles.computeIfAbsent(shuffleKey, v -> ConcurrentHashMap.newKeySet());
       Set<String> sorting =
           sortingShuffleFiles.computeIfAbsent(shuffleKey, v -> ConcurrentHashMap.newKeySet());
 
-      String sortedFilePath = Utils.getSortedFilePath(diskFileInfo.getFilePath());
-      String indexFilePath = Utils.getIndexFilePath(diskFileInfo.getFilePath());
       boolean fileSorting = true;
       synchronized (sorting) {
-        if (sorted.contains(fileId)) {
+        if (isSorted(diskFileInfo, sorted, fileId)) {
           fileSorting = false;
         } else if (!sorting.contains(fileId)) {
           try {
@@ -269,7 +269,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
 
       if (fileSorting) {
         long sortStartTime = System.currentTimeMillis();
-        while (!sorted.contains(fileId)) {
+        while (!isSorted(diskFileInfo, sorted, fileId)) {
           if (sorting.contains(fileId)) {
             try {
               Thread.sleep(50);
@@ -290,7 +290,8 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
               throw new IOException(
                   "Sorter scheduler thread is interrupted means worker is shutting down.", e);
             }
-          } else {
+          } else if (!isSorted(diskFileInfo, sorted, fileId)) {
+            // The sorter can finish between checking the result and checking the queue.
             logger.debug(
                 "Sorting shuffle file for {} {} failed.", shuffleKey, diskFileInfo.getFilePath());
             throw new IOException(
@@ -303,15 +304,14 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
         }
       }
 
-      return resolve(
-          shuffleKey,
-          fileId,
-          userIdentifier,
-          sortedFilePath,
-          indexFilePath,
-          startMapIndex,
-          endMapIndex);
+      return resolve(shuffleKey, diskFileInfo, startMapIndex, endMapIndex);
     }
+  }
+
+  private static boolean isSorted(DiskFileInfo file, Set<String> sorted, String fileId) {
+    // A local name may refer to a previous writer, even in the sorter's checkpoint.
+    // Only sorting this file or recovering its verified sorted pair sets this flag.
+    return file.isDFS() ? sorted.contains(fileId) : file.getReduceFileMeta().getSorted().get();
   }
 
   public static void sortMemoryShuffleFile(MemoryFileInfo memoryFileInfo) {
@@ -379,11 +379,9 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     for (String expiredShuffleKey : expiredShuffleKeys) {
       sortingShuffleFiles.remove(expiredShuffleKey);
       deleteSortedShuffleFiles(expiredShuffleKey);
-      Set<String> expiredIndexCacheItems = indexCacheNames.remove(expiredShuffleKey);
-      if (expiredIndexCacheItems != null) {
-        for (String expiredIndexCacheItem : expiredIndexCacheItems) {
-          indexCache.invalidate(expiredIndexCacheItem);
-        }
+      Set<DiskFileInfo> expiredFiles = cachedFiles.remove(expiredShuffleKey);
+      if (expiredFiles != null) {
+        indexCache.invalidateAll(expiredFiles);
       }
     }
   }
@@ -416,7 +414,6 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     } else {
       fileSorterSchedulerThread.shutdownNow();
       fileSorterExecutors.shutdownNow();
-      cleaner.close();
       if (sortedFilesDb != null) {
         try {
           sortedFilesDb.close();
@@ -426,6 +423,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
         }
       }
     }
+    cleaner.close();
     indexCache.invalidateAll();
   }
 
@@ -602,20 +600,15 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     return transferredSize;
   }
 
-  public DiskFileInfo resolve(
-      String shuffleKey,
-      String fileId,
-      UserIdentifier userIdentifier,
-      String sortedFilePath,
-      String indexFilePath,
-      int startMapIndex,
-      int endMapIndex)
+  private DiskFileInfo resolve(
+      String shuffleKey, DiskFileInfo fileInfo, int startMapIndex, int endMapIndex)
       throws IOException {
+    String indexFilePath = fileInfo.getIndexPath();
     Map<Integer, List<ShuffleBlockInfo>> indexMap;
     try {
       indexMap =
           indexCache.get(
-              fileId,
+              fileInfo,
               () -> {
                 FileChannel indexChannel = null;
                 FSDataInputStream dfsIndexStream = null;
@@ -649,9 +642,16 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
                   indexBuf.rewind();
                   Map<Integer, List<ShuffleBlockInfo>> tIndexMap =
                       ShuffleBlockInfoUtils.parseShuffleBlockInfosFromByteBuffer(indexBuf);
-                  Set<String> indexCacheItemsSet =
-                      indexCacheNames.computeIfAbsent(shuffleKey, v -> new HashSet<>());
-                  indexCacheItemsSet.add(fileId);
+                  // Recovered local files have no live writer reservation. Validate the full
+                  // index before caching it, even when the first request is for a map range.
+                  if (!isDfs && !(fileInfo instanceof LocalFileReservation)) {
+                    checkRecoveredIndex(tIndexMap, fileInfo.getFileLength());
+                  }
+                  cachedFiles
+                      .computeIfAbsent(
+                          shuffleKey,
+                          v -> Collections.newSetFromMap(new MapMaker().weakKeys().makeMap()))
+                      .add(fileInfo);
                   return tIndexMap;
                 } catch (Exception e) {
                   logger.error(
@@ -670,7 +670,26 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
             ShuffleBlockInfoUtils.getChunkOffsetsFromShuffleBlockInfos(
                 startMapIndex, endMapIndex, shuffleChunkSize, indexMap, false),
             shuffleChunkSize);
-    return new DiskFileInfo(userIdentifier, reduceFileMeta, sortedFilePath);
+    return new DiskFileInfo(fileInfo.getUserIdentifier(), reduceFileMeta, fileInfo.getSortedPath());
+  }
+
+  private static void checkRecoveredIndex(
+      Map<Integer, List<ShuffleBlockInfo>> index, long fileLength) throws IOException {
+    // The sorter writes contiguous blocks in map ID order, but serializes a hash map.
+    List<Integer> mapIds = new ArrayList<>(index.keySet());
+    mapIds.sort(null);
+    long offset = 0;
+    for (Integer mapId : mapIds) {
+      for (ShuffleBlockInfo block : index.get(mapId)) {
+        if (block.offset != offset || block.length <= 0 || block.length > fileLength - offset) {
+          throw new IOException("Invalid sorted shuffle block at offset " + offset);
+        }
+        offset += block.length;
+      }
+    }
+    if (offset != fileLength) {
+      throw new IOException("Sorted index covers " + offset + " of " + fileLength + " bytes");
+    }
   }
 
   class FileSorter {
@@ -873,10 +892,13 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
       }
     }
 
-    public void deleteOriginFiles() throws IOException {
+    public void deleteOriginFiles() throws IOException, InterruptedException {
       boolean deleteSuccess;
       if (isDfs) {
         deleteSuccess = hadoopFs.delete(new Path(originFilePath), false);
+      } else if (originFileInfo instanceof LocalFileReservation) {
+        ((LocalFileReservation) originFileInfo).deleteSortedSource();
+        return;
       } else {
         deleteSuccess = new File(originFilePath).delete();
       }
@@ -938,10 +960,11 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
 class PartitionFilesCleaner {
   private static final Logger logger = LoggerFactory.getLogger(PartitionFilesCleaner.class);
 
-  private final LinkedBlockingQueue<PartitionFilesSorter.FileSorter> fileSorters =
-      new LinkedBlockingQueue<>();
+  private final Set<PartitionFilesSorter.FileSorter> fileSorters = ConcurrentHashMap.newKeySet();
   private final Lock lock = new ReentrantLock();
   private final Condition notEmpty = lock.newCondition();
+  // Guarded by lock. An addition during deletion must wake the next pass too.
+  private boolean signalled;
   private final ExecutorService cleaner =
       ThreadUtils.newDaemonSingleThreadExecutor("worker-partition-file-cleaner");
 
@@ -950,54 +973,80 @@ class PartitionFilesCleaner {
         () -> {
           try {
             while (!partitionFilesSorter.isShutdown()) {
-              lock.lockInterruptibly();
-              try {
-                // CELEBORN-1210: use while instead of if in case of spurious wakeup.
-                while (fileSorters.isEmpty()) {
-                  notEmpty.await();
+              awaitWork();
+              for (PartitionFilesSorter.FileSorter sorter : fileSorters) {
+                if (!sorter.getOriginFileInfo().isStreamsEmpty()) {
+                  continue;
                 }
-                Iterator<PartitionFilesSorter.FileSorter> it = fileSorters.iterator();
-                while (it.hasNext()) {
-                  PartitionFilesSorter.FileSorter sorter = it.next();
-                  try {
-                    if (sorter.getOriginFileInfo().isStreamsEmpty()) {
-                      logger.debug(
-                          "Deleting the original files for shuffle key {}: {}",
-                          sorter.getShuffleKey(),
-                          ((DiskFileInfo) sorter.getOriginFileInfo()).getFilePath());
-                      sorter.deleteOriginFiles();
-                      it.remove();
-                    }
-                  } catch (IOException e) {
-                    logger.error("catch IOException when delete origin files", e);
-                  }
+                try {
+                  deleteSource(sorter);
+                } catch (IOException e) {
+                  logger.error("Failed to delete original file for {}", sorter.getShuffleKey(), e);
                 }
-              } finally {
-                lock.unlock();
               }
             }
           } catch (InterruptedException e) {
-            logger.warn("Partition file cleaner thread interrupted while waiting new sorter.", e);
+            Thread.currentThread().interrupt();
+            logger.debug("Partition file cleaner interrupted during shutdown.");
           }
         });
+  }
+
+  private void awaitWork() throws InterruptedException {
+    lock.lockInterruptibly();
+    try {
+      // Closing a stream does not signal the cleaner. Recheck pending files
+      // without spinning, and wake up sooner if another file arrives.
+      if (!signalled && !fileSorters.isEmpty()) {
+        notEmpty.await(50, TimeUnit.MILLISECONDS);
+      }
+      while (fileSorters.isEmpty()) {
+        notEmpty.await();
+      }
+      signalled = false;
+    } finally {
+      lock.unlock();
+    }
   }
 
   public void add(PartitionFilesSorter.FileSorter fileSorter) throws InterruptedException {
     lock.lockInterruptibly();
     try {
       fileSorters.add(fileSorter);
+      signalled = true;
       notEmpty.signal();
     } finally {
       lock.unlock();
     }
   }
 
+  private void deleteSource(PartitionFilesSorter.FileSorter sorter)
+      throws IOException, InterruptedException {
+    if (sorter.getOriginFileInfo() instanceof LocalFileReservation) {
+      // Claim the task before waiting for the directory. The reservation rechecks
+      // ownership under the directory lock even if the shuffle expires meanwhile.
+      if (fileSorters.remove(sorter)) {
+        sorter.deleteOriginFiles();
+      }
+    } else {
+      // Recovered and remote files can only be deleted by path. Keep the task
+      // visible until deletion finishes so expiry can wait for this file alone.
+      synchronized (sorter) {
+        if (fileSorters.contains(sorter)) {
+          sorter.deleteOriginFiles();
+          fileSorters.remove(sorter);
+        }
+      }
+    }
+  }
+
   public void cleanupExpiredShuffleKey(Set<String> expiredShuffleKeys) {
-    lock.lock();
-    try {
-      fileSorters.removeIf(sorter -> expiredShuffleKeys.contains(sorter.getShuffleKey()));
-    } finally {
-      lock.unlock();
+    for (PartitionFilesSorter.FileSorter sorter : fileSorters) {
+      if (expiredShuffleKeys.contains(sorter.getShuffleKey())) {
+        synchronized (sorter) {
+          fileSorters.remove(sorter);
+        }
+      }
     }
   }
 

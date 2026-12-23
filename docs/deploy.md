@@ -42,6 +42,18 @@ or retarget a symbolic link while the Worker is running. The Worker relies on th
 when it checks and opens local paths. Local readers need only directory traversal and file
 read permissions.
 
+To recover shuffle files after a graceful restart, keep the same storage roots and working
+directory. If a local file under a configured root is temporarily unavailable at startup,
+the Worker keeps its checkpoint entry until the shuffle expires. The Worker checks the
+file again on the next read request. If the check fails, that request fails and a later
+request can try again. The Worker does not scan for returning disks.
+
+Recovered paths must match the configured storage, application, shuffle and file name.
+Local data files must match their checkpointed lengths. MAP partitions also need their
+indexes. If sorting removed a REDUCE partition's original file, recovery needs the sorted
+file and its index. The Worker checks that the index covers the entire file when it first
+loads the index.
+
 EXAMPLE: single master cluster
 ```properties
 # used by client and worker to connect to master

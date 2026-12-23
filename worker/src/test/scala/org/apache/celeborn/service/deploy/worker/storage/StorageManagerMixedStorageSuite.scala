@@ -73,6 +73,7 @@ class StorageManagerMixedStorageSuite extends CelebornFunSuite with MockitoSugar
         }
 
         val writer = mock[PartitionDataWriter]
+        when(writer.getDiskFileInfo).thenReturn(info)
         val writerDestroyed = new AtomicBoolean(false)
         doAnswer { (_: InvocationOnMock) =>
           writerDestroyed.set(true)
