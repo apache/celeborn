@@ -24,6 +24,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import org.apache.commons.lang3.tuple.Pair;
 import org.slf4j.Logger;
@@ -103,17 +104,22 @@ public class WorkerPartitionReader implements PartitionReader {
     inflightRequestCount = 0;
     this.metricsCallback = metricsCallback;
     this.partitionReaderWaitLogThreshold = conf.clientPartitionReaderWaitLogThreshold();
-    // only add the buffer to results queue if this reader is not closed.
+    // The results queue owns the retained reference only after enqueue succeeds.
     callback =
         new ChunkReceivedCallback() {
           @Override
           public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
-            // only add the buffer to results queue if this reader is not closed.
             synchronized (this) {
-              ByteBuf buf = ((NettyManagedBuffer) buffer).getBuf();
               if (!closed) {
+                ByteBuf buf = ((NettyManagedBuffer) buffer).getBuf();
+                Pair<Integer, ByteBuf> chunk = Pair.of(chunkIndex, buf);
                 buf.retain();
-                results.add(Pair.of(chunkIndex, buf));
+                try {
+                  enqueueChunk(chunk);
+                } catch (Throwable t) {
+                  buf.release();
+                  throw t;
+                }
               }
             }
           }
@@ -315,6 +321,11 @@ public class WorkerPartitionReader implements PartitionReader {
         }
       }
     }
+  }
+
+  @VisibleForTesting
+  void enqueueChunk(Pair<Integer, ByteBuf> chunk) {
+    results.add(chunk);
   }
 
   private void checkException() throws IOException {
