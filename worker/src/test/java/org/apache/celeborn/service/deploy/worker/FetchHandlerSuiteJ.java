@@ -25,6 +25,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -71,6 +73,7 @@ import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.protocol.TransportModuleConstants;
 import org.apache.celeborn.common.unsafe.Platform;
+import org.apache.celeborn.common.util.CelebornExitKind;
 import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager;
@@ -197,6 +200,39 @@ public class FetchHandlerSuiteJ {
       fetchChunkAndCheck(client, channel, fetchHandler, streamHandler);
     } finally {
       cleanup(fileInfo);
+    }
+  }
+
+  @Test
+  public void rejectedLocalReadDoesNotPinTheOriginalFile() throws IOException {
+    Path root = Files.createTempDirectory("local-open");
+    Path file = Files.createDirectories(root.resolve("dummyShuffleKey/123")).resolve(fileName);
+    Files.createSymbolicLink(file, Files.createFile(root.resolve("other")));
+    DiskFileInfo info = new DiskFileInfo(file.toFile(), userIdentifier, conf);
+    info.setLocalStorageRoot(root);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    FetchHandler handler = mockFetchHandler(info);
+    try {
+      TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+      PbOpenStream request =
+          PbOpenStream.newBuilder()
+              .setShuffleKey(shuffleKey)
+              .setFileName(fileName)
+              .setEndIndex(Integer.MAX_VALUE)
+              .setReadLocalShuffle(true)
+              .build();
+      ByteBuffer body =
+          new TransportMessage(MessageType.OPEN_STREAM, request.toByteArray()).toByteBuffer();
+      handler.receive(
+          client,
+          new RpcRequest(dummyRequestId, new NioManagedBuffer(body)),
+          createRpcResponseCallback(channel));
+      assertTrue(channel.readOutbound() instanceof RpcFailure);
+      assertTrue(info.isStreamsEmpty());
+    } finally {
+      handler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      channel.finishAndReleaseAll();
+      JavaUtils.deleteRecursively(root.toFile());
     }
   }
 

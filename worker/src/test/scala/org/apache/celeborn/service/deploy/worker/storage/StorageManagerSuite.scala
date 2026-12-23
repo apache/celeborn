@@ -369,6 +369,9 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       val name = s"$id-0-0"
       val info = manager.getFileInfo("app-1", name).asInstanceOf[DiskFileInfo]
       val range = sorter.getSortedFileInfo("app-1", name, info, 1, 2)
+      val work = root.resolve("data").resolve(conf.workerWorkingDir)
+      assert(info.getLocalStorageRoot == work)
+      assert(range.asInstanceOf[DiskFileInfo].getLocalStorageRoot == work)
       assert(Files.readAllBytes(new File(range.getFilePath).toPath).last == value)
       val start = if (value == 41) 0L else 17L
       assert(range.getReduceFileMeta.getChunkOffsets.asScala == Seq(start, 34L))
@@ -400,6 +403,35 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("a MAP reader checks both files below the reserved working directory") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val (_, info, dir) = manager.createDiskFile(
+        genPartitionLocation(1, Array(0L)),
+        "map",
+        1,
+        "0-1-0",
+        UserIdentifier("tenant", "user"),
+        PartitionType.MAP,
+        partitionSplitEnabled = false)
+      assert(info.getLocalStorageRoot == dir.toPath)
+      val pool = new ConcurrentHashMap[String, java.util.concurrent.ExecutorService]()
+      def open() = new MapPartitionData(1, 2, pool, 1, info, _ => (), 1)
+      try {
+        val index = new File(info.getIndexPath).toPath
+        Files.createFile(index)
+        open().close()
+        val moved = Files.move(index, dir.toPath.resolve("saved-index"))
+        Files.createSymbolicLink(index, moved)
+        intercept[IOException](open())
+        Files.delete(index)
+        Files.move(moved, index)
+        val path = info.getFile.toPath
+        Files.createSymbolicLink(path, Files.move(path, dir.toPath.resolve("saved-data")))
+        intercept[IOException](open())
+      } finally pool.values().asScala.foreach(_.shutdownNow())
+    }
+  }
+
   test("a recovered sorted index must cover the whole file before serving any map range") {
     val root = Files.createTempDirectory("recovered-sorted-index")
     val conf = new CelebornConf()
@@ -425,8 +457,15 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       Files.write(index, first ++ entry(1, 17, 18))
       intercept[IOException](read(0, 1))
 
+      // A valid index can be replaced between recovery and the first successful range read.
+      info.setLocalStorageRoot(root)
+      val saved = Files.write(root.resolve("saved-index"), entry(1, 18, 18) ++ first)
+      Files.delete(index)
+      Files.createSymbolicLink(index, saved)
+      intercept[IOException](read(0, 1))
+      Files.delete(index)
       // Index entries need not be serialized in map order. Failed loads must not be cached.
-      Files.write(index, entry(1, 18, 18) ++ first)
+      Files.move(saved, index)
       assert(read(1, 2).getChunkOffsets.asScala == Seq(18L, 36L))
       assert(read(0, Int.MaxValue).getChunkOffsets.asScala == Seq(0L, 36L))
     } finally {

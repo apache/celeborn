@@ -38,6 +38,8 @@ import java.io.FileOutputStream;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
@@ -108,6 +110,40 @@ public class PartitionReaderErrorHandlingSuiteJ {
       Throwable failure = awaitNextFailure(reader);
       assertTrue(failure instanceof CelebornIOException);
       assertSame(expected, failure.getCause());
+    } finally {
+      reader.close();
+    }
+  }
+
+  @Test
+  public void testLocalReaderChecksTheRequestedPartitionAtOpen() throws Exception {
+    Path dir = temporaryFolder.newFolder("app", "1").toPath();
+    for (String name : new String[] {"0-0-0", Utils.getSortedFilePath("0-0-0")}) {
+      Path file = Files.write(dir.resolve(name), new byte[] {42});
+      LocalPartitionReader reader = newLocalReader(file.toFile());
+      try {
+        ByteBuf result = reader.next();
+        try {
+          assertEquals(42, result.readByte());
+        } finally {
+          result.release();
+        }
+      } finally {
+        reader.close();
+      }
+    }
+    Path other = Files.write(dir.resolve("1-0-0"), new byte[] {41});
+    assertLocalOpenFails(other);
+    Path otherShuffle = temporaryFolder.newFolder("app", "2").toPath();
+    assertLocalOpenFails(Files.write(otherShuffle.resolve("0-0-0"), new byte[] {41}));
+    Files.delete(dir.resolve("0-0-0"));
+    assertLocalOpenFails(Files.createSymbolicLink(dir.resolve("0-0-0"), other));
+  }
+
+  private void assertLocalOpenFails(Path file) throws Exception {
+    LocalPartitionReader reader = newLocalReader(file.toFile());
+    try {
+      assertTrue(awaitNextFailure(reader) instanceof CelebornIOException);
     } finally {
       reader.close();
     }

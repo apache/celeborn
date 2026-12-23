@@ -39,7 +39,7 @@ import org.apache.celeborn.common.network.server.BaseMessageHandler
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
 import org.apache.celeborn.common.protocol.{MessageType, PbBufferStreamEnd, PbChunkFetchRequest, PbNotifyRequiredSegment, PbOpenStream, PbOpenStreamList, PbOpenStreamListResponse, PbReadAddCredit, PbStreamHandler, PbStreamHandlerOpt, StreamType}
 import org.apache.celeborn.common.protocol.message.StatusCode
-import org.apache.celeborn.common.util.{ExceptionUtils, Utils}
+import org.apache.celeborn.common.util.{ExceptionUtils, FileChannelUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.storage.{ChunkStreamManager, CreditStreamManager, PartitionFilesSorter, StorageManager}
 
 class FetchHandler(
@@ -273,6 +273,15 @@ class FetchHandler(
       val meta = fileInfo.getReduceFileMeta
       val streamHandler =
         if (readLocalShuffle && !fileInfo.isInstanceOf[MemoryFileInfo]) {
+          val disk = fileInfo.asInstanceOf[DiskFileInfo]
+          if (disk.getLocalStorageRoot != null) {
+            try FileChannelUtils.checkShuffleFile(disk.getLocalStorageRoot, disk.getFile.toPath)
+            catch {
+              case e: IOException =>
+                disk.closeStream(streamId)
+                throw e
+            }
+          }
           chunkStreamManager.registerStream(
             streamId,
             shuffleKey,
@@ -281,7 +290,7 @@ class FetchHandler(
             streamId,
             meta.getNumChunks,
             meta.getChunkOffsets,
-            fileInfo.asInstanceOf[DiskFileInfo].getFilePath)
+            disk.getFilePath)
         } else fileInfo match {
           case info: DiskFileInfo if info.isHdfs =>
             chunkStreamManager.registerStream(
