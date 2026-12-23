@@ -1,0 +1,30 @@
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/client/FlinkShuffleClientImpl.java
+  h_c2741d62aa4e6d 406
+client/src/main/java/org/apache/celeborn/client/ShuffleClientImpl.java
+  h_c2741d62aa4e6d 28,1190,1227-1228,1280-1281,1293-1294,1300-1301,1306-1307,1313-1324,1581,1600-1601,1778-1790
+client/src/main/java/org/apache/celeborn/client/read/WorkerPartitionReader.java
+  h_c2741d62aa4e6d 115,117-122
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  h_c2741d62aa4e6d 25,1101-1163
+client/src/test/java/org/apache/celeborn/client/read/WorkerPartitionReaderSuiteJ.java
+  h_c2741d62aa4e6d 1-121
+common/src/main/java/org/apache/celeborn/common/network/client/ChunkReceivedCallback.java
+  h_c2741d62aa4e6d 45-48
+common/src/main/java/org/apache/celeborn/common/network/client/RpcResponseCallback.java
+  h_c2741d62aa4e6d 24,35-41
+common/src/main/java/org/apache/celeborn/common/network/client/TransportResponseHandler.java
+  h_c2741d62aa4e6d 285-317,383-385,423-425,433-435
+common/src/test/java/org/apache/celeborn/common/network/TransportResponseHandlerSuiteJ.java
+  h_c2741d62aa4e6d 20,22-23,40,314-485
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "5da013502dae379ff7963648645a13f7ab2a7d62",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  }
+}

@@ -1,0 +1,42 @@
+client/src/main/java/org/apache/celeborn/client/ShuffleClientImpl.java
+  h_c2741d62aa4e6d 28,1190-1205,1241,1292,1303,1308,1312,1318-1328,1383-1385,1587,1606-1616,1793-1803,1858-1860
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/client/FlinkShuffleClientImpl.java
+  h_c2741d62aa4e6d 27,398-410,420-429,434-442,445-446
+common/src/main/java/org/apache/celeborn/common/network/client/TransportClient.java
+  h_c2741d62aa4e6d 305-310,315-322
+worker/src/test/scala/org/apache/celeborn/service/deploy/worker/PushDataHandlerSuite.scala
+  h_c2741d62aa4e6d 25,37-39,41-42,471-603
+client/src/test/java/org/apache/celeborn/client/read/PartitionReaderErrorHandlingSuiteJ.java
+  h_c2741d62aa4e6d 20-21,23,28,30,32,45,52-53,56-58,71-72,75-77,81-82,139-341
+common/src/main/java/org/apache/celeborn/common/util/ExceptionUtils.java
+  h_c2741d62aa4e6d 83-86
+worker/src/main/scala/org/apache/celeborn/service/deploy/worker/PushDataHandler.scala
+  h_c2741d62aa4e6d 351-356,363-365,368-369,373,763-768,775-777,780-781,785,919-921,924-933,937-946
+common/src/test/java/org/apache/celeborn/common/network/TransportResponseHandlerSuiteJ.java
+  h_c2741d62aa4e6d 20,22-23,27,30-37,48,52,323-552
+common/src/main/java/org/apache/celeborn/common/network/client/ChunkReceivedCallback.java
+  h_c2741d62aa4e6d 45-48
+common/src/main/java/org/apache/celeborn/common/network/client/RpcResponseCallback.java
+  h_c2741d62aa4e6d 24,35-41
+common/src/main/java/org/apache/celeborn/common/write/InFlightRequestTracker.java
+  h_c2741d62aa4e6d 108
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  h_c2741d62aa4e6d 25,33,41-43,49,56,69,73-74,81,88-89,1113-1346
+client/src/main/java/org/apache/celeborn/client/read/WorkerPartitionReader.java
+  h_c2741d62aa4e6d 27,107,112,114-115,117-122,327-331
+common/src/main/java/org/apache/celeborn/common/network/client/TransportResponseHandler.java
+  h_c2741d62aa4e6d 285-323,389-391,417-425,428-431
+client-flink/common/src/test/java/org/apache/celeborn/plugin/flink/FlinkShuffleClientImplSuiteJ.java
+  h_c2741d62aa4e6d 25,27-35,40,46-47,51-52,54,56-59,154-321
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "dd7ed99e35202284528479695bf9168d5fe53767",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  }
+}

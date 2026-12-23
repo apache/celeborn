@@ -1,0 +1,85 @@
+client/src/main/java/org/apache/celeborn/client/ShuffleClientImpl.java
+  s_38802f050b07f9::t_5b37a7eec5d8d9 364-365,393-395,486-487,584-586,603-604,1415,1798,1911
+  s_38802f050b07f9::t_5d9aa9d5c66fab 1689-1690,1766-1768,1850,1852-1854,1894,1903
+  h_c2741d62aa4e6d 28,1197,1200-1209,1245,1309,1320,1325,1329,1342,1344-1351,1424-1426,1628,1648-1653,1840,1842-1849,1918-1920
+  s_38802f050b07f9::t_c65d3de48e7bc4 1198-1199,1274-1298,1335-1341,1343,1356-1358,1362-1364,1371-1373,1402-1403,1405-1406,1416-1418,1421-1423,1629,1783-1784,1799-1801,1839,1841,1858,1862-1864,1871-1873,1896-1897,1912-1914,1917
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/client/FlinkShuffleClientImpl.java
+  s_abea78253108c4::t_ddeba6ae8213c2 427-428
+  h_c2741d62aa4e6d 27,398-399,409-413,418-426
+common/src/main/java/org/apache/celeborn/common/write/PushState.java
+  h_c2741d62aa4e6d 30,79-87
+worker/src/main/scala/org/apache/celeborn/service/deploy/worker/PushDataHandler.scala
+  h_c2741d62aa4e6d 351-356,363-365,368-369,373,763-768,775-777,780-781,785,919-923,926-935,939-948
+common/src/main/java/org/apache/celeborn/common/network/client/TransportResponseHandler.java
+  h_c2741d62aa4e6d 285-326,392-394,420-428,431-434
+common/src/main/java/org/apache/celeborn/common/network/client/RpcResponseCallback.java
+  h_c2741d62aa4e6d 24,35-41
+client/src/main/java/org/apache/celeborn/client/read/WorkerPartitionReader.java
+  h_c2741d62aa4e6d 27,107,114-115,117-122,326-330
+common/src/main/java/org/apache/celeborn/common/network/client/ChunkReceivedCallback.java
+  h_c2741d62aa4e6d 45-48
+client/src/test/java/org/apache/celeborn/client/read/PartitionReaderErrorHandlingSuiteJ.java
+  h_c2741d62aa4e6d 20,22,27,29,31,50,53-55,68-69,72-74,78-79,136-236
+common/src/main/java/org/apache/celeborn/common/util/ExceptionUtils.java
+  h_c2741d62aa4e6d 83-86
+client-flink/common/src/test/java/org/apache/celeborn/plugin/flink/FlinkShuffleClientImplSuiteJ.java
+  h_c2741d62aa4e6d 25,27-29,34-35,41-42,46-47,49,51-54,83-89,156-272
+common/src/test/java/org/apache/celeborn/common/network/TransportResponseHandlerSuiteJ.java
+  h_c2741d62aa4e6d 20,22-23,27,30-37,48,52,323-552
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  h_c2741d62aa4e6d 25,34,41,50,57,61,71,75,77-78,88,95-96,144-151,525,1129-1307,1524-1526,1569-1571,1579-1624
+  s_38802f050b07f9::t_2c171e9946073d 1453,1455,1504
+  s_38802f050b07f9::t_979d7337a9aa16 76,80,82,84,1392-1431,1439-1442,1444-1449,1451-1452,1454,1456-1465,1467-1503,1505-1506,1508-1523
+  s_38802f050b07f9::t_6976325d74dc74 26,1390
+  s_38802f050b07f9::t_b55fef37258093 1323,1330,1336,1379,1443,1450,1466,1507,1527-1568,1572-1578
+  s_38802f050b07f9::t_5f701de1408c49 1432-1438
+  s_38802f050b07f9::t_2eefd7c273409e 1315-1316
+  s_38802f050b07f9::t_d3fa30df2af5d0 43,46,1312,1317,1321,1331-1335,1337-1364,1377,1380-1381,1383,1385,1388
+  s_38802f050b07f9::t_49294d2cd43bbf 1308-1311,1313-1314,1318-1320,1322,1324-1329,1365-1376,1378,1382,1384,1386-1387,1389,1391
+common/src/main/java/org/apache/celeborn/common/network/client/TransportClient.java
+  h_c2741d62aa4e6d 305-310,315-322
+worker/src/test/scala/org/apache/celeborn/service/deploy/worker/PushDataHandlerSuite.scala
+  h_c2741d62aa4e6d 25,37-39,41-42,471-628
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "1cfadc54ba309939b24e38930fb599f6b9d2bcc5",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "sessions": {
+    "s_38802f050b07f9": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a9ccc869-7c85-4df6-ba27-e6c0b4e45b63",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": null
+    },
+    "s_abea78253108c4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0ae-5c92-7772-b675-b1b93cb7c96c",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "trace_turns": {
+    "t_2c171e9946073d": 37,
+    "t_2eefd7c273409e": 32,
+    "t_49294d2cd43bbf": 27,
+    "t_5b37a7eec5d8d9": 26,
+    "t_5d9aa9d5c66fab": 37,
+    "t_5f701de1408c49": 37,
+    "t_6976325d74dc74": 31,
+    "t_979d7337a9aa16": 37,
+    "t_b55fef37258093": 38,
+    "t_c65d3de48e7bc4": 30,
+    "t_d3fa30df2af5d0": 30
+  }
+}
