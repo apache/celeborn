@@ -84,6 +84,7 @@ import org.apache.celeborn.common.protocol.message.StatusCode;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
 import org.apache.celeborn.common.rpc.RpcTimeoutException;
 import org.apache.celeborn.common.util.Utils;
+import org.apache.celeborn.common.write.DataBatches;
 import org.apache.celeborn.common.write.InFlightRequestTracker;
 import org.apache.celeborn.common.write.PushState;
 
@@ -344,6 +345,7 @@ public class ShuffleClientSuiteJ {
 
   private static final String WORKER = "localhost:20000";
   private static final String OTHER = "localhost:20001";
+  private static final String THIRD = "localhost:20002";
   private final Queue<Runnable> mergedRetries = new ArrayDeque<>();
   private final Queue<RpcResponseCallback> mergedCallbacks = new ArrayDeque<>();
 
@@ -550,6 +552,120 @@ public class ShuffleClientSuiteJ {
   }
 
   @Test
+  public void testSlowConnectDoesNotTimeOutOtherRetryGroups() throws Exception {
+    checkSlowConnect(false);
+  }
+
+  @Test
+  public void testSlowConnectAfterBothRetryGroupsWaited() throws Exception {
+    checkSlowConnect(true);
+  }
+
+  private void checkSlowConnect(boolean wait) throws Exception {
+    PushState state = startMergedPush(limitedPushConf(3), 2);
+    AtomicLong clock = new AtomicLong();
+    doAnswer(invocation -> clock.get()).when(shuffleClient).retryNanoTime();
+    failMergedPush();
+    revived(0, 20000);
+    revived(1, 20001);
+    if (wait) {
+      int a = state.nextBatchId();
+      int b = state.nextBatchId();
+      state.addBatch(a, 1, WORKER);
+      state.addBatch(b, 1, OTHER);
+      mergedRetries.remove().run();
+      assertTrue(mergedCallbacks.isEmpty());
+      clock.set(TimeUnit.MILLISECONDS.toNanos(10));
+      state.removeBatch(a, WORKER);
+      state.removeBatch(b, OTHER);
+    }
+    when(clientFactory.createClient(eq("localhost"), anyInt()))
+        .thenAnswer(
+            invocation -> {
+              // The first connection takes longer than the 100 ms capacity timeout.
+              clock.set(TimeUnit.MILLISECONDS.toNanos(150));
+              return client;
+            });
+    mergedRetries.remove().run();
+    assertNull(state.exception.get());
+    completeMergedRetries(state, 2);
+  }
+
+  @Test
+  public void testRetryCapacityFreedDuringSiblingConnect() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(3), 2);
+    AtomicLong clock = new AtomicLong();
+    doAnswer(invocation -> clock.get()).when(shuffleClient).retryNanoTime();
+    failMergedPush();
+    revived(0, 20000);
+    revived(1, 20001);
+    int busy = state.nextBatchId();
+    state.addBatch(busy, 1, OTHER);
+    when(clientFactory.createClient("localhost", 20000))
+        .thenAnswer(
+            invocation -> {
+              clock.set(TimeUnit.MILLISECONDS.toNanos(10));
+              state.removeBatch(busy, OTHER);
+              clock.set(TimeUnit.MILLISECONDS.toNanos(150));
+              return client;
+            });
+    mergedRetries.remove().run();
+    assertEquals(1, mergedCallbacks.size());
+    mergedRetries.remove().run();
+    completeMergedRetries(state, 2);
+  }
+
+  @Test
+  public void testAttemptEndsWithReservedRetries() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 2);
+    failMergedPush();
+    revived(0, 20000);
+    revived(1, 20001);
+    when(clientFactory.createClient(eq("localhost"), anyInt()))
+        .thenAnswer(
+            invocation -> {
+              // Both groups should already hold their slots when the first connect starts.
+              assertEquals(
+                  1, state.getInFlightRequestTracker().getBatchIdSetByAddressPair(WORKER).size());
+              assertEquals(
+                  1, state.getInFlightRequestTracker().getBatchIdSetByAddressPair(OTHER).size());
+              expectMapperEndFailure();
+              return client;
+            });
+    mergedRetries.remove().run();
+    assertTrue(mergedCallbacks.isEmpty());
+    assertTrue(mergedRetries.isEmpty());
+    assertFalse(state.limitZeroInFlight());
+  }
+
+  @Test
+  public void testReservedRetryFollowsEpochChangeDuringSiblingConnect() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 2);
+    failMergedPush();
+    revived(0, 20000);
+    revived(1, 20001);
+    when(clientFactory.createClient(eq("localhost"), anyInt()))
+        .thenAnswer(
+            invocation -> {
+              int port = invocation.getArgument(1);
+              if (port != 20002) {
+                int sibling = port == 20000 ? 1 : 0;
+                shuffleClient
+                    .reducePartitionMap
+                    .get(TEST_SHUFFLE_ID)
+                    .put(sibling, location(sibling, 3, 20002));
+              }
+              return client;
+            });
+    mergedRetries.remove().run();
+    if (!mergedRetries.isEmpty()) {
+      mergedRetries.remove().run();
+    }
+    verify(clientFactory).createClient("localhost", 20002);
+    completeMergedRetries(state, 2);
+  }
+
+  @Test
   public void testMergedRetryCapacityTimeoutReachesMapperEnd() throws Exception {
     PushState state = queueMergedRetry(limitedPushConf(2), 1);
     AtomicLong clock = new AtomicLong();
@@ -558,13 +674,25 @@ public class ShuffleClientSuiteJ {
     state.addBatch(busy, 1, WORKER);
     mergedRetries.remove().run();
     clock.set(TimeUnit.MILLISECONDS.toNanos(80));
+    // Moving to another busy worker must not restart the waiting period.
+    int other = state.nextBatchId();
+    state.addBatch(other, 1, OTHER);
+    shuffleClient.reducePartitionMap.get(TEST_SHUFFLE_ID).put(0, location(0, 3, 20001));
     mergedRetries.remove().run();
-    clock.set(TimeUnit.MILLISECONDS.toNanos(110));
+    // The last poll starts at 80 ms but reaches the 100 ms deadline waiting for the tracker lock.
+    InFlightRequestTracker tracker = state.getInFlightRequestTracker();
+    doAnswer(
+            invocation ->
+                Thread.holdsLock(tracker) ? TimeUnit.MILLISECONDS.toNanos(100) : clock.get())
+        .when(shuffleClient)
+        .retryNanoTime();
     state.removeBatch(busy, WORKER);
+    state.removeBatch(other, OTHER);
     mergedRetries.remove().run();
     assertTrue(mergedRetries.isEmpty());
     assertTrue(mergedCallbacks.isEmpty());
     assertEquals(1, state.remainingAllowPushes(WORKER));
+    assertEquals(1, state.remainingAllowPushes(OTHER));
     IOException failure = expectMapperEndFailure();
     assertTrue(failure.getCause().getMessage().contains("retry capacity"));
   }
@@ -635,28 +763,135 @@ public class ShuffleClientSuiteJ {
         Pair.of(WORKER, null), location(1, 1, 20000), state.nextBatchId(), TEST_BUF1);
     int busy = state.nextBatchId();
     state.addBatch(busy, 1, WORKER);
-    FutureTask<Void> flushing =
-        new FutureTask<>(
-            () -> {
-              flush();
-              return null;
-            });
-    Thread writer = new Thread(flushing);
-    writer.start();
     try {
-      // Wait until the writer is sleeping in the capacity loop.
-      while (!flushing.isDone() && writer.getState() != Thread.State.TIMED_WAITING) {
-        Thread.sleep(1);
-      }
-      mergedCallbacks
-          .remove()
-          .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
-      flushing.get(2, TimeUnit.SECONDS);
+      endMapWhileWaiting(
+          state,
+          new FutureTask<>(
+              () -> {
+                flush();
+                return 0;
+              }),
+          false);
       verify(clientFactory, times(0)).createClient("localhost", 20000);
     } finally {
       state.removeBatch(busy, WORKER);
-      flushing.cancel(true);
     }
+  }
+
+  private int push() throws IOException {
+    return shuffleClient.pushData(
+        TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID, 0, TEST_BUF1, 0, TEST_BUF1.length, 1, 1);
+  }
+
+  @Test(timeout = 10000)
+  public void testMapEndedWhilePushWaitsForCapacity() throws Exception {
+    checkWaitingPush(false);
+  }
+
+  @Test(timeout = 10000)
+  public void testMapEndedWithCleanupWhilePushWaitsForCapacity() throws Exception {
+    checkWaitingPush(true);
+  }
+
+  private void checkWaitingPush(boolean cleanup) throws Exception {
+    CelebornConf conf = limitedPushConf(1);
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT().key(), "5s");
+    PushState state = startMergedPush(conf, 1);
+    shuffleClient.reducePartitionMap.get(TEST_SHUFFLE_ID).put(0, primaryLocation);
+    endMapWhileWaiting(state, new FutureTask<>(this::push), cleanup);
+    verify(clientFactory, times(0)).createClient(anyString(), anyInt(), anyInt());
+  }
+
+  private void endMapWhileWaiting(PushState state, FutureTask<Integer> task, boolean cleanup)
+      throws Exception {
+    Thread writer = new Thread(task);
+    writer.start();
+    try {
+      // Wait until the writer is sleeping in the capacity loop.
+      while (!task.isDone() && writer.getState() != Thread.State.TIMED_WAITING) {
+        Thread.sleep(1);
+      }
+      synchronized (state.getInFlightRequestTracker()) {
+        mergedCallbacks
+            .remove()
+            .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+        if (cleanup) {
+          // A subsequent mergeData call on the writer thread cleans the same state.
+          state.cleanup();
+        }
+      }
+      assertEquals(0, task.get(2, TimeUnit.SECONDS).intValue());
+    } finally {
+      task.cancel(true);
+    }
+  }
+
+  @Test
+  public void testMapEndedDuringPushConnect() throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 1);
+    shuffleClient.reducePartitionMap.get(TEST_SHUFFLE_ID).put(0, location(0, 2, 20000));
+    when(clientFactory.createClient("localhost", 20000, 0))
+        .thenAnswer(
+            invocation -> {
+              mergedCallbacks
+                  .remove()
+                  .onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+              return client;
+            });
+    assertEquals(0, push());
+    verify(client, times(0)).pushData(any(), anyLong(), any());
+    assertFalse(state.limitZeroInFlight());
+  }
+
+  @Test
+  public void testCleanupDuringPushConnectPropagatesFailure() throws Exception {
+    checkCleanupDuringPushConnect(false);
+  }
+
+  @Test
+  public void testCleanupDuringFailedPushConnectPropagatesFailure() throws Exception {
+    checkCleanupDuringPushConnect(true);
+  }
+
+  private void checkCleanupDuringPushConnect(boolean failConnect) throws Exception {
+    PushState state = startMergedPush(limitedPushConf(2), 1);
+    mergedCallbacks.remove().onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.SUCCESS.getValue()}));
+    shuffleClient.reducePartitionMap.get(TEST_SHUFFLE_ID).put(0, location(0, 2, 20000));
+    when(clientFactory.createClient("localhost", 20000, 0))
+        .thenAnswer(
+            invocation -> {
+              shuffleClient.cleanup(TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID);
+              if (failConnect) {
+                throw new IOException("Connection failed after cleanup");
+              }
+              return client;
+            });
+    IOException failure = assertThrows(IOException.class, this::push);
+    assertSame(state.exception.get(), failure);
+    verify(client, times(0)).pushData(any(), anyLong(), any());
+  }
+
+  @Test
+  public void testPushPublishesMapEndBeforeReleasingSlot() throws Exception {
+    CelebornConf conf = setupEnv(CompressionCodec.NONE);
+    PushState state =
+        new PushState(conf) {
+          @Override
+          public void removeBatch(int id, String worker) {
+            assertTrue(shuffleClient.mapperEnded(TEST_SHUFFLE_ID, TEST_MAP_ID));
+            super.removeBatch(id, worker);
+          }
+        };
+    shuffleClient.pushStates.put(
+        Utils.makeMapKey(TEST_SHUFFLE_ID, TEST_MAP_ID, TEST_ATTEMPT_ID), state);
+    push();
+    ArgumentCaptor<RpcResponseCallback> callback =
+        ArgumentCaptor.forClass(RpcResponseCallback.class);
+    verify(client).pushData(any(), anyLong(), callback.capture());
+    callback.getValue().onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.MAP_ENDED.getValue()}));
+    assertEquals(
+        conf.clientPushMaxReqsInFlightPerWorker(),
+        state.remainingAllowPushes(primaryLocation.hostAndPushPort()));
   }
 
   @Test
@@ -755,13 +990,246 @@ public class ShuffleClientSuiteJ {
     assertNotEquals(first.get(5, TimeUnit.SECONDS) == null, second == null);
   }
 
+  private InFlightRequestTracker byteLimitedTracker(int total, int perWorker, int totalBytes) {
+    return byteLimitedTracker(total, perWorker, totalBytes, 6);
+  }
+
+  private InFlightRequestTracker byteLimitedTracker(
+      int total, int perWorker, int totalBytes, int workerBytes) {
+    CelebornConf conf = limitedPushConf(total);
+    conf.set(
+        CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), Integer.toString(perWorker));
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_ENABLED().key(), "true");
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_TOTAL().key(), totalBytes + "b");
+    conf.set(
+        CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_PERWORKER().key(), workerBytes + "b");
+    return new PushState(conf).getInFlightRequestTracker();
+  }
+
+  @Test
+  public void testByteAdmissionPreservesRetrySlot() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(2, 2, 100);
+    tracker.addBatch(0, 4, WORKER);
+    // Only the last global slot can admit this retry. The worker has just two bytes left.
+    tracker.addPendingMergedRetry(WORKER, 4);
+    assertFalse(tracker.reserveBatch(2, 6, OTHER));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 4));
+    assertTrue(tracker.reserveBatch(2, 6, OTHER));
+  }
+
+  @Test
+  public void testRequestAdmissionPreservesRetryBytes() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(2, 1, 10);
+    tracker.addBatch(0, 4, WORKER);
+    // The worker has no free slot. Leave two bytes for its retry.
+    tracker.addPendingMergedRetry(WORKER, 2);
+    assertFalse(tracker.reserveBatch(2, 5, OTHER));
+    assertTrue(tracker.reserveBatch(2, 4, OTHER));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 2));
+  }
+
+  @Test
+  public void testReviveProtectsTheBudgetItsRetryNeeds() throws IOException {
+    // One 7-byte batch cannot use the 6-byte worker budget. A 6-byte batch can.
+    for (int size : new int[] {6, 7}) {
+      InFlightRequestTracker tracker = byteLimitedTracker(1, 1, 10);
+      tracker.addBatch(10, size, WORKER);
+      tracker.beginMergedRevive(10, WORKER, size);
+      assertEquals(size == 6, tracker.reserveBatch(11, 3, OTHER));
+      DataBatches group = new DataBatches();
+      group.addDataBatch(null, 1, new byte[size]);
+      tracker.finishMergedRevive(size, 0, 0, Collections.singletonMap(Pair.of(THIRD, null), group));
+      assertNotNull(tracker.tryReserveMergedRetry(THIRD, size));
+    }
+  }
+
+  @Test
+  public void testRevivePreservesBytesForBusyDestination() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(3, 1, 10);
+    tracker.addBatch(10, 4, WORKER);
+    tracker.addBatch(11, 2, OTHER);
+    tracker.beginMergedRevive(11, OTHER, 2);
+    assertFalse(tracker.reserveBatch(12, 5, THIRD));
+    assertTrue(tracker.reserveBatch(12, 4, THIRD));
+    DataBatches group = new DataBatches();
+    group.addDataBatch(null, 1, new byte[2]);
+    tracker.finishMergedRevive(2, 0, 0, Collections.singletonMap(Pair.of(WORKER, null), group));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 2));
+  }
+
+  @Test
+  public void testWorkersShareTheSameGlobalByteBudget() throws IOException {
+    for (String first : new String[] {WORKER, OTHER}) {
+      InFlightRequestTracker tracker = byteLimitedTracker(4, 1, 10);
+      tracker.addBatch(10, 3, WORKER);
+      tracker.addBatch(11, 3, OTHER);
+      tracker.addPendingMergedRetry(WORKER, 3);
+      tracker.addPendingMergedRetry(OTHER, 3);
+      // Both workers are out of slots. Only one retry fits the four remaining bytes.
+      assertFalse(tracker.reserveBatch(12, 2, THIRD));
+      assertTrue(tracker.reserveBatch(12, 1, THIRD));
+      assertNotNull(tracker.tryReserveMergedRetry(first, 3));
+      assertNull(tracker.tryReserveMergedRetry(first.equals(WORKER) ? OTHER : WORKER, 3));
+    }
+  }
+
+  @Test
+  public void testMixedRetrySizesLeaveAnUnusedSlot() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(2, 1, 10);
+    // Even the two smallest batches cannot run together on this worker.
+    tracker.addPendingMergedRetry(WORKER, 1);
+    tracker.addPendingMergedRetry(WORKER, 6);
+    tracker.addPendingMergedRetry(WORKER, 6);
+    assertTrue(tracker.reserveBatch(10, 6, OTHER));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 6));
+  }
+
+  @Test
+  public void testRetryFanOutSharesOneSlot() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(1, 1, 10);
+    for (String worker : new String[] {WORKER, OTHER, THIRD}) {
+      tracker.addPendingMergedRetry(worker, 6);
+    }
+    assertFalse(tracker.reserveBatch(10, 5, "idle"));
+    assertTrue(tracker.reserveBatch(10, 4, "idle"));
+    assertNotNull(tracker.tryReserveMergedRetry(THIRD, 6));
+  }
+
+  @Test
+  public void testRetryPriorityDoesNotDependOnQueueOrder() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(2, 2, 100);
+    tracker.addBatch(0, 4, WORKER);
+    tracker.addPendingMergedRetry(WORKER, 1);
+    assertTrue(tracker.reserveBatch(2, 6, OTHER));
+    tracker.removeBatch(2, OTHER);
+    tracker.addPendingMergedRetry(WORKER, 4);
+    // The smaller retry fits either budget, but the larger one can be dispatched first.
+    assertFalse(tracker.reserveBatch(2, 6, OTHER));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 4));
+  }
+
+  @Test
+  public void testPreserveRetrySlotsAcrossWorkers() throws IOException {
+    // The retry on the busy worker needs a slot even if the other retry runs first.
+    checkRetryOrder(3, 2, 4, 1, 1);
+  }
+
+  @Test
+  public void testPreserveRetryBytesAcrossWorkers() throws IOException {
+    // The busy worker has no slots, so its retry needs the last two bytes.
+    checkRetryOrder(4, 1, 2, 3, 2);
+  }
+
+  private void checkRetryOrder(
+      int total, int perWorker, int retryBytes, int otherBytes, int pushBytes) throws IOException {
+    // Swap the worker roles so the check is independent of the map's iteration order.
+    for (String busy : new String[] {WORKER, OTHER}) {
+      String idle = busy.equals(WORKER) ? OTHER : WORKER;
+      InFlightRequestTracker tracker = byteLimitedTracker(total, perWorker, 10);
+      tracker.addBatch(0, 4, busy);
+      tracker.addPendingMergedRetry(busy, retryBytes);
+      tracker.addPendingMergedRetry(idle, otherBytes);
+      assertFalse(tracker.reserveBatch(3, pushBytes, THIRD));
+      assertNotNull(tracker.tryReserveMergedRetry(idle, otherBytes));
+      assertNotNull(tracker.tryReserveMergedRetry(busy, retryBytes));
+      assertTrue(tracker.reserveBatch(3, pushBytes, THIRD));
+    }
+  }
+
+  @Test
+  public void testRetriesThatCannotRunTogetherShareSpace() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(1, 1, 10);
+    tracker.addBatch(0, 2, OTHER);
+    tracker.addPendingMergedRetry(WORKER, 2);
+    tracker.addPendingMergedRetry(WORKER, 5);
+    tracker.addPendingMergedRetry(OTHER, 1);
+    // Only one batch fits on WORKER. Protect the larger one plus the retry on OTHER.
+    assertFalse(tracker.reserveBatch(3, 3, THIRD));
+    assertTrue(tracker.reserveBatch(3, 2, THIRD));
+    assertNotNull(tracker.tryReserveMergedRetry(OTHER, 1));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 5));
+  }
+
+  @Test
+  public void testRetryBacklogOnlyReservesUsableBytes() throws IOException {
+    // Worker byte limit, maximum usable bytes, then the pending batch sizes.
+    checkRetryHeadroom(6, 4, 4, 4, 4);
+    checkRetryHeadroom(6144, 4097, 4096, 4097);
+    checkRetryHeadroom(6144, 5121, 1025, 3072, 4096);
+    checkRetryHeadroom(63, 63, 30, 31, 32);
+    checkRetryHeadroom(64, 64, 31, 32, 33);
+    checkRetryHeadroom(6, 5, 2, 5, 5);
+    checkRetryHeadroom(6, 5, 1, 3, 4);
+    checkRetryHeadroom(6, 6, 2, 4, 5);
+    checkRetryHeadroom(8, 7, 1, 3, 3, 3);
+    checkRetryHeadroom(7, 6, 2, 2, 2, 2, 2, 2, 2, 2);
+    checkRetryHeadroom(16, 15, 4, 5, 5, 5, 9, 9, 10, 10, 10, 13, 14);
+  }
+
+  private void checkRetryHeadroom(int limit, int demand, int... batches) throws IOException {
+    int totalBytes = limit + 4;
+    int remaining = totalBytes - demand;
+    for (int start = 0; start < batches.length; start++) {
+      if (start > 0 && batches[start] == batches[start - 1]) {
+        continue;
+      }
+      InFlightRequestTracker tracker = byteLimitedTracker(1, 1, totalBytes, limit);
+      for (int i = 0; i < batches.length; i++) {
+        tracker.addPendingMergedRetry(WORKER, batches[(start + i) % batches.length]);
+      }
+      assertFalse(tracker.reserveBatch(0, remaining + 1, OTHER));
+      assertTrue(tracker.reserveBatch(0, remaining, OTHER));
+      assertNotNull(tracker.tryReserveMergedRetry(WORKER, batches[start]));
+    }
+  }
+
+  @Test
+  public void testOversizedRetryDoesNotBlockSpareSlot() throws IOException {
+    InFlightRequestTracker tracker = byteLimitedTracker(4, 1, 10);
+    tracker.addBatch(0, 1, WORKER);
+    tracker.addPendingMergedRetry(WORKER, 3);
+    tracker.addPendingMergedRetry(OTHER, 7);
+    // With nine bytes free, the 3-byte retry must go first for both retries to fit.
+    assertFalse(tracker.reserveBatch(3, 7, THIRD));
+    assertTrue(tracker.reserveBatch(3, 6, THIRD));
+    assertNotNull(tracker.tryReserveMergedRetry(WORKER, 3));
+    assertNotNull(tracker.tryReserveMergedRetry(OTHER, 7));
+  }
+
+  @Test
+  public void testReservationRechecksCapacityAfterLastSleep() throws IOException {
+    CelebornConf conf = limitedPushConf(1);
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_SLEEP_INTERVAL().key(), "200ms");
+    InFlightRequestTracker tracker = new PushState(conf).getInFlightRequestTracker();
+    tracker.addBatch(0, 1, WORKER);
+    AtomicInteger polls = new AtomicInteger();
+    assertTrue(
+        tracker.reserveBatch(
+            1,
+            1,
+            WORKER,
+            () -> {
+              if (polls.incrementAndGet() == 2) {
+                tracker.removeBatch(0, WORKER);
+              }
+              return false;
+            }));
+  }
+
+  @Test
+  public void testCleanupDropsPendingRetries() {
+    InFlightRequestTracker tracker = new PushState(limitedPushConf(1)).getInFlightRequestTracker();
+    tracker.addPendingMergedRetry(WORKER, 1);
+    assertEquals(0, tracker.remainingAllowPushes(WORKER));
+    tracker.cleanup();
+    assertEquals(1, tracker.remainingAllowPushes(WORKER));
+    tracker.addPendingMergedRetry(WORKER, 1);
+    assertEquals(1, tracker.remainingAllowPushes(WORKER));
+  }
+
   @Test
   public void testByteCapacityIncludesTheNewRequest() throws IOException {
-    CelebornConf conf = limitedPushConf(1);
-    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_ENABLED().key(), "true");
-    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_TOTAL().key(), "10b");
-    conf.set(CelebornConf.CLIENT_PUSH_MAX_BYTES_SIZE_IN_FLIGHT_PERWORKER().key(), "6b");
-    InFlightRequestTracker tracker = new PushState(conf).getInFlightRequestTracker();
+    InFlightRequestTracker tracker = byteLimitedTracker(1, 1, 10);
     tracker.addBatch(0, 4, WORKER);
     tracker.addPendingMergedRetry(WORKER, 3);
     assertNull(tracker.tryReserveMergedRetry(WORKER, 3));

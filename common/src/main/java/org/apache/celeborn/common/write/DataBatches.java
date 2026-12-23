@@ -49,6 +49,10 @@ public class DataBatches {
     return totalSize;
   }
 
+  /**
+   * Returns a live view. Synchronize on this DataBatches instance when reading concurrently with
+   * writers.
+   */
   public List<DataBatch> getBatches() {
     return Collections.unmodifiableList(batches);
   }
@@ -75,7 +79,7 @@ public class DataBatches {
     return bytes;
   }
 
-  public ArrayList<DataBatch> requireBatches(int requestSize) {
+  public synchronized ArrayList<DataBatch> requireBatches(int requestSize) {
     if (requestSize >= totalSize) {
       totalSize = 0;
       ArrayList<DataBatch> allBatches = batches;

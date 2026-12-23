@@ -494,7 +494,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     }
 
     private boolean active() {
-      return canRetryMergedPush(state, shuffleId, mapId, attemptId);
+      return isPushActive(state, shuffleId, mapId, attemptId);
     }
 
     void start(ArrayList<DataBatch> batches, int remaining, long delayMs) {
@@ -530,11 +530,11 @@ public class ShuffleClientImpl extends ShuffleClient {
       tracker.finishMergedRevive(bytes, 0, 0, Collections.emptyMap());
     }
 
-    private void group(
+    private DataBatches group(
         Map<Pair<String, String>, DataBatches> groups, DataBatch batch, PartitionLocation loc) {
-      groups
-          .computeIfAbsent(genAddressPair(loc), key -> new DataBatches())
-          .addDataBatch(loc, batch.batchId, batch.body);
+      DataBatches batches = groups.computeIfAbsent(genAddressPair(loc), key -> new DataBatches());
+      batches.addDataBatch(loc, batch.batchId, batch.body);
+      return batches;
     }
 
     private void poll(
@@ -566,12 +566,14 @@ public class ShuffleClientImpl extends ShuffleClient {
           } else {
             throw new CelebornIOException(
                 String.format(
-                    "Revive failed for %s partition %d group %d after %s (status %d).",
+                    "Revive failed for %s partition %d group %d after %s, status %d (%s), old location %s.",
                     Utils.makeMapKey(shuffleId, mapId, attemptId),
                     request.partitionId,
                     groupId,
                     cause,
-                    status));
+                    status,
+                    StatusCode.fromValue(status),
+                    batch.loc));
           }
           pendingBytes -= batch.body.length;
           it.remove();
@@ -601,21 +603,28 @@ public class ShuffleClientImpl extends ShuffleClient {
             failed, failedBytes, remaining - 1, pushRetryBackoffMs(maxReviveTimes - remaining + 1));
       }
       if (!ready.isEmpty()) {
-        long timeout = TimeUnit.MILLISECONDS.toNanos(conf.clientPushLimitInFlightTimeoutMs());
-        dispatch(ready, remaining, retryNanoTime() + timeout);
+        dispatch(ready, remaining, new HashMap<>());
       }
     }
 
     private void refresh(
-        Map<Pair<String, String>, DataBatches> ready, Map<Integer, PartitionLocation> locations) {
+        Map<Pair<String, String>, DataBatches> ready,
+        Map<Integer, PartitionLocation> locations,
+        Map<DataBatches, Long> deadlines) {
       Map<Pair<String, String>, DataBatches> updated = new HashMap<>();
       for (DataBatches batches : ready.values()) {
+        Long deadline = deadlines.remove(batches);
         for (DataBatch batch : batches.getBatches()) {
           PartitionLocation loc = locations.get(batch.loc.getId());
-          group(
-              updated,
-              batch,
-              loc != null && loc.getEpoch() > batch.loc.getEpoch() ? loc : batch.loc);
+          DataBatches target =
+              group(
+                  updated,
+                  batch,
+                  loc != null && loc.getEpoch() > batch.loc.getEpoch() ? loc : batch.loc);
+          if (deadline != null) {
+            // Splits inherit the deadline. Merges keep the earliest one.
+            deadlines.merge(target, deadline, (a, b) -> a - b < 0 ? a : b);
+          }
         }
       }
       tracker.regroupMergedRetries(ready, updated);
@@ -623,59 +632,97 @@ public class ShuffleClientImpl extends ShuffleClient {
       ready.putAll(updated);
     }
 
+    private boolean stale(DataBatches batches) {
+      Map<Integer, PartitionLocation> locations = reducePartitionMap.get(shuffleId);
+      return batches.getBatches().stream()
+          .anyMatch(
+              b -> newerPartitionLocationExists(locations, b.loc.getId(), b.loc.getEpoch(), false));
+    }
+
     private void dispatch(
-        Map<Pair<String, String>, DataBatches> ready, int remaining, long deadline) {
+        Map<Pair<String, String>, DataBatches> ready,
+        int remaining,
+        Map<DataBatches, Long> deadlines) {
+      Map<Pair<String, String>, Integer> reserved = new LinkedHashMap<>();
       try {
-        Iterator<Map.Entry<Pair<String, String>, DataBatches>> it = ready.entrySet().iterator();
-        while (it.hasNext() && active()) {
-          Map.Entry<Pair<String, String>, DataBatches> entry = it.next();
+        if (active() && ready.values().stream().anyMatch(this::stale)) {
+          refresh(ready, reducePartitionMap.get(shuffleId), deadlines);
+        }
+        // Reserve all runnable groups before a blocking connect can delay their checks.
+        for (Map.Entry<Pair<String, String>, DataBatches> entry : ready.entrySet()) {
+          if (!active()) {
+            break;
+          }
           Pair<String, String> address = entry.getKey();
           DataBatches batches = entry.getValue();
-          Map<Integer, PartitionLocation> locations = reducePartitionMap.get(shuffleId);
-          if (batches.getBatches().stream()
-              .anyMatch(
-                  b ->
-                      newerPartitionLocationExists(
-                          locations, b.loc.getId(), b.loc.getEpoch(), false))) {
-            // Only unsent batches can move or split. Keep the original capacity deadline.
-            refresh(ready, locations);
-            it = ready.entrySet().iterator();
-            continue;
-          }
-          if (retryNanoTime() - deadline >= 0) {
-            throw new CelebornIOException(
-                "Waiting timeout for merged push retry capacity at " + ready.keySet());
-          }
-          Integer id = tracker.tryReserveMergedRetry(address.getLeft(), batches.getTotalSize());
-          if (id != null) {
-            it.remove();
-            try {
-              doPushMergedData(
-                  address,
-                  shuffleId,
-                  mapId,
-                  attemptId,
-                  batches.requireBatches(),
-                  state,
-                  remaining,
-                  id);
-            } catch (RuntimeException e) {
-              state.exception.compareAndSet(
-                  null, new CelebornIOException("Failed to send merged retry", e));
-              state.removeBatch(id, address.getLeft());
-              break;
+          Long deadline = deadlines.get(batches);
+          Integer id;
+          synchronized (tracker) {
+            if (deadline != null && retryNanoTime() - deadline >= 0) {
+              throw new CelebornIOException(
+                  "Waiting timeout for merged push retry capacity at " + address);
             }
+            id = tracker.tryReserveMergedRetry(address.getLeft(), batches.getTotalSize());
+          }
+          if (id != null) {
+            reserved.put(address, id);
+          } else if (deadline == null) {
+            long timeout = TimeUnit.MILLISECONDS.toNanos(conf.clientPushLimitInFlightTimeoutMs());
+            deadlines.put(batches, retryNanoTime() + timeout);
           }
         }
+
+        boolean pauseWait = !reserved.isEmpty() && !deadlines.isEmpty();
+        long sendStart = pauseWait ? retryNanoTime() : 0;
+        Iterator<Map.Entry<Pair<String, String>, Integer>> it = reserved.entrySet().iterator();
+        while (it.hasNext() && active()) {
+          Map.Entry<Pair<String, String>, Integer> entry = it.next();
+          Pair<String, String> address = entry.getKey();
+          DataBatches batches = ready.get(address);
+          int id = entry.getValue();
+          if (stale(batches)) {
+            // A previous connect may have outlived this location. Return the reservation
+            // to pending without letting mapperEnd observe a gap.
+            synchronized (tracker) {
+              tracker.removeBatch(id, address.getLeft());
+              tracker.addPendingMergedRetry(address.getLeft(), batches.getTotalSize());
+            }
+          } else {
+            ready.remove(address);
+            deadlines.remove(batches);
+            doPushMergedData(
+                address,
+                shuffleId,
+                mapId,
+                attemptId,
+                batches.requireBatches(),
+                state,
+                remaining,
+                id);
+          }
+          it.remove();
+        }
         if (!ready.isEmpty() && active()) {
+          if (pauseWait) {
+            // Capacity may have been freed while this thread was connecting to a sibling.
+            // Exclude just the synchronous send time, retaining the wait already accrued.
+            long elapsed = retryNanoTime() - sendStart;
+            deadlines.replaceAll((group, deadline) -> deadline + elapsed);
+          }
           scheduleRetry(
-              () -> dispatch(ready, remaining, deadline),
+              () -> dispatch(ready, remaining, deadlines),
               Math.max(1, conf.clientPushLimitInFlightSleepDeltaMs()));
           return;
         }
       } catch (IOException | RuntimeException e) {
         state.exception.compareAndSet(null, new CelebornIOException("Merged push retry failed", e));
       }
+      // Only unsubmitted reservations remain on cancellation or failure.
+      reserved.forEach(
+          (address, id) -> {
+            ready.remove(address);
+            state.removeBatch(id, address.getLeft());
+          });
       if (!ready.isEmpty()) {
         tracker.regroupMergedRetries(ready, Collections.emptyMap());
       }
@@ -687,7 +734,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     return System.nanoTime();
   }
 
-  private boolean canRetryMergedPush(PushState state, int shuffleId, int mapId, int attemptId) {
+  private boolean isPushActive(PushState state, int shuffleId, int mapId, int attemptId) {
     // A timed-out mapperEnd removes its state even if a capacity poll is still queued.
     return state.exception.get() == null
         && !mapperEnded(shuffleId, mapId)
@@ -938,12 +985,29 @@ public class ShuffleClientImpl extends ShuffleClient {
     }
   }
 
-  private void reserveBatch(
-      String mapKey, PushState pushState, String address, int batchId, int bytes)
+  // Both push paths can be waiting for capacity when another attempt finishes the map.
+  private boolean reserveBatch(
+      int shuffleId,
+      int mapId,
+      int attemptId,
+      PushState state,
+      String worker,
+      int batchId,
+      int bytes)
       throws IOException {
-    if (!pushState.reserveBatch(batchId, bytes, address)) {
-      throw inFlightTimeout(mapKey, address);
+    InFlightRequestTracker tracker = state.getInFlightRequestTracker();
+    boolean reserved =
+        tracker.reserveBatch(batchId, bytes, worker, () -> mapperEnded(shuffleId, mapId));
+    if (mapperEnded(shuffleId, mapId)) {
+      if (reserved) {
+        state.removeBatch(batchId, worker);
+      }
+      return false;
     }
+    if (!reserved) {
+      throw inFlightTimeout(Utils.makeMapKey(shuffleId, mapId, attemptId), worker);
+    }
+    return true;
   }
 
   private CelebornIOException inFlightTimeout(String mapKey, String address) {
@@ -1243,12 +1307,10 @@ public class ShuffleClientImpl extends ShuffleClient {
     System.arraycopy(data, offset, body, BATCH_HEADER_SIZE, length);
 
     if (doPush) {
-      reserveBatch(mapKey, pushState, loc.hostAndPushPort(), nextBatchId, body.length);
-
-      // build PushData request
-      NettyManagedBuffer buffer = new NettyManagedBuffer(Unpooled.wrappedBuffer(body));
-      final String shuffleKey = Utils.makeShuffleKey(appUniqueId, shuffleId);
-      PushData pushData = new PushData(PRIMARY_MODE, shuffleKey, loc.getUniqueId(), buffer);
+      String worker = loc.hostAndPushPort();
+      if (!reserveBatch(shuffleId, mapId, attemptId, pushState, worker, nextBatchId, body.length)) {
+        return 0;
+      }
 
       // build callback
       RpcResponseCallback callback =
@@ -1389,11 +1451,11 @@ public class ShuffleClientImpl extends ShuffleClient {
                   pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
                   callback.onSuccess(response);
                 } else {
-                  // StageEnd.
+                  // Publish MAP_ENDED before releasing capacity to a waiting push.
                   response.rewind();
                   pushState.onSuccess(latest.hostAndPushPort());
-                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
                   callback.onSuccess(response);
+                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
                 }
               } else {
                 pushState.onSuccess(latest.hostAndPushPort());
@@ -1473,13 +1535,20 @@ public class ShuffleClientImpl extends ShuffleClient {
           };
 
       // do push data
+      TransportClient client = null;
+      boolean cancelled = false;
       try {
         if (!isPushTargetWorkerExcluded(loc, wrappedCallback)) {
           if (!testRetryRevive) {
             assert dataClientFactory != null;
-            TransportClient client =
-                dataClientFactory.createClient(loc.getHost(), loc.getPushPort(), partitionId);
-            client.pushData(pushData, pushDataTimeout, wrappedCallback);
+            client = dataClientFactory.createClient(loc.getHost(), loc.getPushPort(), partitionId);
+            cancelled = !isPushActive(pushState, shuffleId, mapId, attemptId);
+            if (!cancelled) {
+              NettyManagedBuffer buffer = new NettyManagedBuffer(Unpooled.wrappedBuffer(body));
+              String shuffleKey = Utils.makeShuffleKey(appUniqueId, shuffleId);
+              PushData pushData = new PushData(PRIMARY_MODE, shuffleKey, loc.getUniqueId(), buffer);
+              client.pushData(pushData, pushDataTimeout, wrappedCallback);
+            }
           } else {
             wrappedCallback.onFailure(
                 new CelebornIOException(
@@ -1499,10 +1568,21 @@ public class ShuffleClientImpl extends ShuffleClient {
             e);
         if (e instanceof InterruptedException) {
           wrappedCallback.onFailure(e);
+        } else if (client == null && !isPushActive(pushState, shuffleId, mapId, attemptId)) {
+          cancelled = true;
         } else {
           wrappedCallback.onFailure(
               new CelebornIOException(StatusCode.PUSH_DATA_CREATE_CONNECTION_FAIL_PRIMARY, e));
         }
+      }
+      if (cancelled) {
+        // Propagate the original failure outside the connection retry handler.
+        pushState.removeBatch(nextBatchId, worker);
+        IOException failure = pushState.exception.get();
+        if (failure != null) {
+          throw failure;
+        }
+        return 0;
       }
     } else {
       // add batch data
@@ -1630,17 +1710,8 @@ public class ShuffleClientImpl extends ShuffleClient {
     }
     int groupId = state.nextBatchId();
     String worker = address.getLeft();
-    InFlightRequestTracker tracker = state.getInFlightRequestTracker();
-    boolean reserved =
-        tracker.reserveBatch(groupId, bytes, worker, () -> mapperEnded(shuffleId, mapId));
-    if (mapperEnded(shuffleId, mapId)) {
-      if (reserved) {
-        state.removeBatch(groupId, worker);
-      }
+    if (!reserveBatch(shuffleId, mapId, attemptId, state, worker, groupId, bytes)) {
       return false;
-    }
-    if (!reserved) {
-      throw inFlightTimeout(Utils.makeMapKey(shuffleId, mapId, attemptId), worker);
     }
     ArrayList<DataBatch> batches;
     synchronized (buffer) {
@@ -1936,7 +2007,7 @@ public class ShuffleClientImpl extends ShuffleClient {
           assert dataClientFactory != null;
           TransportClient client = dataClientFactory.createClient(host, port);
           // Creating a connection may have outlived this map attempt.
-          if (!canRetryMergedPush(pushState, shuffleId, mapId, attemptId)) {
+          if (!isPushActive(pushState, shuffleId, mapId, attemptId)) {
             pushState.removeBatch(groupedBatchId, hostPort);
             return;
           }

@@ -18,6 +18,8 @@
 package org.apache.celeborn.common.write;
 
 import java.io.IOException;
+import java.util.IntSummaryStatistics;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -29,6 +31,7 @@ import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.math.IntMath;
 import org.apache.commons.lang3.tuple.Pair;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -118,7 +121,7 @@ public class InFlightRequestTracker {
 
   public synchronized void beginMergedRevive(int id, String address, int bytes) {
     removeBatch(id, address);
-    waiting.put(null, bytes);
+    addPendingMergedRetry(null, bytes);
   }
 
   // Replace the parent before any I/O, without letting mapperEnd observe an empty tracker.
@@ -126,10 +129,10 @@ public class InFlightRequestTracker {
       int bytes, int pending, int failed, Map<Pair<String, String>, DataBatches> ready) {
     waiting.remove(null, bytes);
     if (pending > 0) {
-      waiting.put(null, pending);
+      addPendingMergedRetry(null, pending);
     }
     if (failed > 0) {
-      waiting.put(null, failed);
+      addPendingMergedRetry(null, failed);
     }
     ready.forEach((pair, group) -> addPendingMergedRetry(pair.getLeft(), group.getTotalSize()));
   }
@@ -142,7 +145,10 @@ public class InFlightRequestTracker {
   }
 
   public synchronized void addPendingMergedRetry(String address, int bytes) {
-    waiting.put(address, bytes);
+    // A late revive callback must not repopulate a cleaned tracker.
+    if (!cleaned) {
+      waiting.put(address, bytes);
+    }
   }
 
   public synchronized Integer tryReserveMergedRetry(String address, int bytes) {
@@ -166,47 +172,157 @@ public class InFlightRequestTracker {
     return !waiting.isEmpty() || totalInflightReqs.sum() != 0;
   }
 
-  // Only reserve headroom a waiting retry can use. A saturated worker must not block another
-  // worker via either the request budget or the optional byte budget.
   private boolean hasCapacity(String address, int bytes, boolean retry) {
     long slots = maxInFlightReqsTotal - totalInflightReqs.sum();
     long space =
         maxInFlightBytesSizeEnabled ? maxInFlightBytesSizeTotal - totalInflightBytes.sum() : 0;
-    if (!retry && !waiting.isEmpty()) {
-      if (waiting.containsKey(address)) {
-        return false;
-      }
+    boolean byCount = slots > 0 && workerCapacity(address) > 0;
+    boolean byBytes =
+        maxInFlightBytesSizeEnabled
+            && space >= bytes
+            && getBatchBytesSizeByAddressPair(address).sum() + bytes
+                <= maxInFlightBytesSizePerWorker;
+    if (retry || waiting.isEmpty()) {
+      return byCount || byBytes;
+    }
+    if ((!byCount && !byBytes) || waiting.containsKey(address)) {
+      return false;
+    }
+    if (!maxInFlightBytesSizeEnabled) {
       slots -= waiting.get(null).size();
-      if (maxInFlightBytesSizeEnabled) {
-        for (int size : waiting.get(null)) {
-          space -= size;
-        }
-      }
       for (String worker : waiting.keySet()) {
-        if (slots <= 0 && (!maxInFlightBytesSizeEnabled || space < bytes)) {
-          return false;
-        }
-        if (worker == null) {
-          continue;
-        }
-        slots -= Math.min(waiting.get(worker).size(), Math.max(0, workerCapacity(worker)));
-        if (maxInFlightBytesSizeEnabled && space >= bytes) {
-          long available =
-              maxInFlightBytesSizePerWorker - getBatchBytesSizeByAddressPair(worker).sum();
-          for (int size : waiting.get(worker)) {
-            if (size <= available && size <= space) {
-              available -= size;
-              space -= size;
-            }
+        if (worker != null) {
+          slots -= Math.min(waiting.get(worker).size(), Math.max(0, workerCapacity(worker)));
+          if (slots <= 0) {
+            return false;
           }
         }
       }
+      return slots > 0;
     }
-    return (slots > 0 && workerCapacity(address) > 0)
-        || (maxInFlightBytesSizeEnabled
-            && space >= bytes
-            && getBatchBytesSizeByAddressPair(address).sum() + bytes
-                <= maxInFlightBytesSizePerWorker);
+    return leavesRetryCapacity(slots, space, bytes, byCount, byBytes);
+  }
+
+  // A push consumes both budgets. Keep enough of each for runnable retries, independent
+  // of dispatch order. A retry with only one admission path must keep that path.
+  private boolean leavesRetryCapacity(
+      long slots, long space, int bytes, boolean byCount, boolean byBytes) {
+    long requests = 0;
+    long reserved = 0;
+    boolean needsSlots = false;
+    boolean needsBytes = false;
+    // Before regrouping, protect one parent RPC. An oversized parent needs a slot.
+    // A smaller parent may revive on a worker whose slots are already taken.
+    for (int size : waiting.get(null)) {
+      requests++;
+      reserved += size;
+      if (size > Math.min(space, maxInFlightBytesSizePerWorker)) {
+        needsSlots = true;
+      } else {
+        needsBytes = true;
+      }
+    }
+
+    IntSummaryStatistics all = new IntSummaryStatistics();
+    int largestByCount = 0;
+    for (String worker : waiting.keySet()) {
+      if (worker == null) {
+        continue;
+      }
+      List<Integer> sizes = waiting.get(worker);
+      long workerSlots = Math.max(0, Math.min(slots, workerCapacity(worker)));
+      long available =
+          Math.min(
+              space, maxInFlightBytesSizePerWorker - getBatchBytesSizeByAddressPair(worker).sum());
+      IntSummaryStatistics runnable = new IntSummaryStatistics();
+      for (int size : sizes) {
+        if (workerSlots > 0 || size <= available) {
+          runnable.accept(size);
+        }
+      }
+      if (runnable.getCount() == 0) {
+        continue;
+      }
+      all.combine(runnable);
+      if (workerSlots > 0) {
+        largestByCount = Math.max(largestByCount, runnable.getMax());
+      }
+      long byteCount = maxRequestsForBytes(runnable, available);
+      long slotBytes = maxBytesForRequests(runnable, workerSlots);
+      long byteLimit = Math.min(available, maxBytesForRequests(runnable, byteCount));
+      if (runnable.getSum() > available && slotBytes < byteLimit && byteCount > 1) {
+        byteLimit = byteDemand(sizes, byteLimit, runnable);
+      }
+      requests += Math.min(runnable.getCount(), Math.max(workerSlots, byteCount));
+      reserved += Math.max(slotBytes, byteLimit);
+      needsSlots |= slotBytes > available;
+      needsBytes |= byteCount > workerSlots;
+    }
+
+    boolean spareSlot = slots > requests;
+    if (reserved > space && all.getCount() > 0 && !waiting.containsKey(null)) {
+      if (requests > slots || largestByCount == 0) {
+        // Workers competing for the same global budget cannot all send at once.
+        long usableSlots = largestByCount == 0 ? 0 : slots;
+        long count = Math.max(usableSlots, maxRequestsForBytes(all, space));
+        reserved = Math.min(reserved, maxBytesForRequests(all, count));
+      } else if (byCount && spareSlot && largestByCount > space - all.getMin()) {
+        // This retry has a slot and cannot precede even the smallest byte-only retry.
+        reserved = Math.min(reserved, all.getSum() - largestByCount);
+      }
+    }
+    boolean spareBytes = reserved <= space - bytes;
+    return (!needsSlots || spareSlot)
+        && (!needsBytes || spareBytes)
+        && ((byCount && spareSlot) || (byBytes && spareBytes));
+  }
+
+  // Order-independent upper bounds. Every admitted (or excluded) batch costs at least
+  // the minimum size, and a slot can cover at most the maximum size.
+  private static long maxRequestsForBytes(IntSummaryStatistics batches, long bytes) {
+    long available = Math.max(0, bytes);
+    long excess = batches.getSum() - available;
+    if (excess <= 0) {
+      return batches.getCount();
+    }
+    // Even excluding the largest batches first, this many must wait.
+    long excluded = (excess + batches.getMax() - 1) / batches.getMax();
+    return Math.min(batches.getCount() - excluded, available / Math.max(1, batches.getMin()));
+  }
+
+  private static long maxBytesForRequests(IntSummaryStatistics batches, long slots) {
+    long excluded = Math.max(0, batches.getCount() - slots);
+    return Math.min(batches.getSum() - excluded * batches.getMin(), slots * batches.getMax());
+  }
+
+  // A bit marks a possible remaining byte balance, measured in common batch units.
+  // Only use one word, regardless of the configured byte limit.
+  private static long byteDemand(
+      List<Integer> sizes, long available, IntSummaryStatistics batches) {
+    int unit = 0;
+    long largest = batches.getMax();
+    long compatible = 0;
+    for (int size : sizes) {
+      if (size <= available) {
+        unit = IntMath.gcd(unit, size);
+        if (size <= available - largest) {
+          compatible += size;
+        }
+      }
+    }
+    if (unit == 0 || available / unit >= Long.SIZE) {
+      // For finer-grained batches, bound what can accompany the largest batch
+      // and what can fit without it. Both bounds are independent of order.
+      return Math.min(available, Math.max(largest + compatible, batches.getSum() - largest));
+    }
+    long units = available / unit;
+    long balances = 1L << units;
+    for (int size : sizes) {
+      if (size <= available) {
+        balances |= balances >>> (size / unit);
+      }
+    }
+    return (units - Long.numberOfTrailingZeros(balances)) * unit;
   }
 
   public void onSuccess(String hostAndPushPort) {
@@ -249,13 +365,11 @@ public class InFlightRequestTracker {
     }
 
     pushStrategy.limitPushSpeed(pushState, hostAndPushPort);
-    int currentMaxReqsInFlight = pushStrategy.getCurrentMaxReqsInFlight(hostAndPushPort);
-
-    Set<Integer> batchIdSet = getBatchIdSetByAddressPair(hostAndPushPort);
-    LongAdder batchBytesSize = getBatchBytesSizeByAddressPair(hostAndPushPort);
     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitInflightTimeoutMs);
+    String timeout;
     try {
-      do {
+      while (true) {
+        long remaining;
         synchronized (this) {
           if (cancelled.getAsBoolean()) {
             return true;
@@ -275,52 +389,51 @@ public class InFlightRequestTracker {
             }
             return false;
           }
+          remaining = deadline - System.nanoTime();
+          if (remaining <= 0) {
+            // Snapshot the failed check before a retry can move from waiting to in-flight.
+            timeout = timeoutMessage(hostAndPushPort, bytes);
+            break;
+          }
         }
-        TimeUnit.NANOSECONDS.sleep(
-            Math.min(TimeUnit.MILLISECONDS.toNanos(delta), deadline - System.nanoTime()));
-      } while (System.nanoTime() - deadline < 0);
+        TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(delta), remaining));
+      }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       pushState.exception.compareAndSet(null, new CelebornIOException(e));
-    }
-
-    if (pushState.exception.get() == null) {
-      if (totalInflightReqs.sum() >= maxInFlightReqsTotal
-          || batchIdSet.size() >= currentMaxReqsInFlight) {
-        logger.warn(
-            "After waiting for {} ms, "
-                + "there are still {} requests in flight (limit: {}): "
-                + "{} batches for hostAndPushPort {}, "
-                + "which leaves insufficient capacity under the current limit {}.",
-            waitInflightTimeoutMs,
-            totalInflightReqs.sum(),
-            maxInFlightReqsTotal,
-            batchIdSet.size(),
-            hostAndPushPort,
-            currentMaxReqsInFlight);
-      }
-      if (maxInFlightBytesSizeEnabled
-          && (totalInflightBytes.sum() + bytes > maxInFlightBytesSizeTotal
-              || batchBytesSize.sum() + bytes > maxInFlightBytesSizePerWorker)) {
-        logger.warn(
-            "After waiting for {} ms, "
-                + "there are still {} bytes in flight (limit: {}): "
-                + "{} bytes for hostAndPushPort {}, "
-                + "which leaves insufficient capacity under the current limit {}.",
-            waitInflightTimeoutMs,
-            totalInflightBytes.sum(),
-            maxInFlightBytesSizeTotal,
-            batchBytesSize.sum(),
-            hostAndPushPort,
-            maxInFlightBytesSizePerWorker);
-      }
-    }
-
-    if (pushState.exception.get() != null) {
       throw pushState.exception.get();
     }
 
+    logger.warn(timeout);
+    if (pushState.exception.get() != null) {
+      throw pushState.exception.get();
+    }
     return true;
+  }
+
+  private String timeoutMessage(String address, int bytes) {
+    String message =
+        String.format(
+            "Timed out after %d ms waiting to push %d B to %s. "
+                + "In-flight requests %d/%d total, %d/%d on worker, %d pending merged retries.",
+            waitInflightTimeoutMs,
+            bytes,
+            address,
+            totalInflightReqs.sum(),
+            maxInFlightReqsTotal,
+            getBatchIdSetByAddressPair(address).size(),
+            pushStrategy.getCurrentMaxReqsInFlight(address),
+            waiting.size());
+    if (maxInFlightBytesSizeEnabled) {
+      message +=
+          String.format(
+              " In-flight bytes %d/%d total, %d/%d on worker.",
+              totalInflightBytes.sum(),
+              maxInFlightBytesSizeTotal,
+              getBatchBytesSizeByAddressPair(address).sum(),
+              maxInFlightBytesSizePerWorker);
+    }
+    return message;
   }
 
   public boolean limitZeroInFlight() throws IOException {
@@ -385,10 +498,12 @@ public class InFlightRequestTracker {
 
   public synchronized void cleanup() {
     logger.info(
-        "Cleanup {} requests and {} batches in flight.",
+        "Cleanup {} requests and {} batches in flight and {} pending merged retries.",
         totalInflightReqs.sum(),
-        inflightBatchesPerAddress.values().stream().mapToInt(Set::size).sum());
+        inflightBatchesPerAddress.values().stream().mapToInt(Set::size).sum(),
+        waiting.size());
     cleaned = true;
+    waiting.clear();
     inflightBatchesPerAddress.clear();
     pushStrategy.clear();
     if (maxInFlightBytesSizeEnabled) {
