@@ -216,6 +216,7 @@ com.google.code.findbugs:jsr305
 com.google.guava:failureaccess
 com.google.guava:guava
 com.lmax:disruptor
+com.microsoft.azure:azure-storage
 com.thoughtworks.paranamer:paranamer
 com.zaxxer:HikariCP
 commons-cli:commons-cli
@@ -266,8 +267,10 @@ me.bechberger:ap-loader-all
 org.apache.commons:commons-crypto
 org.apache.commons:commons-lang3
 org.apache.hadoop:hadoop-aws
+org.apache.hadoop:hadoop-azure
 org.apache.hadoop:hadoop-client-api
 org.apache.hadoop:hadoop-client-runtime
+org.apache.hadoop.thirdparty:hadoop-shaded-guava
 org.apache.httpcomponents.client5:httpclient5
 org.apache.httpcomponents.core5:httpcore5
 org.apache.httpcomponents.core5:httpcore5-h2
@@ -368,6 +371,8 @@ org.fusesource.leveldbjni:leveldbjni-all
 
 MIT License
 ------------
+See licenses/LICENSE-azure-keyvault-core.txt for details.
+com.microsoft.azure:azure-keyvault-core
 See licenses/LICENSE-ClassGraph.txt for details.
 io.github.classgraph:classgraph
 See licenses/LICENSE-jdktools.txt for details.

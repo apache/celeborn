@@ -24,10 +24,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 
+import com.google.common.collect.ImmutableSet;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -45,6 +47,10 @@ import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.worker.WorkerSource;
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager;
+import org.apache.celeborn.service.deploy.worker.shuffledb.DB;
+import org.apache.celeborn.service.deploy.worker.shuffledb.DBBackend;
+import org.apache.celeborn.service.deploy.worker.shuffledb.DBProvider;
+import org.apache.celeborn.service.deploy.worker.shuffledb.StoreVersion;
 import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter;
 import org.apache.celeborn.service.deploy.worker.storage.PartitionFilesSorter;
 
@@ -182,7 +188,7 @@ public class DiskPartitionFilesSorterSuiteJ {
   }
 
   @Test
-  public void testLevelDB() {
+  public void testRecoverSortedShuffleFiles() throws IOException {
     if (Utils.isMacOnAppleSilicon()) {
       logger.info("Skip on Apple Silicon platform");
       return;
@@ -202,17 +208,35 @@ public class DiskPartitionFilesSorterSuiteJ {
     partitionFilesSorter.updateSortedShuffleFiles("application-2-1", "0-0-2", 0);
     partitionFilesSorter.initSortedShuffleFiles("application-3-1");
     partitionFilesSorter.updateSortedShuffleFiles("application-3-1", "0-0-1", 0);
+    String legacyKey = "legacy:batch-1";
+    partitionFilesSorter.initSortedShuffleFiles(legacyKey);
+    partitionFilesSorter.updateSortedShuffleFiles(legacyKey, "0-0-1", 0);
     partitionFilesSorter.deleteSortedShuffleFiles("application-2-1");
     partitionFilesSorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN());
-    PartitionFilesSorter partitionFilesSorter2 =
-        new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf));
-    Assert.assertEquals(
-        partitionFilesSorter2.getSortedShuffleFiles("application-1-1").toString(),
-        "[0-0-3, 0-0-2, 0-0-1]");
-    Assert.assertNull(partitionFilesSorter2.getSortedShuffleFiles("application-2-1"));
-    Assert.assertEquals(
-        partitionFilesSorter2.getSortedShuffleFiles("application-3-1").toString(), "[0-0-1]");
-    partitionFilesSorter2.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN());
-    recoverPath.delete();
+    for (int restart = 0; restart < 2; restart++) {
+      PartitionFilesSorter recovered =
+          new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf));
+      try {
+        Assert.assertNull(recovered.getSortedShuffleFiles(legacyKey));
+        Assert.assertEquals(
+            ImmutableSet.of("0-0-1", "0-0-2", "0-0-3"),
+            recovered.getSortedShuffleFiles("application-1-1"));
+        Assert.assertNull(recovered.getSortedShuffleFiles("application-2-1"));
+        Assert.assertEquals(
+            ImmutableSet.of("0-0-1"), recovered.getSortedShuffleFiles("application-3-1"));
+      } finally {
+        recovered.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN());
+      }
+    }
+
+    DBBackend backend = DBBackend.byName(conf.workerGracefulShutdownRecoverDbBackend());
+    File dbFile = new File(recoverPath, backend.fileName("sortedFiles"));
+    try (DB db =
+        DBProvider.initDB(backend, dbFile, new StoreVersion(1, 0), new WorkerSource(conf), conf)) {
+      Assert.assertNotNull(db.get("SHUFFLE-KEY;application-1-1".getBytes(StandardCharsets.UTF_8)));
+      Assert.assertNull(db.get(("SHUFFLE-KEY;" + legacyKey).getBytes(StandardCharsets.UTF_8)));
+    } finally {
+      JavaUtils.deleteRecursively(recoverPath);
+    }
   }
 }

@@ -22,6 +22,7 @@ import java.util.List;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.MessageToMessageEncoder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,6 +39,12 @@ public final class SslMessageEncoder extends MessageToMessageEncoder<Message> {
   public static final SslMessageEncoder INSTANCE = new SslMessageEncoder();
 
   private SslMessageEncoder() {}
+
+  @Override
+  public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+      throws Exception {
+    super.write(ctx, OutboundPush.unwrap(msg), promise);
+  }
 
   /**
    * Encodes a Message by invoking its encode() method. For non-data messages, we will add one
