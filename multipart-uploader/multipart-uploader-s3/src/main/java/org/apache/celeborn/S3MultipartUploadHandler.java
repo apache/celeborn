@@ -35,6 +35,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.awscore.retry.AwsRetryStrategy;
+import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
+import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
@@ -87,21 +89,27 @@ public class S3MultipartUploadHandler implements MultipartUploadHandler {
       URI binding = new URI(String.format("s3a://%s", bucketName));
 
       // maxAttempts counts the first try; the v1 client's maxErrorRetry counted retries only.
+      // SDK v2 backs off separately on throttling, so both strategies get the configured one.
+      BackoffStrategy backoff =
+          BackoffStrategy.exponentialDelay(
+              Duration.ofMillis(baseDelay), Duration.ofMillis(maxBackoff));
       ClientOverrideConfiguration overrideConfig =
           ClientOverrideConfiguration.builder()
               .retryStrategy(
                   AwsRetryStrategy.standardRetryStrategy()
                       .toBuilder()
                       .maxAttempts(s3MultiplePartUploadMaxRetries + 1)
-                      .backoffStrategy(
-                          BackoffStrategy.exponentialDelay(
-                              Duration.ofMillis(baseDelay), Duration.ofMillis(maxBackoff)))
+                      .backoffStrategy(backoff)
+                      .throttlingBackoffStrategy(backoff)
                       .build())
               .build();
+      // Like the v1 client and S3A, send no checksum trailers some S3-compatible stores reject.
       S3ClientBuilder builder =
           S3Client.builder()
               .credentialsProvider(getCredentialsProvider(binding, conf))
-              .overrideConfiguration(overrideConfig);
+              .overrideConfiguration(overrideConfig)
+              .requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
+              .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED);
       String region = conf.get(Constants.AWS_REGION);
       if (!StringUtils.isEmpty(region)) {
         builder = builder.region(Region.of(region));
