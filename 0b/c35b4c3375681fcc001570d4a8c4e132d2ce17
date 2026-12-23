@@ -1,0 +1,25 @@
+common/src/test/java/org/apache/celeborn/common/network/protocol/SslMessageEncoderSuiteJ.java
+  s_2e3dc56e99275f::t_bdc1f3fdafbcd2 23-26,29,32,36-38,42,44,96-208
+common/src/main/java/org/apache/celeborn/common/network/protocol/SslMessageEncoder.java
+  s_2e3dc56e99275f::t_4ed71a0b355acd 95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "0bc35b4c3375681fcc001570d4a8c4e132d2ce17",
+  "prompts": {},
+  "sessions": {
+    "s_2e3dc56e99275f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "730b5264-a95d-4958-8cee-b8afcacbbcab",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "trace_turns": {
+    "t_4ed71a0b355acd": 7,
+    "t_bdc1f3fdafbcd2": 7
+  }
+}
