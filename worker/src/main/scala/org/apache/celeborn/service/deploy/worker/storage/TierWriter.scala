@@ -230,9 +230,6 @@ abstract class TierWriterBase(
 
   def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask
 
-  /** Flush asked for by the memory manager to release off-heap memory. */
-  def flushOnMemoryPressure(): Unit = flush(false)
-
   def flush(finalFlush: Boolean, rebuildChunkOffsets: Boolean = false): Unit = {
     if (flushBuffer != null) {
       val numBytes = flushBuffer.readableBytes()
@@ -971,16 +968,16 @@ class DfsTierWriter(
     }
   }
 
+  protected def minPartSize: Long = DfsTierWriter.minPartSize(storageType)
+
   // Every flush of an S3 or OSS file uploads one multipart part, and the store rejects the
-  // upload on completion if a part other than the last is below its minimum part size. A
-  // memory-pressure flush can come at any buffer size, so it is skipped until the buffer
-  // reaches that minimum; the buffer is still flushed when it fills or the file is closed.
-  override def flushOnMemoryPressure(): Unit = {
-    flushLock.synchronized {
-      val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
-      if (DfsTierWriter.canFlushOnMemoryPressure(storageType, bufferedBytes)) {
-        flush(false)
-      }
+  // upload on completion if a part other than the last is below its minimum part size. Memory
+  // pressure, a write that would overflow the buffer and evicting a memory file can all flush a
+  // smaller buffer, so only the final flush may cut a part below that minimum.
+  override def flush(finalFlush: Boolean, rebuildChunkOffsets: Boolean): Unit = {
+    val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
+    if (finalFlush || bufferedBytes >= minPartSize) {
+      super.flush(finalFlush, rebuildChunkOffsets)
     }
   }
 
@@ -1173,7 +1170,4 @@ object DfsTierWriter {
     case StorageInfo.Type.OSS => OSS_MIN_PART_SIZE
     case _ => 0L
   }
-
-  def canFlushOnMemoryPressure(storageType: StorageInfo.Type, bufferedBytes: Long): Boolean =
-    bufferedBytes >= minPartSize(storageType)
 }
