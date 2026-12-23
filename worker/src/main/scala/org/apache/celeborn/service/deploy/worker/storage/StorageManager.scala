@@ -31,7 +31,7 @@ import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
-import com.google.common.collect.ConcurrentHashMultiset
+import com.google.common.collect.{ConcurrentHashMultiset, MapMaker}
 import io.netty.buffer.ByteBufAllocator
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.{FileSystem, Path}
@@ -66,6 +66,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   // (shuffleKey->(filename->DiskFileInfo))
   private val diskFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, DiskFileInfo]]()
+
+  // Only files that were unavailable at restart need a check on access. Weak identity keys
+  // follow the original metadata through replacement, release and shuffle expiry.
+  private val pendingLocalChecks =
+    new MapMaker().weakKeys().makeMap[DiskFileInfo, java.nio.file.Path]()
 
   // Count each disk shuffle once, including distinct keys sharing a directory on a
   // case-insensitive volume. A queued delete need not scan every active shuffle.
@@ -329,6 +334,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       val recoverFile = new File(conf.workerGracefulShutdownRecoverPath, RECOVERY_FILE_NAME)
       this.db = DBProvider.initDB(dbBackend, recoverFile, CURRENT_VERSION, workerSource, conf)
       reloadAndCleanFileInfos(this.db)
+      if (!pendingLocalChecks.isEmpty) {
+        logWarning(s"Deferring validation of ${pendingLocalChecks.size()} unavailable local shuffle files until read.")
+      }
     } catch {
       case e: Exception =>
         throw new IllegalStateException(
@@ -440,7 +448,14 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           name).toString) {
         throw new IOException("Unexpected local shuffle file path")
       }
-      LocalShuffleFileOperations.checkRecoveredFile(root, info)
+      try LocalShuffleFileOperations.checkRecoveredFile(root, info)
+      catch {
+        case invalid: LocalShuffleFileOperations.InvalidStoragePathException => throw invalid
+        case e: IOException =>
+          // Keep the original checkpoint and expiry tracking when the disk is unavailable.
+          pendingLocalChecks.put(info, root)
+          logDebug(s"Deferring validation of ${info.getFilePath} until it is read.", e)
+      }
     }
   }
 
@@ -746,7 +761,25 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
-  def getFileInfo(
+  def getFileInfo(shuffleKey: String, fileName: String): FileInfo = {
+    val info = registeredFileInfo(shuffleKey, fileName)
+    info match {
+      case disk: DiskFileInfo
+          if workerGracefulShutdown && !disk.isInstanceOf[LocalFileReservation] =>
+        val root = pendingLocalChecks.get(disk)
+        if (root != null) {
+          try LocalShuffleFileOperations.checkRecoveredFile(root, disk)
+          catch { case _: IOException => return null }
+          // Expiry or a new writer can replace the entry while the disk check is in progress.
+          if (registeredFileInfo(shuffleKey, fileName) ne disk) return null
+          pendingLocalChecks.remove(disk)
+        }
+      case _ =>
+    }
+    info
+  }
+
+  private def registeredFileInfo(
       shuffleKey: String,
       fileName: String): FileInfo = {
     val memoryShuffleMap = memoryFileInfos.get(shuffleKey)
@@ -824,7 +857,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 
   def cleanFile(shuffleKey: String, fileName: String): Unit = {
-    getFileInfo(shuffleKey, fileName) match {
+    registeredFileInfo(shuffleKey, fileName) match {
       case info: DiskFileInfo if info.isHdfs =>
         // Untrack only after the delete succeeds, so a retry or shuffle expiry can still delete it.
         cleanFileInternal(shuffleKey, info, failOnHdfsDeleteError = true)
@@ -839,7 +872,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       fileName: String,
       writer: PartitionDataWriter): Unit = writer.synchronized {
     // Use the writer's current tier and only clean up the file owned by this reservation.
-    if (getFileInfo(shuffleKey, fileName) eq writer.getCurrentFileInfo) {
+    if (registeredFileInfo(shuffleKey, fileName) eq writer.getCurrentFileInfo) {
       cleanFile(shuffleKey, fileName)
     }
   }
@@ -851,6 +884,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (fileInfo == null) return false
     var isDfsExpired = false
     fileInfo match {
+      case info: DiskFileInfo if pendingLocalChecks.containsKey(info) => return false
       case info: DiskFileInfo =>
         if (info.isHdfs) {
           isDfsExpired = true

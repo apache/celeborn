@@ -51,7 +51,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
-import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
 import org.apache.celeborn.common.protocol.StorageInfo;
@@ -236,14 +235,11 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     } else {
       DiskFileInfo diskFileInfo = ((DiskFileInfo) fileInfo);
       String fileId = shuffleKey + "-" + fileName;
-      UserIdentifier userIdentifier = diskFileInfo.getUserIdentifier();
       Set<String> sorted =
           sortedShuffleFiles.computeIfAbsent(shuffleKey, v -> ConcurrentHashMap.newKeySet());
       Set<String> sorting =
           sortingShuffleFiles.computeIfAbsent(shuffleKey, v -> ConcurrentHashMap.newKeySet());
 
-      String sortedFilePath = Utils.getSortedFilePath(diskFileInfo.getFilePath());
-      String indexFilePath = Utils.getIndexFilePath(diskFileInfo.getFilePath());
       boolean fileSorting = true;
       synchronized (sorting) {
         // Recovery can verify the only remaining sorted pair even if the sorter's
@@ -306,14 +302,7 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
         }
       }
 
-      return resolve(
-          shuffleKey,
-          fileId,
-          userIdentifier,
-          sortedFilePath,
-          indexFilePath,
-          startMapIndex,
-          endMapIndex);
+      return resolve(shuffleKey, fileId, diskFileInfo, startMapIndex, endMapIndex);
     }
   }
 
@@ -595,15 +584,10 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
     return transferredSize;
   }
 
-  public DiskFileInfo resolve(
-      String shuffleKey,
-      String fileId,
-      UserIdentifier userIdentifier,
-      String sortedFilePath,
-      String indexFilePath,
-      int startMapIndex,
-      int endMapIndex)
+  private DiskFileInfo resolve(
+      String shuffleKey, String fileId, DiskFileInfo fileInfo, int startMapIndex, int endMapIndex)
       throws IOException {
+    String indexFilePath = fileInfo.getIndexPath();
     Map<Integer, List<ShuffleBlockInfo>> indexMap;
     try {
       indexMap =
@@ -642,6 +626,11 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
                   indexBuf.rewind();
                   Map<Integer, List<ShuffleBlockInfo>> tIndexMap =
                       ShuffleBlockInfoUtils.parseShuffleBlockInfosFromByteBuffer(indexBuf);
+                  // Recovered local files have no live writer reservation. Validate the full
+                  // index before caching it, even when the first request is for a map range.
+                  if (!isDfs && !(fileInfo instanceof LocalFileReservation)) {
+                    checkRecoveredIndex(tIndexMap, fileInfo.getFileLength());
+                  }
                   Set<String> indexCacheItemsSet =
                       indexCacheNames.computeIfAbsent(shuffleKey, v -> new HashSet<>());
                   indexCacheItemsSet.add(fileId);
@@ -663,7 +652,26 @@ public class PartitionFilesSorter extends ShuffleRecoverHelper {
             ShuffleBlockInfoUtils.getChunkOffsetsFromShuffleBlockInfos(
                 startMapIndex, endMapIndex, shuffleChunkSize, indexMap, false),
             shuffleChunkSize);
-    return new DiskFileInfo(userIdentifier, reduceFileMeta, sortedFilePath);
+    return new DiskFileInfo(fileInfo.getUserIdentifier(), reduceFileMeta, fileInfo.getSortedPath());
+  }
+
+  private static void checkRecoveredIndex(
+      Map<Integer, List<ShuffleBlockInfo>> index, long fileLength) throws IOException {
+    // The sorter writes contiguous blocks in map ID order, but serializes a hash map.
+    List<Integer> mapIds = new ArrayList<>(index.keySet());
+    mapIds.sort(null);
+    long offset = 0;
+    for (Integer mapId : mapIds) {
+      for (ShuffleBlockInfo block : index.get(mapId)) {
+        if (block.offset != offset || block.length <= 0 || block.length > fileLength - offset) {
+          throw new IOException("Invalid sorted shuffle block at offset " + offset);
+        }
+        offset += block.length;
+      }
+    }
+    if (offset != fileLength) {
+      throw new IOException("Sorted index covers " + offset + " of " + fileLength + " bytes");
+    }
   }
 
   class FileSorter {

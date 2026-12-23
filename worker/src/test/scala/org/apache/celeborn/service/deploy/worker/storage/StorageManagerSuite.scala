@@ -213,6 +213,13 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           else Files.createSymbolicLink(index, original)
           record(id, info)
         }
+        val truncated = local(Files.write(dir.resolve("10-0-0"), Array[Byte](42)))
+        truncated.updateBytesFlushed(2L)
+        record(10, truncated)
+        val extended = new DiskFileInfo(user, new MapFileMeta(), dir.resolve("11-0-0").toString)
+        Files.write(extended.getFile.toPath, Array[Byte](42))
+        Files.createFile(new File(extended.getIndexPath).toPath)
+        record(11, extended)
       }
 
       // Saving a second checkpoint must not reintroduce skipped files.
@@ -221,6 +228,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         val files = manager.committedFileInfos.get("app-1")
         assert(files.keySet().asScala == Set("1-0-0", "5-0-0", "7-0-0"))
         assert(manager.getFileInfo("app-1", "0-0-0") == null)
+        assert(manager.getFileInfo("app-1", "10-0-0") == null)
+        assert(manager.getFileInfo("app-1", "11-0-0") == null)
         val recovered = manager.getFileInfo("app-1", "5-0-0")
         assert(!recovered.addStream(1L))
         // The sorter's own checkpoint can be absent even when its two outputs survived.
@@ -235,6 +244,95 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(Files.readAllBytes(original).sameElements(Array[Byte](42)))
       }
     } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("an unavailable local directory keeps its checkpoint until read or expiry") {
+    val root = Files.createTempDirectory("unavailable-shuffle-recovery")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    def withWorker(run: StorageManager => Unit): Unit = {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      try run(manager)
+      finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+    val work = root.resolve("data").resolve(conf.workerWorkingDir)
+    val offline = root.resolve("offline")
+    val name = "0-0-0"
+    try {
+      withWorker { manager =>
+        for (app <- Seq("live", "late", "expired")) {
+          val file = Files.createDirectories(work.resolve(app).resolve("1")).resolve(name)
+          Files.write(file, Array[Byte](42))
+          val info = new DiskFileInfo(file.toFile, UserIdentifier("tenant", "user"), conf)
+          info.updateBytesFlushed(1L)
+          manager.notifyFileInfoCommitted(s"$app-1", name, info)
+        }
+      }
+      Files.move(work, offline)
+      withWorker { manager =>
+        assert(manager.getFileInfo("live-1", name) == null)
+        assert(manager.shuffleKeySet().asScala == Set("live-1", "late-1", "expired-1"))
+        manager.cleanupExpiredShuffleKey(new util.HashSet[String](Set("expired-1").asJava))
+        Files.createDirectories(work)
+        Files.createSymbolicLink(work.resolve("live"), offline.resolve("live"))
+        assert(manager.getFileInfo("live-1", name) == null)
+        Files.delete(work.resolve("live"))
+        Files.move(offline.resolve("live"), work.resolve("live"))
+        val data = work.resolve("live").resolve("1").resolve(name)
+        Files.write(data, Array.empty[Byte])
+        assert(manager.getFileInfo("live-1", name) == null)
+        Files.write(data, Array[Byte](42))
+        val live = manager.getFileInfo("live-1", name)
+        assert(Files.readAllBytes(new File(live.getFilePath).toPath).sameElements(Array[Byte](42)))
+        assert(manager.getFileInfo("late-1", name) == null)
+      }
+      Files.move(offline.resolve("late"), work.resolve("late"))
+      withWorker { manager =>
+        assert(manager.getFileInfo("late-1", name).getFileLength == 1L)
+        assert(manager.getFileInfo("expired-1", name) == null)
+        assert(!manager.shuffleKeySet().contains("expired-1"))
+      }
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("a recovered sorted index must cover the whole file before serving any map range") {
+    val root = Files.createTempDirectory("recovered-sorted-index")
+    val conf = new CelebornConf()
+    val source = new WorkerSource(conf)
+    val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, source)
+    try {
+      val path = Files.createDirectories(root.resolve("app/1")).resolve("0-0-0")
+      val info = new DiskFileInfo(path.toFile, UserIdentifier("tenant", "user"), conf)
+      info.updateBytesFlushed(36L)
+      Files.write(new File(info.getSortedPath).toPath, new Array[Byte](36))
+      val index = new File(info.getIndexPath).toPath
+      def entry(map: Int, offset: Long, length: Long): Array[Byte] =
+        ByteBuffer.allocate(24).putInt(map).putInt(1).putLong(offset).putLong(length).array()
+      def read(start: Int, end: Int) =
+        sorter.getSortedFileInfo("app-1", "0-0-0", info, start, end).getReduceFileMeta
+
+      // The index ends on a complete record, so parsing alone cannot detect the missing map.
+      val first = entry(0, 0, 18)
+      Files.write(index, first)
+      LocalShuffleFileOperations.checkRecoveredFile(root, info)
+      intercept[IOException](read(0, Int.MaxValue))
+      intercept[IOException](read(1, 2))
+      Files.write(index, first ++ entry(1, 17, 18))
+      intercept[IOException](read(0, 1))
+
+      // Index entries need not be serialized in map order. Failed loads must not be cached.
+      Files.write(index, entry(1, 18, 18) ++ first)
+      assert(read(1, 2).getChunkOffsets.asScala == Seq(18L, 36L))
+      assert(read(0, Int.MaxValue).getChunkOffsets.asScala == Seq(0L, 36L))
+    } finally {
+      sorter.close(CelebornExitKind.WORKER_DECOMMISSION)
+      source.destroy()
+      JavaUtils.deleteRecursively(root.toFile)
+    }
   }
 
   test("a second graceful restart recovers only successfully committed memory evictions") {

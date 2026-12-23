@@ -121,17 +121,28 @@ public final class LocalShuffleFileOperations {
     return attrs.size();
   }
 
+  private static long requiredIndexSize(DiskFileInfo info) throws IOException {
+    try {
+      return regularFileSize(Paths.get(info.getIndexPath()));
+    } catch (NoSuchFileException missing) {
+      // The data file is present, but its required companion is missing.
+      throw new InvalidStoragePathException("Missing shuffle index at " + info.getIndexPath());
+    }
+  }
+
   static void checkRecoveredFile(Path root, DiskFileInfo info) throws IOException {
     Path file = checkedPath(root, info.getFile().toPath(), false);
     // The index and sorted names only append a suffix to this checked file name.
     try {
-      regularFileSize(file);
+      if (regularFileSize(file) != info.getFileLength()) {
+        throw new InvalidStoragePathException("Unexpected shuffle file length at " + file);
+      }
     } catch (NoSuchFileException missing) {
       if (!info.isReduceFileMeta()) throw missing;
       // The sorter reorders the blocks without changing their total size, then
       // removes the original once all its readers have finished.
       long size = regularFileSize(Paths.get(info.getSortedPath()));
-      long indexSize = regularFileSize(Paths.get(info.getIndexPath()));
+      long indexSize = requiredIndexSize(info);
       if (size != info.getFileLength() || (size > 0 && indexSize == 0)) {
         throw new InvalidStoragePathException("Incomplete sorted shuffle file at " + file);
       }
@@ -139,7 +150,7 @@ public final class LocalShuffleFileOperations {
       return;
     }
     if (!info.isReduceFileMeta()) {
-      regularFileSize(Paths.get(info.getIndexPath()));
+      requiredIndexSize(info);
     }
   }
 
