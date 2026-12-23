@@ -532,6 +532,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       val cleanupStarted = new CountDownLatch(1)
       val finishClose = new CountDownLatch(1)
       val tier = mock[TierWriterBase]
+      when(tier.fileInfo).thenReturn(fileInfo)
       val policy = mock[StoragePolicy]
       val constructorManager = mock[StorageManager]
       when(constructorManager.storagePolicy).thenReturn(policy)
@@ -2241,6 +2242,30 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("delayed file cleanup preserves the writer that reused a sorted or recovered file name") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val first = localWriter(manager, "reuse", PartitionType.REDUCE)
+      first.close()
+      val old = first.getDiskFileInfo
+      val recovered = new DiskFileInfo(old.getFile, old.getUserIdentifier, conf)
+      LocalFileReservation.requireReservation(old).deleteSortedSource()
+
+      // Expiry has selected the old metadata, but the name is free before writer lookup.
+      val replacement = localWriter(manager, "reuse", PartitionType.REDUCE)
+      val writers = manager.workingDirWriters.values().asScala.head
+      Seq(old, recovered).foreach { stale =>
+        manager.cleanFileInternal("reuse-1", stale)
+        assert(writers.get(old.getFilePath) eq replacement)
+        assert(!replacement.isClosed)
+      }
+      assert(replacement.close() == 0)
+      assert(old.getFile.isFile)
+      manager.cleanFile("reuse-1", "0-0-0")
+      assert(!writers.containsKey(old.getFilePath))
+      assert(!old.getFile.exists())
+    }
+  }
+
   test("a queued shuffle cleanup rechecks ownership after a new writer commits") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
       for (app <- Seq("reuse", "ALIAS")) {
@@ -2282,6 +2307,40 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(Files.isSymbolicLink(app))
         assert(Files.readAllBytes(saved).sameElements(Array[Byte](1)))
       }
+    }
+  }
+
+  test("overlapping application cleanup deletes both case variants and protects the shared key") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val root = info.getFile.toPath.getParent.getParent.getParent
+      val first = Files.createDirectories(root.resolve("orphan")).toFile
+      val second = Files.createDirectories(root.resolve("ORPHAN")).toFile
+      assume(!Files.isSameFile(first.toPath, second.toPath))
+      val cleanup = manager.applicationDirectoryCleanup
+      val cleaner = Executors.newSingleThreadExecutor()
+      val started = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val inline: Executor = (task: Runnable) => {
+        assert(started.await(20, TimeUnit.SECONDS))
+        task.run()
+      }
+      try {
+        cleanup.submit(List(first -> cleaner, second -> inline), Long.MaxValue, Set.empty) { dir =>
+          if (dir == first) {
+            started.countDown()
+            assert(release.await(20, TimeUnit.SECONDS))
+          }
+          FileUtils.deleteDirectory(dir)
+        }
+        assert(!second.exists())
+        assert(cleanup.isDeleting(second))
+      } finally {
+        release.countDown()
+        cleaner.shutdown()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+      }
+      assert(!first.exists())
+      assert(!cleanup.isDeleting(first))
     }
   }
 

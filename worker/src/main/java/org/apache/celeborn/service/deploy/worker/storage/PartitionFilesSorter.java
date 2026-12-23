@@ -953,6 +953,8 @@ class PartitionFilesCleaner {
   private final Set<PartitionFilesSorter.FileSorter> fileSorters = ConcurrentHashMap.newKeySet();
   private final Lock lock = new ReentrantLock();
   private final Condition notEmpty = lock.newCondition();
+  // Guarded by lock. An addition during deletion must wake the next pass too.
+  private boolean signalled;
   private final ExecutorService cleaner =
       ThreadUtils.newDaemonSingleThreadExecutor("worker-partition-file-cleaner");
 
@@ -985,12 +987,13 @@ class PartitionFilesCleaner {
     try {
       // Closing a stream does not signal the cleaner. Recheck pending files
       // without spinning, and wake up sooner if another file arrives.
-      if (!fileSorters.isEmpty()) {
+      if (!signalled && !fileSorters.isEmpty()) {
         notEmpty.await(50, TimeUnit.MILLISECONDS);
       }
       while (fileSorters.isEmpty()) {
         notEmpty.await();
       }
+      signalled = false;
     } finally {
       lock.unlock();
     }
@@ -1000,6 +1003,7 @@ class PartitionFilesCleaner {
     lock.lockInterruptibly();
     try {
       fileSorters.add(fileSorter);
+      signalled = true;
       notEmpty.signal();
     } finally {
       lock.unlock();

@@ -769,7 +769,14 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         val root = pendingLocalChecks.get(disk)
         if (root != null) {
           try LocalShuffleFileOperations.checkRecoveredFile(root, disk)
-          catch { case _: IOException => return null }
+          catch {
+            case e: LocalShuffleFileOperations.InvalidStoragePathException =>
+              logWarning(s"Rejected recovered shuffle file ${disk.getFilePath}: ${e.getMessage}")
+              return null
+            case e: IOException =>
+              logDebug(s"Cannot validate recovered shuffle file ${disk.getFilePath}.", e)
+              return null
+          }
           // Expiry or a new writer can replace the entry while the disk check is in progress.
           if (registeredFileInfo(shuffleKey, fileName) ne disk) return null
           pendingLocalChecks.remove(disk)
@@ -910,13 +917,15 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               s"Destroy FileWriter $ossFileWriter caused by shuffle $shuffleKey expired."))
             ossWriters.remove(info.getFilePath)
           }
-        } else {
+        } else if (info.isInstanceOf[LocalFileReservation]) {
           val workingDir =
             info.getFile.getParentFile.getParentFile.getParentFile
           val writers = workingDirWriters.get(workingDir)
           if (writers != null) {
             val fileWriter = writers.get(info.getFilePath)
-            if (fileWriter != null) {
+            // A replacement can register at the same path. Construction and eviction install
+            // the disk tier under the writer monitor after registering the writer.
+            if (fileWriter != null && fileWriter.synchronized(fileWriter.getDiskFileInfo eq info)) {
               fileWriter.destroy(new IOException(
                 s"Destroy FileWriter $fileWriter caused by shuffle $shuffleKey expired."))
               writers.remove(info.getFilePath, fileWriter)

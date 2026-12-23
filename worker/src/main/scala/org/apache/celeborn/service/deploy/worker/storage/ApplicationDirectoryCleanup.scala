@@ -28,7 +28,9 @@ import org.apache.celeborn.common.internal.Logging
 /** Coordinates queued local cleanup tasks with file registration under the same lock. */
 final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends Logging {
   private val pending = mutable.Map.empty[String, mutable.Map[File, Runnable]]
-  private val deleting = mutable.Set.empty[File]
+  // Distinct directories can share a key on a case-sensitive filesystem. Keep the key
+  // unavailable to writers until every claimed directory has finished cleanup.
+  private val deleting = mutable.Map.empty[File, mutable.Set[File]]
 
   private def directoryKey(dir: File): File =
     new File(dir.getParentFile, LocalFileReservation.directoryName(dir.getName))
@@ -67,7 +69,7 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
       candidates.flatMap { case (dir, executor) =>
         val key = directoryKey(dir)
         val appId = key.getName
-        if (active.contains(appId) || deleting.contains(key)) {
+        if (active.contains(appId) || deleting.get(key).exists(_.contains(dir))) {
           None
         } else {
           val appTasks = pending.getOrElseUpdate(appId, mutable.Map.empty)
@@ -77,7 +79,8 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
             val task = new Runnable {
               override def run(): Unit = {
                 val claimed = lock.synchronized {
-                  removePending(dir, this) && canDelete && deleting.add(key)
+                  removePending(dir, this) && canDelete &&
+                  deleting.getOrElseUpdate(key, mutable.Set.empty).add(dir)
                 }
                 if (claimed) {
                   try {
@@ -89,8 +92,12 @@ final private[storage] class ApplicationDirectoryCleanup(lock: AnyRef) extends L
                     case NonFatal(e) =>
                       logWarning(s"Failed to clean up application directory $dir.", e)
                   } finally lock.synchronized {
-                    deleting -= key
-                    lock.notifyAll()
+                    val dirs = deleting(key)
+                    dirs -= dir
+                    if (dirs.isEmpty) {
+                      deleting -= key
+                      lock.notifyAll()
+                    }
                   }
                 }
               }
