@@ -78,8 +78,6 @@ abstract class TierWriterBase(
     else
       null
 
-  flushBuffer = takeBuffer()
-
   def write(buf: ByteBuf): Unit = {
     ensureNotClosed()
     if (notifier.hasException) {
@@ -314,7 +312,7 @@ abstract class TierWriterBase(
     }
   }
 
-  private def takeBuffer(): CompositeByteBuf = {
+  final protected def takeBuffer(): CompositeByteBuf = {
     var metricsName: String = null
     var fileAbsPath: String = null
     if (metricsCollectCriticalEnabled) {
@@ -434,6 +432,7 @@ class MemoryTierWriter(
   assert(storageType == StorageInfo.Type.MEMORY)
   val memoryFileStorageMaxFileSize: Long = conf.workerMemoryFileStorageMaxFileSize
 
+  flushBuffer = takeBuffer()
   storageManager.registerMemoryPartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     fileInfo)
@@ -569,6 +568,11 @@ class LocalTierWriter(
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
   private val localWorkingDir: File = partitionDataWriterContext.getWorkingDir
+  val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
+  val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
+
+  // Parse all local settings before acquiring a buffer or registering the writer.
+  flushBuffer = takeBuffer()
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     localWorkingDir,
@@ -588,9 +592,6 @@ class LocalTierWriter(
     }
     channel
   }
-
-  val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
-  val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
 
   override def needEvict(): Boolean = {
     false
@@ -827,6 +828,7 @@ class DfsTierWriter(
       conf.workerHdfsFlusherBufferSize
     }
 
+  flushBuffer = takeBuffer()
   try {
     openFile()
   } catch {

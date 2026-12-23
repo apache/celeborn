@@ -841,6 +841,21 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("a failed local writer initialization leaves no writer in disk usage accounting") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      conf.set(CelebornConf.WORKER_COMMIT_FILES_FSYNC.key, "invalid")
+      val error = intercept[CelebornIOException] {
+        localWriter(manager, "retry", PartitionType.MAP)
+      }
+      assert(error.getCause.isInstanceOf[IllegalArgumentException])
+      manager.updateDiskInfos()
+      assert(manager.workingDirWriters.values().asScala.forall(_.isEmpty))
+
+      conf.set(CelebornConf.WORKER_COMMIT_FILES_FSYNC, false)
+      assert(localWriter(manager, "retry", PartitionType.MAP).close() == 0)
+    }
+  }
+
   test("an existing MAP index survives writer initialization failure") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, info, _) =>
       val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
