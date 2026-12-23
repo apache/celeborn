@@ -744,7 +744,7 @@ public class HARaftServer {
     if (leader != null) {
       return Utils.addressToIpHostAddressPair(leader.internalRpcEndpoint());
     }
-    if (!conf.internalPortEnabled() || adminAddress == null || adminAddress.isEmpty()) {
+    if (!conf.internalPortEnabled() || adminAddress.isEmpty()) {
       return Utils.addressToIpHostAddressPair(clientAddress);
     }
     return Utils.addressToIpHostAddressPair(adminAddress);
