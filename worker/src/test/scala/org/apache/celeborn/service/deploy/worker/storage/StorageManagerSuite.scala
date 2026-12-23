@@ -2159,6 +2159,70 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("a busy directory does not block adding or canceling other shuffle cleanup tasks") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+      val cleaner = sorter.cleaner
+      val executor = Executors.newSingleThreadExecutor()
+      val deleting = new CountDownLatch(1)
+      def committed(app: String): LocalFileReservation = {
+        val writer = localWriter(manager, app, PartitionType.REDUCE)
+        writer.close()
+        writer.getDiskFileInfo.asInstanceOf[LocalFileReservation]
+      }
+      try {
+        val busy = committed("busy")
+        val expired = committed("expired")
+        val other = committed("other")
+        busy.withCleanup {
+          cleaner.add(new sorter.FileSorter(busy, "busy-1-0-0-0", "busy-1") {
+            override def deleteOriginFiles(): Unit = {
+              deleting.countDown()
+              super.deleteOriginFiles()
+            }
+          })
+          assert(deleting.await(5, TimeUnit.SECONDS))
+          executor.submit(new Runnable {
+            override def run(): Unit = {
+              cleaner.add(new sorter.FileSorter(expired, "expired-1-0-0-0", "expired-1"))
+              cleaner.cleanupExpiredShuffleKey(java.util.Collections.singleton("expired-1"))
+              cleaner.add(new sorter.FileSorter(other, "other-1-0-0-0", "other-1"))
+            }
+          }).get(5, TimeUnit.SECONDS)
+        }
+        Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+          assert(!busy.getFile.exists() && !other.getFile.exists())
+        }
+        assert(expired.getFile.exists())
+      } finally {
+        executor.shutdownNow()
+        sorter.close(CelebornExitKind.WORKER_DECOMMISSION)
+      }
+    }
+  }
+
+  test("graceful shutdown interrupts a sorter cleanup waiting for the directory") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (_, info, conf) =>
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+      val deleting = new CountDownLatch(1)
+      val stopped = new CountDownLatch(1)
+      LocalFileReservation.requireReservation(info).withCleanup {
+        try {
+          sorter.cleaner.add(new sorter.FileSorter(info, "app-1-0-0-0-0", "app-1-0") {
+            override def deleteOriginFiles(): Unit = {
+              deleting.countDown()
+              try super.deleteOriginFiles()
+              finally stopped.countDown()
+            }
+          })
+          assert(deleting.await(5, TimeUnit.SECONDS))
+        } finally sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        assert(stopped.await(5, TimeUnit.SECONDS))
+      }
+      assert(info.getFile.exists())
+    }
+  }
+
   test("a delayed sorter cannot delete a replacement REDUCE file") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
