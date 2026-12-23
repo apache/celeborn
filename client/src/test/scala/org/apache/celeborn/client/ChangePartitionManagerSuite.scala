@@ -285,8 +285,8 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
         eventually(timeout(Span(10, Seconds)), interval(Span(10, Millis))) {
           val waitingForLock = threads.getThreadInfo(threads.getAllThreadIds).exists { info =>
             info != null && info.getThreadName.contains("change-partition-executor") &&
-              info.getThreadState == Thread.State.BLOCKED &&
-              info.getLockOwnerId == firstBatchThread.getId
+            info.getThreadState == Thread.State.BLOCKED &&
+            info.getLockOwnerId == firstBatchThread.getId
           }
           assert(waitingForLock, "The next batch did not block on the partition lock")
         }
