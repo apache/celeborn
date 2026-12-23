@@ -991,22 +991,34 @@ class DfsTierWriter(
     }
   }
 
+  protected def minPartSize: Long = DfsTierWriter.minPartSize(storageType)
+
   // Every flush of an S3 or OSS file uploads one multipart part, and the store rejects the
-  // upload on completion if a part other than the last is below its minimum part size. Below
-  // that minimum, a memory-pressure flush stages the buffer on local disk if it can, or else
-  // skips; the buffer is still flushed when it fills or the file is closed.
+  // upload on completion if a part other than the last is below its minimum part size. Memory
+  // pressure, a write that would overflow the buffer and evicting a memory file can all flush a
+  // smaller buffer, so only the final flush may cut a part below that minimum, counting the
+  // staged bytes the part uploads first. Below it, only a requested stage runs.
+  override def flush(finalFlush: Boolean, rebuildChunkOffsets: Boolean): Unit = {
+    val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
+    if (finalFlush || stageNextFlush || stagedBytes + bufferedBytes >= minPartSize) {
+      super.flush(finalFlush, rebuildChunkOffsets)
+    }
+  }
+
+  // Below the minimum part size, memory pressure stages the buffer on local disk if it can, which
+  // releases its memory; otherwise the buffer stays until it fills or the file is closed.
   override def flushOnMemoryPressure(): Unit = {
     flushLock.synchronized {
       val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
-      if (DfsTierWriter.canFlushOnMemoryPressure(storageType, stagedBytes + bufferedBytes)) {
-        flush(false)
-      } else if (bufferedBytes > 0 && canStage()) {
+      if (stagedBytes + bufferedBytes < minPartSize && bufferedBytes > 0 && canStage()) {
         stageNextFlush = true
         try {
           flush(false)
         } finally {
           stageNextFlush = false
         }
+      } else {
+        flush(false)
       }
     }
   }
@@ -1243,7 +1255,4 @@ object DfsTierWriter {
     case StorageInfo.Type.OSS => OSS_MIN_PART_SIZE
     case _ => 0L
   }
-
-  def canFlushOnMemoryPressure(storageType: StorageInfo.Type, bufferedBytes: Long): Boolean =
-    bufferedBytes >= minPartSize(storageType)
 }

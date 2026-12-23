@@ -1053,7 +1053,8 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       failOn: String = null,
       failAppendClose: Boolean = false,
       failedDataFileCreates: Int = 0,
-      setReplicationCalls: AtomicInteger = new AtomicInteger())(
+      setReplicationCalls: AtomicInteger = new AtomicInteger(),
+      minimumPartSize: Long = 0L)(
       body: (DfsTierWriter, DiskFileInfo, FileSystem) => Unit): Unit = {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES.key, "0")
@@ -1126,7 +1127,10 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
         fileInfo,
         StorageInfo.Type.HDFS,
         writerContext,
-        storageManager)
+        storageManager) {
+        // Stands in for the S3 or OSS minimum part size on the local file system.
+        override protected def minPartSize: Long = minimumPartSize
+      }
       val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
       dfsTierWriter.numPendingWrites.incrementAndGet()
       dfsTierWriter.write(buf)
@@ -1191,24 +1195,62 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     }
   }
 
-  test("memory pressure cuts S3 and OSS parts only at the store's minimum part size") {
-    import DfsTierWriter.{canFlushOnMemoryPressure, OSS_MIN_PART_SIZE, S3_MIN_PART_SIZE}
-    assert(!canFlushOnMemoryPressure(StorageInfo.Type.S3, 1024))
-    assert(!canFlushOnMemoryPressure(StorageInfo.Type.S3, S3_MIN_PART_SIZE - 1))
-    assert(canFlushOnMemoryPressure(StorageInfo.Type.S3, S3_MIN_PART_SIZE))
-    assert(!canFlushOnMemoryPressure(StorageInfo.Type.OSS, OSS_MIN_PART_SIZE - 1))
-    assert(canFlushOnMemoryPressure(StorageInfo.Type.OSS, OSS_MIN_PART_SIZE))
+  test("S3 and OSS parts but the last are cut at the store's minimum part size") {
+    assert(DfsTierWriter.minPartSize(StorageInfo.Type.S3) === DfsTierWriter.S3_MIN_PART_SIZE)
+    assert(DfsTierWriter.minPartSize(StorageInfo.Type.OSS) === DfsTierWriter.OSS_MIN_PART_SIZE)
     // HDFS appends to one file, so any buffer size can be flushed.
-    assert(canFlushOnMemoryPressure(StorageInfo.Type.HDFS, 1))
+    assert(DfsTierWriter.minPartSize(StorageInfo.Type.HDFS) === 0L)
   }
 
-  test("hdfs tier writer still flushes a small buffer on memory pressure") {
+  test("hdfs tier writer still flushes a small buffer") {
     withDfsTierWriter() { (dfsTierWriter, fileInfo, fs) =>
       assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
-      dfsTierWriter.flushOnMemoryPressure()
+      dfsTierWriter.flush(false)
       assert(dfsTierWriter.flushBuffer.readableBytes() === 0)
       assert(dfsTierWriter.close() === 1024)
       assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+    }
+  }
+
+  test("a flush below the minimum part size keeps the buffer, as memory pressure asks for") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      dfsTierWriter.flush(false)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
+      assert(dfsTierWriter.close() === 1024)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+    }
+  }
+
+  test("an evicted memory file below the minimum part size stays buffered with its offsets") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      // MemoryTierWriter.evict hands its buffer over with this flush.
+      dfsTierWriter.flush(false, true)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
+      assert(fileInfo.getFileLength === 0)
+      assert(dfsTierWriter.close() === 1024)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+      assert(fileInfo.getReduceFileMeta.getChunkOffsets.asScala.map(_.longValue) === Seq(0L, 1024L))
+    }
+  }
+
+  test("a write that overflows the buffer cuts a part only at the minimum part size") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      // Every further 1 KiB write would overflow a 2 KiB buffer and flush what it holds first.
+      dfsTierWriter.flusherBufferSize = 2048
+      def write(expectedBuffered: Int): Unit = {
+        val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+        dfsTierWriter.numPendingWrites.incrementAndGet()
+        dfsTierWriter.write(buf)
+        buf.release()
+        assert(dfsTierWriter.flushBuffer.readableBytes() === expectedBuffered)
+      }
+      write(2048)
+      write(3072)
+      write(4096)
+      // 4 KiB reached the minimum, so it went out as one part before the fifth write.
+      write(1024)
+      assert(dfsTierWriter.close() === 5120)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 5120)
     }
   }
 
