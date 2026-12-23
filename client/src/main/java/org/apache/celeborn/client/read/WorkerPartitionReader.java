@@ -240,15 +240,16 @@ public class WorkerPartitionReader implements PartitionReader {
 
   @Override
   public void close() {
-    // onSuccess holds the callback monitor from the closed check through enqueue.
-    synchronized (callback) {
+    synchronized (this) {
       closed = true;
     }
-    // Only release chunks that next() has not taken.
-    Pair<Integer, ByteBuf> chunk;
-    while ((chunk = results.poll()) != null) {
-      chunk.getRight().release();
+    if (results.size() > 0) {
+      results.forEach(
+          chunk -> {
+            chunk.getRight().release();
+          });
     }
+    results.clear();
     closeStream();
   }
 
