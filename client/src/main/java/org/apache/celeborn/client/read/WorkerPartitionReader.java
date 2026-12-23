@@ -70,6 +70,8 @@ public class WorkerPartitionReader implements PartitionReader {
   private final String shuffleKey;
   private final int fetchMaxReqsInFlight;
   private final long fetchTimeoutMs;
+  // Guard the closed check and enqueue together so close() cannot drain the queue between them.
+  private final Object closeLock = new Object();
   private boolean closed = false;
 
   // for test
@@ -103,13 +105,11 @@ public class WorkerPartitionReader implements PartitionReader {
     inflightRequestCount = 0;
     this.metricsCallback = metricsCallback;
     this.partitionReaderWaitLogThreshold = conf.clientPartitionReaderWaitLogThreshold();
-    // only add the buffer to results queue if this reader is not closed.
     callback =
         new ChunkReceivedCallback() {
           @Override
           public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
-            // only add the buffer to results queue if this reader is not closed.
-            synchronized (this) {
+            synchronized (closeLock) {
               ByteBuf buf = ((NettyManagedBuffer) buffer).getBuf();
               if (!closed) {
                 buf.retain();
@@ -234,8 +234,7 @@ public class WorkerPartitionReader implements PartitionReader {
 
   @Override
   public void close() {
-    // onSuccess holds the callback monitor from the closed check through enqueue.
-    synchronized (callback) {
+    synchronized (closeLock) {
       closed = true;
     }
     // Only release chunks that next() has not taken.

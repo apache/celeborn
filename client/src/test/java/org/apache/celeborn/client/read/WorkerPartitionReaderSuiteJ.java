@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -115,6 +116,40 @@ public class WorkerPartitionReaderSuiteJ {
   }
 
   @Test
+  public void testConcurrentCloseReleasesQueuedChunkOnce() throws Exception {
+    CountDownLatch deallocating = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    ByteBuf chunk =
+        new UnpooledHeapByteBuf(UnpooledByteBufAllocator.DEFAULT, 1, 1) {
+          @Override
+          protected void deallocate() {
+            // The first close has dropped the last reference but has not returned from release().
+            deallocating.countDown();
+            try {
+              assertTrue(resume.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(e);
+            } finally {
+              super.deallocate();
+            }
+          }
+        };
+    deliver(pendingFetch, 1, chunk);
+    FutureTask<Void> firstClose = new FutureTask<>(reader::close, null);
+    new Thread(firstClose).start();
+    try {
+      assertTrue(deallocating.await(5, TimeUnit.SECONDS));
+      // The second close must not find the same chunk in the queue.
+      reader.close();
+    } finally {
+      resume.countDown();
+      firstClose.get(5, TimeUnit.SECONDS);
+    }
+    assertEquals(0, chunk.refCnt());
+  }
+
+  @Test
   public void testChunkArrivingAfterClose() {
     reader.close();
     ByteBuf chunk = Unpooled.buffer(1);
@@ -135,7 +170,7 @@ public class WorkerPartitionReaderSuiteJ {
             closer.start();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (!close.isDone() && closer.getState() != Thread.State.BLOCKED) {
-              assertTrue("close did not reach the callback lock", System.nanoTime() < deadline);
+              assertTrue("close did not reach closeLock", System.nanoTime() < deadline);
               try {
                 closer.join(10);
               } catch (InterruptedException e) {
