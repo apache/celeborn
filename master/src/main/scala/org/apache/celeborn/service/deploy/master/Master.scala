@@ -23,11 +23,12 @@ import java.util
 import java.util.{Map => JMap}
 import java.util.Collections
 import java.util.concurrent.{ExecutorService, ScheduledFuture, ThreadLocalRandom, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.ToLongFunction
 
 import scala.collection.JavaConverters._
 import scala.util.Random
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import org.apache.commons.lang3.function.FailableConsumer
@@ -57,6 +58,7 @@ import org.apache.celeborn.service.deploy.master.audit.ShuffleAuditLogger
 import org.apache.celeborn.service.deploy.master.clustermeta.SingleMasterMetaManager
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAHelper, HAMasterMetaManager, MetaHandler}
 import org.apache.celeborn.service.deploy.master.quota.QuotaManager
+import org.apache.celeborn.service.deploy.master.scale.ScaleManager
 import org.apache.celeborn.service.deploy.master.slotsalloc.{SlotsAllocator, SlotsAssignStrategyManager}
 import org.apache.celeborn.service.deploy.master.tags.TagsManager
 
@@ -65,6 +67,7 @@ private[celeborn] class Master(
     val masterArgs: MasterArguments)
   extends HttpService with RpcEndpoint with Logging {
 
+  @volatile private var stopping = false
   @volatile private var stopped = false
 
   override def serviceName: String = Service.MASTER
@@ -100,6 +103,18 @@ private[celeborn] class Master(
   if (conf.logCelebornConfEnabled) {
     logInfo(getConf)
   }
+
+  private var scaleManager: Option[ScaleManager] =
+    conf.get(CelebornConf.SCALE_MANAGER_CLASS_NAME).map { className =>
+      val instance = Utils.instantiateClassWithCelebornConf[AnyRef](className, conf)
+      instance match {
+        case manager: ScaleManager => manager
+        case _ =>
+          throw new IllegalArgumentException(
+            s"${CelebornConf.SCALE_MANAGER_CLASS_NAME.key} class $className must implement " +
+              classOf[ScaleManager].getName)
+      }
+    }
 
   override val rpcEnv: RpcEnv =
     if (!authEnabled) {
@@ -316,7 +331,9 @@ private[celeborn] class Master(
     }
   }
 
-  private val threadsStarted: AtomicBoolean = new AtomicBoolean(false)
+  private val lifecycleLock = new Object
+  private var threadsStarted = false
+  private var threadsStopped = false
   rpcEnv.setupEndpoint(RpcNameConstants.MASTER_EP, this)
   // Visible for testing
   private[master] var internalRpcEndpoint: RpcEndpoint = _
@@ -336,10 +353,11 @@ private[celeborn] class Master(
   private val messagesHelper: TransportMessagesHelper = new TransportMessagesHelper()
 
   // start threads to check timeout for workers and applications
-  override def onStart(): Unit = {
-    if (!threadsStarted.compareAndSet(false, true)) {
+  override def onStart(): Unit = lifecycleLock.synchronized {
+    if (threadsStarted || threadsStopped) {
       return
     }
+    threadsStarted = true
     if (authEnabled) {
       sendApplicationMetaExecutor = ThreadUtils.newDaemonFixedThreadPool(
         sendApplicationMetaThreads,
@@ -361,6 +379,29 @@ private[celeborn] class Master(
         scheduleCheckTask(dfsExpireDirsTimeoutMS, CheckForDFSExpiredDirsTimeout)
     }
 
+    if (!stopping) {
+      scaleManager.foreach { manager =>
+        try {
+          manager.init(statusSystem)
+          if (!stopping) {
+            manager.start()
+          }
+        } catch {
+          case NonFatal(e) =>
+            logError(
+              s"Failed to start ScaleManager ${manager.getClass.getName}. Autoscaling is disabled.",
+              e)
+            stopScaleManager()
+        }
+      }
+    }
+  }
+
+  private def stopScaleManager(): Unit = {
+    scaleManager.foreach { manager =>
+      scaleManager = None
+      Utils.tryLogNonFatalError(manager.stop())
+    }
   }
 
   private def scheduleCheckTask[T](timeoutMS: Long, message: T): ScheduledFuture[_] = {
@@ -375,11 +416,18 @@ private[celeborn] class Master(
       TimeUnit.MILLISECONDS)
   }
 
-  override def onStop(): Unit = {
-    if (!threadsStarted.compareAndSet(true, false)) {
+  override def onStop(): Unit = lifecycleLock.synchronized {
+    if (threadsStopped) {
+      return
+    }
+    threadsStopped = true
+    if (!threadsStarted) {
+      stopScaleManager()
       return
     }
     logInfo("Stopping Celeborn Master.")
+
+    stopScaleManager()
 
     Option(checkForWorkerTimeoutTask).foreach(_.cancel(true))
     Option(checkForUnavailableWorkerTimeOutTask).foreach(_.cancel(true))
@@ -496,7 +544,8 @@ private[celeborn] class Master(
           requestId,
           shouldResponse,
           clientMetrics,
-          metricLabels) =>
+          metricLabels,
+          terminal) =>
       logDebug(s"Received heartbeat from app $appId")
       checkAuth(context, appId)
       executeWithLeaderChecker(
@@ -514,7 +563,8 @@ private[celeborn] class Master(
           requestId,
           shouldResponse,
           clientMetrics,
-          metricLabels))
+          metricLabels,
+          terminal))
 
     case pbRegisterWorker: PbRegisterWorker =>
       val requestId = pbRegisterWorker.getRequestId
@@ -676,8 +726,8 @@ private[celeborn] class Master(
 
     case pb: PbApplicationMetaRequest =>
       // Workers fetch application meta over the internal channel, where no client id
-      // is set, so the check is a no-op for them; it only rejects an external
-      // application that asks for another application's secret.
+      // is set. Identifier validation still applies; the identity check also rejects
+      // an external application that asks for another application's secret.
       checkAuth(context, pb.getAppId)
       executeWithLeaderChecker(context, handleRequestForApplicationMeta(context, pb))
 
@@ -776,8 +826,11 @@ private[celeborn] class Master(
     }
 
     val expiredShuffleKeys = new util.HashSet[String]
-    activeShuffleKeys.asScala.foreach { shuffleKey =>
-      val (appId, shuffleId) = Utils.splitShuffleKey(shuffleKey)
+    // Older workers use these keys to build deletion paths without validating the application ID.
+    for {
+      shuffleKey <- activeShuffleKeys.asScala
+      (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
+    } {
       val shuffleIds = statusSystem.registeredAppAndShuffles.get(appId)
       if (shuffleIds == null || !shuffleIds.contains(shuffleId)) {
         expiredShuffleKeys.add(shuffleKey)
@@ -1234,13 +1287,22 @@ private[celeborn] class Master(
   }
 
   def handleApplicationLost(context: RpcCallContext, appId: String, requestId: String): Unit = {
+    val validStorageId =
+      try {
+        Utils.validateApplicationId(appId)
+        true
+      } catch {
+        case e: IllegalArgumentException if context == null =>
+          logWarning("Retiring an application with an invalid recovered storage identifier.", e)
+          false
+      }
     nonEagerHandler.submit(new Runnable {
       override def run(): Unit = {
         workersAssignedToApp.remove(appId)
         statusSystem.handleAppLost(appId, requestId)
         quotaManager.handleAppLost(appId)
         logInfo(s"Removed application $appId")
-        if (remoteStorageDirs.isDefined) {
+        if (validStorageId && remoteStorageDirs.isDefined) {
           checkAndCleanExpiredAppDirsOnDFS(appId)
         }
         if (context != null) {
@@ -1251,6 +1313,9 @@ private[celeborn] class Master(
   }
 
   private def checkAndCleanExpiredAppDirsOnDFS(expiredDir: String = ""): Unit = {
+    if (expiredDir.nonEmpty) {
+      Utils.validateApplicationId(expiredDir)
+    }
     if (hadoopFs == null) {
       try {
         hadoopFs = CelebornHadoopUtils.getHadoopFS(conf)
@@ -1318,22 +1383,41 @@ private[celeborn] class Master(
       requestId: String,
       shouldResponse: Boolean,
       clientMetrics: util.Map[String, ClientMetric],
-      metricLabels: util.Map[String, String]): Unit = {
-    val (clientGauges, clientMetricLabels) =
+      metricLabels: util.Map[String, String],
+      terminal: Boolean): Unit = {
+    val (clientGauges, clientCounters, clientMetricLabels) =
       if (masterClientMetricsEnabled && !metricLabels.isEmpty) {
         val gauges = new util.HashMap[String, java.lang.Long]()
+        val counters = new util.HashMap[String, java.lang.Long]()
         clientMetrics.asScala.foreach { case (name, metric) =>
           metric.metricType match {
             case MetricType.Gauge => gauges.put(name, metric.value)
+            case MetricType.Counter => counters.put(name, metric.value)
           }
         }
-        (gauges, metricLabels)
+        (gauges, counters, metricLabels)
       } else {
         (
           Collections.emptyMap[String, java.lang.Long](),
+          Collections.emptyMap[String, java.lang.Long](),
           Collections.emptyMap[String, String]())
       }
-    statusSystem.handleAppHeartbeat(
+    val applyHeartbeat: (
+        String,
+        Long,
+        Long,
+        Long,
+        Long,
+        util.Map[String, java.lang.Long],
+        util.Map[String, java.lang.Long],
+        Long,
+        util.Map[String, java.lang.Long],
+        util.Map[String, java.lang.Long],
+        util.Map[String, String],
+        String) => Unit =
+      if (terminal) statusSystem.handleTerminalAppHeartbeat _
+      else statusSystem.handleAppHeartbeat _
+    applyHeartbeat(
       appId,
       totalWritten,
       fileCount,
@@ -1343,6 +1427,7 @@ private[celeborn] class Master(
       applicationFallbackCounts,
       System.currentTimeMillis(),
       clientGauges,
+      clientCounters,
       clientMetricLabels,
       requestId)
 
@@ -1717,6 +1802,7 @@ private[celeborn] class Master(
 
   override def stop(exitKind: Int): Unit = synchronized {
     if (!stopped) {
+      stopping = true
       logInfo("Stopping Master")
       // Transfer Raft leadership before shutting down so other masters can
       // immediately take over without waiting for heartbeat timeout.

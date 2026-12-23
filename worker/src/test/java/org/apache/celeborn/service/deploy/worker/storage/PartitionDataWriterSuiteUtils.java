@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.StampedLock;
 
 import scala.Function0;
 import scala.Tuple4;
@@ -31,6 +32,7 @@ import org.mockito.Mockito;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.DiskFileInfo;
+import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.MapFileMeta;
 import org.apache.celeborn.common.meta.MemoryFileInfo;
 import org.apache.celeborn.common.meta.ReduceFileMeta;
@@ -41,11 +43,15 @@ import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.service.deploy.worker.WorkerSource;
 
 public class PartitionDataWriterSuiteUtils {
-  public static File getTemporaryFile(File tempDir) throws IOException {
-    String filename = UUID.randomUUID().toString();
-    File temporaryFile = new File(tempDir, filename);
-    temporaryFile.createNewFile();
-    return temporaryFile;
+  private static DiskFileInfo reserveFile(File dir, UserIdentifier user, CelebornConf conf) {
+    return new LocalFileReservation(
+        user,
+        true,
+        new ReduceFileMeta(conf.shuffleChunkSize()),
+        new File(dir, UUID.randomUUID().toString()).getAbsolutePath(),
+        new DiskInfo("/", Long.MAX_VALUE, 0L, 0L, 0L, StorageInfo.Type.HDD),
+        dir,
+        new LocalFileReservation.Shuffle(new StampedLock()));
   }
 
   public static StorageManager prepareDiskFileTestEnvironment(
@@ -57,8 +63,8 @@ public class PartitionDataWriterSuiteUtils {
       StoragePolicy storagePolicy,
       PartitionDataWriterContext context)
       throws IOException {
-    File file = getTemporaryFile(tempDir);
-    DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, conf);
+    context.setWorkingDir(tempDir);
+    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, conf);
 
     AtomicInteger numPendingWriters = new AtomicInteger();
     FlushNotifier flushNotifier = new FlushNotifier();
@@ -74,7 +80,7 @@ public class PartitionDataWriterSuiteUtils {
     Mockito.doAnswer(
             invocation ->
                 new Tuple4<MemoryFileInfo, Flusher, DiskFileInfo, File>(
-                    null, flusher, fileInfo, file))
+                    null, flusher, fileInfo, tempDir))
         .when(storageManager)
         .createFile(Mockito.any(), Mockito.anyBoolean());
     Mockito.doAnswer(invocation -> storagePolicy).when(storageManager).storagePolicy();
@@ -171,8 +177,8 @@ public class PartitionDataWriterSuiteUtils {
 
     File tempDir = Files.createTempDirectory(null).toFile();
     tempDir.deleteOnExit();
-    File file = getTemporaryFile(tempDir);
-    DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, celebornConf);
+    writerContext.setWorkingDir(tempDir);
+    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, celebornConf);
     if (!reduceMeta) {
       fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
     }
@@ -204,7 +210,7 @@ public class PartitionDataWriterSuiteUtils {
                     memoryFileInfo, null, null, null);
               } else {
                 return new Tuple4<MemoryFileInfo, Flusher, DiskFileInfo, File>(
-                    null, flusher, fileInfo, file);
+                    null, flusher, fileInfo, tempDir);
               }
             })
         .when(storageManager)

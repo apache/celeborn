@@ -27,6 +27,7 @@ import org.apache.commons.lang3.tuple.Pair;
 
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.CommitMetadata;
+import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.util.JavaUtils;
 
@@ -79,7 +80,15 @@ public class PushState {
   }
 
   public void removeBatch(int batchId, String hostAndPushPort) {
-    inFlightRequestTracker.removeBatch(batchId, hostAndPushPort);
+    try {
+      inFlightRequestTracker.removeBatch(batchId, hostAndPushPort);
+    } catch (Throwable t) {
+      exception.compareAndSet(
+          null,
+          new CelebornIOException(
+              "Failed to remove batch " + batchId + " for " + hostAndPushPort, t));
+      throw t;
+    }
   }
 
   public InFlightRequestTracker getInFlightRequestTracker() {

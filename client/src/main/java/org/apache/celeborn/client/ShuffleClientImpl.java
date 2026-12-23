@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import scala.Tuple2;
 import scala.Tuple3;
@@ -362,7 +363,8 @@ public class ShuffleClientImpl extends ShuffleClient {
       PushState pushState,
       ReviveRequest request,
       int remainReviveTimes,
-      long dueTime) {
+      long dueTime,
+      AtomicBoolean batchRemovalStarted) {
     int mapId = request.mapId;
     int attemptId = request.attemptId;
     PartitionLocation loc = request.loc;
@@ -390,7 +392,9 @@ public class ShuffleClientImpl extends ShuffleClient {
           partitionId,
           batchId,
           loc);
-      pushState.removeBatch(batchId, loc.hostAndPushPort());
+      if (batchRemovalStarted.compareAndSet(false, true)) {
+        pushState.removeBatch(batchId, loc.hostAndPushPort());
+      }
     } else if (request.reviveStatus != StatusCode.SUCCESS.getValue()) {
       pushDataRpcResponseCallback.onFailure(
           new CelebornIOException(
@@ -481,6 +485,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     private final int attemptId;
     private final int groupId;
     private final StatusCode cause;
+    private Runnable retryOnFailure;
 
     MergedRetry(
         PushState state, int shuffleId, int mapId, int attemptId, int groupId, StatusCode cause) {
@@ -500,14 +505,16 @@ public class ShuffleClientImpl extends ShuffleClient {
     void start(ArrayList<DataBatch> batches, int remaining, long delayMs) {
       int bytes = batches.stream().mapToInt(batch -> batch.body.length).sum();
       tracker.beginMergedRevive(groupId, batches.get(0).loc.hostAndPushPort(), bytes);
-      revive(batches, bytes, remaining, delayMs);
+      revive(batches, bytes, remaining, delayMs, true);
     }
 
-    private void revive(ArrayList<DataBatch> batches, int bytes, int remaining, long delayMs) {
+    private void revive(
+        ArrayList<DataBatch> batches, int bytes, int remaining, long delayMs, boolean initial) {
       if (!active()) {
         abortRevive(bytes, null);
         return;
       }
+      AtomicBoolean claimed = new AtomicBoolean();
       try {
         ReviveRequest[] requests =
             addAndGetReviveRequests(shuffleId, mapId, attemptId, batches, cause);
@@ -516,13 +523,37 @@ public class ShuffleClientImpl extends ShuffleClient {
           pending.put(requests[i], batches.get(i));
         }
         long timeout = conf.clientRpcRequestPartitionLocationAskTimeout().duration().toNanos();
-        scheduleRetry(() -> poll(pending, bytes, remaining, retryNanoTime() + timeout), delayMs);
+        Runnable task =
+            () -> {
+              if (claimed.compareAndSet(false, true)) {
+                poll(pending, bytes, remaining, retryNanoTime() + timeout);
+              }
+            };
+        schedulePoll(task, claimed, bytes, delayMs, initial && cause == StatusCode.HARD_SPLIT);
       } catch (RuntimeException e) {
         abortRevive(bytes, e);
       }
     }
 
-    private void abortRevive(int bytes, Exception failure) {
+    private void schedulePoll(
+        Runnable task, AtomicBoolean claimed, int bytes, long delayMs, boolean allowFallback) {
+      try {
+        scheduleRetry(task, delayMs);
+      } catch (RuntimeException | Error e) {
+        // Thread creation can fail after enqueueing. The transport failure callback may
+        // reschedule the same poll, but only one task can take the pending entry.
+        if (allowFallback && e instanceof Error && !claimed.get()) {
+          retryOnFailure = () -> schedulePoll(task, claimed, bytes, delayMs, false);
+        } else if (claimed.compareAndSet(false, true)) {
+          abortRevive(bytes, e);
+        }
+        if (e instanceof Error) {
+          throw (Error) e;
+        }
+      }
+    }
+
+    private void abortRevive(int bytes, Throwable failure) {
       if (failure != null) {
         state.exception.compareAndSet(
             null, new CelebornIOException("Merged revive failed", failure));
@@ -600,7 +631,11 @@ public class ShuffleClientImpl extends ShuffleClient {
       }
       if (!failed.isEmpty()) {
         revive(
-            failed, failedBytes, remaining - 1, pushRetryBackoffMs(maxReviveTimes - remaining + 1));
+            failed,
+            failedBytes,
+            remaining - 1,
+            pushRetryBackoffMs(maxReviveTimes - remaining + 1),
+            false);
       }
       if (!ready.isEmpty()) {
         dispatch(ready, remaining, new HashMap<>());
@@ -684,7 +719,7 @@ public class ShuffleClientImpl extends ShuffleClient {
             // A previous connect may have outlived this location. Return the reservation
             // to pending without letting mapperEnd observe a gap.
             synchronized (tracker) {
-              tracker.removeBatch(id, address.getLeft());
+              state.removeBatch(id, address.getLeft());
               tracker.addPendingMergedRetry(address.getLeft(), batches.getTotalSize());
             }
           } else {
@@ -1349,6 +1384,19 @@ public class ShuffleClientImpl extends ShuffleClient {
             // own counter to grow the backoff.
             int hardSplitRetryTimes = 0;
             PartitionLocation latest = loc;
+            final AtomicBoolean batchRemovalStarted = new AtomicBoolean(false);
+            volatile Throwable hardSplitScheduleError;
+            AtomicBoolean hardSplitRetryClaimed;
+
+            private void completePush(ByteBuffer response) {
+              callback.onSuccess(response);
+              // Claim batch removal before updating in-flight counters. If removal partially
+              // succeeds and throws, the subsequent failure callback must neither remove the batch
+              // again nor retry the push.
+              if (batchRemovalStarted.compareAndSet(false, true)) {
+                pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
+              }
+            }
 
             @Override
             public void updateLatestPartition(PartitionLocation newloc) {
@@ -1384,8 +1432,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                     reviveManager.addRequest(reviveRequest);
                   }
                   pushState.onSuccess(latest.hostAndPushPort());
-                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
-                  callback.onSuccess(response);
+                  completePush(response);
                 } else if (reason == StatusCode.HARD_SPLIT.getValue()) {
                   logger.debug(
                       "Push data to {} hard split required for shuffle {} map {} attempt {} partition {} batch {}.",
@@ -1414,18 +1461,31 @@ public class ShuffleClientImpl extends ShuffleClient {
                           + conf.clientRpcRequestPartitionLocationAskTimeout()
                               .duration()
                               .toMillis();
-                  scheduleRetry(
-                      () ->
-                          submitRetryPushData(
-                              shuffleId,
-                              body,
-                              nextBatchId,
-                              this,
-                              pushState,
-                              reviveRequest,
-                              remainReviveTimes,
-                              dueTime),
-                      pushRetryBackoffMs(++hardSplitRetryTimes));
+                  // Share a single retry gate between the HARD_SPLIT task and any immediate
+                  // onFailure fallback if scheduleRetry throws after enqueueing the task.
+                  AtomicBoolean retryClaimed = new AtomicBoolean(false);
+                  try {
+                    scheduleRetry(
+                        () -> {
+                          if (retryClaimed.compareAndSet(false, true)) {
+                            submitRetryPushData(
+                                shuffleId,
+                                body,
+                                nextBatchId,
+                                this,
+                                pushState,
+                                reviveRequest,
+                                remainReviveTimes,
+                                dueTime,
+                                batchRemovalStarted);
+                          }
+                        },
+                        pushRetryBackoffMs(++hardSplitRetryTimes));
+                  } catch (Throwable t) {
+                    hardSplitRetryClaimed = retryClaimed;
+                    hardSplitScheduleError = t;
+                    throw t;
+                  }
                 } else if (reason == StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED.getValue()) {
                   logger.debug(
                       "Push data to {} primary congestion required for shuffle {} map {} attempt {} partition {} batch {}.",
@@ -1436,8 +1496,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                       partitionId,
                       nextBatchId);
                   pushState.onCongestControl(latest.hostAndPushPort());
-                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
-                  callback.onSuccess(response);
+                  completePush(response);
                 } else if (reason == StatusCode.PUSH_DATA_SUCCESS_REPLICA_CONGESTED.getValue()) {
                   logger.debug(
                       "Push data to {} replica congestion required for shuffle {} map {} attempt {} partition {} batch {}.",
@@ -1448,37 +1507,60 @@ public class ShuffleClientImpl extends ShuffleClient {
                       partitionId,
                       nextBatchId);
                   pushState.onCongestControl(latest.hostAndPushPort());
-                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
-                  callback.onSuccess(response);
+                  completePush(response);
                 } else {
                   // Publish MAP_ENDED before releasing capacity to a waiting push.
                   response.rewind();
                   pushState.onSuccess(latest.hostAndPushPort());
-                  callback.onSuccess(response);
-                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
+                  completePush(response);
                 }
               } else {
                 pushState.onSuccess(latest.hostAndPushPort());
-                pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
-                callback.onSuccess(response);
+                completePush(response);
               }
             }
 
             @Override
             public void onFailure(Throwable e) {
+              AtomicBoolean priorRetry = null;
+              if (hardSplitScheduleError == e) {
+                priorRetry = hardSplitRetryClaimed;
+                hardSplitScheduleError = null;
+                hardSplitRetryClaimed = null;
+              }
+              if (batchRemovalStarted.get() || (priorRetry != null && priorRetry.get())) {
+                logger.debug(
+                    "Ignoring failure after batch handling started for push batch {} to {} for shuffle {} map {} attempt {}.",
+                    nextBatchId,
+                    latest.hostAndPushPort(),
+                    shuffleId,
+                    mapId,
+                    attemptId,
+                    e);
+                return;
+              }
               if (dataPushFailureTrackingEnabled) {
                 pushState.recordFailedBatch(latest.getUniqueId(), mapId, attemptId, nextBatchId);
               }
               if (pushState.exception.get() != null) {
+                if (priorRetry != null) {
+                  priorRetry.set(true);
+                }
                 return;
               }
               if (e instanceof InterruptedException) {
+                if (priorRetry != null && !priorRetry.compareAndSet(false, true)) {
+                  return;
+                }
                 Thread.currentThread().interrupt();
                 callback.onFailure(e);
                 return;
               }
               StatusCode cause = getPushDataFailCause(e.getMessage());
               if (remainReviveTimes <= 0) {
+                if (priorRetry != null && !priorRetry.compareAndSet(false, true)) {
+                  return;
+                }
                 if (e instanceof CelebornIOException) {
                   callback.onFailure(e);
                 } else {
@@ -1507,8 +1589,11 @@ public class ShuffleClientImpl extends ShuffleClient {
                 long dueTime =
                     System.currentTimeMillis()
                         + conf.clientRpcRequestPartitionLocationAskTimeout().duration().toMillis();
+                AtomicBoolean retryClaimed =
+                    priorRetry != null ? priorRetry : new AtomicBoolean(false);
                 scheduleRetry(
-                    () ->
+                    () -> {
+                      if (retryClaimed.compareAndSet(false, true)) {
                         submitRetryPushData(
                             shuffleId,
                             body,
@@ -1517,10 +1602,18 @@ public class ShuffleClientImpl extends ShuffleClient {
                             pushState,
                             reviveRequest,
                             remainReviveTimes,
-                            dueTime),
+                            dueTime,
+                            batchRemovalStarted);
+                      }
+                    },
                     pushRetryBackoffMs(maxReviveTimes - remainReviveTimes));
               } else {
-                pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
+                if (priorRetry != null) {
+                  priorRetry.set(true);
+                }
+                if (batchRemovalStarted.compareAndSet(false, true)) {
+                  pushState.removeBatch(nextBatchId, latest.hostAndPushPort());
+                }
                 logger.info(
                     "Push data to {} failed but mapper already ended for shuffle {} map {} attempt {} partition {} batch {}, remain revive times {}.",
                     latest.hostAndPushPort(),
@@ -1761,6 +1854,13 @@ public class ShuffleClientImpl extends ShuffleClient {
     PushMergedData mergedData =
         new PushMergedData(PRIMARY_MODE, shuffleKey, partitionUniqueIds, offsets, buffer);
 
+    AtomicBoolean batchRemovalStarted = new AtomicBoolean(false);
+    Runnable removeBatch =
+        () -> {
+          if (batchRemovalStarted.compareAndSet(false, true)) {
+            pushState.removeBatch(groupedBatchId, hostPort);
+          }
+        };
     RpcResponseCallback callback =
         new RpcResponseCallback() {
           @Override
@@ -1779,8 +1879,10 @@ public class ShuffleClientImpl extends ShuffleClient {
                   .computeIfAbsent(shuffleId, (id) -> ConcurrentHashMap.newKeySet())
                   .add(mapId);
             }
-            // Publish MAP_ENDED before releasing capacity to a waiting flush.
-            pushState.removeBatch(groupedBatchId, hostPort);
+            // Claim batch removal before updating in-flight counters. If removal partially
+            // succeeds and throws, the subsequent failure callback must neither remove the batch
+            // again nor retry the push.
+            removeBatch.run();
           }
 
           @Override
@@ -1797,7 +1899,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                     Arrays.toString(batchIds),
                     remainReviveTimes);
             pushState.exception.compareAndSet(null, new CelebornIOException(errorMsg, e));
-            pushState.removeBatch(groupedBatchId, hostPort);
+            removeBatch.run();
             if (logger.isDebugEnabled()) {
               for (int i = 0; i < numBatches; i++) {
                 logger.debug(
@@ -1817,6 +1919,22 @@ public class ShuffleClientImpl extends ShuffleClient {
 
     RpcResponseCallback wrappedCallback =
         new RpcResponseCallback() {
+          private ArrayList<DataBatches.DataBatch> failedBatchesToRetry = batches;
+          private MergedRetry hardSplitRetry;
+
+          private void retry(StatusCode cause, int remaining, long delayMs) {
+            // The handoff removes the parent before scheduling. A subsequent failure callback
+            // must not transfer it to pending a second time.
+            if (batchRemovalStarted.compareAndSet(false, true)) {
+              MergedRetry retry =
+                  new MergedRetry(pushState, shuffleId, mapId, attemptId, groupedBatchId, cause);
+              if (cause == StatusCode.HARD_SPLIT) {
+                hardSplitRetry = retry;
+              }
+              retry.start(failedBatchesToRetry, remaining, delayMs);
+            }
+          }
+
           @Override
           public void onSuccess(ByteBuffer response) {
             byte reason = response.get();
@@ -1892,6 +2010,9 @@ public class ShuffleClientImpl extends ShuffleClient {
                 pushState.onSuccess(hostPort);
                 callback.onSuccess(ByteBuffer.wrap(new byte[] {StatusCode.SOFT_SPLIT.getValue()}));
               } else {
+                // Only batches requiring resubmit may be marked failed or retried if scheduling
+                // throws; other batches in the merged push were already accepted by the worker.
+                failedBatchesToRetry = batchesNeedResubmit;
                 if (dataPushFailureTrackingEnabled && pushReplicateEnabled) {
                   for (DataBatches.DataBatch resubmitBatch : batchesNeedResubmit) {
                     pushState.recordFailedBatch(
@@ -1899,14 +2020,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                   }
                 }
                 // HARD_SPLIT does not consume a revive attempt. Keep its initial jittered delay.
-                new MergedRetry(
-                        pushState,
-                        shuffleId,
-                        mapId,
-                        attemptId,
-                        groupedBatchId,
-                        StatusCode.HARD_SPLIT)
-                    .start(batchesNeedResubmit, remainReviveTimes, pushRetryBackoffMs(1));
+                retry(StatusCode.HARD_SPLIT, remainReviveTimes, pushRetryBackoffMs(1));
               }
             } else if (reason == StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED.getValue()) {
               logger.debug(
@@ -1943,13 +2057,31 @@ public class ShuffleClientImpl extends ShuffleClient {
 
           @Override
           public void onFailure(Throwable e) {
+            Runnable pending = hardSplitRetry == null ? null : hardSplitRetry.retryOnFailure;
+            if (batchRemovalStarted.get() && pending == null) {
+              logger.debug(
+                  "Ignoring failure after batch handling started for push merged batch {} to {} for shuffle {} map {} attempt {}.",
+                  groupedBatchId,
+                  addressPair,
+                  shuffleId,
+                  mapId,
+                  attemptId,
+                  e);
+              return;
+            }
             if (dataPushFailureTrackingEnabled) {
-              for (int i = 0; i < numBatches; i++) {
-                pushState.recordFailedBatch(partitionUniqueIds[i], mapId, attemptId, batchIds[i]);
+              for (DataBatches.DataBatch batch : failedBatchesToRetry) {
+                pushState.recordFailedBatch(
+                    batch.loc.getUniqueId(), mapId, attemptId, batch.batchId);
               }
             }
+            if (pending != null) {
+              hardSplitRetry.retryOnFailure = null;
+              pending.run();
+              return;
+            }
             if (pushState.exception.get() != null) {
-              pushState.removeBatch(groupedBatchId, hostPort);
+              removeBatch.run();
               return;
             }
             if (e instanceof InterruptedException) {
@@ -1978,13 +2110,12 @@ public class ShuffleClientImpl extends ShuffleClient {
                 remainReviveTimes,
                 e);
             if (!mapperEnded(shuffleId, mapId)) {
-              new MergedRetry(pushState, shuffleId, mapId, attemptId, groupedBatchId, cause)
-                  .start(
-                      batches,
-                      remainReviveTimes - 1,
-                      pushRetryBackoffMs(maxReviveTimes - (remainReviveTimes - 1)));
+              retry(
+                  cause,
+                  remainReviveTimes - 1,
+                  pushRetryBackoffMs(maxReviveTimes - (remainReviveTimes - 1)));
             } else {
-              pushState.removeBatch(groupedBatchId, hostPort);
+              removeBatch.run();
               logger.info(
                   "Push merged data to {} failed but mapper already ended for shuffle {} map {} attempt {} partition {} groupedBatch {} batch {}, remain revive times {}.",
                   hostPort,
@@ -2008,7 +2139,7 @@ public class ShuffleClientImpl extends ShuffleClient {
           TransportClient client = dataClientFactory.createClient(host, port);
           // Creating a connection may have outlived this map attempt.
           if (!isPushActive(pushState, shuffleId, mapId, attemptId)) {
-            pushState.removeBatch(groupedBatchId, hostPort);
+            removeBatch.run();
             return;
           }
           submitted = true;

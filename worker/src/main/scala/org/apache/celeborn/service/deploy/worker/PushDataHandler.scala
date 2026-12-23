@@ -254,25 +254,31 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
       return
     }
 
-    val splitStatus = checkDiskFullAndSplit(fileWriter, isPrimary)
+    if (!fileWriter.tryIncrementPendingWrites()) {
+      val fileInfo = fileWriter.getCurrentFileInfo
+      logWarning(
+        s"[handlePushData] FileWriter is closing or already closed! File path ${fileInfo.getFilePath} " +
+          s"length ${fileInfo.getFileLength}")
+      callbackWithTimer.onSuccess(ByteBuffer.wrap(Array[Byte](StatusCode.HARD_SPLIT.getValue)))
+      return
+    }
+
+    // Admission precedes split checks, which can acquire the writer monitor for memory files.
+    val splitStatus =
+      try {
+        checkDiskFullAndSplit(fileWriter, isPrimary)
+      } catch {
+        case t: Throwable =>
+          fileWriter.decrementPendingWrites()
+          throw t
+      }
     if (splitStatus == StatusCode.HARD_SPLIT) {
+      fileWriter.decrementPendingWrites()
       workerSource.incCounter(WorkerSource.WRITE_DATA_HARD_SPLIT_COUNT)
       callbackWithTimer.onSuccess(ByteBuffer.wrap(Array[Byte](StatusCode.HARD_SPLIT.getValue)))
       return
     } else if (splitStatus == StatusCode.SOFT_SPLIT) {
       softSplit = true
-    }
-
-    fileWriter.incrementPendingWrites()
-
-    if (fileWriter.isClosed) {
-      val fileInfo = fileWriter.getCurrentFileInfo
-      logWarning(
-        s"[handlePushData] FileWriter is already closed! File path ${fileInfo.getFilePath} " +
-          s"length ${fileInfo.getFileLength}")
-      callbackWithTimer.onSuccess(ByteBuffer.wrap(Array[Byte](StatusCode.HARD_SPLIT.getValue)))
-      fileWriter.decrementPendingWrites()
-      return
     }
     val writePromise = Promise[Array[StatusCode]]()
     // for primary, send data to replica
@@ -342,20 +348,29 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             }
 
             override def onFailure(e: Throwable): Unit = {
+              if (callbackWithTimer.hasResponded) {
+                logDebug(
+                  s"Ignoring replication failure after push response was sent for shuffle: $shuffleKey, partitionLocation: $location",
+                  e)
+                return
+              }
               logError(
                 s"PushData replication failed for shuffle: $shuffleKey, partitionLocation: $location",
                 e)
               // 1. Throw PUSH_DATA_WRITE_FAIL_REPLICA by replica peer worker
               // 2. Throw PUSH_DATA_TIMEOUT_REPLICA by TransportResponseHandler
               // 3. Throw IOException by channel, convert to PUSH_DATA_CONNECTION_EXCEPTION_REPLICA
-              if (e.getMessage.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
+              val errorMsg = e.getMessage
+              if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_WRITE_FAIL_COUNT)
                 callbackWithTimer.onFailure(e)
-              } else if (e.getMessage.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
+              } else if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
                 unavailablePeers.put(peerWorker, System.currentTimeMillis())
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_TIMEOUT_COUNT)
                 callbackWithTimer.onFailure(e)
-              } else if (ExceptionUtils.connectFail(e.getMessage)) {
+              } else if (ExceptionUtils.connectFail(errorMsg)) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_CONNECTION_EXCEPTION_COUNT)
                 callbackWithTimer.onFailure(
                   new CelebornIOException(StatusCode.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA))
@@ -571,25 +586,40 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
 
     var fileWriterIndex = 0
     val totalFileWriters = fileWriters.length
-    while (fileWriterIndex < totalFileWriters) {
-      val fileWriter = fileWriters(fileWriterIndex)
-      if (fileWriter == null) {
-        if (!pushMergedDataCallback.isHardSplitPartition(fileWriterIndex)) {
-          pushMergedDataCallback.onFailure(
-            new CelebornIOException(s"Partition $fileWriterIndex's fileWriter not found," +
-              s" but it hasn't been identified in the previous validation step."))
-          return
+    var currentAdmitted = false
+    var admissionsCancelled = false
+    def cancelAdmittedWrites(processed: Int, includeCurrent: Boolean): Unit = {
+      var index = 0
+      while (index < processed) {
+        if (fileWriters(index) != null && !pushMergedDataCallback.isHardSplitPartition(index)) {
+          fileWriters(index).decrementPendingWrites()
         }
-      } else {
-        if (fileWriter.isClosed) {
-          val fileInfo = fileWriter.getCurrentFileInfo
-          logWarning(
-            s"[handlePushMergedData] FileWriter is already closed! File path ${fileInfo.getFilePath} " +
-              s"length ${fileInfo.getFileLength}")
+        index += 1
+      }
+      if (includeCurrent) {
+        fileWriters(processed).decrementPendingWrites()
+      }
+    }
+    try {
+      while (fileWriterIndex < totalFileWriters) {
+        val fileWriter = fileWriters(fileWriterIndex)
+        if (fileWriter == null) {
+          if (!pushMergedDataCallback.isHardSplitPartition(fileWriterIndex)) {
+            cancelAdmittedWrites(fileWriterIndex, currentAdmitted)
+            admissionsCancelled = true
+            pushMergedDataCallback.onFailure(
+              new CelebornIOException(s"Partition $fileWriterIndex's fileWriter not found," +
+                s" but it hasn't been identified in the previous validation step."))
+            return
+          }
+        } else if (!fileWriter.tryIncrementPendingWrites()) {
           pushMergedDataCallback.addSplitPartition(fileWriterIndex, StatusCode.HARD_SPLIT)
         } else {
+          currentAdmitted = true
           val splitStatus = checkDiskFullAndSplit(fileWriter, isPrimary)
           if (splitStatus == StatusCode.HARD_SPLIT) {
+            fileWriter.decrementPendingWrites()
+            currentAdmitted = false
             logDebug(
               s"return hard split for shuffle $shuffleKey map $mapId attempt $attemptId; " +
                 s"see the CheckDiskFullAndSplit log for the cause")
@@ -599,11 +629,15 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             pushMergedDataCallback.addSplitPartition(fileWriterIndex, StatusCode.SOFT_SPLIT)
           }
         }
-        if (!pushMergedDataCallback.isHardSplitPartition(fileWriterIndex)) {
-          fileWriter.incrementPendingWrites()
-        }
+        fileWriterIndex += 1
+        currentAdmitted = false
       }
-      fileWriterIndex += 1
+    } catch {
+      case t: Throwable =>
+        if (!admissionsCancelled) {
+          cancelAdmittedWrites(fileWriterIndex, currentAdmitted)
+        }
+        throw t
     }
 
     val hardSplitIndexes = pushMergedDataCallback.getHardSplitIndexes
@@ -726,20 +760,29 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             }
 
             override def onFailure(e: Throwable): Unit = {
+              if (callbackWithTimer.hasResponded) {
+                logDebug(
+                  s"Ignoring replication failure after merged push response was sent for shuffle: $shuffleKey, partitionLocation: $location",
+                  e)
+                return
+              }
               logError(
                 s"PushMergedData replicate failed for shuffle: $shuffleKey, partitionLocation: $location",
                 e)
               // 1. Throw PUSH_DATA_WRITE_FAIL_REPLICA by replica peer worker
               // 2. Throw PUSH_DATA_TIMEOUT_REPLICA by TransportResponseHandler
               // 3. Throw IOException by channel, convert to PUSH_DATA_CONNECTION_EXCEPTION_REPLICA
-              if (e.getMessage.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
+              val errorMsg = e.getMessage
+              if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_WRITE_FAIL_COUNT)
                 pushMergedDataCallback.onFailure(e)
-              } else if (e.getMessage.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
+              } else if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
                 unavailablePeers.put(peerWorker, System.currentTimeMillis())
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_TIMEOUT_COUNT)
                 pushMergedDataCallback.onFailure(e)
-              } else if (ExceptionUtils.connectFail(e.getMessage)) {
+              } else if (ExceptionUtils.connectFail(errorMsg)) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_CONNECTION_EXCEPTION_COUNT)
                 pushMergedDataCallback.onFailure(
                   new CelebornIOException(StatusCode.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA))
@@ -873,15 +916,36 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
       callback: RpcResponseCallback)
     extends RpcResponseCallback {
     source.startTimer(metricName, key)
+    // Claim response delivery via CAS before invoking the callback; roll back if sending itself
+    // throws, but keep it set if stopTimer throws afterward so no duplicate failure is sent.
+    private val responseSent = new AtomicBoolean(false)
+
+    def hasResponded: Boolean = responseSent.get()
 
     override def onSuccess(response: ByteBuffer): Unit = {
-      callback.onSuccess(response)
-      source.stopTimer(metricName, key)
+      if (responseSent.compareAndSet(false, true)) {
+        try {
+          callback.onSuccess(response)
+        } catch {
+          case t: Throwable =>
+            responseSent.set(false)
+            throw t
+        }
+        source.stopTimer(metricName, key)
+      }
     }
 
     override def onFailure(e: Throwable): Unit = {
-      callback.onFailure(e)
-      source.stopTimer(metricName, key)
+      if (responseSent.compareAndSet(false, true)) {
+        try {
+          callback.onFailure(e)
+        } catch {
+          case t: Throwable =>
+            responseSent.set(false)
+            throw t
+        }
+        source.stopTimer(metricName, key)
+      }
     }
   }
 
@@ -1047,15 +1111,12 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
 
     // for mappartition we will not check whether disk full or split partition
 
-    fileWriter.incrementPendingWrites()
-
-    if (fileWriter.isClosed) {
+    if (!fileWriter.tryIncrementPendingWrites()) {
       val fileInfo = fileWriter.getCurrentFileInfo
       logWarning(
-        s"[handleMapPartitionPushData] FileWriter is already closed! File path ${fileInfo.getFilePath} " +
+        s"[handleMapPartitionPushData] FileWriter is closing or already closed! File path ${fileInfo.getFilePath} " +
           s"length ${fileInfo.getFileLength}")
       callback.onFailure(new CelebornIOException("File already closed!"))
-      fileWriter.decrementPendingWrites()
       return
     }
     val writePromise = Promise[Array[StatusCode]]()
@@ -1151,7 +1212,7 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             false)
       }
     } catch {
-      case _: Exception =>
+      case _: TransportMessage.UnknownMessageTypeException =>
         val msg = Message.decode(rpcRequest.body().nioByteBuffer())
         msg match {
           case p: PushDataHandShake =>

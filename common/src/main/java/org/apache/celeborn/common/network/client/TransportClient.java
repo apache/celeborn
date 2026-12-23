@@ -38,6 +38,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.network.buffer.NioManagedBuffer;
 import org.apache.celeborn.common.network.protocol.OneWayMessage;
+import org.apache.celeborn.common.network.protocol.OutboundPush;
 import org.apache.celeborn.common.network.protocol.PushData;
 import org.apache.celeborn.common.network.protocol.PushMergedData;
 import org.apache.celeborn.common.network.protocol.RpcRequest;
@@ -79,6 +80,7 @@ public class TransportClient implements Closeable {
   private final Channel channel;
   private final TransportResponseHandler handler;
   private volatile boolean timedOut;
+  private volatile boolean rejectedByFollower;
   @Nullable private String clientId;
 
   public TransportClient(Channel channel, TransportResponseHandler handler) {
@@ -224,7 +226,8 @@ public class TransportClient implements Closeable {
     handler.addPushRequest(requestId, info);
     pushData.requestId = requestId;
     PushChannelListener listener = new PushChannelListener(requestId, rpcSendoutCallback);
-    ChannelFuture channelFuture = channel.writeAndFlush(pushData).addListener(listener);
+    ChannelFuture channelFuture =
+        channel.writeAndFlush(new OutboundPush(pushData)).addListener(listener);
     info.setChannelFuture(channelFuture);
     return channelFuture;
   }
@@ -242,7 +245,8 @@ public class TransportClient implements Closeable {
     pushMergedData.requestId = requestId;
 
     PushChannelListener listener = new PushChannelListener(requestId);
-    ChannelFuture channelFuture = channel.writeAndFlush(pushMergedData).addListener(listener);
+    ChannelFuture channelFuture =
+        channel.writeAndFlush(new OutboundPush(pushMergedData)).addListener(listener);
     info.setChannelFuture(channelFuture);
     return channelFuture;
   }
@@ -298,24 +302,24 @@ public class TransportClient implements Closeable {
         new RpcResponseCallback() {
           @Override
           public void onSuccess(ByteBuffer response) {
-            try {
-              ByteBuffer copy = ByteBuffer.allocate(response.remaining());
-              copy.put(response);
-              // flip "copy" to make it readable
-              copy.flip();
-              callback.onSuccess(copy);
-              result.set(null);
-            } catch (Throwable t) {
-              logger.warn("Error in responding RPC callback", t);
-              callback.onFailure(t);
-              result.set(null);
-            }
+            ByteBuffer copy = ByteBuffer.allocate(response.remaining());
+            copy.put(response);
+            // flip "copy" to make it readable
+            copy.flip();
+            callback.onSuccess(copy);
+            result.set(null);
           }
 
           @Override
           public void onFailure(Throwable e) {
-            callback.onFailure(e);
-            result.set(null);
+            try {
+              callback.onFailure(e);
+              result.set(null);
+            } catch (Throwable t) {
+              TransportResponseHandler.addSuppressedIfDistinct(e, t);
+              result.setException(e);
+              throw t;
+            }
           }
         });
 
@@ -343,6 +347,15 @@ public class TransportClient implements Closeable {
    */
   public void removeRpcRequest(long requestId) {
     handler.removeRpcRequest(requestId);
+  }
+
+  /** Marks that a follower master rejected this connection's registration bootstrap. */
+  public void setRejectedByFollower() {
+    this.rejectedByFollower = true;
+  }
+
+  public boolean isRejectedByFollower() {
+    return rejectedByFollower;
   }
 
   /** Mark this channel as having timed out. */

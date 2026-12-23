@@ -30,7 +30,7 @@ import com.google.common.base.Preconditions.checkState
 import com.google.common.cache.{Cache, CacheBuilder}
 import com.google.common.collect.Sets
 
-import org.apache.celeborn.client.{ClientUtils, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
+import org.apache.celeborn.client.{CelebornClientSource, ClientUtils, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
 import org.apache.celeborn.client.CommitManager.CommittedPartitionInfo
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
@@ -142,11 +142,14 @@ class ReducePartitionCommitHandler(
     stageEndShuffleSet.contains(shuffleId)
   }
 
+  override private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean =
+    dataLostShuffleSet.contains(shuffleId)
+
   override def isStageDataLost(shuffleId: Int): Boolean = {
     if (mockShuffleLost) {
       mockShuffleLostShuffle == shuffleId
     } else {
-      dataLostShuffleSet.contains(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
+      isFinalCommitDataLost(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
     }
   }
 
@@ -198,35 +201,45 @@ class ReducePartitionCommitHandler(
   override def tryFinalCommit(
       shuffleId: Int,
       recordWorkerFailure: ShuffleFailedWorkers => Unit): Boolean = {
-    if (isStageEnd(shuffleId)) {
-      logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+    // Claim the shuffle before checking completion so a racing commit cannot finish
+    // and clear its in-process marker between the check and the claim.
+    if (!inProcessStageEndShuffleSet.add(shuffleId)) {
+      logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
       return false
-    } else {
-      inProcessStageEndShuffleSet.synchronized {
-        if (inProcessStageEndShuffleSet.contains(shuffleId)) {
-          logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
-          return false
-        } else {
-          inProcessStageEndShuffleSet.add(shuffleId)
-        }
-      }
     }
 
     try {
+      if (isStageEnd(shuffleId)) {
+        logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+        return false
+      }
+
       // ask allLocations workers holding partitions to commit files
       val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
-      val (dataLost, commitFailedWorkers) = handleFinalCommitFiles(shuffleId, allocatedWorkers)
-      recordWorkerFailure(commitFailedWorkers)
-      // reply
+      val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
+      val (dataLost, commitResult, commitFilesTimeMs) =
+        handleFinalCommitFiles(shuffleId, allocatedWorkers, shuffleCommittedInfo)
+      recordWorkerFailure(commitResult.commitFilesFailedWorkers)
       if (!dataLost) {
         logInfo(s"Succeed to handle stageEnd for $shuffleId.")
-        // record in stageEndShuffleSet
-        setStageEnd(shuffleId)
       } else {
         logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
-        dataLostShuffleSet.add(shuffleId)
-        // record in stageEndShuffleSet
+        if (dataLostShuffleSet.add(shuffleId) && lifecycleManager != null) {
+          lifecycleManager.incClientCounter(CelebornClientSource.SHUFFLE_DATA_LOST_COUNT)
+        }
+      }
+
+      // setStageEnd marks the shuffle complete before replying to waiting reducers.
+      // Finalize both the commit and fetch status even if a reply throws.
+      try {
         setStageEnd(shuffleId)
+      } finally {
+        lifecycleManager.onShuffleCommitted(
+          shuffleId,
+          commitFilesTimeMs,
+          shuffleCommittedInfo,
+          commitResult.primaryPartitionLocationMap.values(),
+          dataLost)
       }
       true
     } finally {
@@ -238,12 +251,12 @@ class ReducePartitionCommitHandler(
 
   private def handleFinalCommitFiles(
       shuffleId: Int,
-      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo])
-      : (Boolean, ShuffleFailedWorkers) = {
-    val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
-
+      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo],
+      shuffleCommittedInfo: ShuffleCommittedInfo): (Boolean, CommitResult, Long) = {
     // commit files
+    val commitFilesStart = System.nanoTime()
     val parallelCommitResult = parallelCommitFiles(shuffleId, allocatedWorkers, None)
+    val commitFilesTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - commitFilesStart)
 
     // check all inflight request complete
     waitInflightRequestComplete(shuffleCommittedInfo)
@@ -266,7 +279,7 @@ class ReducePartitionCommitHandler(
         lifecycleManager.releaseReplicaSlotsAsync(shuffleId, _))
     }
 
-    (dataLost, parallelCommitResult.commitFilesFailedWorkers)
+    (dataLost, parallelCommitResult, commitFilesTimeMs)
   }
 
   override def getUnhandledPartitionLocations(
@@ -479,7 +492,28 @@ class ReducePartitionCommitHandler(
       context: RpcCallContext,
       shuffleId: Int,
       serdeVersion: SerdeVersion): Unit = {
-    if (isStageDataLost(shuffleId)) {
+    val info =
+      if (lifecycleManager.hasShuffleMappingListener) committedPartitionInfo.get(shuffleId)
+      else null
+    if (info == null) {
+      sendReducerFileGroupResponse(context, shuffleId, serdeVersion, isStageDataLost(shuffleId))
+    } else {
+      val (sequence, dataLost) = info.synchronized {
+        val dataLost = isStageDataLost(shuffleId)
+        info.reducerResponseSequence += 1
+        (info.reducerResponseSequence, dataLost)
+      }
+      sendReducerFileGroupResponse(context, shuffleId, serdeVersion, dataLost)
+      lifecycleManager.reportReducerFileGroupResponse(shuffleId, info, sequence, dataLost)
+    }
+  }
+
+  private def sendReducerFileGroupResponse(
+      context: RpcCallContext,
+      shuffleId: Int,
+      serdeVersion: SerdeVersion,
+      dataLost: Boolean): Unit = {
+    if (dataLost) {
       context.reply(
         GetReducerFileGroupResponse(
           StatusCode.SHUFFLE_DATA_LOST,

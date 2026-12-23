@@ -19,24 +19,25 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{FileAlreadyExistsException, Files, Paths}
+import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, Paths}
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, RejectedExecutionException, ScheduledExecutorService, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import java.util.function.{BiConsumer, IntUnaryOperator}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
+import com.google.common.collect.{ConcurrentHashMultiset, MapMaker}
 import io.netty.buffer.ByteBufAllocator
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.hadoop.fs.permission.FsPermission
 
 import org.apache.celeborn.common.CelebornConf
-import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo, DiskInfo, DiskStatus, FileInfo, FileMeta, MapFileMeta, MemoryFileInfo, ReduceFileMeta, TimeWindow}
@@ -50,7 +51,7 @@ import org.apache.celeborn.service.deploy.worker._
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.MemoryPressureListener
 import org.apache.celeborn.service.deploy.worker.shuffledb.{DB, DBBackend, DBProvider}
-import org.apache.celeborn.service.deploy.worker.storage.StorageManager.hadoopFs
+import org.apache.celeborn.service.deploy.worker.storage.StorageManager.{canClean, hadoopFs, DiscardedFile}
 
 final private[worker] class StorageManager(conf: CelebornConf, workerSource: AbstractSource)
   extends ShuffleRecoverHelper with DeviceObserver with Logging with MemoryPressureListener {
@@ -65,6 +66,22 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   // (shuffleKey->(filename->DiskFileInfo))
   private val diskFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, DiskFileInfo]]()
+
+  // Only files that were unavailable at restart need a check on access. Weak identity keys
+  // follow the original metadata through replacement, release and shuffle expiry.
+  private val pendingLocalChecks =
+    new MapMaker().weakKeys().makeMap[DiskFileInfo, java.nio.file.Path]()
+
+  // Count each disk shuffle once, including distinct keys sharing a directory on a
+  // case-insensitive volume. A queued delete need not scan every active shuffle.
+  private val activeShuffleDirectories = ConcurrentHashMultiset.create[String]()
+
+  // (filePath->DiscardedFile) discarded files that could not be deleted. Deleted again before
+  // their path is reused, or when their shuffle expires.
+  @VisibleForTesting
+  private[storage] val undeletedDiscardedFiles =
+    JavaUtils.newConcurrentHashMap[String, DiscardedFile]()
+
   // (shuffleKey->(filename->MemoryFileInfo))
   val memoryFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, MemoryFileInfo]]()
@@ -116,6 +133,19 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   def healthyLocalWorkingDirs(): List[File] =
     localDisksSnapshot().filter(_.isHealthy).flatMap(_.dirs)
+
+  private val applicationDirectoryLock = new Object
+  private[worker] val localFileLocks = new LocalFileReservation.Locks
+  private val activeAppFileCreations = mutable.Map.empty[String, Int]
+  // Leave most of the reservation timeout for creating the file writers.
+  private val applicationDirectoryWaitNanos = TimeUnit.MILLISECONDS.toNanos(math.min(
+    1000L,
+    math.min(
+      conf.clientRpcReserveSlotsRpcTimeout.duration.toMillis,
+      conf.workerCreateWriterParallelTimeout) / 4))
+  @VisibleForTesting
+  private[storage] val applicationDirectoryCleanup =
+    new ApplicationDirectoryCleanup(applicationDirectoryLock)
 
   private val diskOperators: ConcurrentHashMap[String, ThreadPoolExecutor] = {
     val cleaners = JavaUtils.newConcurrentHashMap[String, ThreadPoolExecutor]()
@@ -304,6 +334,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       val recoverFile = new File(conf.workerGracefulShutdownRecoverPath, RECOVERY_FILE_NAME)
       this.db = DBProvider.initDB(dbBackend, recoverFile, CURRENT_VERSION, workerSource, conf)
       reloadAndCleanFileInfos(this.db)
+      if (!pendingLocalChecks.isEmpty) {
+        logWarning(s"Deferring validation of ${pendingLocalChecks.size()} unavailable local shuffle files until read.")
+      }
     } catch {
       case e: Exception =>
         throw new IllegalStateException(
@@ -344,26 +377,84 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   private def reloadAndCleanFileInfos(db: DB): Unit = {
     if (db != null) {
       val cache = JavaUtils.newConcurrentHashMap[String, UserIdentifier]()
+      val roots = localDisksSnapshot().flatMap(_.dirs).toSet
       val itr = db.iterator
-      itr.seek(SHUFFLE_KEY_PREFIX.getBytes(StandardCharsets.UTF_8))
-      while (itr.hasNext) {
-        val entry = itr.next
-        val key = new String(entry.getKey, StandardCharsets.UTF_8)
-        if (key.startsWith(SHUFFLE_KEY_PREFIX)) {
+      try {
+        val prefix = SHUFFLE_KEY_PREFIX + ";"
+        itr.seek(prefix.getBytes(StandardCharsets.UTF_8))
+        while (itr.hasNext) {
+          val entry = itr.next
+          val key = new String(entry.getKey, StandardCharsets.UTF_8)
+          if (!key.startsWith(prefix)) return
           val shuffleKey = parseDbShuffleKey(key)
           try {
-            val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
-            logDebug(s"Reload DB: $shuffleKey -> $files")
-            diskFileInfos.put(shuffleKey, files)
-            committedFileInfos.put(shuffleKey, files)
+            Utils.parseShuffleKeyForCleanup(shuffleKey) match {
+              case Some((appId, shuffleId)) =>
+                val files = PbSerDeUtils.fromPbFileInfoMap(entry.getValue, cache, mountPoints)
+                files.asScala.foreach { case (name, info) =>
+                  try checkRecoveredFile(roots, appId, shuffleId, name, info)
+                  catch {
+                    case NonFatal(e) =>
+                      files.remove(name)
+                      logWarning(s"Skipping file $name while recovering shuffle $shuffleKey.", e)
+                  }
+                }
+                if (!files.isEmpty) {
+                  activeShuffleDirectories.add(LocalFileReservation.directoryName(shuffleKey))
+                  diskFileInfos.put(shuffleKey, files)
+                  // New reservations are visible to the Worker before they are committed.
+                  committedFileInfos.put(shuffleKey, new ConcurrentHashMap(files))
+                }
+              case None =>
+                logWarning("Skipping a recovered shuffle with an invalid storage identifier.")
+            }
             db.delete(entry.getKey)
           } catch {
-            case exception: Exception =>
-              logError(s"Reload DB: $shuffleKey failed.", exception)
+            case NonFatal(e) => logError(s"Reload DB: $shuffleKey failed.", e)
           }
-        } else {
-          return
         }
+      } finally itr.close()
+    }
+  }
+
+  // Rebuild the same target as createDiskFile. A checkpoint cannot select a different
+  // storage root, application, shuffle or partition, even if that path exists.
+  private def checkRecoveredFile(
+      roots: Set[File],
+      appId: String,
+      shuffleId: Int,
+      name: String,
+      info: DiskFileInfo): Unit = {
+    Utils.validateShuffleFileName(name)
+    if (info.isDFS) {
+      val base = info.getStorageType match {
+        case Type.HDFS if hasHDFSStorage => hdfsDir
+        case Type.S3 if hasS3Storage => s3Dir
+        case Type.OSS if hasOssStorage => ossDir
+        case _ => throw new IOException("Unconfigured shuffle storage backend")
+      }
+      val dir = new Path(new Path(base, conf.workerWorkingDir), s"$appId/$shuffleId")
+      if (info.getFilePath != new Path(dir, name).toString) {
+        throw new IOException("Unexpected remote shuffle file path")
+      }
+    } else {
+      val path = info.getFile.toPath
+      if (!path.isAbsolute || path.getNameCount < 3) {
+        throw new IOException("Invalid local shuffle file path")
+      }
+      val root = path.getParent.getParent.getParent
+      if (!roots.contains(root.toFile) ||
+        info.getFilePath != root.resolve(appId).resolve(shuffleId.toString).resolve(
+          name).toString) {
+        throw new IOException("Unexpected local shuffle file path")
+      }
+      try LocalShuffleFileOperations.checkRecoveredFile(root, info)
+      catch {
+        case invalid: LocalShuffleFileOperations.InvalidStoragePathException => throw invalid
+        case e: IOException =>
+          // Keep the original checkpoint and expiry tracking when the disk is unavailable.
+          pendingLocalChecks.put(info, root)
+          logDebug(s"Deferring validation of ${info.getFilePath} until it is read.", e)
       }
     }
   }
@@ -399,8 +490,10 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 
   private val diskFileInfoMapFunc =
     new java.util.function.Function[String, ConcurrentHashMap[String, DiskFileInfo]]() {
-      override def apply(key: String): ConcurrentHashMap[String, DiskFileInfo] =
+      override def apply(key: String): ConcurrentHashMap[String, DiskFileInfo] = {
+        activeShuffleDirectories.add(LocalFileReservation.directoryName(key))
         JavaUtils.newConcurrentHashMap()
+      }
     }
 
   private val memoryFileInfoMapFunc =
@@ -470,6 +563,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
    * is that we send a little bit more requests to S3
    */
   def ensureS3DirectoryForShuffleKey(appId: String, shuffleId: Int): Unit = {
+    Utils.validateApplicationId(appId)
 
     ensureS3MultipartUploaderSharedState()
 
@@ -562,7 +656,137 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       writer)
   }
 
-  def getFileInfo(
+  /**
+   * Undoes createDiskFile and registerDiskFilePartitionWriter for a file that a memory file failed
+   * to be evicted to. The writer is still registered as a memory writer.
+   */
+  def unregisterDiskFilePartitionWriter(
+      writer: PartitionDataWriter,
+      workingDir: File,
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo): Unit = {
+    val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
+    if (shuffleDiskFileInfos != null) {
+      shuffleDiskFileInfos.remove(fileName, fileInfo)
+    }
+    if (fileInfo.isHdfs) {
+      hdfsWriters.remove(fileInfo.getFilePath, writer)
+    } else if (fileInfo.isS3) {
+      s3Writers.remove(fileInfo.getFilePath, writer)
+    } else if (fileInfo.isOSS) {
+      ossWriters.remove(fileInfo.getFilePath, writer)
+    } else {
+      // The writer still has its memory file, so it is unregistered by the path of this file.
+      deviceMonitor.unregisterFileWriter(writer, fileInfo.getFilePath)
+      val writers = workingDirWriters.get(workingDir)
+      if (writers != null) {
+        writers.remove(fileInfo.getFilePath, writer)
+      }
+    }
+  }
+
+  /** Undoes createDiskFile for a file that no writer took: forgets the file and deletes it. */
+  def discardCreatedDiskFile(
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo): Unit = {
+    val shuffleDiskFileInfos = diskFileInfos.get(shuffleKey)
+    if (shuffleDiskFileInfos != null) {
+      shuffleDiskFileInfos.remove(fileName, fileInfo)
+    }
+    DiscardedFile(shuffleKey, fileInfo).deleteOrKeep(this)
+  }
+
+  def keepUndeletedDiscardedFile(entry: DiscardedFile): Unit = {
+    undeletedDiscardedFiles.put(entry.fileInfo.getFilePath, entry)
+  }
+
+  // Never make a shared flusher or creator wait for the shuffle cleanup lock. Keep the entry
+  // available for same-name reuse and expiry even if the disk cleaner has stopped.
+  private[storage] def deferRollback(entry: DiscardedFile): Unit = {
+    val path = entry.fileInfo.getFilePath
+    undeletedDiscardedFiles.putIfAbsent(path, entry)
+    LocalFileReservation.requireReservation(entry.fileInfo).afterIndexClose {
+      val cleaner = diskOperators.get(DeviceInfo.getMountPoint(path, mountPoints))
+      if (cleaner != null) {
+        try cleaner.execute(() => Utils.tryLogNonFatalError(retryDelete(path, entry)))
+        catch {
+          case _: RejectedExecutionException =>
+            logDebug(s"Disk cleaner stopped before rolling back $path")
+        }
+      }
+    }
+  }
+
+  private def retryDeleteDiscardedFile(path: String): Unit = {
+    val entry = undeletedDiscardedFiles.get(path)
+    if (entry != null && !entry.fileInfo.isDFS) {
+      try retryDelete(path, entry)
+      catch {
+        case NonFatal(e) => throw new FileAlreadyExistsException(path).initCause(e)
+      }
+    }
+  }
+
+  private def retryDelete(path: String, entry: DiscardedFile): Unit = {
+    // Keep the reservation for a later sweep or same-name retry after the disk recovers.
+    if (entry.fileInfo.isDFS) {
+      entry.synchronized {
+        // Claim a shared path only once at expiry. Another Worker may reuse it afterwards.
+        if (undeletedDiscardedFiles.remove(path, entry)) entry.delete()
+      }
+    } else {
+      val mountPoint = DeviceInfo.getMountPoint(path, mountPoints)
+      if (!canClean(diskInfos.get(mountPoint))) return
+      LocalFileReservation.requireReservation(entry.fileInfo).withRetryCleanup {
+        if ((undeletedDiscardedFiles.get(path) eq entry) && canClean(diskInfos.get(mountPoint))) {
+          entry.delete()
+          undeletedDiscardedFiles.remove(path, entry)
+        }
+      }
+    }
+  }
+
+  private def retryDiscardedFiles(shouldRetry: DiscardedFile => Boolean): Unit = {
+    undeletedDiscardedFiles.asScala.foreach { case (path, entry) =>
+      if (shouldRetry(entry)) {
+        try retryDelete(path, entry)
+        catch {
+          case NonFatal(e) if entry.fileInfo.isDFS =>
+            logWarning(s"Failed to delete discarded file $path at shuffle expiry.", e)
+          case NonFatal(e) => logDebug(s"Discarded file $path still pending cleanup.", e)
+        }
+      }
+    }
+  }
+
+  def getFileInfo(shuffleKey: String, fileName: String): FileInfo = {
+    val info = registeredFileInfo(shuffleKey, fileName)
+    info match {
+      case disk: DiskFileInfo
+          if workerGracefulShutdown && !disk.isInstanceOf[LocalFileReservation] =>
+        val root = pendingLocalChecks.get(disk)
+        if (root != null) {
+          try LocalShuffleFileOperations.checkRecoveredFile(root, disk)
+          catch {
+            case e: LocalShuffleFileOperations.InvalidStoragePathException =>
+              logWarning(s"Rejected recovered shuffle file ${disk.getFilePath}: ${e.getMessage}")
+              return null
+            case e: IOException =>
+              logDebug(s"Cannot validate recovered shuffle file ${disk.getFilePath}.", e)
+              return null
+          }
+          // Expiry or a new writer can replace the entry while the disk check is in progress.
+          if (registeredFileInfo(shuffleKey, fileName) ne disk) return null
+          pendingLocalChecks.remove(disk)
+        }
+      case _ =>
+    }
+    info
+  }
+
+  private def registeredFileInfo(
       shuffleKey: String,
       fileName: String): FileInfo = {
     val memoryShuffleMap = memoryFileInfos.get(shuffleKey)
@@ -573,15 +797,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       }
     }
 
-    val diskShuffleMap = diskFileInfos.get(shuffleKey)
-    if (diskShuffleMap != null) {
-      val diskFileInfo = diskShuffleMap.get(fileName)
-      if (diskFileInfo != null) {
-        return diskFileInfo
-      }
-    }
+    getDiskFileInfo(shuffleKey, fileName)
+  }
 
-    null
+  private[storage] def getDiskFileInfo(shuffleKey: String, fileName: String): DiskFileInfo = {
+    val files = diskFileInfos.get(shuffleKey)
+    if (files == null) null else files.get(fileName)
   }
 
   // The writer ignores delete failures and is destroyed only once, so check and retry here.
@@ -643,13 +864,23 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 
   def cleanFile(shuffleKey: String, fileName: String): Unit = {
-    getFileInfo(shuffleKey, fileName) match {
+    registeredFileInfo(shuffleKey, fileName) match {
       case info: DiskFileInfo if info.isHdfs =>
         // Untrack only after the delete succeeds, so a retry or shuffle expiry can still delete it.
         cleanFileInternal(shuffleKey, info, failOnHdfsDeleteError = true)
         removeFileInfo(shuffleKey, fileName)
       case _ =>
         cleanFileInternal(shuffleKey, removeFileInfo(shuffleKey, fileName))
+    }
+  }
+
+  private[worker] def rollbackPartitionWriter(
+      shuffleKey: String,
+      fileName: String,
+      writer: PartitionDataWriter): Unit = writer.synchronized {
+    // Use the writer's current tier and only clean up the file owned by this reservation.
+    if (registeredFileInfo(shuffleKey, fileName) eq writer.getCurrentFileInfo) {
+      cleanFile(shuffleKey, fileName)
     }
   }
 
@@ -660,6 +891,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     if (fileInfo == null) return false
     var isDfsExpired = false
     fileInfo match {
+      case info: DiskFileInfo if pendingLocalChecks.containsKey(info) => return false
       case info: DiskFileInfo =>
         if (info.isHdfs) {
           isDfsExpired = true
@@ -685,16 +917,18 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
               s"Destroy FileWriter $ossFileWriter caused by shuffle $shuffleKey expired."))
             ossWriters.remove(info.getFilePath)
           }
-        } else {
+        } else if (info.isInstanceOf[LocalFileReservation]) {
           val workingDir =
             info.getFile.getParentFile.getParentFile.getParentFile
           val writers = workingDirWriters.get(workingDir)
           if (writers != null) {
             val fileWriter = writers.get(info.getFilePath)
-            if (fileWriter != null) {
+            // A replacement can register at the same path. Construction and eviction install
+            // the disk tier under the writer monitor after registering the writer.
+            if (fileWriter != null && fileWriter.synchronized(fileWriter.getDiskFileInfo eq info)) {
               fileWriter.destroy(new IOException(
                 s"Destroy FileWriter $fileWriter caused by shuffle $shuffleKey expired."))
-              writers.remove(info.getFilePath)
+              writers.remove(info.getFilePath, fileWriter)
             }
           }
         }
@@ -711,26 +945,26 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   def cleanupExpiredShuffleKey(
       expiredShuffleKeys: util.HashSet[String],
       cleanDB: Boolean = true): Unit = {
-    expiredShuffleKeys.asScala.foreach { shuffleKey =>
+    for {
+      shuffleKey <- expiredShuffleKeys.asScala
+      (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
+    } {
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
-      if (diskFileInfos.containsKey(shuffleKey)) {
-        val removedFileInfos = diskFileInfos.remove(shuffleKey)
+      retryDiscardedFiles(_.shuffleKey == shuffleKey)
+      val removedFileInfos = diskFileInfos.remove(shuffleKey)
+      if (removedFileInfos != null) {
+        activeShuffleDirectories.remove(LocalFileReservation.directoryName(shuffleKey))
         val expireStorageTypes = mutable.Set[StorageInfo.Type]()
-        if (removedFileInfos != null) {
-          removedFileInfos.asScala.foreach {
-            case (_, fileInfo) =>
-              if (cleanFileInternal(shuffleKey, fileInfo)) {
-                expireStorageTypes.add(fileInfo.getStorageType)
-              }
-          }
+        removedFileInfos.asScala.foreach {
+          case (_, fileInfo) =>
+            if (cleanFileInternal(shuffleKey, fileInfo)) {
+              expireStorageTypes.add(fileInfo.getStorageType)
+            }
         }
-        val (appId, shuffleId) = Utils.splitShuffleKey(shuffleKey)
-        localDisksSnapshot().filter(diskInfo =>
-          diskInfo.status == DiskStatus.HEALTHY
-            || diskInfo.status == DiskStatus.HIGH_DISK_USAGE).foreach { diskInfo =>
-          diskInfo.dirs.foreach { dir =>
-            val file = new File(dir, s"$appId/$shuffleId")
-            deleteDirectory(file, diskOperators.get(diskInfo.mountPoint))
+        localDisksSnapshot().filter(canClean).foreach { diskInfo =>
+          Option(diskOperators.get(diskInfo.mountPoint)).foreach { executor =>
+            diskInfo.dirs.foreach(dir =>
+              deleteShuffleDirectory(dir, appId, shuffleId, diskInfo, executor))
           }
         }
         expireStorageTypes.foreach(storageType => {
@@ -770,8 +1004,27 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
-  private val storageScheduler =
+  @VisibleForTesting
+  private[storage] val storageScheduler =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-storage-manager-scheduler")
+
+  // Disk operators may already be stopped. Keep writer cleanup independent of slow channel
+  // closes on the same mount, and isolate both queues from failures on other mounts.
+  private val deviceCleanupPools = new ConcurrentHashMap[String, ThreadPoolExecutor]()
+
+  private def deferCleanup(name: String, task: Runnable): Unit = {
+    val pool = deviceCleanupPools.computeIfAbsent(
+      name,
+      prefix => ThreadUtils.newDaemonCachedThreadPool(prefix, 2))
+    if (storageScheduler.isShutdown) ThreadPoolSource.unregisterSource(name)
+    pool.execute(() => Utils.tryLogNonFatalError(task.run()))
+  }
+
+  private[storage] def deferWriterCleanup(mount: String, task: Runnable): Unit =
+    deferCleanup(s"worker-writer-cleanup-$mount", task)
+
+  private[storage] def deferClose(mount: String, task: Runnable): Unit =
+    deferCleanup(s"worker-storage-file-closer-$mount", task)
 
   storageScheduler.scheduleWithFixedDelay(
     new Runnable {
@@ -789,47 +1042,146 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     30,
     TimeUnit.MINUTES)
 
-  private def cleanupExpiredAppDirs(expireDuration: Long): Unit = {
-    val diskInfoAndAppDirs = localDisksSnapshot()
-      .filter(diskInfo =>
-        diskInfo.status == DiskStatus.HEALTHY
-          || diskInfo.status == DiskStatus.HIGH_DISK_USAGE)
-      .map(diskInfo =>
-        (diskInfo, diskInfo.dirs.filter(_.exists).flatMap(_.listFiles())))
-    val appIds = shuffleKeySet().asScala.map(key => Utils.splitShuffleKey(key)._1)
-
-    diskInfoAndAppDirs.foreach { case (diskInfo, appDirs) =>
-      appDirs.foreach { appDir =>
-        // Don't delete shuffleKey's data that exist correct shuffle file info.
-        if (!appIds.contains(appDir.getName) && appDir.lastModified() < expireDuration) {
-          val threadPool = diskOperators.get(diskInfo.mountPoint)
-          deleteDirectory(appDir, threadPool)
-          logInfo(s"Delete expired app dir $appDir.")
+  private[worker] def cleanupExpiredAppDirs(expireDuration: Long): Unit = {
+    // Expired shuffles are no longer reported in heartbeats. Retry their failed rollbacks here.
+    retryDiscardedFiles(entry =>
+      !entry.fileInfo.isDFS && !diskFileInfos.containsKey(entry.shuffleKey) &&
+        Utils.parseShuffleKeyForCleanup(entry.shuffleKey).isDefined)
+    val candidates = localDisksSnapshot()
+      .filter(canClean)
+      .flatMap { diskInfo =>
+        Option(diskOperators.get(diskInfo.mountPoint)).toList.flatMap { executor =>
+          diskInfo.dirs.flatMap(dir => Option(dir.listFiles()).toList.flatten)
+            .filter(dir =>
+              Files.isDirectory(dir.toPath, LinkOption.NOFOLLOW_LINKS) &&
+                dir.lastModified() < expireDuration)
+            .map(dir => (dir, executor))
         }
+      }
+    applicationDirectoryCleanup.submit(
+      candidates,
+      expireDuration,
+      shuffleKeySet().asScala.iterator.map(key => Utils.splitShuffleKey(key)._1).toSet ++
+        activeAppFileCreations.keySet) { dir =>
+      localFileLocks.withApplicationCleanup(dir.getParentFile, dir.getName) {
+        deleteDirectoryWithRetry(dir.getParentFile, dir)
       }
     }
   }
 
-  private def deleteDirectory(dir: File, threadPool: ThreadPoolExecutor): Unit = {
-    if (dir.exists()) {
-      threadPool.submit(new Runnable {
-        override def run(): Unit = {
-          deleteDirectoryWithRetry(dir)
+  private def availableLocalWorkingDir(
+      appId: String,
+      suggestedMountPoint: String,
+      dirs: List[File]): File = {
+    val preferred = dirs(getNextIndex % dirs.size)
+    if (!applicationDirectoryCleanup.isDeleting(new File(preferred, appId))) preferred
+    else {
+      // Refresh health on every wake-up. A disk can fail while its directory is being deleted.
+      def candidates: List[File] = {
+        val healthyDirs = healthyLocalWorkingDirs()
+        (dirs.filter(healthyDirs.contains) ++ healthyDirs).distinct.map(dir => new File(dir, appId))
+      }
+      applicationDirectoryCleanup.awaitAvailableDirectory(candidates, applicationDirectoryWaitNanos)
+        .map(_.getParentFile)
+        .getOrElse {
+          if (healthyLocalWorkingDirs().isEmpty) {
+            throw new IOException(s"No available disks! suggested mountPoint $suggestedMountPoint")
+          }
+          throw new IOException(
+            s"Timed out waiting for a local working directory for $appId during cleanup")
         }
-      })
     }
   }
 
-  private def deleteDirectoryWithRetry(dir: File): Unit = {
+  private def startApplicationFileCreation(appId: String): Unit =
+    applicationDirectoryLock.synchronized {
+      applicationDirectoryCleanup.cancelPending(appId)
+      activeAppFileCreations(appId) = activeAppFileCreations.getOrElse(appId, 0) + 1
+    }
+
+  private def finishApplicationFileCreation(appId: String): Unit =
+    applicationDirectoryLock.synchronized {
+      val remaining = activeAppFileCreations(appId) - 1
+      if (remaining == 0) activeAppFileCreations -= appId
+      else activeAppFileCreations(appId) = remaining
+    }
+
+  private def withApplicationFileCreation[T](appId: String)(create: => T): T = {
+    startApplicationFileCreation(appId)
+    try create
+    finally finishApplicationFileCreation(appId)
+  }
+
+  private def registerRemoteFile(
+      appId: String,
+      shuffleKey: String,
+      fileName: String,
+      fileInfo: DiskFileInfo): Unit = applicationDirectoryLock.synchronized {
+    applicationDirectoryCleanup.cancelPending(appId)
+    diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, fileInfo)
+  }
+
+  private def deleteShuffleDirectory(
+      root: File,
+      appId: String,
+      shuffleId: Int,
+      disk: DiskInfo,
+      threadPool: ThreadPoolExecutor): Unit = {
+    val dir = new File(root, s"$appId/$shuffleId")
+    try threadPool.execute(new Runnable {
+      override def run(): Unit = {
+        try {
+          // Skip unused roots without creating a working directory to acquire its lock.
+          if (!canClean(disk) || !Files.isDirectory(
+              dir.getParentFile.toPath,
+              LinkOption.NOFOLLOW_LINKS)) return
+          localFileLocks.shuffle(root, appId, shuffleId).withCleanup {
+            // A new reservation can win the lock before an old cleanup task runs.
+            val key = LocalFileReservation.directoryName(Utils.makeShuffleKey(appId, shuffleId))
+            if (canClean(disk) && !activeShuffleDirectories.contains(key)) {
+              deleteDirectoryWithRetry(root, dir)
+            }
+          }
+        } catch {
+          case NonFatal(e) => logWarning(s"Failed to clean shuffle directory $dir", e)
+        }
+      }
+    })
+    catch {
+      case e: RejectedExecutionException =>
+        logDebug(s"Disk cleaner stopped before scheduling cleanup for $dir.", e)
+    }
+  }
+
+  private def deleteDirectoryWithRetry(root: File, dir: File): Unit = {
     var retryCount = 0
     var deleteSuccess = false
     while (!deleteSuccess && retryCount <= 3) {
       try {
-        FileUtils.deleteDirectory(dir)
+        if (LocalShuffleFileOperations.cleanupDirectoryExists(root.toPath, dir.toPath)) {
+          FileUtils.deleteDirectory(dir)
+        }
+        // FileUtils also returns normally when it cannot traverse a parent directory.
+        if (!Files.notExists(dir.toPath, LinkOption.NOFOLLOW_LINKS)) {
+          throw new IOException(s"Cannot confirm deletion of $dir")
+        }
         deleteSuccess = true
       } catch {
-        case _: IOException =>
-          retryCount = retryCount + 1
+        case e: LocalShuffleFileOperations.InvalidStoragePathException =>
+          logWarning(s"Skipping invalid cleanup directory $dir.", e)
+          return
+        case e: IOException =>
+          retryCount += 1
+          if (retryCount > 3) logWarning(s"Failed to delete directory $dir", e)
+      }
+    }
+    // Once the directory is gone, a retry could refer to an unrelated new reservation.
+    if (deleteSuccess && !undeletedDiscardedFiles.isEmpty) {
+      val directory = dir.toPath.toAbsolutePath
+      undeletedDiscardedFiles.asScala.foreach { case (path, entry) =>
+        if (!entry.fileInfo.isDFS && entry.fileInfo.getFile.toPath.startsWith(directory)) {
+          undeletedDiscardedFiles.remove(path, entry)
+        }
       }
     }
   }
@@ -837,14 +1189,18 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   private def checkIfWorkingDirCleaned: Boolean = {
     var retryTimes = 0
     val workerCheckFileCleanTimeout = conf.workerCheckFileCleanTimeout
-    val appIds = shuffleKeySet().asScala.map(key => Utils.splitShuffleKey(key)._1)
+    val appIds = shuffleKeySet().asScala.map(key =>
+      LocalFileReservation.directoryName(Utils.splitShuffleKey(key)._1))
     while (retryTimes < conf.workerCheckFileCleanMaxRetries) {
       val localCleaned =
         !localDisksSnapshot().filter(_.status != DiskStatus.IO_HANG).exists { diskInfo =>
           diskInfo.dirs.exists {
             case workingDir if workingDir.exists() =>
               // Don't check appDirs that store information in the fileInfos
-              workingDir.listFiles().exists(appDir => !appIds.contains(appDir.getName))
+              // An unavailable disk must not abort startup after loading the other checkpoints.
+              Option(workingDir.listFiles()).exists(_.exists(appDir =>
+                Files.isDirectory(appDir.toPath, LinkOption.NOFOLLOW_LINKS) &&
+                  !appIds.contains(LocalFileReservation.directoryName(appDir.getName))))
             case _ =>
               false
           }
@@ -926,10 +1282,13 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           conf.workerGracefulShutdownFlusherShutdownTimeoutMs.milliseconds)
       }
     }
-    storageScheduler.shutdownNow()
     if (null != deviceMonitor) {
       deviceMonitor.close()
     }
+    storageScheduler.shutdown()
+    // A final writer cleanup can still submit a close. Let these daemon threads time out
+    // after draining, but release the metrics references to their pools.
+    deviceCleanupPools.keySet().asScala.foreach(ThreadPoolSource.unregisterSource)
 
     if (s3MultipartUploadHandlerSharedState != null)
       s3MultipartUploadHandlerSharedState.close()
@@ -1088,7 +1447,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       fileName: String,
       fileInfo: DiskFileInfo): Unit = {
     if (workerGracefulShutdown) {
-      committedFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, fileInfo)
+      committedFileInfos.computeIfAbsent(
+        shuffleKey,
+        _ => JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()).put(fileName, fileInfo)
     }
   }
 
@@ -1144,7 +1505,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       fileName: String,
       userIdentifier: UserIdentifier,
       partitionType: PartitionType,
-      partitionSplitEnabled: Boolean): MemoryFileInfo = {
+      partitionSplitEnabled: Boolean): MemoryFileInfo = withApplicationFileCreation(appId) {
     val fileMeta = partitionType match {
       case PartitionType.REDUCE =>
         new ReduceFileMeta(conf.shuffleChunkSize)
@@ -1176,6 +1537,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       partitionType: PartitionType,
       partitionSplitEnabled: Boolean,
       overrideStorageType: StorageInfo.Type = null): (Flusher, DiskFileInfo, File) = {
+    Utils.validateApplicationId(appId)
+    Utils.validateShuffleFileName(fileName)
     val suggestedMountPoint = location.getStorageInfo.getMountPoint
 
     val storageType =
@@ -1195,10 +1558,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           if (suggestedMountPoint.isEmpty) {
             logDebug(s"Location suggestedMountPoint is not set, return all healthy working dirs.")
           } else if (diskInfo == null) {
-            logInfo(s"Disk info not found for suggestedMountPoint $suggestedMountPoint, return all healthy " +
+            // DEBUG, as an eviction retries every few milliseconds. The device monitor logs disk errors.
+            logDebug(s"Disk info not found for suggestedMountPoint $suggestedMountPoint, return all healthy " +
               s"working dirs.")
           } else {
-            logInfo(s"Disk(${diskInfo.mountPoint}) unavailable for $suggestedMountPoint, return all healthy" +
+            logDebug(s"Disk(${diskInfo.mountPoint}) unavailable for $suggestedMountPoint, return all healthy" +
               s" working dirs.")
           }
           healthyLocalWorkingDirs()
@@ -1221,9 +1585,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           getFileMeta(partitionType, s"hdfs", conf.shuffleChunkSize),
           hdfsFilePath,
           StorageInfo.Type.HDFS)
-        diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-          fileName,
-          hdfsFileInfo)
+        registerRemoteFile(appId, shuffleKey, fileName, hdfsFileInfo)
         return (hdfsFlusher.get, hdfsFileInfo, null)
       } else if (storageType == Type.S3 && location.getStorageInfo.S3Available()) {
         val shuffleDir =
@@ -1236,9 +1598,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           new ReduceFileMeta(conf.shuffleChunkSize),
           s3FilePath,
           StorageInfo.Type.S3)
-        diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-          fileName,
-          s3FileInfo)
+        registerRemoteFile(appId, shuffleKey, fileName, s3FileInfo)
         return (s3Flusher.get, s3FileInfo, null)
       } else if (storageType == Type.OSS && location.getStorageInfo.OSSAvailable()) {
         val shuffleDir =
@@ -1254,59 +1614,67 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           new ReduceFileMeta(conf.shuffleChunkSize),
           ossFilePath,
           StorageInfo.Type.OSS)
-        diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-          fileName,
-          ossFileInfo)
+        registerRemoteFile(appId, shuffleKey, fileName, ossFileInfo)
         return (ossFlusher.get, ossFileInfo, null)
       } else if (dirs.nonEmpty && location.getStorageInfo.localDiskAvailable()) {
-        val dir = dirs(getNextIndex % dirs.size)
-        val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, mountPoints)
-        val shuffleDir = new File(dir, s"$appId/$shuffleId")
-        shuffleDir.mkdirs()
-        val file = new File(shuffleDir, fileName)
+        startApplicationFileCreation(appId)
         try {
-          if (file.exists()) {
-            throw new FileAlreadyExistsException(
-              s"Shuffle data file ${file.getAbsolutePath} already exists.")
-          } else {
-            val createFileSuccess = file.createNewFile()
-            if (!createFileSuccess) {
-              throw new CelebornException(
-                s"Create shuffle data file ${file.getAbsolutePath} failed!")
-            }
-          }
+          val dir = availableLocalWorkingDir(appId, suggestedMountPoint, dirs)
+          val mountPoint = DeviceInfo.getMountPoint(dir.getAbsolutePath, mountPoints)
+          val file = new File(new File(dir, s"$appId/$shuffleId"), fileName)
           val filePath = file.getAbsolutePath
-          val fileMeta = getFileMeta(partitionType, mountPoint, conf.shuffleChunkSize)
-          val storageType = diskInfos.get(mountPoint).storageType
-          val diskFileInfo = new DiskFileInfo(
-            userIdentifier,
-            partitionSplitEnabled,
-            fileMeta,
-            filePath,
-            storageType)
-          logInfo(s"created file at $filePath")
-          diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(
-            fileName,
-            diskFileInfo)
-          return (
-            localFlushers.get(mountPoint),
-            diskFileInfo,
-            dir)
-        } catch {
-          case fe: FileAlreadyExistsException =>
-            logError("Failed to create fileWriter because of existed file", fe)
-            throw fe
-          case t: Throwable =>
-            logError(
-              s"Create FileWriter for ${file.getAbsolutePath} of mount $mountPoint " +
-                s"failed, report to DeviceMonitor",
-              t)
-            deviceMonitor.reportNonCriticalError(
-              mountPoint,
-              new IOException(t),
-              DiskStatus.READ_OR_WRITE_FAILURE)
-            throw t
-        }
+          try {
+            retryDeleteDiscardedFile(filePath)
+            val fileMeta = getFileMeta(partitionType, mountPoint, conf.shuffleChunkSize)
+            val directory = localFileLocks.shuffle(dir, appId, shuffleId)
+            val reserved = directory.withReservation {
+              // A retry can skip an unavailable disk. Don't let an old rollback claim
+              // the name of a new file if the disk recovers before we get the lock.
+              if (undeletedDiscardedFiles.containsKey(filePath)) {
+                throw new FileAlreadyExistsException(filePath, null, "Rollback still pending")
+              }
+              // The selected disk may have failed while we waited for cleanup.
+              Option(diskInfos.get(mountPoint)).filter(d => d.synchronized(d.isHealthy)).map {
+                disk =>
+                  val info = new LocalFileReservation(
+                    userIdentifier,
+                    partitionSplitEnabled,
+                    fileMeta,
+                    filePath,
+                    disk,
+                    dir,
+                    directory)
+                  diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, info)
+                  info
+              }
+            }
+            reserved match {
+              case Some(info) =>
+                logInfo(s"created file at $filePath")
+                return (localFlushers.get(mountPoint), info, dir)
+              case None =>
+                exception =
+                  new IOException(s"Disk $mountPoint became unavailable during reservation")
+            }
+          } catch {
+            // StoragePolicy logs the failure, or aggregates it for an eviction.
+            case fe: FileAlreadyExistsException =>
+              logDebug("Failed to create fileWriter because of existed file", fe)
+              throw fe
+            case invalid: LocalShuffleFileOperations.InvalidStoragePathException => throw invalid
+            case interrupted: InterruptedException => throw interrupted
+            case t: Throwable =>
+              logDebug(
+                s"Create FileWriter for ${file.getAbsolutePath} of mount $mountPoint " +
+                  s"failed, report to DeviceMonitor",
+                t)
+              deviceMonitor.reportNonCriticalError(
+                mountPoint,
+                new IOException(t),
+                DiskStatus.READ_OR_WRITE_FAILURE)
+              throw t
+          }
+        } finally finishApplicationFileCreation(appId)
       } else {
         exception = new IOException("No storage available for location:" + location.toString)
       }
@@ -1347,6 +1715,49 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   }
 }
 
-object StorageManager {
+object StorageManager extends Logging {
+  private[storage] def canClean(disk: DiskInfo): Boolean =
+    disk != null && disk.synchronized {
+      disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE
+    }
+
   var hadoopFs: util.Map[StorageInfo.Type, FileSystem] = _
+
+  final private[worker] case class DiscardedFile(shuffleKey: String, fileInfo: DiskFileInfo) {
+    def deleteOrKeep(manager: StorageManager, failOnError: Boolean = true): Unit = fileInfo match {
+      case local: LocalFileReservation =>
+        // A creator or a device notification may be waiting for this writer.
+        if (Thread.currentThread().isInterrupted || !canClean(local.disk) ||
+          !local.tryRollback(deleteNow(manager, failOnError))) {
+          manager.deferRollback(this)
+        }
+      case _ => synchronized(deleteNow(manager, failOnError))
+    }
+
+    private def deleteNow(manager: StorageManager, failOnError: Boolean): Unit = {
+      try delete()
+      catch {
+        case NonFatal(e) =>
+          manager.keepUndeletedDiscardedFile(this)
+          val path = e match {
+            case fs: java.nio.file.FileSystemException if fs.getFile != null => fs.getFile
+            case _ => fileInfo.getFilePath
+          }
+          logWarning(s"Failed to delete discarded file $path, will retry later.", e)
+          if (failOnError) throw new IOException(s"Failed to delete discarded file $path", e)
+      }
+    }
+
+    def delete(): Unit = {
+      if (fileInfo.isDFS) {
+        val fs = hadoopFs.get(fileInfo.getStorageType)
+        fileInfo.deleteAllFiles(fs)
+        if (fs.exists(fileInfo.getDfsPath)) {
+          throw new IOException(s"Failed to delete discarded file ${fileInfo.getFilePath}")
+        }
+      } else {
+        LocalFileReservation.requireReservation(fileInfo).deleteOwnedFiles()
+      }
+    }
+  }
 }

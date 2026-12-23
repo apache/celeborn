@@ -120,7 +120,7 @@ public class InFlightRequestTracker {
   }
 
   public synchronized void beginMergedRevive(int id, String address, int bytes) {
-    removeBatch(id, address);
+    pushState.removeBatch(id, address);
     addPendingMergedRetry(null, bytes);
   }
 
