@@ -713,9 +713,14 @@ class LocalTierWriter(
     def finish(): Unit = {
       super.destroyResources(needsClose, synchronous)
       if (committed) {
-        // Committed files have released their rollback snapshots. Leave them for directory
-        // cleanup after recovery instead of scheduling a delayed deletion by name.
-        if (diskAvailable) reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
+        // Only the data and the MAP index belong to the writer. The sorter owns its outputs.
+        if (diskAvailable) {
+          try reservation.withCleanup(reservation.deleteOwnedFiles())
+          catch {
+            case e: IOException =>
+              logWarning(s"Leaving $filename for directory cleanup after release failed.", e)
+          }
+        }
       } else {
         // Rollback must leave pre-existing index and sorted files untouched.
         val rollback = StorageManager.DiscardedFile(shuffleKey, reservation)
