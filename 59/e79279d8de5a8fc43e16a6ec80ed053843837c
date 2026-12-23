@@ -1,0 +1,27 @@
+common/src/test/java/org/apache/celeborn/common/network/protocol/SslMessageEncoderSuiteJ.java
+  s_2e3dc56e99275f::t_bdc1f3fdafbcd2 23-26,29,32,36-38,42,44,96-98,106-107,111-114,120-162,165-167,175-178,180-187,192-202
+  s_2e3dc56e99275f::t_60f424eda433b4 99-105,108-110,115-119,163-164,168-174,179,188-191
+common/src/main/java/org/apache/celeborn/common/network/protocol/SslMessageEncoder.java
+  s_2e3dc56e99275f::t_4ed71a0b355acd 95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "59e79279d8de5a8fc43e16a6ec80ed053843837c",
+  "prompts": {},
+  "sessions": {
+    "s_2e3dc56e99275f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "730b5264-a95d-4958-8cee-b8afcacbbcab",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_4ed71a0b355acd": 7,
+    "t_60f424eda433b4": 10,
+    "t_bdc1f3fdafbcd2": 7
+  }
+}
