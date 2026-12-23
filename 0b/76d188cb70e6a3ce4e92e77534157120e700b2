@@ -1,0 +1,31 @@
+common/src/main/java/org/apache/celeborn/common/network/protocol/SslMessageEncoder.java
+  s_2e3dc56e99275f::t_4ed71a0b355acd 95
+common/src/test/java/org/apache/celeborn/common/network/protocol/SslMessageEncoderSuiteJ.java
+  s_2e3dc56e99275f::t_6154a9d1c5e993 109
+  s_2e3dc56e99275f::t_41fdf1dd1a99e7 99-102,105-108,115-116,119,168,173-174,183
+  s_2e3dc56e99275f::t_bdc1f3fdafbcd2 23-26,29,32,36-38,42,44,96-98,103-104,111-114,120-162,165-167,175-178,180-182,184-188,193-203
+  s_2e3dc56e99275f::t_60f424eda433b4 110,117-118,163-164,169-172,179,189-192
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "0b76d188cb70e6a3ce4e92e77534157120e700b2",
+  "prompts": {},
+  "sessions": {
+    "s_2e3dc56e99275f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "730b5264-a95d-4958-8cee-b8afcacbbcab",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_41fdf1dd1a99e7": 11,
+    "t_4ed71a0b355acd": 7,
+    "t_60f424eda433b4": 10,
+    "t_6154a9d1c5e993": 11,
+    "t_bdc1f3fdafbcd2": 7
+  }
+}
