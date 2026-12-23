@@ -798,6 +798,55 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: Should render when a values overlay sets celeborn to null
+    set:
+      celeborn: null
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ScaledObject
+
+  - it: Should render when the scale manager class is null
+    set:
+      celeborn:
+        celeborn.scale.manager.class: null
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: Should render when the scale manager class is only whitespace
+    set:
+      celeborn:
+        celeborn.scale.manager.class: "  "
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: Should trim the scale manager class in the error
+    set:
+      celeborn:
+        celeborn.scale.manager.class: " org.example.MyScaleManager "
+      worker:
+        autoscaling:
+          enabled: true
+          prometheusAddress: http://prometheus:9090
+    asserts:
+      - failedTemplate:
+          errorMessage: "worker.autoscaling.enabled cannot be combined with celeborn.scale.manager.class (org.example.MyScaleManager): both would set the worker statefulsets' replicas. Use one of them"
+
   - it: Should fail on a threshold below KEDA's 0.001 precision
     set:
       worker:

@@ -26,7 +26,8 @@ limitations under the License.
 {{- fail "worker.autoscaling.minReplicaCount: 0 needs a trigger in worker.autoscaling.triggers that does not depend on the workers' own metrics: the built-in ones go silent once the last worker is gone, and the statefulset could never scale back up" }}
 {{- end }}
 {{- /* KEDA and the master's scale manager would both write the worker statefulsets' replicas. See README.md. */}}
-{{- with index .Values.celeborn "celeborn.scale.manager.class" }}
+{{- $scaleManager := get (.Values.celeborn | default dict) "celeborn.scale.manager.class" }}
+{{- with ternary "" ($scaleManager | toString | trim) (kindIs "invalid" $scaleManager) }}
 {{- fail (printf "worker.autoscaling.enabled cannot be combined with celeborn.scale.manager.class (%s): both would set the worker statefulsets' replicas. Use one of them" .) }}
 {{- end }}
 {{- /* One ScaledObject per worker statefulset, so each zone scales on its own load. */}}
