@@ -19,7 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.{File, IOException}
-import java.nio.ByteBuffer
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.{ClosedByInterruptException, ClosedChannelException, FileChannel}
 import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException}
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
@@ -297,6 +297,107 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(!manager.shuffleKeySet().contains("expired-1"))
       }
     } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("a working directory that cannot be listed does not prevent recovery on other disks") {
+    val root = Files.createTempDirectory("unreadable-working-directory")
+    val good = root.resolve("good")
+    val bad = root.resolve("bad")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(good.toString, bad.toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    val work = bad.resolve(conf.workerWorkingDir)
+    try {
+      val first = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        val dir = Files.createDirectories(good.resolve(conf.workerWorkingDir).resolve("app/1"))
+        val file = Files.createFile(dir.resolve("0-0-0"))
+        val info = new DiskFileInfo(file.toFile, UserIdentifier("tenant", "user"), conf)
+        first.notifyFileInfoCommitted("app-1", "0-0-0", info)
+      } finally first.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      // A non-directory makes listFiles return null even when the test runs as root.
+      Files.createDirectories(work.getParent)
+      Files.createFile(work)
+      for (_ <- 1 to 2) {
+        val restarted = new StorageManager(conf, new WorkerSource(conf))
+        try assert(restarted.getFileInfo("app-1", "0-0-0") != null)
+        finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        Files.deleteIfExists(work)
+      }
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("a reused REDUCE file name cannot reuse sorted data or indexes across a restart") {
+    val root = Files.createTempDirectory("reused-reduce-file")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    val initialize = MemoryManager.instance() == null
+    def withWorker(run: (StorageManager, PartitionFilesSorter) => Unit): Unit = {
+      val source = new WorkerSource(conf)
+      val manager = new StorageManager(conf, source)
+      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+      if (MemoryManager.instance() == null) MemoryManager.initialize(conf, manager, null)
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, source)
+      try run(manager, sorter)
+      finally {
+        sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      }
+    }
+    def write(manager: StorageManager, id: Int, value: Byte): Unit = {
+      val writer = localWriter(manager, "app", PartitionType.REDUCE, id = id)
+      // Keep the same length but move the start of map 1 from byte 0 to byte 17.
+      for (map <- Seq(if (value == 41) 1 else 0, 1)) {
+        val bytes = ByteBuffer.allocate(17).order(ByteOrder.nativeOrder())
+          .putInt(map).putInt(0).putInt(0).putInt(1).put(value)
+        val data = Unpooled.wrappedBuffer(bytes.array())
+        assert(writer.tryIncrementPendingWrites())
+        try writer.write(data)
+        finally data.release()
+      }
+      assert(writer.close() == 34)
+    }
+    def check(manager: StorageManager, sorter: PartitionFilesSorter, id: Int, value: Byte): Unit = {
+      val name = s"$id-0-0"
+      val info = manager.getFileInfo("app-1", name).asInstanceOf[DiskFileInfo]
+      val range = sorter.getSortedFileInfo("app-1", name, info, 1, 2)
+      assert(Files.readAllBytes(new File(range.getFilePath).toPath).last == value)
+      val start = if (value == 41) 0L else 17L
+      assert(range.getReduceFileMeta.getChunkOffsets.asScala == Seq(start, 34L))
+      Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+        assert(!info.getFile.exists())
+      }
+    }
+    try {
+      withWorker { (manager, sorter) =>
+        for (id <- 0 to 1) {
+          write(manager, id, 41)
+          check(manager, sorter, id, 41)
+          manager.cleanFile("app-1", s"$id-0-0")
+          write(manager, id, 42)
+        }
+        check(manager, sorter, 0, 42)
+      }
+      withWorker { (manager, sorter) =>
+        // The second replacement has never been sorted by this or the previous Worker.
+        check(manager, sorter, 1, 42)
+        check(manager, sorter, 0, 42)
+      }
+    } finally {
+      if (initialize && MemoryManager.instance() != null) {
+        MemoryManager.instance().close()
+        MemoryManager.reset()
+      }
+      JavaUtils.deleteRecursively(root.toFile)
+    }
   }
 
   test("a recovered sorted index must cover the whole file before serving any map range") {
@@ -2055,6 +2156,24 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(Files.readAllBytes(sorted).sameElements(bytes))
         assert(manager.getFileInfo(s"$app-1", file.getFileName.toString) == null)
       }
+    }
+  }
+
+  test("a delayed sorter cannot delete a replacement REDUCE file") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+      try {
+        val first = localWriter(manager, "reuse", PartitionType.REDUCE)
+        first.close()
+        val old = first.getDiskFileInfo
+        val task = new sorter.FileSorter(old, "reuse-1-0-0-0", "reuse-1")
+        manager.cleanFile("reuse-1", "0-0-0")
+        val replacement = localWriter(manager, "reuse", PartitionType.REDUCE)
+        replacement.close()
+        assert(replacement.getDiskFileInfo.getFile == old.getFile)
+        task.deleteOriginFiles()
+        assert(replacement.getDiskFileInfo.getFile.exists())
+      } finally sorter.close(CelebornExitKind.WORKER_DECOMMISSION)
     }
   }
 

@@ -232,6 +232,13 @@ final private[worker] class LocalFileReservation(
     publish
   }
 
+  // The sorter can finish after individual release. Check the original reservation
+  // while release and directory cleanup are excluded, just as for an open file.
+  @throws[IOException]
+  def deleteSortedSource(): Unit = directory.withFiles {
+    LocalShuffleFileOperations.deleteFile(workingDir.toPath, getFile.toPath, data)
+  }
+
   // Keep the data name reserved until the index acquired by this writer is gone.
   def deleteOwnedFiles(): Unit = {
     if (index != null) {

@@ -1188,9 +1188,10 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           diskInfo.dirs.exists {
             case workingDir if workingDir.exists() =>
               // Don't check appDirs that store information in the fileInfos
-              workingDir.listFiles().exists(appDir =>
+              // An unavailable disk must not abort startup after loading the other checkpoints.
+              Option(workingDir.listFiles()).exists(_.exists(appDir =>
                 Files.isDirectory(appDir.toPath, LinkOption.NOFOLLOW_LINKS) &&
-                  !appIds.contains(LocalFileReservation.directoryName(appDir.getName)))
+                  !appIds.contains(LocalFileReservation.directoryName(appDir.getName))))
             case _ =>
               false
           }
