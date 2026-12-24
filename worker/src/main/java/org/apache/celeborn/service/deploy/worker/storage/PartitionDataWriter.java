@@ -111,12 +111,10 @@ public class PartitionDataWriter implements DeviceObserver {
   }
 
   public DiskFileInfo getDiskFileInfo() {
-    // keep compatible with current logic
-    FileInfo currentFileInfo = currentTierWriter.fileInfo();
-    if (currentFileInfo instanceof DiskFileInfo) {
-      return (DiskFileInfo) currentFileInfo;
-    }
-    return null;
+    // Disk accounting can see this writer before construction or eviction installs the local tier.
+    TierWriterBase tier = currentTierWriter;
+    FileInfo info = tier == null ? null : tier.fileInfo();
+    return info instanceof DiskFileInfo ? (DiskFileInfo) info : null;
   }
 
   public String getFilePath() {
