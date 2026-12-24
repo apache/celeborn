@@ -880,6 +880,59 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("a failed local writer initialization leaves no writer in disk usage accounting") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      conf.set(CelebornConf.WORKER_COMMIT_FILES_FSYNC.key, "invalid")
+      val error = intercept[CelebornIOException] {
+        localWriter(manager, "retry", PartitionType.MAP)
+      }
+      assert(error.getCause.isInstanceOf[IllegalArgumentException])
+      manager.updateDiskInfos()
+      assert(manager.workingDirWriters.values().asScala.forall(_.isEmpty))
+
+      conf.set(CelebornConf.WORKER_COMMIT_FILES_FSYNC, false)
+      assert(localWriter(manager, "retry", PartitionType.MAP).close() == 0)
+    }
+  }
+
+  test("disk usage skips writers until their local tier is installed") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val disk = manager.localDisksSnapshot().head
+      disk.configuredUsableSpace = 4096L
+      val stats = spy(manager)
+      doReturn((1L << 40, 1L << 40)).when(stats).getFileSystemReportedSpace(any)
+      val samples = mutable.ArrayBuffer.empty[Long]
+      // Sample after registration, before construction or eviction installs the local tier.
+      manager.workingDirWriters.put(
+        disk.dirs.head,
+        new ConcurrentHashMap[String, PartitionDataWriter] {
+          override def put(path: String, writer: PartitionDataWriter): PartitionDataWriter = {
+            val previous = super.put(path, writer)
+            stats.updateDiskInfos()
+            samples += disk.actualUsableSpace
+            previous
+          }
+        })
+
+      def commit(writer: PartitionDataWriter): Unit = {
+        val data = Unpooled.wrappedBuffer(new Array[Byte](1024))
+        assert(writer.tryIncrementPendingWrites())
+        try writer.write(data)
+        finally data.release()
+        assert(writer.close() == 1024)
+      }
+      commit(localWriter(manager, "first", PartitionType.REDUCE))
+      val memory = withMemoryStorage {
+        localWriter(manager, "second", PartitionType.REDUCE, memory = true)
+      }
+      commit(memory)
+      memory.evict(false)
+      assert(samples == Seq(4096L, 3072L))
+      stats.updateDiskInfos()
+      assert(disk.actualUsableSpace == 2048L)
+    }
+  }
+
   test("an existing MAP index survives writer initialization failure") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, info, _) =>
       val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
@@ -1390,6 +1443,27 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         resume.countDown()
         executor.shutdownNow()
       }
+    }
+  }
+
+  test("an interrupted flush does not stall another partition on the same queue") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val first = localWriter(manager, "first", PartitionType.REDUCE)
+      val tier = localTier(first)
+      val flusher = tier.getFlusher()
+      // Advance the round-robin selection so both writers use the same queue.
+      (1 until flusher.threadCount).foreach(_ => flusher.getWorkerIndex)
+      val next = localWriter(manager, "next", PartitionType.REDUCE)
+      flushBlock(first) { Thread.currentThread().interrupt() }
+      flushBlock(next) {}
+      Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+        assert(first.getException.isInstanceOf[ClosedByInterruptException])
+        assert(tier.notifier.numPendingFlushes.get() == 0)
+        assert(localTier(next).notifier.numPendingFlushes.get() == 0)
+      }
+      assert(next.close() == 1024)
+      val bytes = Files.readAllBytes(next.getDiskFileInfo.getFile.toPath)
+      assert(bytes.sameElements(Array.fill[Byte](1024)(5)))
     }
   }
 

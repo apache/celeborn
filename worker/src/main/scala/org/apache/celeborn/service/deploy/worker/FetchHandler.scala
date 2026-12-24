@@ -619,6 +619,7 @@ class FetchHandler(
                 s"Sending ChunkFetchSuccess to $remoteAddr failed, chunk $streamChunkSlice",
                 future.cause())
               workerSource.incCounter(storageMetrics._3)
+              client.getChannel.close()
             }
             chunkStreamManager.chunkSent(streamChunkSlice.streamId)
             if (fetchTimeMetric != null) {

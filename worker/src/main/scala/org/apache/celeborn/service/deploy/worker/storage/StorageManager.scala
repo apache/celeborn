@@ -1354,7 +1354,10 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             val writers = workingDirWriters.get(dir)
             if (writers != null) {
               writers.synchronized {
-                writers.values.asScala.map(_.getDiskFileInfo.getFileLength).sum
+                writers.values.asScala.iterator.map { writer =>
+                  val info = writer.getDiskFileInfo
+                  if (info == null) 0L else info.getFileLength
+                }.sum
               }
             } else {
               0
