@@ -37,6 +37,8 @@ public class FileChannelUtils {
       // Standalone file buffers do not belong to a Worker storage directory.
       return;
     }
+    root = root.toAbsolutePath();
+    file = file.toAbsolutePath();
     if (!file.startsWith(root) || file.getNameCount() != root.getNameCount() + 3) {
       throw new IOException("Unexpected shuffle file relative to " + root);
     }

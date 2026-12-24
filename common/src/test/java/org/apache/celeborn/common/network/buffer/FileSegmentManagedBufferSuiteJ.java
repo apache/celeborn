@@ -21,14 +21,19 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.channels.Channels;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.DefaultFileRegion;
+import io.netty.handler.stream.ChunkedStream;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -75,6 +80,39 @@ public class FileSegmentManagedBufferSuiteJ {
       }
       assertFalse(region.isOpen());
     }
+  }
+
+  @Test
+  public void relativeAndAbsolutePathsPreserveTheChunkForSsl() throws Exception {
+    Path root = Paths.get("").toAbsolutePath().relativize(temporary.newFolder("root").toPath());
+    Path file = Files.createDirectories(root.resolve("app/1")).resolve("0-0-0");
+    Files.write(file, new byte[] {0, 1, 2, 3});
+    when(conf.maxSslEncryptedBlockSize()).thenReturn(32);
+    ChunkedStream ssl = (ChunkedStream) chunk(root, file.toAbsolutePath()).convertToNettyForSsl();
+    try {
+      ByteBuf bytes = ssl.readChunk(UnpooledByteBufAllocator.DEFAULT);
+      try {
+        assertEquals(2, bytes.readableBytes());
+        assertEquals(1, bytes.readByte());
+        assertEquals(2, bytes.readByte());
+      } finally {
+        bytes.release();
+      }
+      assertTrue(ssl.isEndOfInput());
+    } finally {
+      ssl.close();
+    }
+    try (InputStream stream = chunk(root.toAbsolutePath(), file).createInputStream()) {
+      assertEquals(1, stream.read());
+    }
+  }
+
+  @Test
+  public void rejectStreamOffsetPastEndOfFile() throws Exception {
+    Path root = temporary.newFolder("root").toPath();
+    Path file = Files.createFile(Files.createDirectories(root.resolve("app/1")).resolve("0-0-0"));
+    IOException failure = assertThrows(IOException.class, chunk(root, file)::createInputStream);
+    assertTrue(failure.getCause() instanceof EOFException);
   }
 
   @Test

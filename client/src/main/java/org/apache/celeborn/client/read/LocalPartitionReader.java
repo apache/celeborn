@@ -156,12 +156,14 @@ public class LocalPartitionReader implements PartitionReader {
     // The Worker supplies the root. Verify the partition before opening either the original
     // or its sorted replacement, including when using a batched stream response.
     Path file = Paths.get(fullPath);
-    String name = location.getFileName();
-    if (!file.isAbsolute()
-        || file.getNameCount() < 3
-        || !file.equals(file.normalize())
-        || !(file.endsWith(name) || file.endsWith(Utils.getSortedFilePath(name)))) {
+    if (!file.isAbsolute() || file.getNameCount() < 3 || !file.equals(file.normalize())) {
       throw new IOException("Unexpected local shuffle path " + file);
+    }
+    String name = location.getFileName();
+    Utils.validateShuffleFileName(name);
+    String fileName = file.getFileName().toString();
+    if (!fileName.equals(name) && !fileName.equals(Utils.getSortedFilePath(name))) {
+      throw new IOException("Unexpected local shuffle file " + file);
     }
     Path shuffle = file.getParent();
     Path app = shuffle.getParent();

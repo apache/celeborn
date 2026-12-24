@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -140,8 +141,23 @@ public class PartitionReaderErrorHandlingSuiteJ {
     assertLocalOpenFails(Files.createSymbolicLink(dir.resolve("0-0-0"), other));
   }
 
+  @Test
+  public void testLocalReaderRequiresSinglePartitionName() throws Exception {
+    Path dir = temporaryFolder.newFolder("app", "1").toPath();
+    Path file = Files.write(dir.resolve("0-0-0"), new byte[] {42});
+    PartitionLocation location = spy(newLocation(StorageInfo.Type.HDD, file.toString()));
+    when(location.getFileName()).thenReturn("1/0-0-0");
+    assertLocalOpenFails(newLocalReader(file.toFile(), location));
+    Path sorted = Files.write(dir.resolve(Utils.getSortedFilePath("")), new byte[] {42});
+    when(location.getFileName()).thenReturn("");
+    assertLocalOpenFails(newLocalReader(sorted.toFile(), location));
+  }
+
   private void assertLocalOpenFails(Path file) throws Exception {
-    LocalPartitionReader reader = newLocalReader(file.toFile());
+    assertLocalOpenFails(newLocalReader(file.toFile()));
+  }
+
+  private void assertLocalOpenFails(LocalPartitionReader reader) throws Exception {
     try {
       assertTrue(awaitNextFailure(reader) instanceof CelebornIOException);
     } finally {
@@ -304,6 +320,11 @@ public class PartitionReaderErrorHandlingSuiteJ {
   }
 
   private LocalPartitionReader newLocalReader(File dataFile) throws Exception {
+    return newLocalReader(dataFile, newLocation(StorageInfo.Type.HDD, dataFile.getAbsolutePath()));
+  }
+
+  private LocalPartitionReader newLocalReader(File dataFile, PartitionLocation location)
+      throws Exception {
     TransportClientFactory clientFactory = mock(TransportClientFactory.class);
     when(clientFactory.createClient(anyString(), anyInt(), anyInt()))
         .thenReturn(mock(TransportClient.class));
@@ -318,7 +339,7 @@ public class PartitionReaderErrorHandlingSuiteJ {
     return new LocalPartitionReader(
         new CelebornConf(),
         "app-1",
-        newLocation(StorageInfo.Type.HDD, dataFile.getAbsolutePath()),
+        location,
         streamHandler,
         clientFactory,
         0,

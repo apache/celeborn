@@ -19,10 +19,10 @@ package org.apache.celeborn.common.network.buffer;
 
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 
-import com.google.common.io.ByteStreams;
 import io.netty.channel.DefaultFileRegion;
 import io.netty.handler.stream.ChunkedStream;
 
@@ -96,25 +96,30 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
   @Override
   public InputStream createInputStream() throws IOException {
-    FileInputStream is = null;
+    FileChannel channel = null;
     boolean shouldClose = true;
     try {
-      FileChannelUtils.checkShuffleFile(root, file.toPath());
-      is = new FileInputStream(file);
-      ByteStreams.skipFully(is, offset);
-      InputStream r = new LimitedInputStream(is, length);
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), root);
+      // On Java 8, skipping on the channel's input stream reads all preceding bytes.
+      if (offset > 0) {
+        if (offset > channel.size()) {
+          throw new EOFException("Chunk offset " + offset + " exceeds file size");
+        }
+        channel.position(offset);
+      }
+      InputStream r = new LimitedInputStream(Channels.newInputStream(channel), length);
       shouldClose = false;
       return r;
     } catch (IOException e) {
       String errorMessage = "Error in reading " + this;
-      if (is != null) {
+      if (channel != null) {
         long size = file.length();
         errorMessage = "Error in reading " + this + " (actual file length " + size + ")";
       }
       throw new IOException(errorMessage, e);
     } finally {
       if (shouldClose) {
-        JavaUtils.closeQuietly(is);
+        JavaUtils.closeQuietly(channel);
       }
     }
   }
