@@ -656,4 +656,73 @@ class CelebornListenerSuite {
     store.write(serializer.deserialize(serializer.serialize(empty), classOf[WorkerRevivesUIData]))
     assertEquals(Some(empty), statusStore.workerRevives())
   }
+
+  @Test
+  def excludedWorkersPersistedInOrder(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1001L, 2, 0))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1002L, 2, 1))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1003L, 0, 0))
+
+    assertEquals(
+      Seq(
+        ExcludedWorkersUIData(1L, 1001L, 2, 0),
+        ExcludedWorkersUIData(2L, 1002L, 2, 1),
+        ExcludedWorkersUIData(3L, 1003L, 0, 0)),
+      new CelebornStatusStore(store).excludedWorkerChanges())
+  }
+
+  @Test
+  def excludedWorkersGatedOnPluginOptIn(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf(), requirePluginOptIn = true)
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1L, 1, 0))
+    assertTrue(new CelebornStatusStore(store).excludedWorkerChanges().isEmpty)
+  }
+
+  @Test
+  def timelineEventsJsonRoundTripAndOlderEventLogs(): Unit = {
+    val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+    def roundTrip(event: SparkListenerEvent): SparkListenerEvent =
+      mapper.readValue(mapper.writeValueAsString(event), classOf[SparkListenerEvent])
+
+    val excluded = CelebornExcludedWorkersEvent(5L, 1, 2)
+    assertEquals(excluded, roundTrip(excluded))
+    val assignment =
+      CelebornShuffleAssignmentEvent(3, 1, Map("w1" -> 2), Some(1700000000000L))
+    assertEquals(assignment, roundTrip(assignment))
+    val commit = CelebornShuffleCommitEvent(3, 10L, dataLost = false, time = Some(1700000000001L))
+    assertEquals(commit, roundTrip(commit))
+
+    val legacyAssignment = mapper.readValue(
+      s"""{"Event":"${classOf[CelebornShuffleAssignmentEvent].getName}",""" +
+        """"shuffleId":3,"appShuffleId":1,"workerSlots":{"w1":2}}""",
+      classOf[SparkListenerEvent])
+    assertEquals(CelebornShuffleAssignmentEvent(3, 1, Map("w1" -> 2)), legacyAssignment)
+    val legacyCommit = mapper.readValue(
+      s"""{"Event":"${classOf[CelebornShuffleCommitEvent].getName}",""" +
+        """"shuffleId":3,"commitFilesTimeMs":10,"dataLost":false}""",
+      classOf[SparkListenerEvent])
+    assertEquals(CelebornShuffleCommitEvent(3, 10L, dataLost = false), legacyCommit)
+  }
+
+  @Test
+  def timelineDataKVStoreRoundTrip(): Unit = {
+    val serializer = new KVStoreScalaSerializer()
+    val excluded = ExcludedWorkersUIData(2L, 5L, 1, 1)
+    val assignment = ShuffleAssignmentUIData(5, 1, 2, 4, 1, 3, Some(1700000000000L))
+    val commit = ShuffleCommitUIData(5, 10L, dataLost = true, committedTime = Some(1700000000001L))
+
+    assertEquals(
+      excluded,
+      serializer.deserialize(serializer.serialize(excluded), classOf[ExcludedWorkersUIData]))
+    assertEquals(
+      assignment,
+      serializer.deserialize(serializer.serialize(assignment), classOf[ShuffleAssignmentUIData]))
+    assertEquals(
+      commit,
+      serializer.deserialize(serializer.serialize(commit), classOf[ShuffleCommitUIData]))
+  }
 }

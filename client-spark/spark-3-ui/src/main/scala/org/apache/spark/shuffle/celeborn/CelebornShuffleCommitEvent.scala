@@ -26,4 +26,5 @@ private[celeborn] case class CelebornShuffleCommitEvent(
     files: Option[java.lang.Long] = None,
     bytes: Option[java.lang.Long] = None,
     minEpoch: Option[Int] = None,
-    maxEpoch: Option[Int] = None) extends SparkListenerEvent
+    maxEpoch: Option[Int] = None,
+    time: Option[java.lang.Long] = None) extends SparkListenerEvent

@@ -878,7 +878,12 @@ class CelebornPluginSuite {
       mappings.onShuffleMapped(1, "1-6-0", 3, PENDING)
       mappings.onShuffleMapped(1, "1-6-1", 3, PENDING)
       assertEquals(Seq(Some(1) -> Some(PENDING), Some(0) -> Some(PENDING)), statuses)
-      assertEquals(Seq(ShuffleAssignmentUIData(3, 1, 2, 6, 2, 4)), store.shuffleAssignments())
+      val assignment = store.shuffleAssignments().head
+      assertTrue(assignment.assignedTime.isDefined)
+      assertEquals(
+        Seq(ShuffleAssignmentUIData(3, 1, 2, 6, 2, 4)),
+        store.shuffleAssignments()
+          .map(_.copy(assignedTime = None)))
 
       mappings.onShuffleMapped(1, "1-6-0", 3, AVAILABLE)
       assertEquals(Seq(Some(1) -> Some(AVAILABLE), Some(0) -> Some(AVAILABLE)), statuses)
@@ -928,6 +933,46 @@ class CelebornPluginSuite {
       assertTrue(note.contains("Counts are revived partitions, not individual pushes"))
       assertTrue(note.contains(
         "Splits are counted against the primary worker, even when its replica triggered the split."))
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
+  def excludedWorkersTimelineReportedThroughSparkShuffleManager(): Unit = {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("CelebornPluginSuite")
+      .set("spark.plugins", classOf[CelebornPlugin].getName)
+      .set("spark.shuffle.manager", classOf[SparkShuffleManager].getName)
+      .set("spark.ui.enabled", "false")
+    val sc = new SparkContext(conf)
+    try {
+      val ui = createUI(sc)
+      new CelebornUITab(new CelebornStatusStore(sc.statusStore.store), ui)
+      sc.listenerBus.waitUntilEmpty()
+      assertFalse(page(ui).contains("Excluded Workers Timeline"))
+
+      val manager = SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager]
+      manager.getShuffleAssignmentListener.onShuffleAssigned(
+        3,
+        1,
+        Map[String, Integer]("w1" -> 2).asJava)
+      manager.getExcludedWorkersListener.onExcludedWorkersChanged(1, 1)
+      manager.getExcludedWorkersListener.onExcludedWorkersChanged(0, 0)
+      sc.listenerBus.waitUntilEmpty()
+
+      val changes = new CelebornStatusStore(sc.statusStore.store).excludedWorkerChanges()
+      assertEquals(
+        Seq((1L, 1, 1), (2L, 0, 0)),
+        changes.map(c => (c.sequence, c.excludedWorkers, c.shuttingWorkers)))
+      val html = page(ui)
+      assertTrue(html.contains("<a>Excluded Workers Timeline</a>"))
+      assertTrue(html.contains("function drawCelebornExcludedWorkers(data)"))
+      assertTrue(html.contains(""""excluded":1,"shutting":1"""))
+      assertTrue(html.contains(""""content":"Shuffle 3""""))
+      assertTrue(html.contains("Celeborn shuffle 3, Spark shuffle 1"))
+      assertTrue(html.contains("not committed"))
     } finally {
       sc.stop()
     }
