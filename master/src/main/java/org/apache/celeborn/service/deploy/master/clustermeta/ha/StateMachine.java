@@ -218,7 +218,7 @@ public class StateMachine extends BaseStateMachine {
   @VisibleForTesting
   protected PbMetaRequestResponse runCommand(PbMetaRequest request, long trxLogIndex) {
     try {
-      return metaHandler.handleWriteRequest(request);
+      return metaHandler.handleWriteRequest(request, trxLogIndex);
     } catch (Throwable e) {
       String errorMessage = "Request " + request + "failed with exception";
       ExitUtils.terminate(1, errorMessage, e, LOG);

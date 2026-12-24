@@ -35,6 +35,7 @@ import org.apache.celeborn.common.meta._
 import org.apache.celeborn.common.network.protocol.TransportMessage
 import org.apache.celeborn.common.protocol.{MessageType, PartitionLocation, PartitionType, PbFileInfo, PbHeartbeatFromApplicationResponse, PbPackedWorkerResource, PbWorkerResource, StorageInfo}
 import org.apache.celeborn.common.protocol.PartitionLocation.Mode
+import org.apache.celeborn.common.protocol.PbWorkerStatus
 import org.apache.celeborn.common.protocol.message.{ControlMessages, StatusCode}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckQuotaResponse, GetReducerFileGroupResponse, HeartbeatFromApplicationResponse, WorkerResource}
 import org.apache.celeborn.common.quota.ResourceConsumption
@@ -600,6 +601,32 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
     val restoredWorkerStatus = PbSerDeUtils.fromPbWorkerStatus(pbWorkerStatus)
 
     assert(restoredWorkerStatus.equals(workerStatus))
+  }
+
+  test("worker status event generation is detected by presence") {
+    // A new worker that has processed no event sends 0, which must not read as an old worker.
+    val zero = PbSerDeUtils.toPbWorkerStatus(new WorkerStatus(0, 1L, 0L))
+    assert(zero.hasEventGeneration)
+    val restoredZero = PbSerDeUtils.fromPbWorkerStatus(zero)
+    assert(restoredZero.hasEventGeneration)
+    assert(restoredZero.getEventGeneration == 0L)
+
+    assert(PbSerDeUtils.fromPbWorkerStatus(
+      PbSerDeUtils.toPbWorkerStatus(new WorkerStatus(0, 1L, 42L))).getEventGeneration == 42L)
+
+    // What a worker from before generations sends.
+    val legacy = PbWorkerStatus.newBuilder()
+      .setState(PbWorkerStatus.State.Idle)
+      .setStateStartTime(1L)
+      .build()
+    assert(!PbSerDeUtils.fromPbWorkerStatus(legacy).hasEventGeneration)
+    assert(!PbSerDeUtils.toPbWorkerStatus(new WorkerStatus(0, 1L)).hasEventGeneration)
+  }
+
+  test("fromAndToPbWorkerDecommissionFence") {
+    val fence = new WorkerDecommissionFence(7L, 5L)
+    assert(PbSerDeUtils.fromPbWorkerDecommissionFence(
+      PbSerDeUtils.toPbWorkerDecommissionFence(fence)) == fence)
   }
 
   test("fromAndToPbApplicationMeta") {

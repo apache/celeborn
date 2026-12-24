@@ -45,6 +45,7 @@ import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationInfo;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.WorkerDecommissionFence;
 import org.apache.celeborn.common.meta.WorkerEventInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
@@ -87,6 +88,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public final Set<WorkerInfo> manuallyExcludedWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> shutdownWorkers = ConcurrentHashMap.newKeySet();
   public final Set<WorkerInfo> decommissionWorkers = ConcurrentHashMap.newKeySet();
+  public final ConcurrentHashMap<WorkerInfo, WorkerDecommissionFence> workerDecommissionFences =
+      JavaUtils.newConcurrentHashMap();
   public final Set<WorkerInfo> workerLostEvents = ConcurrentHashMap.newKeySet();
 
   protected RpcEnv rpcEnv;
@@ -292,6 +295,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           shutdownWorkers.remove(workerInfo);
           workerEventInfos.remove(workerInfo);
           decommissionWorkers.remove(workerInfo);
+          workerDecommissionFences.remove(workerInfo);
           updateAvailableWorkers(workerInfo);
         }
       }
@@ -350,15 +354,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
             info.setWorkerStatus(workerStatus);
             info.setWorkLoad(highWorkload);
           });
-    }
-
-    WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
-    if (workerEventInfo != null
-        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)) {
-      workerEventInfos.remove(worker);
-      if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-        shutdownWorkers.remove(worker);
-      }
+      applyHeartbeatToDecommission(worker, workerStatus);
     }
 
     // If using HDFSONLY mode, workers with empty disks should not be put into excluded worker list.
@@ -411,6 +407,29 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       int internalPort,
       String networkLocation,
       Map<String, DiskInfo> disks) {
+    updateRegisterWorkerMeta(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        internalPort,
+        networkLocation,
+        disks,
+        0L);
+  }
+
+  /** @param generation the registration's generation, 0 if the entry was not marked */
+  public void updateRegisterWorkerMeta(
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      int internalPort,
+      String networkLocation,
+      Map<String, DiskInfo> disks,
+      long generation) {
     WorkerInfo workerInfo =
         new WorkerInfo(
             host,
@@ -438,8 +457,20 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       excludedWorkers.remove(workerInfo);
       workerEventInfos.remove(workerInfo);
       decommissionWorkers.remove(workerInfo);
+      if (generation > 0) {
+        workerDecommissionFences.put(workerInfo, new WorkerDecommissionFence(0L, generation));
+      } else {
+        workerDecommissionFences.remove(workerInfo);
+      }
       updateAvailableWorkers(workerInfo);
     }
+  }
+
+  /** The generation a registering worker starts its echo from. */
+  public long getRegistrationGeneration(WorkerInfo workerInfo) {
+    return workerDecommissionFences
+        .getOrDefault(workerInfo, WorkerDecommissionFence.NONE)
+        .getFence();
   }
 
   /**
@@ -470,7 +501,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 workerEventInfos,
                 applicationMetas,
                 applicationInfos,
-                decommissionWorkers)
+                decommissionWorkers,
+                workerDecommissionFences)
             .toByteArray();
     Files.write(file.toPath(), snapshotBytes);
   }
@@ -563,6 +595,14 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
               .map(PbSerDeUtils::fromPbWorkerInfo)
               .collect(Collectors.toSet()));
 
+      snapshotMetaInfo
+          .getWorkerDecommissionFencesMap()
+          .forEach(
+              (key, value) ->
+                  workerDecommissionFences.put(
+                      WorkerInfo.fromUniqueId(key),
+                      PbSerDeUtils.fromPbWorkerDecommissionFence(value)));
+
       partitionTotalWritten.add(snapshotMetaInfo.getPartitionTotalWritten());
       partitionTotalFileCount.add(snapshotMetaInfo.getPartitionTotalFileCount());
       shuffleTotalCount.add(snapshotMetaInfo.getShuffleTotalCount());
@@ -611,6 +651,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     excludedWorkers.clear();
     shutdownWorkers.clear();
     decommissionWorkers.clear();
+    workerDecommissionFences.clear();
     manuallyExcludedWorkers.clear();
     workerLostEvents.clear();
     partitionTotalWritten.reset();
@@ -637,6 +678,12 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateWorkerEventMeta(int workerEventTypeValue, List<WorkerInfo> workerInfoList) {
+    updateWorkerEventMeta(workerEventTypeValue, workerInfoList, 0L);
+  }
+
+  /** @param generation the event's generation, 0 if the entry was not marked */
+  public void updateWorkerEventMeta(
+      int workerEventTypeValue, List<WorkerInfo> workerInfoList, long generation) {
     long eventTime = System.currentTimeMillis();
     ResourceProtos.WorkerEventType eventType =
         ResourceProtos.WorkerEventType.forNumber(workerEventTypeValue);
@@ -649,8 +696,18 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
             workerEventInfos.remove(workerInfo);
             updateAvailableWorkers(workerInfo);
           } else {
-            workerEventInfos.put(workerInfo, new WorkerEventInfo(eventType.getNumber(), eventTime));
+            workerEventInfos.put(
+                workerInfo, new WorkerEventInfo(eventType.getNumber(), eventTime, generation));
             availableWorkers.remove(workerInfo);
+            // A later event leaves the generation alone: the worker may have processed the
+            // Recommission already, and only its Normal heartbeat can take it off the list.
+            if (eventType == ResourceProtos.WorkerEventType.Recommission) {
+              workerDecommissionFences.compute(
+                  workerInfo,
+                  (k, v) ->
+                      (v == null ? WorkerDecommissionFence.NONE : v)
+                          .withRecommissionGeneration(generation));
+            }
           }
         }
       }
@@ -658,11 +715,101 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers) {
+    updateMetaByReportWorkerDecommission(workers, WorkerStatus.UNKNOWN_EVENT_GENERATION);
+  }
+
+  /**
+   * @param eventGeneration the reporting worker's echo, read with its drain state, or {@link
+   *     WorkerStatus#UNKNOWN_EVENT_GENERATION} for a worker that does not send one
+   */
+  public void updateMetaByReportWorkerDecommission(List<WorkerInfo> workers, long eventGeneration) {
+    boolean hasEcho = eventGeneration != WorkerStatus.UNKNOWN_EVENT_GENERATION;
     synchronized (this.workersMap) {
-      decommissionWorkers.addAll(workers);
-      availableWorkers.removeAll(workers);
+      for (WorkerInfo worker : workers) {
+        if (hasEcho) {
+          WorkerDecommissionFence fence =
+              workerDecommissionFences.getOrDefault(worker, WorkerDecommissionFence.NONE);
+          if (eventGeneration < fence.getFence()) {
+            // Built before a Recommission (or registration) the master already saw acknowledged.
+            LOG.info(
+                "Dropping stale decommission report from {} with generation {}, {}",
+                worker.toUniqueId(),
+                eventGeneration,
+                fence);
+            continue;
+          }
+          if (fence.recommissionPending() && eventGeneration >= fence.getRecommissionGeneration()) {
+            // The worker drained again after processing the Recommission.
+            workerDecommissionFences.put(worker, fence.acknowledgeRecommission());
+            WorkerEventInfo event = workerEventInfos.get(worker);
+            if (event != null
+                && event.isSameEvent(ResourceProtos.WorkerEventType.Recommission_VALUE)
+                && event.getGeneration() > 0
+                && eventGeneration >= event.getGeneration()) {
+              workerEventInfos.remove(worker);
+            }
+          }
+        }
+        decommissionWorkers.add(worker);
+        availableWorkers.remove(worker);
+      }
     }
   }
+
+  /** Caller holds the workersMap lock. */
+  private void applyHeartbeatToDecommission(WorkerInfo worker, WorkerStatus workerStatus) {
+    WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
+    if (workerStatus == null || !workerStatus.hasEventGeneration()) {
+      completeIfFinal(worker, workerEventInfo, workerStatus);
+      return;
+    }
+    long echo = workerStatus.getEventGeneration();
+    PbWorkerStatus.State state = workerStatus.getState();
+    WorkerDecommissionFence fence = workerDecommissionFences.get(worker);
+    if (state == PbWorkerStatus.State.Normal
+        && fence != null
+        && fence.recommissionPending()
+        && echo >= fence.getRecommissionGeneration()) {
+      decommissionWorkers.remove(worker);
+      shutdownWorkers.remove(worker);
+      workerDecommissionFences.put(worker, fence.acknowledgeRecommission());
+    }
+    if (workerEventInfo == null) {
+      return;
+    }
+    long generation = workerEventInfo.getGeneration();
+    if (generation <= 0) {
+      completeIfFinal(worker, workerEventInfo, workerStatus);
+    } else if (echo >= generation) {
+      boolean recommissionWhileExiting =
+          workerEventInfo.isSameEvent(ResourceProtos.WorkerEventType.Recommission_VALUE)
+              && EXIT_STATES.contains(state);
+      if (recommissionWhileExiting) {
+        workerEventInfos.remove(worker);
+      } else {
+        completeIfFinal(worker, workerEventInfo, workerStatus);
+      }
+    }
+  }
+
+  private void completeIfFinal(
+      WorkerInfo worker, WorkerEventInfo workerEventInfo, WorkerStatus workerStatus) {
+    if (workerEventInfo != null
+        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)) {
+      workerEventInfos.remove(worker);
+      if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
+        shutdownWorkers.remove(worker);
+      }
+    }
+  }
+
+  // States a worker cannot leave, so a Recommission it has processed can never reach Normal.
+  private static final Set<PbWorkerStatus.State> EXIT_STATES =
+      EnumSet.of(
+          PbWorkerStatus.State.InDecommission,
+          PbWorkerStatus.State.InGraceFul,
+          PbWorkerStatus.State.InExit,
+          PbWorkerStatus.State.Exit);
 
   public void updatePartitionSize() {
     long oldEstimatedPartitionSize = estimatedPartitionSize;
