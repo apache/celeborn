@@ -70,6 +70,7 @@ private[celeborn] class CelebornListener(
   private var assignedShuffles = 0L
   private var lastObservedStageOrder = 0L
   private var commitSequence = 0L
+  private var excludedWorkersSequence = 0L
   private val workerShuffles = mutable.HashMap[String, Int]()
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
@@ -141,8 +142,16 @@ private[celeborn] class CelebornListener(
         e.bytes,
         e.minEpoch,
         e.maxEpoch,
-        commitSequence))
+        commitSequence,
+        e.time))
       trimShuffles(classOf[ShuffleCommitUIData], ShuffleCommitUIData.COMPLETION_ORDER)(_.id)
+    case e: CelebornExcludedWorkersEvent if pluginEnabled =>
+      excludedWorkersSequence += 1
+      kvstore.write(ExcludedWorkersUIData(
+        excludedWorkersSequence,
+        e.time,
+        e.excludedWorkers,
+        e.shuttingWorkers))
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
     case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
@@ -193,7 +202,8 @@ private[celeborn] class CelebornListener(
       event.workerSlots.size,
       slots.sum,
       if (slots.isEmpty) 0 else slots.min,
-      if (slots.isEmpty) 0 else slots.max))
+      if (slots.isEmpty) 0 else slots.max,
+      event.time))
     unreferencedRegistrations.remove(event.appShuffleId)
     unreferencedShuffleStatuses.remove((event.appShuffleId, event.shuffleId))
     val replaced = previous.filter(_.appShuffleId != event.appShuffleId)

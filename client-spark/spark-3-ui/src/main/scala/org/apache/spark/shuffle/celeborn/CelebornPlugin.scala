@@ -92,7 +92,8 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
               Some(files),
               Some(bytes),
               Option(minEpoch).filter(_ >= 0),
-              Option(maxEpoch).filter(_ >= 0))
+              Option(maxEpoch).filter(_ >= 0),
+              Some(System.currentTimeMillis()))
             // Spark enqueues each post separately for live listeners and the event log.
             // Both must observe the same commit order when evicting older rows.
             commitPostLock.synchronized {
@@ -103,7 +104,8 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
           sc.listenerBus.post(CelebornShuffleAssignmentEvent(
             shuffleId,
             appShuffleId,
-            workerSlots.asScala.map { case (worker, slots) => worker -> slots.intValue }.toMap)))
+            workerSlots.asScala.map { case (worker, slots) => worker -> slots.intValue }.toMap,
+            Some(System.currentTimeMillis()))))
         manager.registerPartitionReviveListener((shuffleId, appShuffleId, workerRevives) =>
           sc.listenerBus.post(CelebornPartitionReviveEvent(
             shuffleId,
@@ -112,6 +114,11 @@ private class CelebornDriverPlugin extends DriverPlugin with Logging {
               worker -> causes.asScala.map { case (cause, n) => cause.name -> n.intValue }.toMap
             }.toMap)))
         sc.listenerBus.post(CelebornPartitionReviveReportingEvent())
+        manager.registerExcludedWorkersListener((excludedWorkers, shuttingWorkers) =>
+          sc.listenerBus.post(CelebornExcludedWorkersEvent(
+            System.currentTimeMillis(),
+            excludedWorkers,
+            shuttingWorkers)))
       case other =>
         logInfo("Shuffle assignments and partition revives are not reported by shuffle manager " +
           s"${Option(other).map(_.getClass.getName).orNull}.")

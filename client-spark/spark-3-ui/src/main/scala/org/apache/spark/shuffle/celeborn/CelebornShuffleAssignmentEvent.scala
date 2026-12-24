@@ -23,9 +23,11 @@ import org.apache.spark.scheduler.SparkListenerEvent
  * Slots reserved on each worker when a Celeborn shuffle is registered, keyed by the
  * worker's host:rpcPort:pushPort:fetchPort:replicatePort. Recorded in the event log;
  * the listener writes it to the KVStore both for the live UI and on History Server replay.
+ * The time is absent from older event logs.
  */
 private[celeborn] case class CelebornShuffleAssignmentEvent(
     shuffleId: Int,
     appShuffleId: Int,
-    workerSlots: Map[String, Int])
+    workerSlots: Map[String, Int],
+    time: Option[java.lang.Long] = None)
   extends SparkListenerEvent

@@ -28,6 +28,7 @@ import org.junit.Assert
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.client.LifecycleManager.ShuffleFailedWorkers
+import org.apache.celeborn.client.listener.ExcludedWorkersListener
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{CLIENT_EXCLUDED_WORKER_EXPIRE_TIMEOUT, CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED}
 import org.apache.celeborn.common.meta.WorkerInfo
@@ -213,6 +214,32 @@ class WorkerStatusTrackerSuite extends CelebornFunSuite {
     } finally {
       source.stop()
     }
+  }
+
+  test("report excluded and shutting worker counts only when they change") {
+    val celebornConf = new CelebornConf()
+    celebornConf.set(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED, false)
+    val statusTracker = new WorkerStatusTracker(celebornConf, null)
+    val reports = ArrayBuffer[(Int, Int)]()
+    statusTracker.registerExcludedWorkersListener(new ExcludedWorkersListener {
+      override def onExcludedWorkersChanged(excludedWorkers: Int, shuttingWorkers: Int): Unit =
+        reports += ((excludedWorkers, shuttingWorkers))
+    })
+
+    val failures = new ShuffleFailedWorkers()
+    failures.put(mock("host1"), (StatusCode.PUSH_DATA_TIMEOUT_PRIMARY, System.currentTimeMillis()))
+    failures.put(mock("host3"), (StatusCode.WORKER_SHUTDOWN, System.currentTimeMillis()))
+    statusTracker.recordWorkerFailure(failures)
+    statusTracker.recordWorkerFailure(failures)
+    assert(reports == Seq((1, 1)))
+
+    statusTracker.handleHeartbeatResponse(buildResponse(Array("host2"), Array.empty, Array.empty))
+    statusTracker.handleHeartbeatResponse(buildResponse(Array("host2"), Array.empty, Array.empty))
+    assert(reports == Seq((1, 1), (2, 0)))
+
+    statusTracker.removeFromExcludedWorkers(new util.HashSet(Seq(mock("host1")).asJava))
+    statusTracker.removeFromExcludedWorkers(new util.HashSet(Seq(mock("host1")).asJava))
+    assert(reports == Seq((1, 1), (2, 0), (1, 0)))
   }
 
   private def buildResponse(

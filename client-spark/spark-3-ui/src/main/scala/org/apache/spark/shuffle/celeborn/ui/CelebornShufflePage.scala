@@ -243,6 +243,7 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
         </div>
         {new RegisteredShufflesTable(parent, request, commitParameters).render()}
         {new CommitInfosTable(parent, request, registeredParameters).render()}
+        {ExcludedWorkersTimeline.render(store)}
         <span class="collapse-aggregated-celebornWorkerSlots collapse-table"
             onClick="collapseTable('collapse-aggregated-celebornWorkerSlots',
             'aggregated-celebornWorkerSlots')">
