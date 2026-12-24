@@ -856,6 +856,44 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("disk usage skips writers until their local tier is installed") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val disk = manager.localDisksSnapshot().head
+      disk.configuredUsableSpace = 4096L
+      val stats = spy(manager)
+      doReturn((1L << 40, 1L << 40)).when(stats).getFileSystemReportedSpace(any)
+      val samples = mutable.ArrayBuffer.empty[Long]
+      // Sample after registration, before construction or eviction installs the local tier.
+      manager.workingDirWriters.put(
+        disk.dirs.head,
+        new ConcurrentHashMap[String, PartitionDataWriter] {
+          override def put(path: String, writer: PartitionDataWriter): PartitionDataWriter = {
+            val previous = super.put(path, writer)
+            stats.updateDiskInfos()
+            samples += disk.actualUsableSpace
+            previous
+          }
+        })
+
+      def commit(writer: PartitionDataWriter): Unit = {
+        val data = Unpooled.wrappedBuffer(new Array[Byte](1024))
+        assert(writer.tryIncrementPendingWrites())
+        try writer.write(data)
+        finally data.release()
+        assert(writer.close() == 1024)
+      }
+      commit(localWriter(manager, "first", PartitionType.REDUCE))
+      val memory = withMemoryStorage {
+        localWriter(manager, "second", PartitionType.REDUCE, memory = true)
+      }
+      commit(memory)
+      memory.evict(false)
+      assert(samples == Seq(4096L, 3072L))
+      stats.updateDiskInfos()
+      assert(disk.actualUsableSpace == 2048L)
+    }
+  }
+
   test("an existing MAP index survives writer initialization failure") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, info, _) =>
       val root = info.getFile.getParentFile.getParentFile.getParentFile.toPath
