@@ -92,7 +92,7 @@ public final class SslMessageEncoder extends MessageToMessageEncoder<Message> {
     in.encode(header);
     assert header.writableBytes() == 0;
 
-    if (body != null && bodyLength > 0) {
+    if (body != null) {
       // We transfer ownership of the reference on in.body() to EncryptedMessageWithHeader.
       // This reference will be freed when EncryptedMessageWithHeader.close() is called.
       out.add(new EncryptedMessageWithHeader(in.body(), header, body, bodyLength));
