@@ -18,10 +18,10 @@
 #pragma once
 
 #include <atomic>
-#include <map>
+#include <mutex>
 #include <optional>
-#include <set>
 #include <string>
+#include <unordered_map>
 
 #include "celeborn/client/writer/DataBatches.h"
 #include "celeborn/client/writer/PushStrategy.h"
@@ -44,6 +44,11 @@ class PushState {
 
   void
   addBatch(int batchId, int batchBytesSize, const std::string& hostAndPushPort);
+
+  void moveBatch(
+      int batchId,
+      const std::string& oldWorker,
+      const std::string& newWorker);
 
   void onSuccess(const std::string& hostAndPushPort);
 
@@ -106,11 +111,14 @@ class PushState {
   protocol::PartitionPushFailedBatches takeFailedBatches();
 
  private:
+  struct WorkerInFlight {
+    std::unordered_map<int, int> batchSizes;
+    long bytes{0};
+  };
+
   void throwIfExceptionExists();
 
   std::atomic<int> currBatchId_{1};
-  std::atomic<long> totalInflightReqs_{0};
-  std::atomic<long> totalInflightBytes_{0};
   const long waitInflightTimeoutMs_;
   const long deltaMs_;
   const std::unique_ptr<PushStrategy> pushStrategy_;
@@ -119,13 +127,10 @@ class PushState {
   const bool maxInFlightBytesSizeEnabled_;
   const long maxInFlightBytesSizeTotal_;
   const long maxInFlightBytesSizePerWorker_;
-  utils::ConcurrentHashMap<
-      std::string,
-      std::shared_ptr<utils::ConcurrentHashSet<int>>>
-      inflightBatchesPerAddress_;
-  utils::ConcurrentHashMap<std::string, std::shared_ptr<std::atomic<long>>>
-      inflightBytesSizePerAddress_;
-  utils::ConcurrentHashMap<int, int> inflightBatchBytesSizes_;
+  std::mutex inflightMutex_;
+  std::unordered_map<std::string, WorkerInFlight> inflightByWorker_;
+  std::atomic<long> totalInflightReqs_{0};
+  long totalInflightBytes_{0};
   utils::ConcurrentHashMap<std::string, std::shared_ptr<DataBatches>>
       batchesMap_;
   // partitionUniqueId -> "<mapId>-<attemptId>" -> failed batchIds.
