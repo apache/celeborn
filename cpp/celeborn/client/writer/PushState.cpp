@@ -58,21 +58,35 @@ void PushState::moveBatch(
     int batchId,
     const std::string& oldWorker,
     const std::string& newWorker) {
-  if (oldWorker == newWorker) {
-    return;
-  }
   // mapperEnd must see the batch in flight throughout the retry.
   std::lock_guard<std::mutex> lock(inflightMutex_);
   auto old = inflightByWorker_.find(oldWorker);
   if (old == inflightByWorker_.end()) {
+    LOG_IF(WARNING, !cleaned_.load()) << "Cannot move batch " << batchId
+                                      << " from unknown worker " << oldWorker;
     return;
   }
-  auto batch = old->second.batchSizes.extract(batchId);
-  if (batch) {
-    old->second.bytes -= batch.mapped();
-    auto& target = inflightByWorker_[newWorker];
-    target.bytes += batch.mapped();
-    target.batchSizes.insert(std::move(batch));
+  auto& batches = old->second.batchSizes;
+  auto batch = batches.find(batchId);
+  if (batch == batches.end()) {
+    LOG(WARNING) << "Cannot move unknown batch " << batchId << " from worker "
+                 << oldWorker;
+    return;
+  }
+  if (oldWorker == newWorker) {
+    return;
+  }
+
+  const int size = batch->second;
+  old->second.bytes -= size;
+  auto node = batches.extract(batch);
+  auto& target = inflightByWorker_[newWorker];
+  if (target.batchSizes.insert(std::move(node)).inserted) {
+    target.bytes += size;
+  } else {
+    // The target already accounts for this batch. Drop the source copy.
+    totalInflightBytes_ -= size;
+    --totalInflightReqs_;
   }
 }
 
@@ -88,14 +102,20 @@ void PushState::removeBatch(int batchId, const std::string& hostAndPushPort) {
   std::lock_guard<std::mutex> lock(inflightMutex_);
   auto worker = inflightByWorker_.find(hostAndPushPort);
   if (worker == inflightByWorker_.end()) {
+    LOG_IF(WARNING, !cleaned_.load())
+        << "Cannot remove batch " << batchId << " from unknown worker "
+        << hostAndPushPort;
     return;
   }
   auto batch = worker->second.batchSizes.extract(batchId);
-  if (batch) {
-    worker->second.bytes -= batch.mapped();
-    totalInflightBytes_ -= batch.mapped();
-    --totalInflightReqs_;
+  if (!batch) {
+    LOG(WARNING) << "Cannot remove unknown batch " << batchId << " from worker "
+                 << hostAndPushPort;
+    return;
   }
+  worker->second.bytes -= batch.mapped();
+  totalInflightBytes_ -= batch.mapped();
+  --totalInflightReqs_;
 }
 
 bool PushState::limitMaxInFlight(const std::string& hostAndPushPort) {

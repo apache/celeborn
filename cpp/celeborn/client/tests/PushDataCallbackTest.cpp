@@ -490,6 +490,22 @@ TEST(PushDataCallbackTest, reviveTransfersInFlightBytes) {
   EXPECT_FALSE(state->limitMaxInFlight(oldWorker));
 }
 
+TEST(PushDataCallbackTest, sameWorkerReviveKeepsBatchUntilSuccess) {
+  auto state = makeShortTimeoutPushState();
+  auto client = MockShuffleClient::create();
+  state->addBatch(testBatchId, 16, testLastestLocation->hostAndPushPort());
+  auto callback = createCallback(state, client);
+  auto location = std::make_shared<protocol::PartitionLocation>();
+  location->host = testLastestLocation->host;
+  location->pushPort = testLastestLocation->pushPort;
+  location->epoch = testLastestLocation->epoch + 1;
+
+  callback->updateLatestLocation(location);
+  EXPECT_TRUE(state->limitZeroInFlight());
+  callback->onSuccess(memory::ReadOnlyByteBuffer::createEmptyBuffer());
+  EXPECT_FALSE(state->limitZeroInFlight());
+}
+
 // MAP_ENDED is a successful push: the mapper-end is recorded AND the in-flight
 // batch must be released (mirrors the Java client). Otherwise a trailing
 // limitZeroInFlight at mapperEnd would never reach zero.
