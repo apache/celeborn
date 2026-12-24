@@ -17,7 +17,7 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.{File, FileInputStream}
+import java.io.{File, FileInputStream, IOException}
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.concurrent.locks.StampedLock
@@ -100,6 +100,39 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
     assert(0 === start2)
     assert(1024 === len2)
 
+  }
+
+  test(
+    "map partition meta handler closes index channel on beforeDestroy even after flush failure") {
+    val tmpFilePath = Files.createTempDirectory("map-meta").resolve("data")
+    val fileMeta = new MapFileMeta()
+    val notifier = new FlushNotifier()
+    val diskFileInfo = new LocalFileReservation(
+      UserIdentifier.apply("`a`.`b`"),
+      true,
+      fileMeta,
+      tmpFilePath.toString,
+      new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
+      tmpFilePath.getParent.toFile,
+      new LocalFileReservation.Shuffle(new StampedLock()))
+
+    val mapMetaHandler = new MapPartitionMetaHandler(diskFileInfo, notifier)
+    mapMetaHandler.handleEvent(
+      PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build())
+    mapMetaHandler.handleEvent(
+      PbRegionStart.newBuilder().setCurrentRegionIndex(0).setIsBroadcast(true).build())
+    mapMetaHandler.beforeWrite(generateFlinkFormatData(UnpooledByteBufAllocator.DEFAULT, 0))
+    mapMetaHandler.handleEvent(PbRegionFinish.newBuilder().build())
+
+    val indexChannel = mapMetaHandler.indexChannel
+    assert(indexChannel !== null)
+    notifier.setException(new IOException("index flush failed"))
+    intercept[IOException](mapMetaHandler.afterClose())
+
+    mapMetaHandler.beforeDestroy()
+    assert(!indexChannel.isOpen)
+    // beforeDestroy is idempotent for the close-then-destroy path.
+    mapMetaHandler.beforeDestroy()
   }
 
   test("test reduce partition meta handler") {

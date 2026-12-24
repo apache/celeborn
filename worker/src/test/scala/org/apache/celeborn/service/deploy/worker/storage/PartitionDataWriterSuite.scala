@@ -40,7 +40,7 @@ import org.apache.celeborn.common.meta.{MemoryFileInfo, ReduceFileMeta, WorkerPa
 import org.apache.celeborn.common.network.buffer.NettyManagedBuffer
 import org.apache.celeborn.common.network.client.RpcResponseCallback
 import org.apache.celeborn.common.network.protocol.PushData
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, StorageInfo}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.service.deploy.worker.{PushDataHandler, Worker, WorkerSource, WorkingPartition}
 
@@ -295,6 +295,34 @@ class PartitionDataWriterSuite extends AnyFunSuite {
       assert(!admitted.get(2, TimeUnit.SECONDS))
       assert(!close.isDone)
       assert(tier.numPendingWrites.get() == 0)
+      tier.finishCloseStreams.countDown()
+      assert(close.get(2, TimeUnit.SECONDS) == 0)
+    } finally {
+      tier.finishCloseStreams.countDown()
+      executor.shutdownNow()
+      assert(executor.awaitTermination(2, TimeUnit.SECONDS))
+      writer.destroy(new IOException("test cleanup"))
+    }
+  }
+
+  test("late events are rejected without waiting for final close") {
+    val (writer, tier) = prepareWriter()
+    val executor = Executors.newFixedThreadPool(2)
+    tier.blockCloseStreams = true
+    try {
+      val close = executor.submit(new Callable[Long] {
+        override def call(): Long = writer.close()
+      })
+      assert(tier.closeStreamsStarted.await(2, TimeUnit.SECONDS))
+      assert(tier.finalCloseHoldsWriter)
+      val event = executor.submit(new Callable[Unit] {
+        override def call(): Unit = {
+          writer.handleEvents(PbRegionFinish.newBuilder().build())
+        }
+      })
+      val error = intercept[ExecutionException](event.get(2, TimeUnit.SECONDS))
+      assert(error.getCause.isInstanceOf[AlreadyClosedException])
+      assert(!close.isDone)
       tier.finishCloseStreams.countDown()
       assert(close.get(2, TimeUnit.SECONDS) == 0)
     } finally {

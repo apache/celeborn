@@ -33,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.AlreadyClosedException;
 import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
@@ -495,8 +496,24 @@ public class PartitionDataWriter implements DeviceObserver {
     return userCongestionControlContext;
   }
 
-  public void handleEvents(GeneratedMessageV3 message) {
-    currentTierWriter.metaHandler().handleEvent(message);
+  private void checkEventAdmission() throws AlreadyClosedException {
+    if (closing || isClosed()) {
+      throw new AlreadyClosedException(
+          "PartitionDataWriter is closing or already closed! File name:" + getFilePath());
+    }
+  }
+
+  public void handleEvents(GeneratedMessageV3 message) throws IOException {
+    // Reject late events quickly without waiting for final close to release closeLock.
+    checkEventAdmission();
+    synchronized (closeLock) {
+      // Serialize events with final close so index flush/close cannot interleave with a running
+      // regionFinish. Holding closeLock (not this monitor) keeps destroy/cleanFile on the writer
+      // monitor unblocked while regionFinish writes, matching LocalFileReservation's deferred
+      // close.
+      checkEventAdmission();
+      currentTierWriter.metaHandler().handleEvent(message);
+    }
   }
 
   public PartitionMetaHandler getMetaHandler() {
