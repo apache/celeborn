@@ -55,6 +55,7 @@ import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource, WorkingPartition}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
+import org.apache.celeborn.service.deploy.worker.shuffledb.DB
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -534,6 +535,40 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet())
       assert(storageManager.committedFileInfos.isEmpty)
       assert(storageManager.shuffleKeySet().isEmpty)
+    }
+  }
+
+  test("a failed replacement checkpoint does not interrupt expiry of the batch") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) {
+      (storageManager, _, _) =>
+        val manager = spy(storageManager)
+        val db = mock[DB]
+        Mockito.doThrow(new RuntimeException("checkpoint write failed"))
+          .when(db).put(any[Array[Byte]], any[Array[Byte]], any[Boolean])
+        val field = classOf[StorageManager].getDeclaredField("db")
+        field.setAccessible(true)
+        field.set(manager, db)
+
+        val old = localWriter(manager, "app", PartitionType.REDUCE)
+        old.close()
+        manager.memoryFileInfos.put("app-1", new ConcurrentHashMap[String, MemoryFileInfo]())
+        Mockito.doAnswer(new Answer[java.lang.Boolean] {
+          override def answer(invocation: InvocationOnMock): java.lang.Boolean = {
+            val result = invocation.callRealMethod().asInstanceOf[java.lang.Boolean]
+            localWriter(manager, "app", PartitionType.REDUCE, id = 1).close()
+            result
+          }
+        }).when(manager).cleanFileInternal(
+          "app-1",
+          old.getDiskFileInfo,
+          failOnHdfsDeleteError = false)
+
+        // Process the replacement before the other shuffle created by withDiskFile.
+        manager.cleanupExpiredShuffleKey(new util.LinkedHashSet(Seq("app-1", "app-1-0").asJava))
+        Mockito.verify(db).put(any[Array[Byte]], any[Array[Byte]], any[Boolean])
+        assert(manager.committedFileInfos.get("app-1").containsKey("1-0-0"))
+        assert(!manager.memoryFileInfos.containsKey("app-1"))
+        assert(manager.getFileInfo("app-1-0", "0-0-0") == null)
     }
   }
 

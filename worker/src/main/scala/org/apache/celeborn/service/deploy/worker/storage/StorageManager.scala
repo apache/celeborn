@@ -468,7 +468,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     checkpointLocks.computeIfAbsent(shuffleKey, _ => new Object).synchronized {
       val files = committedFileInfos.get(shuffleKey)
       if (files != null) {
-        db.put(dbShuffleKey(shuffleKey), PbSerDeUtils.toPbFileInfoMap(files), sync)
+        try db.put(dbShuffleKey(shuffleKey), PbSerDeUtils.toPbFileInfoMap(files), sync)
+        catch {
+          case NonFatal(e) if expired =>
+            // Keep the replacement for the next save and continue cleaning the batch.
+            logError(s"Failed to save the replacement checkpoint for shuffle $shuffleKey", e)
+        }
       } else if (expired) {
         try db.delete(dbShuffleKey(shuffleKey))
         catch {
