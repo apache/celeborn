@@ -1407,6 +1407,27 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("an interrupted flush does not stall another partition on the same queue") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val first = localWriter(manager, "first", PartitionType.REDUCE)
+      val tier = localTier(first)
+      val flusher = tier.getFlusher()
+      // Advance the round-robin selection so both writers use the same queue.
+      (1 until flusher.threadCount).foreach(_ => flusher.getWorkerIndex)
+      val next = localWriter(manager, "next", PartitionType.REDUCE)
+      flushBlock(first) { Thread.currentThread().interrupt() }
+      flushBlock(next) {}
+      Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+        assert(first.getException.isInstanceOf[ClosedByInterruptException])
+        assert(tier.notifier.numPendingFlushes.get() == 0)
+        assert(localTier(next).notifier.numPendingFlushes.get() == 0)
+      }
+      assert(next.close() == 1024)
+      val bytes = Files.readAllBytes(next.getDiskFileInfo.getFile.toPath)
+      assert(bytes.sameElements(Array.fill[Byte](1024)(5)))
+    }
+  }
+
   test("rollback of an interrupted write removes only the original partial file") {
     for (replace <- Seq(false, true)) {
       withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
