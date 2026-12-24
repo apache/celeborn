@@ -45,6 +45,8 @@ final private[worker] class LocalFileReservation(
     directory: LocalFileReservation.Shuffle)
   extends DiskFileInfo(user, split, meta, path, disk.storageType) {
 
+  setLocalStorageRoot(workingDir.toPath)
+
   // The caller holds the reservation locks through registration in StorageManager.
   private val data = LocalShuffleFileOperations.createDataFile(workingDir.toPath, getFile.toPath)
   @volatile private var index: LocalShuffleFileOperations.FileIdentity = _

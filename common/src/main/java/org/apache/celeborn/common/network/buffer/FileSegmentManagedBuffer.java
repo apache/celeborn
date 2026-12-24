@@ -19,25 +19,32 @@ package org.apache.celeborn.common.network.buffer;
 
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.Path;
 
-import com.google.common.io.ByteStreams;
 import io.netty.channel.DefaultFileRegion;
 import io.netty.handler.stream.ChunkedStream;
 
 import org.apache.celeborn.common.network.util.LimitedInputStream;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.util.FileChannelUtils;
 import org.apache.celeborn.common.util.JavaUtils;
 
 /** A {@link ManagedBuffer} backed by a segment in a file. */
 public final class FileSegmentManagedBuffer extends ManagedBuffer {
   private final TransportConf conf;
   private final File file;
+  private final Path root;
   private final long offset;
   private final long length;
 
   public FileSegmentManagedBuffer(TransportConf conf, File file, long offset, long length) {
+    this(conf, file, offset, length, null);
+  }
+
+  FileSegmentManagedBuffer(TransportConf conf, File file, long offset, long length, Path root) {
+    this.root = root;
     this.conf = conf;
     this.file = file;
     this.offset = offset;
@@ -53,7 +60,7 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
   public ByteBuffer nioByteBuffer() throws IOException {
     FileChannel channel = null;
     try {
-      channel = new RandomAccessFile(file, "r").getChannel();
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), root);
       // Just copy the buffer if it's sufficiently small, as memory mapping has a high overhead.
       if (length < conf.memoryMapBytes()) {
         ByteBuffer buf = ByteBuffer.allocate((int) length);
@@ -89,24 +96,30 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
 
   @Override
   public InputStream createInputStream() throws IOException {
-    FileInputStream is = null;
+    FileChannel channel = null;
     boolean shouldClose = true;
     try {
-      is = new FileInputStream(file);
-      ByteStreams.skipFully(is, offset);
-      InputStream r = new LimitedInputStream(is, length);
+      channel = FileChannelUtils.openReadableFileChannel(file.getPath(), root);
+      // On Java 8, skipping on the channel's input stream reads all preceding bytes.
+      if (offset > 0) {
+        if (offset > channel.size()) {
+          throw new EOFException("Chunk offset " + offset + " exceeds file size");
+        }
+        channel.position(offset);
+      }
+      InputStream r = new LimitedInputStream(Channels.newInputStream(channel), length);
       shouldClose = false;
       return r;
     } catch (IOException e) {
       String errorMessage = "Error in reading " + this;
-      if (is != null) {
+      if (channel != null) {
         long size = file.length();
         errorMessage = "Error in reading " + this + " (actual file length " + size + ")";
       }
       throw new IOException(errorMessage, e);
     } finally {
       if (shouldClose) {
-        JavaUtils.closeQuietly(is);
+        JavaUtils.closeQuietly(channel);
       }
     }
   }
@@ -124,9 +137,19 @@ public final class FileSegmentManagedBuffer extends ManagedBuffer {
   @Override
   public Object convertToNetty() throws IOException {
     if (conf.lazyFileDescriptor()) {
-      return new DefaultFileRegion(file, offset, length);
+      // Netty opens lazy regions only when a queued transfer reaches the socket. Keep the
+      // DefaultFileRegion type so native transports can still use sendfile.
+      return new DefaultFileRegion(file, offset, length) {
+        @Override
+        public void open() throws IOException {
+          if (!isOpen() && refCnt() > 0) {
+            FileChannelUtils.checkShuffleFile(root, file.toPath());
+          }
+          super.open();
+        }
+      };
     } else {
-      FileChannel fileChannel = FileChannel.open(file.toPath(), StandardOpenOption.READ);
+      FileChannel fileChannel = FileChannelUtils.openReadableFileChannel(file.getPath(), root);
       return new DefaultFileRegion(fileChannel, offset, length);
     }
   }

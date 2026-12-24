@@ -448,6 +448,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
           name).toString) {
         throw new IOException("Unexpected local shuffle file path")
       }
+      info.setLocalStorageRoot(root)
       try LocalShuffleFileOperations.checkRecoveredFile(root, info)
       catch {
         case invalid: LocalShuffleFileOperations.InvalidStoragePathException => throw invalid
