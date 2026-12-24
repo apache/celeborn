@@ -42,19 +42,37 @@ void PushState::addBatch(
     int batchId,
     int batchBytesSize,
     const std::string& hostAndPushPort) {
-  auto batchIdSet = inflightBatchesPerAddress_.computeIfAbsent(
-      hostAndPushPort,
-      [&]() { return std::make_shared<utils::ConcurrentHashSet<int>>(); });
-  batchIdSet->insert(batchId);
-  totalInflightReqs_.fetch_add(1);
+  std::lock_guard<std::mutex> lock(inflightMutex_);
+  if (cleaned_.load()) {
+    return;
+  }
+  auto& worker = inflightByWorker_[hostAndPushPort];
+  if (worker.batchSizes.emplace(batchId, batchBytesSize).second) {
+    worker.bytes += batchBytesSize;
+    totalInflightBytes_ += batchBytesSize;
+    ++totalInflightReqs_;
+  }
+}
 
-  if (maxInFlightBytesSizeEnabled_) {
-    auto bytesSizePerAddress = inflightBytesSizePerAddress_.computeIfAbsent(
-        hostAndPushPort,
-        [&]() { return std::make_shared<std::atomic<long>>(0); });
-    bytesSizePerAddress->fetch_add(batchBytesSize);
-    inflightBatchBytesSizes_.set(batchId, batchBytesSize);
-    totalInflightBytes_.fetch_add(batchBytesSize);
+void PushState::moveBatch(
+    int batchId,
+    const std::string& oldWorker,
+    const std::string& newWorker) {
+  if (oldWorker == newWorker) {
+    return;
+  }
+  // mapperEnd must see the batch in flight throughout the retry.
+  std::lock_guard<std::mutex> lock(inflightMutex_);
+  auto old = inflightByWorker_.find(oldWorker);
+  if (old == inflightByWorker_.end()) {
+    return;
+  }
+  auto batch = old->second.batchSizes.extract(batchId);
+  if (batch) {
+    old->second.bytes -= batch.mapped();
+    auto& target = inflightByWorker_[newWorker];
+    target.bytes += batch.mapped();
+    target.batchSizes.insert(std::move(batch));
   }
 }
 
@@ -67,27 +85,16 @@ void PushState::onCongestControl(const std::string& hostAndPushPort) {
 }
 
 void PushState::removeBatch(int batchId, const std::string& hostAndPushPort) {
-  auto batchIdSetOptional = inflightBatchesPerAddress_.get(hostAndPushPort);
-  if (batchIdSetOptional.has_value()) {
-    auto batchIdSet = batchIdSetOptional.value();
-    batchIdSet->erase(batchId);
-  } else {
-    LOG(WARNING) << "BatchIdSet of " << hostAndPushPort << " doesn't exist.";
+  std::lock_guard<std::mutex> lock(inflightMutex_);
+  auto worker = inflightByWorker_.find(hostAndPushPort);
+  if (worker == inflightByWorker_.end()) {
+    return;
   }
-
-  totalInflightReqs_.fetch_sub(1);
-
-  if (maxInFlightBytesSizeEnabled_) {
-    auto inflightBatchBytesSize = inflightBatchBytesSizes_.get(batchId);
-    inflightBatchBytesSizes_.erase(batchId);
-    if (inflightBatchBytesSize.has_value()) {
-      auto inflightBytesSize =
-          inflightBytesSizePerAddress_.get(hostAndPushPort);
-      if (inflightBytesSize.has_value()) {
-        inflightBytesSize.value()->fetch_sub(inflightBatchBytesSize.value());
-      }
-      totalInflightBytes_.fetch_sub(inflightBatchBytesSize.value());
-    }
+  auto batch = worker->second.batchSizes.extract(batchId);
+  if (batch) {
+    worker->second.bytes -= batch.mapped();
+    totalInflightBytes_ -= batch.mapped();
+    --totalInflightReqs_;
   }
 }
 
@@ -98,60 +105,50 @@ bool PushState::limitMaxInFlight(const std::string& hostAndPushPort) {
   int currentMaxReqsInFlight =
       pushStrategy_->getCurrentMaxReqsInFlight(hostAndPushPort);
 
-  auto batchIdSet = inflightBatchesPerAddress_.computeIfAbsent(
-      hostAndPushPort,
-      [&]() { return std::make_shared<utils::ConcurrentHashSet<int>>(); });
-  std::shared_ptr<std::atomic<long>> batchBytesSize = nullptr;
-  if (maxInFlightBytesSizeEnabled_) {
-    batchBytesSize = inflightBytesSizePerAddress_.computeIfAbsent(
-        hostAndPushPort,
-        [&]() { return std::make_shared<std::atomic<long>>(0); });
-  }
   long times = waitInflightTimeoutMs_ / deltaMs_;
   for (; times > 0; times--) {
+    std::unique_lock<std::mutex> lock(inflightMutex_);
     if (cleaned_.load()) {
       return false;
     }
-
-    bool reqCountWithinLimits =
-        (totalInflightReqs_ <= maxInFlightReqsTotal_ &&
-         static_cast<int>(batchIdSet->size()) <= currentMaxReqsInFlight);
-    bool byteSizeWithinLimits = false;
-
-    if (maxInFlightBytesSizeEnabled_ && batchBytesSize) {
-      byteSizeWithinLimits =
-          (totalInflightBytes_.load() <= maxInFlightBytesSizeTotal_ &&
-           batchBytesSize->load() <= maxInFlightBytesSizePerWorker_);
-    }
-
-    if (reqCountWithinLimits ||
-        (maxInFlightBytesSizeEnabled_ && byteSizeWithinLimits)) {
+    const auto& worker = inflightByWorker_[hostAndPushPort];
+    const bool requestsWithinLimits =
+        totalInflightReqs_ <= maxInFlightReqsTotal_ &&
+        static_cast<int>(worker.batchSizes.size()) <= currentMaxReqsInFlight;
+    const bool bytesWithinLimits = maxInFlightBytesSizeEnabled_ &&
+        totalInflightBytes_ <= maxInFlightBytesSizeTotal_ &&
+        worker.bytes <= maxInFlightBytesSizePerWorker_;
+    if (requestsWithinLimits || bytesWithinLimits) {
       break;
     }
-
+    lock.unlock();
     throwIfExceptionExists();
     std::this_thread::sleep_for(utils::MS(deltaMs_));
   }
 
   if (times <= 0) {
+    std::lock_guard<std::mutex> lock(inflightMutex_);
+    if (cleaned_.load()) {
+      return false;
+    }
+    const auto& worker = inflightByWorker_[hostAndPushPort];
     if (totalInflightReqs_ > maxInFlightReqsTotal_ ||
-        static_cast<int>(batchIdSet->size()) > currentMaxReqsInFlight) {
+        static_cast<int>(worker.batchSizes.size()) > currentMaxReqsInFlight) {
       LOG(WARNING) << "After waiting for " << waitInflightTimeoutMs_
                    << " ms, there are still " << totalInflightReqs_
                    << " requests in flight (limit: " << maxInFlightReqsTotal_
-                   << "): " << batchIdSet->size()
+                   << "): " << worker.batchSizes.size()
                    << " batches in flight for hostAndPushPort "
                    << hostAndPushPort << ", which exceeds the current limit "
                    << currentMaxReqsInFlight;
     }
-    if (maxInFlightBytesSizeEnabled_ && batchBytesSize) {
-      if (totalInflightBytes_.load() > maxInFlightBytesSizeTotal_ ||
-          batchBytesSize->load() > maxInFlightBytesSizePerWorker_) {
+    if (maxInFlightBytesSizeEnabled_) {
+      if (totalInflightBytes_ > maxInFlightBytesSizeTotal_ ||
+          worker.bytes > maxInFlightBytesSizePerWorker_) {
         LOG(WARNING) << "After waiting for " << waitInflightTimeoutMs_
-                     << " ms, there are still " << totalInflightBytes_.load()
+                     << " ms, there are still " << totalInflightBytes_
                      << " bytes in flight (limit: "
-                     << maxInFlightBytesSizeTotal_
-                     << "): " << batchBytesSize->load()
+                     << maxInFlightBytesSizeTotal_ << "): " << worker.bytes
                      << " bytes for hostAndPushPort " << hostAndPushPort
                      << ", which exceeds the current limit "
                      << maxInFlightBytesSizePerWorker_;
@@ -179,21 +176,19 @@ bool PushState::limitZeroInFlight() {
 
   if (times <= 0) {
     std::string addressInfos;
-    inflightBatchesPerAddress_.forEach(
-        [&](const std::string& address,
-            const std::shared_ptr<utils::ConcurrentHashSet<int>>&
-                inflightBatches) {
-          if (inflightBatches->size() <= 0) {
-            return;
-          }
-          if (!addressInfos.empty()) {
-            addressInfos += ", ";
-          }
-          addressInfos += fmt::format(
-              "{} batches for hostAndPushPort {}",
-              inflightBatches->size(),
-              address);
-        });
+    std::lock_guard<std::mutex> lock(inflightMutex_);
+    for (const auto& [address, worker] : inflightByWorker_) {
+      if (worker.batchSizes.empty()) {
+        continue;
+      }
+      if (!addressInfos.empty()) {
+        addressInfos += ", ";
+      }
+      addressInfos += fmt::format(
+          "{} batches for hostAndPushPort {}",
+          worker.batchSizes.size(),
+          address);
+    }
     LOG(ERROR) << "After waiting for " << waitInflightTimeoutMs_
                << " ms, there are still " << totalInflightReqs_
                << " in flight: [" << addressInfos
@@ -226,19 +221,17 @@ std::optional<std::string> PushState::getExceptionMsg() const {
 void PushState::cleanup() {
   LOG(INFO) << "Cleanup " << totalInflightReqs_.load()
             << " requests in flight.";
-  cleaned_.store(true);
-  inflightBatchesPerAddress_.clear();
-  totalInflightReqs_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(inflightMutex_);
+    cleaned_.store(true);
+    inflightByWorker_.clear();
+    totalInflightReqs_ = 0;
+    totalInflightBytes_ = 0;
+  }
   pushStrategy_->clear();
   batchesMap_.clear();
   // Keep failedBatches_ (like Java): they must survive the mapper-ended fast
   // path (checkMapperEnded -> cleanup) so mapperEnd can still report them.
-
-  if (maxInFlightBytesSizeEnabled_) {
-    inflightBytesSizePerAddress_.clear();
-    inflightBatchBytesSizes_.clear();
-    totalInflightBytes_ = 0;
-  }
 }
 
 bool PushState::addBatchData(
