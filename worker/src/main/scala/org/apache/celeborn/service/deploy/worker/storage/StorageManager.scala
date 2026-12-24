@@ -324,6 +324,9 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
   @VisibleForTesting
   private[storage] val committedFileInfos =
     JavaUtils.newConcurrentHashMap[String, ConcurrentHashMap[String, DiskFileInfo]]()
+  // Serialize saves and deletions for one DB key without holding a writer or registration lock.
+  private val checkpointLocks = new MapMaker().weakValues().makeMap[String, Object]()
+
   // ShuffleClient can fetch data from a restarted worker only
   // when the worker's fetching port is stable.
   val workerGracefulShutdown = conf.workerGracefulShutdown
@@ -351,11 +354,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         override def run(): Unit = {
           if (!committedFileInfos.isEmpty) {
             logInfo(s"Save committed fileinfo with ${committedFileInfos.size()} shuffle keys")
-            committedFileInfos.asScala.foreach { case (shuffleKey, files) =>
-              db.put(
-                dbShuffleKey(shuffleKey),
-                PbSerDeUtils.toPbFileInfoMap(files),
-                saveCommittedFileInfoBySyncMethod)
+            committedFileInfos.keySet().asScala.foreach { shuffleKey =>
+              persistCheckpoint(shuffleKey, saveCommittedFileInfoBySyncMethod)
             }
           }
         }
@@ -459,20 +459,41 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     }
   }
 
+  // The map may have been replaced since the saver enumerated its keys or expiry detached the
+  // previous writers. Consult the current entry after taking the per-shuffle checkpoint lock.
+  private def persistCheckpoint(
+      shuffleKey: String,
+      sync: Boolean,
+      expired: Boolean = false): Unit = {
+    checkpointLocks.computeIfAbsent(shuffleKey, _ => new Object).synchronized {
+      val files = committedFileInfos.get(shuffleKey)
+      if (files != null) {
+        try db.put(dbShuffleKey(shuffleKey), PbSerDeUtils.toPbFileInfoMap(files), sync)
+        catch {
+          case NonFatal(e) if expired =>
+            // Keep the replacement for the next save and continue cleaning the batch.
+            logError(s"Failed to save the replacement checkpoint for shuffle $shuffleKey", e)
+        }
+      } else if (expired) {
+        try db.delete(dbShuffleKey(shuffleKey))
+        catch {
+          case e: Exception =>
+            logError(s"Failed to delete DB entry for shuffle key $shuffleKey", e)
+            handleDbDeleteFailure(e, shuffleKey)
+        }
+      }
+    }
+  }
+
   def saveAllCommittedFileInfosToDB(): Unit = {
     saveCommittedFileInfosExecutor.shutdown()
     // save committed fileinfo to DB should be done within the time of saveCommittedFileInfoInterval
     saveCommittedFileInfosExecutor.awaitTermination(saveCommittedFileInfoInterval, MILLISECONDS)
     // graceful shutdown might be timed out, persist all committed fileinfos to DB
     // final flush write through
-    committedFileInfos.asScala.foreach { case (shuffleKey, files) =>
+    committedFileInfos.keySet().asScala.foreach { shuffleKey =>
       try {
-        // K8s container might gone
-        db.put(
-          dbShuffleKey(shuffleKey),
-          PbSerDeUtils.toPbFileInfoMap(files),
-          true)
-        logDebug(s"Update FileInfos into DB: $shuffleKey -> $files")
+        persistCheckpoint(shuffleKey, sync = true)
       } catch {
         case exception: Exception =>
           logError(s"Update FileInfos into DB: $shuffleKey failed.", exception)
@@ -495,6 +516,30 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         JavaUtils.newConcurrentHashMap()
       }
     }
+
+  // Publish the file in the same per-key operation that selects its map. Expiry cannot
+  // detach that map between lookup and insertion. All file I/O stays outside compute.
+  private def registerDiskFile(key: String, name: String, info: DiskFileInfo): Unit = {
+    diskFileInfos.compute(
+      key,
+      (_, current) => {
+        val files = if (current != null) current else diskFileInfoMapFunc.apply(key)
+        files.put(name, info)
+        files
+      })
+  }
+
+  private def detachDiskFiles(key: String): ConcurrentHashMap[String, DiskFileInfo] = {
+    var removed: ConcurrentHashMap[String, DiskFileInfo] = null
+    diskFileInfos.computeIfPresent(
+      key,
+      (_, files) => {
+        removed = files
+        if (workerGracefulShutdown) committedFileInfos.remove(key)
+        null
+      })
+    removed
+  }
 
   private val memoryFileInfoMapFunc =
     new java.util.function.Function[String, ConcurrentHashMap[String, MemoryFileInfo]]() {
@@ -832,18 +877,18 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       }
     }
 
-    val diskShuffleMap = diskFileInfos.get(shuffleKey)
-    if (diskShuffleMap != null) {
-      if (workerGracefulShutdown) {
-        val committedFileInfoMap = committedFileInfos.get(shuffleKey)
-        if (committedFileInfoMap != null) {
-          committedFileInfoMap.remove(fileName)
+    var removed: DiskFileInfo = null
+    diskFileInfos.computeIfPresent(
+      shuffleKey,
+      (_, files) => {
+        removed = files.remove(fileName)
+        if (workerGracefulShutdown && removed != null) {
+          val committed = committedFileInfos.get(shuffleKey)
+          if (committed != null) committed.remove(fileName, removed)
         }
-      }
-      return diskShuffleMap.remove(fileName)
-    }
-
-    null
+        files
+      })
+    removed
   }
 
   def getFetchTimeMetric(file: File): TimeWindow = {
@@ -949,7 +994,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     } {
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
       retryDiscardedFiles(_.shuffleKey == shuffleKey)
-      val removedFileInfos = diskFileInfos.remove(shuffleKey)
+      val removedFileInfos = detachDiskFiles(shuffleKey)
       if (removedFileInfos != null) {
         activeShuffleDirectories.remove(LocalFileReservation.directoryName(shuffleKey))
         val expireStorageTypes = mutable.Set[StorageInfo.Type]()
@@ -978,18 +1023,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
             case e: Exception => logWarning(s"Clean expired $storageType shuffle failed.", e)
           }
         })
-        if (workerGracefulShutdown) {
-          // Writer cleanup waits for in-flight close calls to finish registering metadata.
-          committedFileInfos.remove(shuffleKey)
-          if (cleanDB) {
-            try {
-              db.delete(dbShuffleKey(shuffleKey))
-            } catch {
-              case e: Exception =>
-                logError(s"Failed to delete DB entry for shuffle key $shuffleKey", e)
-                handleDbDeleteFailure(e, shuffleKey)
-            }
-          }
+        if (workerGracefulShutdown && cleanDB) {
+          persistCheckpoint(shuffleKey, saveCommittedFileInfoBySyncMethod, expired = true)
         }
       }
       if (memoryFileInfos.containsKey(shuffleKey)) {
@@ -1116,7 +1151,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       fileName: String,
       fileInfo: DiskFileInfo): Unit = applicationDirectoryLock.synchronized {
     applicationDirectoryCleanup.cancelPending(appId)
-    diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, fileInfo)
+    registerDiskFile(shuffleKey, fileName, fileInfo)
   }
 
   private def deleteShuffleDirectory(
@@ -1445,9 +1480,17 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       fileName: String,
       fileInfo: DiskFileInfo): Unit = {
     if (workerGracefulShutdown) {
-      committedFileInfos.computeIfAbsent(
+      // A close can finish after expiry or after a new writer has reused this name.
+      diskFileInfos.computeIfPresent(
         shuffleKey,
-        _ => JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()).put(fileName, fileInfo)
+        (_, files) => {
+          if (files.get(fileName) eq fileInfo) {
+            committedFileInfos.computeIfAbsent(
+              shuffleKey,
+              _ => JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()).put(fileName, fileInfo)
+          }
+          files
+        })
     }
   }
 
@@ -1641,7 +1684,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
                     disk,
                     dir,
                     directory)
-                  diskFileInfos.computeIfAbsent(shuffleKey, diskFileInfoMapFunc).put(fileName, info)
+                  registerDiskFile(shuffleKey, fileName, info)
                   info
               }
             }

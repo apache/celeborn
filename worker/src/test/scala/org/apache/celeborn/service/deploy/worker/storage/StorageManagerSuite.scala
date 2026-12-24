@@ -55,6 +55,7 @@ import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource, WorkingPartition}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
+import org.apache.celeborn.service.deploy.worker.shuffledb.DB
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -70,6 +71,17 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     val storageManager = new StorageManager(conf, new WorkerSource(conf))
     // should not throw IllegalMonitorStateException exception
     storageManager.saveAllCommittedFileInfosToDB()
+  }
+
+  // Recovery fixtures include legacy or malformed entries that a live writer cannot register.
+  private def seedCheckpoint(
+      manager: StorageManager,
+      key: String,
+      name: String,
+      file: DiskFileInfo): Unit = {
+    manager.committedFileInfos.computeIfAbsent(
+      key,
+      _ => JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()).put(name, file)
   }
 
   test("restoring a legacy application retires its checkpoint without deleting its files") {
@@ -96,7 +108,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           PartitionType.REDUCE,
           partitionSplitEnabled = false)
         manager.notifyFileInfoCommitted("app-1", "0-0-0", valid)
-        manager.notifyFileInfoCommitted(
+        seedCheckpoint(
+          manager,
           "legacy:batch-1",
           "0-0-0",
           new DiskFileInfo(legacyFile.toFile, user, conf))
@@ -156,7 +169,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         val work = manager.localDisksSnapshot().head.dirs.head.toPath
         val dir = Files.createDirectories(work.resolve("app/1"))
         def record(id: Int, info: DiskFileInfo): Unit =
-          manager.notifyFileInfoCommitted("app-1", s"$id-0-0", info)
+          seedCheckpoint(manager, "app-1", s"$id-0-0", info)
         def local(path: java.nio.file.Path): DiskFileInfo =
           new DiskFileInfo(path.toFile, user, conf)
 
@@ -169,9 +182,10 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           4,
           local(Files.createFile(Files.createDirectory(work.resolve("app/2")).resolve("4-0-0"))))
         val linked = Files.createSymbolicLink(work.resolve("app/3"), outside)
-        manager.notifyFileInfoCommitted("app-3", "0-0-0", local(linked.resolve("0-0-0")))
-        manager.notifyFileInfoCommitted("app-1", "../1/1-0-0", local(data))
-        manager.notifyFileInfoCommitted(
+        seedCheckpoint(manager, "app-3", "0-0-0", local(linked.resolve("0-0-0")))
+        seedCheckpoint(manager, "app-1", "../1/1-0-0", local(data))
+        seedCheckpoint(
+          manager,
           "dfs-1",
           "0-0-0",
           new DiskFileInfo(
@@ -255,7 +269,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           Files.write(file, Array[Byte](42))
           val info = new DiskFileInfo(file.toFile, UserIdentifier("tenant", "user"), conf)
           info.updateBytesFlushed(1L)
-          manager.notifyFileInfoCommitted(s"$app-1", name, info)
+          seedCheckpoint(manager, s"$app-1", name, info)
         }
       }
       Files.move(work, offline)
@@ -302,7 +316,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         val dir = Files.createDirectories(good.resolve(conf.workerWorkingDir).resolve("app/1"))
         val file = Files.createFile(dir.resolve("0-0-0"))
         val info = new DiskFileInfo(file.toFile, UserIdentifier("tenant", "user"), conf)
-        first.notifyFileInfoCommitted("app-1", "0-0-0", info)
+        seedCheckpoint(first, "app-1", "0-0-0", info)
       } finally first.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
 
       // A non-directory makes listFiles return null even when the test runs as root.
@@ -507,6 +521,100 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet())
       assert(storageManager.committedFileInfos.isEmpty)
       assert(storageManager.shuffleKeySet().isEmpty)
+    }
+  }
+
+  test("a failed replacement checkpoint does not interrupt expiry of the batch") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) {
+      (storageManager, _, _) =>
+        val manager = spy(storageManager)
+        val db = mock[DB]
+        Mockito.doThrow(new RuntimeException("checkpoint write failed"))
+          .when(db).put(any[Array[Byte]], any[Array[Byte]], any[Boolean])
+        val field = classOf[StorageManager].getDeclaredField("db")
+        field.setAccessible(true)
+        field.set(manager, db)
+
+        val old = localWriter(manager, "app", PartitionType.REDUCE)
+        old.close()
+        manager.memoryFileInfos.put("app-1", new ConcurrentHashMap[String, MemoryFileInfo]())
+        Mockito.doAnswer(new Answer[java.lang.Boolean] {
+          override def answer(invocation: InvocationOnMock): java.lang.Boolean = {
+            val result = invocation.callRealMethod().asInstanceOf[java.lang.Boolean]
+            localWriter(manager, "app", PartitionType.REDUCE, id = 1).close()
+            result
+          }
+        }).when(manager).cleanFileInternal(
+          "app-1",
+          old.getDiskFileInfo,
+          failOnHdfsDeleteError = false)
+
+        // Process the replacement before the other shuffle created by withDiskFile.
+        manager.cleanupExpiredShuffleKey(new util.LinkedHashSet(Seq("app-1", "app-1-0").asJava))
+        Mockito.verify(db).put(any[Array[Byte]], any[Array[Byte]], any[Boolean])
+        assert(manager.committedFileInfos.get("app-1").containsKey("1-0-0"))
+        assert(!manager.memoryFileInfos.containsKey("app-1"))
+        assert(manager.getFileInfo("app-1-0", "0-0-0") == null)
+    }
+  }
+
+  test("an expired shuffle cannot remove a new commit for the same shuffle key") {
+    val root = Files.createTempDirectory("shuffle-expiry-reuse")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    val initialize = MemoryManager.instance() == null
+    val bytes = Array.fill[Byte](1024)(42)
+    try {
+      val manager = spy(new StorageManager(conf, new WorkerSource(conf)))
+      try {
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        if (initialize) MemoryManager.initialize(conf, manager, null)
+        val old = localWriter(manager, "app", PartitionType.REDUCE)
+        assert(old.close() == 0)
+        val info = old.getDiskFileInfo
+        // Register a new writer after expiry detaches the old map but before cleanup returns.
+        Mockito.doAnswer(new Answer[java.lang.Boolean] {
+          override def answer(invocation: InvocationOnMock): java.lang.Boolean = {
+            val result = invocation.callRealMethod().asInstanceOf[java.lang.Boolean]
+            val writer = localWriter(manager, "app", PartitionType.REDUCE, id = 1)
+            val data = Unpooled.wrappedBuffer(bytes)
+            assert(writer.tryIncrementPendingWrites())
+            try writer.write(data)
+            finally data.release()
+            assert(writer.close() == bytes.length)
+            // A checkpoint of the replacement may already be durable when expiry resumes.
+            manager.saveAllCommittedFileInfosToDB()
+            result
+          }
+        }).when(manager).cleanFileInternal("app-1", info, failOnHdfsDeleteError = false)
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        val current = manager.getFileInfo("app-1", "1-0-0")
+        assert(current != null)
+        manager.notifyFileInfoCommitted("app-1", "0-0-0", info)
+        val committed = manager.committedFileInfos.get("app-1")
+        assert(committed.keySet().asScala == Set("1-0-0"))
+        assert(committed.get("1-0-0") eq current)
+        // Do not let the final shutdown flush repair an erroneously deleted DB entry.
+        manager.committedFileInfos.clear()
+      } finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      val restarted = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(restarted.getFileInfo("app-1", "0-0-0") == null)
+        val current = restarted.getFileInfo("app-1", "1-0-0").asInstanceOf[DiskFileInfo]
+        assert(current != null)
+        assert(Files.readAllBytes(current.getFile.toPath).sameElements(bytes))
+      } finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally {
+      if (initialize && MemoryManager.instance() != null) {
+        MemoryManager.instance().close()
+        MemoryManager.reset()
+      }
+      JavaUtils.deleteRecursively(root.toFile)
     }
   }
 
