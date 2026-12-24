@@ -17,7 +17,8 @@
 
 package org.apache.celeborn.service.deploy.worker;
 
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.StorageInfo;
@@ -25,9 +26,11 @@ import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter;
 
 public class WorkingPartition extends PartitionLocation {
   private final transient PartitionDataWriter partitionDataWriter;
-  // Commit tasks from different epochs can capture the same location. Only the first task may
-  // commit or roll back its writer.
-  private final transient AtomicBoolean writerClaimed = new AtomicBoolean(false);
+  // The epoch that owns the writer commit and releases its slots.
+  private final transient AtomicReference<Long> ownerEpoch = new AtomicReference<>();
+  // Completed by the owner so duplicate epochs can share the writer's result.
+  private final transient CompletableFuture<WriterCommitResult> commitResult =
+      new CompletableFuture<>();
 
   public WorkingPartition(
       PartitionLocation partitionLocation, PartitionDataWriter partitionDataWriter) {
@@ -57,7 +60,24 @@ public class WorkingPartition extends PartitionLocation {
     return partitionDataWriter;
   }
 
-  public boolean tryClaimWriter() {
-    return writerClaimed.compareAndSet(false, true);
+  public boolean tryClaimOwner(long epoch) {
+    return ownerEpoch.compareAndSet(null, epoch);
+  }
+
+  public boolean isUnclaimed() {
+    return ownerEpoch.get() == null;
+  }
+
+  public boolean isOwner(long epoch) {
+    Long owner = ownerEpoch.get();
+    return owner != null && owner.longValue() == epoch;
+  }
+
+  public CompletableFuture<WriterCommitResult> getCommitResult() {
+    return commitResult;
+  }
+
+  public void completeCommitResult(WriterCommitResult result) {
+    commitResult.complete(result);
   }
 }

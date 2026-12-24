@@ -28,6 +28,7 @@ import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.protocol.message.ControlMessages.CommitFilesResponse
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.util.JavaUtils
+import org.apache.celeborn.service.deploy.worker.WriterCommitResult.{Committed, Empty, Failed}
 
 class CommitInfo {
   var status: Int = CommitInfo.COMMIT_NOTSTARTED
@@ -48,6 +49,13 @@ private[worker] case class CommittedPartition(
     mapIdBitMap: RoaringBitmap,
     bytes: Long)
 
+sealed private[worker] trait WriterCommitResult
+private[worker] object WriterCommitResult {
+  final case class Committed(partition: CommittedPartition) extends WriterCommitResult
+  case object Empty extends WriterCommitResult
+  case object Failed extends WriterCommitResult
+}
+
 private[worker] class CommitFilesProgress(
     val requestedPrimaryIds: jList[String],
     val requestedReplicaIds: jList[String],
@@ -58,6 +66,22 @@ private[worker] class CommitFilesProgress(
   val emptyFileReplicaIds = ConcurrentHashMap.newKeySet[String]()
   val failedPrimaryIds = ConcurrentHashMap.newKeySet[String]()
   val failedReplicaIds = ConcurrentHashMap.newKeySet[String]()
+
+  def recordResult(
+      partitionId: String,
+      result: WriterCommitResult,
+      isPrimary: Boolean): Unit = result match {
+    case Committed(partition) =>
+      val committedPartitions =
+        if (isPrimary) committedPrimaryPartitions else committedReplicaPartitions
+      committedPartitions.put(partitionId, partition)
+    case Empty =>
+      val emptyFileIds = if (isPrimary) emptyFilePrimaryIds else emptyFileReplicaIds
+      emptyFileIds.add(partitionId)
+    case Failed =>
+      val failedIds = if (isPrimary) failedPrimaryIds else failedReplicaIds
+      failedIds.add(partitionId)
+  }
 
   def buildResponse(failureStatus: StatusCode): CommitFilesResponse = {
     // A running commit can still finish after cancellation. Snapshot complete records once,

@@ -714,7 +714,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     }
   }
 
-  test("queued cleanup from another epoch does not delete a committed partition") {
+  test("duplicate epoch completion preserves the owner's committed file") {
     val storageDir = Files.createTempDirectory("celeborn-commit-epoch-race")
     val workerConf = new CelebornConf()
       .set(CelebornConf.WORKER_STORAGE_DIRS.key, storageDir.toString)
@@ -725,13 +725,16 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     ThreadUtils.shutdown(controller.commitFinishedChecker)
     controller.timer = mock[HashedWheelTimer]
     val timeoutTasks = new util.ArrayList[TimerTask]()
+    val timeouts = new util.ArrayList[Timeout]()
     Mockito.when(controller.timer.newTimeout(
       ArgumentMatchers.any(classOf[TimerTask]),
       ArgumentMatchers.anyLong(),
       ArgumentMatchers.any(classOf[TimeUnit]))).thenAnswer(new Answer[Timeout] {
       override def answer(invocation: InvocationOnMock): Timeout = {
         timeoutTasks.add(invocation.getArgument[TimerTask](0))
-        mock[Timeout]
+        val timeout = mock[Timeout]
+        timeouts.add(timeout)
+        timeout
       }
     })
 
@@ -782,7 +785,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       }
       assert(timeoutTasks.size() == 1)
 
-      // Keep the single commit thread busy so epoch B's task for P stays queued.
+      // Keep the commit thread busy past epoch A's completion, as in the original race.
       controller.commitThreadPool.execute(new Runnable {
         override def run(): Unit = {
           blockerStarted.countDown()
@@ -792,10 +795,11 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       })
       val epochBContext = mock[RpcCallContext]
       controller.receiveAndReply(epochBContext)(request.copy(epoch = 1L))
-      assert(controller.commitThreadPool.getQueue.size() == 2)
+      // Epoch B waits for A's result; it no longer owns a writer task that it could roll back.
+      assert(controller.commitThreadPool.getQueue.size() == 1)
       assert(timeoutTasks.size() == 2)
 
-      // Epoch A closes and publishes P before epoch B times out.
+      // B observes A's result without another writer task or cleanup of its own.
       releasePendingWrite()
       val epochACaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
       verify(epochAContext, timeout(5000)).reply(epochACaptor.capture())
@@ -803,7 +807,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(epochAResponse.status == StatusCode.SUCCESS)
       assert(epochAResponse.committedPrimaryIds == ids)
       assert(blockerStarted.await(5, TimeUnit.SECONDS))
-      assert(controller.commitThreadPool.getQueue.size() == 1)
+      assert(controller.commitThreadPool.getQueue.isEmpty)
       assert(controller.partitionLocationInfo.isEmpty)
 
       val committedFileInfo = worker.storageManager.getFileInfo(
@@ -815,16 +819,14 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       assert(java.util.Arrays.equals(Files.readAllBytes(committedFile.toPath), payload))
 
       val cleanupCompleted = controller.cleanThreadPool.getCompletedTaskCount
-      timeoutTasks.get(1).run(mock[Timeout])
       val epochBCaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
       verify(epochBContext, timeout(5000)).reply(epochBCaptor.capture())
-      assert(epochBCaptor.getValue.status == StatusCode.COMMIT_FILE_EXCEPTION)
-      assert(epochBCaptor.getValue.failedPrimaryIds == ids)
-      Eventually.eventually(waitFor) {
-        assert(controller.cleanThreadPool.getCompletedTaskCount > cleanupCompleted)
-      }
+      assert(epochBCaptor.getValue.status == StatusCode.SUCCESS)
+      assert(epochBCaptor.getValue.committedPrimaryIds == ids)
+      verify(timeouts.get(1)).cancel()
+      assert(controller.cleanThreadPool.getCompletedTaskCount == cleanupCompleted)
 
-      // Epoch B's queued cleanup must not roll back the writer published by epoch A.
+      // The published fileInfo and committed contents must remain intact.
       assert(
         worker.storageManager.getFileInfo(shuffleKey, workingPartition.getFileName)
           eq committedFileInfo)
@@ -834,6 +836,199 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       releasePendingWrite()
       releaseBlocker.countDown()
       blockerDone.await(5, TimeUnit.SECONDS)
+      ThreadUtils.shutdown(worker.cleanThreadPool)
+    }
+  }
+
+  test("duplicate epoch shares owner result while owner is committing") {
+    val storageDir = Files.createTempDirectory("celeborn-duplicate-commit")
+    val workerConf = new CelebornConf()
+      .set(CelebornConf.WORKER_STORAGE_DIRS.key, storageDir.toString)
+      .set(CelebornConf.WORKER_COMMIT_THREADS.key, "2")
+    worker = new Worker(workerConf, new WorkerArguments(Array(), workerConf))
+    val controller = worker.controller
+    controller.init(worker)
+    ThreadUtils.shutdown(controller.commitFinishedChecker)
+    controller.timer = mock[HashedWheelTimer]
+    Mockito.when(controller.timer.newTimeout(
+      ArgumentMatchers.any(classOf[TimerTask]),
+      ArgumentMatchers.anyLong(),
+      ArgumentMatchers.any(classOf[TimeUnit]))).thenReturn(mock[Timeout])
+
+    val shuffleKey = "app-1"
+    val location =
+      new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)
+    val writer = worker.storageManager.createPartitionDataWriter(
+      "app",
+      1,
+      location,
+      100000,
+      PartitionSplitMode.SOFT,
+      PartitionType.REDUCE,
+      false,
+      UserIdentifier("tenant", "user"),
+      false,
+      false)
+    val payload = "shared committed partition".getBytes(StandardCharsets.UTF_8)
+    writer.incrementPendingWrites()
+    writer.write(Unpooled.wrappedBuffer(payload))
+    writer.incrementPendingWrites()
+    val workingPartition = new WorkingPartition(location, writer)
+    val released = new AtomicBoolean(false)
+    def releasePendingWrite(): Unit = {
+      if (released.compareAndSet(false, true)) {
+        writer.decrementPendingWrites()
+      }
+    }
+    controller.partitionLocationInfo.addPrimaryPartitions(
+      shuffleKey,
+      List(workingPartition.asInstanceOf[PartitionLocation]).asJava)
+    val mountPoint = workingPartition.getStorageInfo.getMountPoint
+    assert(mountPoint != null)
+    worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(1)).asJava)
+
+    val ids = List("0-0").asJava
+    val request = CommitFiles("app", 1, ids, List.empty[String].asJava, Array(0), 0L)
+    val epochAContext = mock[RpcCallContext]
+    val epochBContext = mock[RpcCallContext]
+    try {
+      controller.receiveAndReply(epochAContext)(request)
+      Eventually.eventually(Eventually.timeout(Span(15, Seconds))) {
+        assert(controller.commitThreadPool.getActiveCount == 1)
+      }
+      // Epoch B is handled while epoch A's commit is still in progress.
+      controller.receiveAndReply(epochBContext)(request.copy(epoch = 1L))
+      assert(!workingPartition.isOwner(1L))
+      assert(workingPartition.isOwner(0L))
+      assert(controller.commitThreadPool.getActiveCount == 1)
+      // A duplicate epoch must not release the owner's resources while it is closing.
+      assert(worker.workerInfo.usedSlots() == 1)
+      assert(
+        controller.partitionLocationInfo.getPrimaryLocation(shuffleKey, "0-0") eq workingPartition)
+      verify(epochBContext, never).reply(ArgumentMatchers.any())
+
+      releasePendingWrite()
+      val epochACaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      val epochBCaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      Eventually.eventually(Eventually.timeout(Span(15, Seconds))) {
+        verify(epochAContext).reply(epochACaptor.capture())
+        verify(epochBContext).reply(epochBCaptor.capture())
+        val epochAResponse = epochACaptor.getValue
+        val epochBResponse = epochBCaptor.getValue
+        assert(epochAResponse.status == StatusCode.SUCCESS)
+        assert(epochBResponse.status == StatusCode.SUCCESS)
+        assert(epochAResponse.committedPrimaryIds == ids)
+        assert(epochBResponse.committedPrimaryIds == ids)
+        assert(epochBResponse.committedPrimaryStorageInfos.keySet() == Set("0-0").asJava)
+        assert(worker.workerInfo.usedSlots() == 0)
+        assert(controller.partitionLocationInfo.isEmpty)
+      }
+      val committedFileInfo = worker.storageManager.getFileInfo(
+        shuffleKey,
+        workingPartition.getFileName)
+      assert(committedFileInfo != null)
+      val committedFile = committedFileInfo.asInstanceOf[DiskFileInfo].getFile
+      assert(Files.exists(committedFile.toPath))
+      assert(java.util.Arrays.equals(Files.readAllBytes(committedFile.toPath), payload))
+    } finally {
+      releasePendingWrite()
+      ThreadUtils.shutdown(controller.commitThreadPool)
+      ThreadUtils.shutdown(worker.cleanThreadPool)
+    }
+  }
+
+  test("duplicate epoch timeout does not cancel or delete the owner's commit") {
+    val storageDir = Files.createTempDirectory("celeborn-duplicate-timeout")
+    val workerConf = new CelebornConf()
+      .set(CelebornConf.WORKER_STORAGE_DIRS.key, storageDir.toString)
+      .set(CelebornConf.WORKER_COMMIT_THREADS.key, "2")
+    worker = new Worker(workerConf, new WorkerArguments(Array(), workerConf))
+    val controller = worker.controller
+    controller.init(worker)
+    ThreadUtils.shutdown(controller.commitFinishedChecker)
+    controller.timer = mock[HashedWheelTimer]
+    val timeoutTasks = new util.ArrayList[TimerTask]()
+    Mockito.when(controller.timer.newTimeout(
+      ArgumentMatchers.any(classOf[TimerTask]),
+      ArgumentMatchers.anyLong(),
+      ArgumentMatchers.any(classOf[TimeUnit]))).thenAnswer(new Answer[Timeout] {
+      override def answer(invocation: InvocationOnMock): Timeout = {
+        timeoutTasks.add(invocation.getArgument[TimerTask](0))
+        mock[Timeout]
+      }
+    })
+
+    val shuffleKey = "app-1"
+    val location =
+      new PartitionLocation(0, 0, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)
+    val writer = worker.storageManager.createPartitionDataWriter(
+      "app",
+      1,
+      location,
+      100000,
+      PartitionSplitMode.SOFT,
+      PartitionType.REDUCE,
+      false,
+      UserIdentifier("tenant", "user"),
+      false,
+      false)
+    val payload = "owner commit after duplicate timeout".getBytes(StandardCharsets.UTF_8)
+    writer.incrementPendingWrites()
+    writer.write(Unpooled.wrappedBuffer(payload))
+    writer.incrementPendingWrites()
+    val workingPartition = new WorkingPartition(location, writer)
+    val released = new AtomicBoolean(false)
+    def releasePendingWrite(): Unit = {
+      if (released.compareAndSet(false, true)) {
+        writer.decrementPendingWrites()
+      }
+    }
+    controller.partitionLocationInfo.addPrimaryPartitions(
+      shuffleKey,
+      List(workingPartition.asInstanceOf[PartitionLocation]).asJava)
+    val mountPoint = workingPartition.getStorageInfo.getMountPoint
+    worker.workerInfo.allocateSlots(shuffleKey, Map(mountPoint -> Integer.valueOf(1)).asJava)
+
+    val ids = List("0-0").asJava
+    val request = CommitFiles("app", 1, ids, List.empty[String].asJava, Array(0), 0L)
+    val epochAContext = mock[RpcCallContext]
+    val epochBContext = mock[RpcCallContext]
+    try {
+      controller.receiveAndReply(epochAContext)(request)
+      Eventually.eventually(Eventually.timeout(Span(15, Seconds))) {
+        assert(controller.commitThreadPool.getActiveCount == 1)
+      }
+      controller.receiveAndReply(epochBContext)(request.copy(epoch = 1L))
+      assert(timeoutTasks.size() == 2)
+
+      // Cancel B while A has not yet completed its physical commit.
+      timeoutTasks.get(1).run(mock[Timeout])
+      val epochBCaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      verify(epochBContext, timeout(5000)).reply(epochBCaptor.capture())
+      assert(epochBCaptor.getValue.status == StatusCode.COMMIT_FILE_EXCEPTION)
+      assert(epochBCaptor.getValue.failedPrimaryIds == ids)
+      assert(worker.workerInfo.usedSlots() == 1)
+      assert(
+        controller.partitionLocationInfo.getPrimaryLocation(shuffleKey, "0-0") eq workingPartition)
+      verify(epochAContext, never).reply(ArgumentMatchers.any())
+
+      // A's close still runs to completion and publishes its result after B has timed out.
+      releasePendingWrite()
+      val epochACaptor = ArgumentCaptor.forClass(classOf[CommitFilesResponse])
+      verify(epochAContext, timeout(5000)).reply(epochACaptor.capture())
+      assert(epochACaptor.getValue.status == StatusCode.SUCCESS)
+      assert(epochACaptor.getValue.committedPrimaryIds == ids)
+      assert(worker.workerInfo.usedSlots() == 0)
+      assert(controller.partitionLocationInfo.isEmpty)
+
+      val fileInfo = worker.storageManager.getFileInfo(shuffleKey, workingPartition.getFileName)
+      assert(fileInfo != null)
+      val file = fileInfo.asInstanceOf[DiskFileInfo].getFile
+      assert(Files.exists(file.toPath))
+      assert(java.util.Arrays.equals(Files.readAllBytes(file.toPath), payload))
+    } finally {
+      releasePendingWrite()
+      ThreadUtils.shutdown(controller.commitThreadPool)
       ThreadUtils.shutdown(worker.cleanThreadPool)
     }
   }

@@ -18,7 +18,7 @@
 package org.apache.celeborn.service.deploy.worker
 
 import java.io.IOException
-import java.util.{ArrayList => jArrayList, List => jList, Set => jSet}
+import java.util.{ArrayList => jArrayList, List => jList}
 import java.util.concurrent._
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicIntegerArray}
 import java.util.function.BiFunction
@@ -508,15 +508,34 @@ private[deploy] class Controller(
     }
   }
 
+  // Only the writer's owning epoch may clean up a published location.
+  private def rollbackOwnedWriter(
+      shuffleKey: String,
+      location: PartitionLocation,
+      ownerEpoch: Long): Unit = {
+    val workingPartition = location.asInstanceOf[WorkingPartition]
+    if (workingPartition.isOwner(ownerEpoch)) {
+      try {
+        rollbackWriterInternal(shuffleKey, location)
+      } finally {
+        workingPartition.completeCommitResult(WriterCommitResult.Failed)
+      }
+    }
+  }
+
   private def rollbackWriter(shuffleKey: String, location: PartitionLocation): Unit = {
+    if (location.asInstanceOf[WorkingPartition].isUnclaimed) {
+      rollbackWriterInternal(shuffleKey, location)
+    }
+  }
+
+  private def rollbackWriterInternal(shuffleKey: String, location: PartitionLocation): Unit = {
     try {
       val workingPartition = location.asInstanceOf[WorkingPartition]
-      if (workingPartition.tryClaimWriter()) {
-        storageManager.rollbackPartitionWriter(
-          shuffleKey,
-          location.getFileName,
-          workingPartition.getFileWriter)
-      }
+      storageManager.rollbackPartitionWriter(
+        shuffleKey,
+        location.getFileName,
+        workingPartition.getFileWriter)
     } catch {
       case NonFatal(e) =>
         logWarning(s"Failed to roll back writer ${location.getFileName} for $shuffleKey.", e)
@@ -525,7 +544,7 @@ private[deploy] class Controller(
 
   private class CommitTask(commit: Runnable, val cleanup: () => Unit)
     extends CompletableFuture[Void] with Runnable {
-    // Claim the task either for committing or for cleanup, never both.
+    // The single owner task either commits or performs queued rollback.
     private val claimed = new AtomicBoolean(false)
 
     override def run(): Unit = {
@@ -548,12 +567,14 @@ private[deploy] class Controller(
 
   private def commitFiles(
       shuffleKey: String,
-      uniqueIds: jList[String],
-      committedPartitions: ConcurrentHashMap[String, CommittedPartition],
-      emptyFileIds: jSet[String],
-      failedIds: jSet[String],
+      epoch: Long,
+      requestCancelled: AtomicBoolean,
+      progress: CommitFilesProgress,
       isPrimary: Boolean = true): (CompletableFuture[Void], ArrayBuffer[CommitTask]) = {
+    val uniqueIds =
+      if (isPrimary) progress.requestedPrimaryIds else progress.requestedReplicaIds
     val tasks = ArrayBuffer[CommitTask]()
+    val futures = ArrayBuffer[CompletableFuture[Void]]()
     if (uniqueIds != null) {
       uniqueIds.asScala.foreach { uniqueId =>
         val location =
@@ -562,61 +583,82 @@ private[deploy] class Controller(
           } else {
             partitionLocationInfo.getReplicaLocation(shuffleKey, uniqueId)
           }
-        val task = new CommitTask(
-          new Runnable {
-            override def run(): Unit = {
-              try {
-                if (location == null) {
-                  logError(s"Get Partition Location for $shuffleKey $uniqueId but didn't exist, treat as failed.")
-                  failedIds.add(uniqueId)
-                  return
-                }
-
-                val workingPartition = location.asInstanceOf[WorkingPartition]
-                if (!workingPartition.tryClaimWriter()) {
-                  // Another epoch owns this writer; do not close or clean up its file.
-                  failedIds.add(uniqueId)
-                  return
-                }
-                val fileWriter = workingPartition.getFileWriter
-                waitMapPartitionRegionFinished(fileWriter, shuffleCommitTimeout)
-                val bytes = fileWriter.close()
-                if (bytes > 0L) {
-                  logDebug(
-                    s"Commit file $shuffleKey $uniqueId ${fileWriter.getFilePath} success fileSize: $bytes")
-                  val storageInfo = fileWriter.getStorageInfo
-                  if (storageInfo == null) {
-                    // A non-empty file must be reported, or the client cannot detect its loss.
-                    logError(s"Location $uniqueId has no storage info, treat as failed.")
-                    failedIds.add(uniqueId)
-                  } else {
-                    committedPartitions.put(
-                      uniqueId,
-                      CommittedPartition(storageInfo, fileWriter.getMapIdBitMap, bytes))
+        if (location == null) {
+          logError(
+            s"Get Partition Location for $shuffleKey $uniqueId but didn't exist, treat as failed.")
+          progress.recordResult(uniqueId, WriterCommitResult.Failed, isPrimary)
+        } else {
+          val workingPartition = location.asInstanceOf[WorkingPartition]
+          val owner = workingPartition.tryClaimOwner(epoch)
+          if (owner) {
+            val task = new CommitTask(
+              new Runnable {
+                override def run(): Unit = {
+                  var writerResult: WriterCommitResult = WriterCommitResult.Failed
+                  try {
+                    val fileWriter = workingPartition.getFileWriter
+                    waitMapPartitionRegionFinished(fileWriter, shuffleCommitTimeout)
+                    val bytes = fileWriter.close()
+                    if (bytes > 0L) {
+                      logDebug(
+                        s"Commit file $shuffleKey $uniqueId ${fileWriter.getFilePath} success fileSize: $bytes")
+                      val storageInfo = fileWriter.getStorageInfo
+                      if (storageInfo == null) {
+                        // A non-empty file must be reported, or the client cannot detect its loss.
+                        logError(s"Location $uniqueId has no storage info, treat as failed.")
+                      } else {
+                        writerResult = WriterCommitResult.Committed(
+                          CommittedPartition(storageInfo, fileWriter.getMapIdBitMap, bytes))
+                      }
+                    } else {
+                      writerResult = WriterCommitResult.Empty
+                    }
+                    if (mockCommitFilesFailure) {
+                      Thread.sleep(10)
+                    }
+                  } catch {
+                    case e: IOException =>
+                      logError(s"Commit file for $shuffleKey $uniqueId failed.", e)
+                  } finally {
+                    workingPartition.completeCommitResult(writerResult)
                   }
-                } else {
-                  emptyFileIds.add(uniqueId)
                 }
-                if (mockCommitFilesFailure) {
-                  Thread.sleep(10)
+              },
+              () => rollbackOwnedWriter(shuffleKey, location, epoch))
+            commitThreadPool.execute(task)
+            tasks.append(task)
+          }
+
+          // Duplicate epochs subscribe to the shared result rather than failing on a busy writer.
+          val recorded = workingPartition.getCommitResult.handle[Void](
+            new BiFunction[WriterCommitResult, Throwable, Void] {
+              override def apply(result: WriterCommitResult, error: Throwable): Void = {
+                if (!requestCancelled.get()) {
+                  val recordedResult = Option(result).getOrElse {
+                    val cause = Option(error).getOrElse(
+                      new IllegalStateException(s"No commit result for $shuffleKey $uniqueId"))
+                    logError(
+                      s"Commit owner failed for $shuffleKey $uniqueId, treat as failed.",
+                      cause)
+                    WriterCommitResult.Failed
+                  }
+                  progress.recordResult(uniqueId, recordedResult, isPrimary)
                 }
-              } catch {
-                case e: IOException =>
-                  logError(s"Commit file for $shuffleKey $uniqueId failed.", e)
-                  workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
-                  failedIds.add(uniqueId)
+                null
               }
-            }
-          },
-          () => {
-            if (location != null) rollbackWriter(shuffleKey, location)
-          })
-        commitThreadPool.execute(task)
-        tasks.append(task)
+            })
+
+          if (owner) {
+            // Record the shared writer result before building the response.
+            futures.append(CompletableFuture.allOf(tasks.last, recorded))
+          } else {
+            futures.append(recorded)
+          }
+        }
       }
     }
     val future: CompletableFuture[Void] =
-      if (tasks.isEmpty) null else CompletableFuture.allOf(tasks.toSeq: _*)
+      if (futures.isEmpty) null else CompletableFuture.allOf(futures.toSeq: _*)
     (future, tasks)
   }
 
@@ -721,20 +763,11 @@ private[deploy] class Controller(
     shuffleMapperAttempts.putIfAbsent(shuffleKey, new AtomicIntegerArray(mapAttempts))
     updateShuffleMapperAttempts(mapAttempts, shuffleMapperAttempts.get(shuffleKey))
 
+    val requestCancelled = new AtomicBoolean(false)
     val (primaryFuture, primaryTasks) =
-      commitFiles(
-        shuffleKey,
-        primaryIds,
-        progress.committedPrimaryPartitions,
-        progress.emptyFilePrimaryIds,
-        progress.failedPrimaryIds)
-    val (replicaFuture, replicaTasks) = commitFiles(
-      shuffleKey,
-      replicaIds,
-      progress.committedReplicaPartitions,
-      progress.emptyFileReplicaIds,
-      progress.failedReplicaIds,
-      false)
+      commitFiles(shuffleKey, epoch, requestCancelled, progress)
+    val (replicaFuture, replicaTasks) =
+      commitFiles(shuffleKey, epoch, requestCancelled, progress, isPrimary = false)
 
     val future =
       if (primaryFuture != null && replicaFuture != null) {
@@ -751,10 +784,30 @@ private[deploy] class Controller(
 
     def reply(failureStatus: StatusCode = StatusCode.PARTIAL_SUCCESS): Unit = {
       val releasedSlots = workerInfo.synchronized {
+        // A duplicate epoch shares the owner's result but must not release its slots.
+        def ownedIds(ids: jList[String], isPrimary: Boolean): jList[String] = {
+          ids.asScala.filter { id =>
+            val location =
+              if (isPrimary) {
+                partitionLocationInfo.getPrimaryLocation(shuffleKey, id)
+              } else {
+                partitionLocationInfo.getReplicaLocation(shuffleKey, id)
+              }
+            location match {
+              case workingPartition: WorkingPartition => workingPartition.isOwner(epoch)
+              case _ => false
+            }
+          }.asJava
+        }
+
         val releasePrimaryLocations =
-          partitionLocationInfo.removePrimaryPartitions(shuffleKey, primaryIds)
+          partitionLocationInfo.removePrimaryPartitions(
+            shuffleKey,
+            ownedIds(primaryIds, isPrimary = true))
         val releaseReplicaLocations =
-          partitionLocationInfo.removeReplicaPartitions(shuffleKey, replicaIds)
+          partitionLocationInfo.removeReplicaPartitions(
+            shuffleKey,
+            ownedIds(replicaIds, isPrimary = false))
         workerInfo.releaseSlots(shuffleKey, releasePrimaryLocations._1)
         workerInfo.releaseSlots(shuffleKey, releaseReplicaLocations._1)
         releasePrimaryLocations._2 + releaseReplicaLocations._2
@@ -781,9 +834,9 @@ private[deploy] class Controller(
             s"${response.committedReplicaIds.size()} committed replica partitions ${response.committedReplicaIds.asScala.mkString(",")}, " +
             s"${progress.emptyFileReplicaIds.size()} empty replica partitions ${progress.emptyFileReplicaIds.asScala.mkString(",")}, " +
             s"${response.failedReplicaIds.size()} failed replica partitions ${response.failedReplicaIds.asScala.mkString(",")}.")
-        if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
-          workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
-        }
+      }
+      if (response.status != StatusCode.SUCCESS) {
+        workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
       }
       commitInfo.synchronized {
         commitInfo.response = response
@@ -801,6 +854,7 @@ private[deploy] class Controller(
       val timeout = timer.newTimeout(
         new TimerTask {
           override def run(timeout: Timeout): Unit = {
+            requestCancelled.set(true)
             future.cancel(true)
             logWarning(s"After waiting $shuffleCommitTimeout ms, cancel all commit file jobs.")
           }
