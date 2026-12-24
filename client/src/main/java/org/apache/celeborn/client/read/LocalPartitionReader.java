@@ -20,6 +20,8 @@ package org.apache.celeborn.client.read;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -49,6 +51,7 @@ import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.util.FileChannelUtils;
 import org.apache.celeborn.common.util.ThreadUtils;
+import org.apache.celeborn.common.util.Utils;
 
 public class LocalPartitionReader implements PartitionReader {
 
@@ -61,7 +64,8 @@ public class LocalPartitionReader implements PartitionReader {
   private volatile boolean closed = false;
   private int returnedChunks = 0;
   private int chunkIndex = 0;
-  private String fullPath;
+  private final String shuffleKey;
+  private final String fullPath;
   private boolean mapRangeRead = false;
   private FileChannel shuffleChannel;
   private List<Long> chunkOffsets;
@@ -98,6 +102,7 @@ public class LocalPartitionReader implements PartitionReader {
     fetchMaxReqsInFlight = conf.clientFetchMaxReqsInFlight();
     results = new LinkedBlockingQueue<>();
     this.location = location;
+    this.shuffleKey = shuffleKey;
     this.metricsCallback = metricsCallback;
     this.partitionReaderWaitLogThreshold = conf.clientPartitionReaderWaitLogThreshold();
     long fetchTimeoutMs = conf.clientFetchTimeoutMs();
@@ -147,10 +152,34 @@ public class LocalPartitionReader implements PartitionReader {
     ShuffleClient.incrementLocalReadCounter();
   }
 
+  private FileChannel openLocalFile() throws IOException {
+    // The Worker supplies the root. Verify the partition before opening either the original
+    // or its sorted replacement, including when using a batched stream response.
+    Path file = Paths.get(fullPath);
+    if (!file.isAbsolute() || file.getNameCount() < 3 || !file.equals(file.normalize())) {
+      throw new IOException("Unexpected local shuffle path " + file);
+    }
+    String name = location.getFileName();
+    Utils.validateShuffleFileName(name);
+    String fileName = file.getFileName().toString();
+    if (!fileName.equals(name) && !fileName.equals(Utils.getSortedFilePath(name))) {
+      throw new IOException("Unexpected local shuffle file " + file);
+    }
+    Path shuffle = file.getParent();
+    Path app = shuffle.getParent();
+    int separator = shuffleKey.lastIndexOf('-');
+    if (separator < 1
+        || !app.getFileName().toString().equals(shuffleKey.substring(0, separator))
+        || !shuffle.getFileName().toString().equals(shuffleKey.substring(separator + 1))) {
+      throw new IOException("Unexpected local shuffle directory for " + shuffleKey);
+    }
+    return FileChannelUtils.openReadableFileChannel(fullPath, app.getParent());
+  }
+
   private void doFetchChunks(int chunkIndex, int toFetch) {
     try {
       if (shuffleChannel == null) {
-        shuffleChannel = FileChannelUtils.openReadableFileChannel(fullPath);
+        shuffleChannel = openLocalFile();
         if (mapRangeRead) {
           shuffleChannel.position(chunkOffsets.get(chunkIndex));
         }
