@@ -42,6 +42,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
+import org.apache.celeborn.common.write.InFlightRequestTracker;
 import org.apache.celeborn.common.write.PushState;
 
 public class DataPushQueueSuiteJ {
@@ -297,6 +298,53 @@ public class DataPushQueueSuiteJ {
 
     dataPusher.waitOnTermination();
     client.shutdown();
+  }
+
+  @Test
+  public void testRetryBacklogOnlyBlocksItsWorker() throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_TOTAL().key(), "3");
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "1");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT().key(), "100ms");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_IN_FLIGHT_SLEEP_INTERVAL().key(), "1ms");
+    DummyShuffleClient client =
+        new DummyShuffleClient(conf, new File(tempDir, UUID.randomUUID().toString()));
+    try {
+      client.initReducePartitionMap(shuffleId, 2, 2);
+      PushState state = client.getPushState(Utils.makeMapKey(shuffleId, 0, 0));
+      Map<Integer, PartitionLocation> locations = client.getReducePartitionMap().get(shuffleId);
+      String busy = locations.get(0).hostAndPushPort();
+      String idle = locations.get(1).hostAndPushPort();
+      int id = state.nextBatchId();
+      InFlightRequestTracker tracker = state.getInFlightRequestTracker();
+      state.addBatch(id, 1, busy);
+      tracker.addPendingMergedRetry(busy, 1);
+      tracker.addPendingMergedRetry(busy, 1);
+      Assert.assertFalse(state.limitMaxInFlight(idle));
+      state.removeBatch(id, busy);
+
+      DataPusher pusher = Mockito.mock(DataPusher.class);
+      Mockito.when(pusher.stillRunning()).thenReturn(true);
+      DataPushQueue queue = new DataPushQueue(conf, pusher, client, shuffleId, 0, 0, 1, 2);
+      PushTask first = new PushTask(4);
+      first.setPartitionId(0);
+      PushTask second = new PushTask(4);
+      second.setPartitionId(1);
+      queue.addPushTask(first);
+      queue.addPushTask(second);
+      Assert.assertEquals(Collections.singletonList(second), queue.takePushTasks());
+      Assert.assertTrue(state.limitMaxInFlight(busy));
+      Integer retry = tracker.tryReserveMergedRetry(busy, 1);
+      Assert.assertNotNull(retry);
+      state.removeBatch(retry, busy);
+      retry = tracker.tryReserveMergedRetry(busy, 1);
+      Assert.assertNotNull(retry);
+      Assert.assertTrue(state.limitMaxInFlight(busy));
+      state.removeBatch(retry, busy);
+      Assert.assertEquals(Collections.singletonList(first), queue.takePushTasks());
+    } finally {
+      client.shutdown();
+    }
   }
 
   @Test
