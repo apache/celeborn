@@ -185,6 +185,7 @@ public class StateMachineApplyLagSuiteJ {
         "networkLocation",
         new HashMap<>(),
         new HashMap<>(),
+        UUID.randomUUID().toString(),
         UUID.randomUUID() + "#1");
   }
 
