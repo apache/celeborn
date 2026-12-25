@@ -31,7 +31,7 @@ import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcEndpointRef
 import org.apache.celeborn.common.rpc.netty.NettyRpcEndpointRef
-import org.apache.celeborn.common.util.{JavaUtils, Utils}
+import org.apache.celeborn.common.util.{CollectionUtils, JavaUtils, Utils}
 
 class WorkerInfo(
     val host: String,
@@ -271,7 +271,8 @@ class WorkerInfo(
         "empty"
       } else {
         val rendered = userResourceConsumption.asScala.iterator.collect {
-          case (userIdentifier, resourceConsumption) if !resourceConsumption.isEmpty =>
+          case (userIdentifier, resourceConsumption)
+              if CollectionUtils.isNotEmpty(resourceConsumption.subResourceConsumptions) =>
             s"\n  UserIdentifier: ${userIdentifier}, ResourceConsumption: ${resourceConsumption}"
         }.mkString("")
         if (rendered.isEmpty) "empty" else rendered

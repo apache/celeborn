@@ -388,6 +388,46 @@ class WorkerInfoSuite extends CelebornFunSuite {
     }
   }
 
+  test("WorkerInfo toString filters empty user resource consumption entries") {
+    val emptyUser = UserIdentifier("tenant1", "name1")
+    val activeUser = UserIdentifier("tenant2", "name2")
+    val emptyConsumption = ResourceConsumption(0, 0, 0, 0)
+    val activeConsumption = ResourceConsumption(
+      1,
+      1,
+      1,
+      1,
+      Map("application_1" -> ResourceConsumption(1, 1, 1, 1)).asJava)
+
+    val mixedUserResourceConsumption =
+      JavaUtils.newConcurrentHashMap[UserIdentifier, ResourceConsumption]()
+    mixedUserResourceConsumption.put(emptyUser, emptyConsumption)
+    mixedUserResourceConsumption.put(activeUser, activeConsumption)
+    val mixedOutput = newWorkerInfo(mixedUserResourceConsumption).toString
+    assert(!mixedOutput.contains("tenant1"))
+    assert(mixedOutput.contains("UserIdentifier: `tenant2`.`name2`, ResourceConsumption:"))
+
+    val onlyEmptyUserResourceConsumption =
+      JavaUtils.newConcurrentHashMap[UserIdentifier, ResourceConsumption]()
+    onlyEmptyUserResourceConsumption.put(emptyUser, emptyConsumption)
+    val onlyEmptyOutput = newWorkerInfo(onlyEmptyUserResourceConsumption).toString
+    assert(!onlyEmptyOutput.contains("tenant1"))
+    assert(onlyEmptyOutput.contains("UserResourceConsumption: empty"))
+  }
+
+  private def newWorkerInfo(
+      userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption]): WorkerInfo = {
+    new WorkerInfo(
+      "h1",
+      10001,
+      10002,
+      10003,
+      1000,
+      10004,
+      new util.HashMap[String, DiskInfo](),
+      userResourceConsumption)
+  }
+
   def generateRandomIPv4Address: String = {
     val ipAddress = new StringBuilder
     for (i <- 0 until 4) {
