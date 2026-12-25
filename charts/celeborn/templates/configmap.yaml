@@ -43,6 +43,10 @@ data:
     {{ $key }}={{ $val }}
     {{- end }}
 
+    {{- range $key, $val := include "celeborn.worker.recovery.conf" . | fromYaml }}
+    {{ $key }}={{ $val }}
+    {{- end }}
+
   log4j2.xml: |-
     {{- .Files.Get "files/conf/log4j2.xml" | nindent 4 }}
 

@@ -74,3 +74,106 @@ tests:
       - equal:
           path: spec.publishNotReadyAddresses
           value: true
+
+  - it: Should only expose the http port by default
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 1
+      - equal:
+          path: spec.ports[0].name
+          value: celeborn-worker-http
+
+  - it: Should render without error when `worker.recovery` is absent (previous release values)
+    set:
+      worker:
+        recovery: null
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 1
+      - equal:
+          path: spec.ports[0].name
+          value: celeborn-worker-http
+
+  - it: Should expose the fixed worker ports when `worker.recovery` is enabled
+    set:
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 5
+      - contains:
+          path: spec.ports
+          content:
+            port: 9091
+            targetPort: rpc
+            protocol: TCP
+            name: celeborn-worker-rpc
+      - contains:
+          path: spec.ports
+          content:
+            port: 9092
+            targetPort: fetch
+            protocol: TCP
+            name: celeborn-worker-fetch
+      - contains:
+          path: spec.ports
+          content:
+            port: 9093
+            targetPort: push
+            protocol: TCP
+            name: celeborn-worker-push
+      - contains:
+          path: spec.ports
+          content:
+            port: 9094
+            targetPort: replicate
+            protocol: TCP
+            name: celeborn-worker-replicate
+
+  - it: Should expose the internal RPC port on the worker service when `celeborn.internal.port.enabled` is true
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 6
+      - contains:
+          path: spec.ports
+          content:
+            port: 9095
+            targetPort: internal
+            protocol: TCP
+            name: celeborn-worker-internal
+
+  - it: Should expose the fixed worker ports even when metrics are disabled
+    set:
+      celeborn:
+        celeborn.metrics.enabled: false
+      worker:
+        recovery:
+          enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 4
+      - notContains:
+          path: spec.ports
+          content:
+            name: celeborn-worker-http
+          any: true
+
+  - it: Should render no ports when metrics and `worker.recovery` are disabled
+    set:
+      celeborn:
+        celeborn.metrics.enabled: false
+    asserts:
+      - notExists:
+          path: spec.ports
