@@ -54,6 +54,27 @@ More details in [Helm Install](https://helm.sh/docs/helm/helm_install/).
 The chart can be customized using the following [celeborn configurations](https://celeborn.apache.org/docs/latest/configuration/#important-configurations).
 Specify parameters using `--set key=value[,key=value]` argument to `helm install`.
 
+## Metadata labels
+
+`commonLabels` adds labels to resources rendered by the chart and to the pods they create.
+`master.podLabels` and `worker.podLabels` apply only to their respective pod templates,
+including workers in every zone. For example:
+
+```yaml
+commonLabels:
+  example.org/team: data-platform
+worker:
+  podLabels:
+    example.org/team: storage
+```
+
+In this example worker **pods** belong to `storage`; the worker StatefulSet, its Service
+and master pods keep `data-platform`. Use string values (quote numbers and booleans).
+None of these maps changes a selector. The chart ignores attempts to set its reserved
+labels: `helm.sh/chart`, `app.kubernetes.io/{name,instance,version,managed-by,role,tag}`,
+`celeborn.apache.org/zone`, and the controller's `apps.kubernetes.io/pod-index`.
+Leaving the maps empty preserves the existing labels.
+
 ## Zone-aware worker replication
 
 By default the chart deploys all workers in a single statefulset, and which zone a worker
