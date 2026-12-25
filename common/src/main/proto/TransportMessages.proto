@@ -191,7 +191,7 @@ message PbWorkerInfo {
   int32 internalPort = 8;
   string networkLocation = 9;
   int64 nextInterruptionNotice = 10; // Unix timestamp when disruption is expected to be initiated
-  string registrationId = 13;
+  string registrationId = 11;
 }
 
 message PbFileGroup {
@@ -210,7 +210,7 @@ message PbRegisterWorker {
   map<string, PbResourceConsumption> userResourceConsumption = 8;
   int32 internalPort = 10;
   string networkLocation = 11;
-  string registrationId = 13;
+  string registrationId = 12;
 }
 
 message PbMetaRegisterWorkerRequest {
@@ -223,7 +223,7 @@ message PbMetaRegisterWorkerRequest {
   map<string, PbResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   string networkLocation = 9;
-  string registrationId = 11;
+  string registrationId = 10;
 }
 
 message PbHeartbeatFromWorker {

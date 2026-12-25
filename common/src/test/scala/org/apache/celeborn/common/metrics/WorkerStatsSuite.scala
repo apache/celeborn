@@ -51,7 +51,8 @@ class WorkerStatsSuite extends AnyFunSuite {
       Collections.emptySet(),
       false,
       status,
-      workerStats)
+      workerStats,
+      registrationId = "")
   }
 
   private def decode(pb: PbHeartbeatFromWorker): HeartbeatFromWorker = {

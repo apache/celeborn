@@ -95,7 +95,7 @@ object ControlMessages extends Logging {
         disks: Map[String, DiskInfo],
         userResourceConsumption: Map[UserIdentifier, ResourceConsumption],
         requestId: String,
-        registrationId: String = ""): PbRegisterWorker = {
+        registrationId: String): PbRegisterWorker = {
       val pbDisks = disks.values.map(PbSerDeUtils.toPbDiskInfo).asJava
       val pbUserResourceConsumption =
         PbSerDeUtils.toPbUserResourceConsumption(userResourceConsumption.asJava)
@@ -128,13 +128,13 @@ object ControlMessages extends Logging {
       workerStatus: WorkerStatus,
       workerStats: Option[WorkerStats] = None,
       override var requestId: String = ZERO_UUID,
-      registrationId: String = "") extends MasterRequestMessage
+      registrationId: String) extends MasterRequestMessage
 
   case class HeartbeatFromWorkerResponse(
       expiredShuffleKeys: util.HashSet[String],
       registered: Boolean,
       workerEvent: WorkerEventType = WorkerEventType.None,
-      registrationId: String = "")
+      registrationId: String)
     extends MasterMessage
 
   case class RegisterShuffle(
@@ -295,7 +295,7 @@ object ControlMessages extends Logging {
         fetchPort: Int,
         replicatePort: Int,
         requestId: String,
-        registrationId: String = ""): PbWorkerLost = PbWorkerLost.newBuilder()
+        registrationId: String): PbWorkerLost = PbWorkerLost.newBuilder()
       .setRegistrationId(registrationId)
       .setHost(host)
       .setRpcPort(rpcPort)

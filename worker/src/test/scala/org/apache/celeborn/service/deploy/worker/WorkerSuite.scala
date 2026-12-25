@@ -132,7 +132,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       // An older Master can include both identifiers in the same reply.
       val nextFile = pendingFile(validKey)
       val mixed = new JHashSet[String](Set(legacyKey, validKey).asJava)
-      currentWorker.handleHeartbeatResponse(HeartbeatFromWorkerResponse(mixed, registered = true))
+      currentWorker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(mixed, registered = true, registrationId = ""))
       Eventually.eventually(waitForCleanup) { assert(!Files.exists(nextFile)) }
       // Local shutdown can also call storage cleanup without a Master reply.
       storage.cleanupExpiredShuffleKey(mixed, cleanDB = false)
@@ -454,7 +455,10 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
           registrationId = "other"))
       assert(worker.workerInfo.registrationId == "old-registration")
       worker.handleHeartbeatResponse(
-        HeartbeatFromWorkerResponse(new JHashSet[String](), registered = false))
+        HeartbeatFromWorkerResponse(
+          new JHashSet[String](),
+          registered = false,
+          registrationId = worker.workerInfo.registrationId))
 
       assert(!flagWhenReRegistering.get(), "master-view flag must be cleared before re-registering")
       val registration = ArgumentCaptor.forClass(classOf[PbRegisterWorker])

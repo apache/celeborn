@@ -195,7 +195,7 @@ message RegisterWorkerRequest {
   map<string, ResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   optional string networkLocation = 9;
-  string registrationId = 11;
+  string registrationId = 10;
 }
 
 message ReportWorkerUnavailableRequest {
