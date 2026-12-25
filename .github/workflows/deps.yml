@@ -33,11 +33,15 @@ concurrency:
   group: deps-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# ASF policy limits each workflow to 20 concurrent jobs (15 recommended), counted across all matrices:
+# https://infra.apache.org/github-actions-policy.html#resources
+# Keep the sum of all max-parallel values, plus one per non-matrix job, at or below 15.
 jobs:
   jdk8:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 9
       matrix:
         tool: [maven, sbt]
         module:
@@ -73,6 +77,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         tool: [maven, sbt]
         module:
@@ -97,6 +102,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         tool: [maven, sbt]
         module:

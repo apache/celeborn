@@ -32,11 +32,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# ASF policy limits each workflow to 20 concurrent jobs (15 recommended), counted across all matrices:
+# https://infra.apache.org/github-actions-policy.html#resources
+# Keep the sum of all max-parallel values, plus one per non-matrix job, at or below 15.
 jobs:
   service:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         java:
           - 8
@@ -79,6 +83,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
         spark:
           - '3.0'
@@ -193,6 +198,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         spark:
           - '4.0'
@@ -245,6 +251,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         java:
           - 8
@@ -287,6 +294,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         java:
           - 11
@@ -330,6 +338,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         java:
           - 8
