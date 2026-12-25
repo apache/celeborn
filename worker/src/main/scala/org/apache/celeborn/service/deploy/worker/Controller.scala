@@ -183,12 +183,20 @@ private[deploy] class Controller(
 
     case DestroyWorkerSlots(shuffleKey, primaryLocations, replicaLocations, mockFailure) =>
       checkAuth(context, Utils.splitShuffleKey(shuffleKey)._1)
-      runPartitionOperation(
-        context,
-        shuffleKey,
-        Option(primaryLocations).iterator.flatMap(_.asScala.iterator),
-        Option(replicaLocations).iterator.flatMap(_.asScala.iterator)) { _ =>
-        handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
+      if (mockFailure) {
+        context.reply(
+          DestroyWorkerSlotsResponse(
+            StatusCode.DESTROY_SLOTS_MOCK_FAILURE,
+            primaryLocations,
+            replicaLocations))
+      } else {
+        runPartitionOperation(
+          context,
+          shuffleKey,
+          Option(primaryLocations).iterator.flatMap(_.asScala.iterator),
+          Option(replicaLocations).iterator.flatMap(_.asScala.iterator)) { _ =>
+          handleDestroy(context, shuffleKey, primaryLocations, replicaLocations)
+        }
       }
   }
 
@@ -230,37 +238,63 @@ private[deploy] class Controller(
     }
 
     val pendingWriterCreations = ArrayBuffer.empty[CompletableFuture[Void]]
-    if (!reserveSlots && predecessors.isEmpty) {
-      try operation(pendingWriterCreations)
-      finally release()
-    } else {
-      // Both writer creation and waiting for overlapping operations must stay off the dispatcher.
-      CompletableFuture.allOf(predecessors.toSeq: _*)
-        .thenRunAsync(
-          () => {
-            if (deferredPartitionOperationPool.isShutdown) {
-              throw new RejectedExecutionException("Worker partition operations have stopped")
+    val executor = if (reserveSlots) deferredPartitionOperationPool else cleanThreadPool
+    def checkRunning(): Unit = {
+      if (deferredPartitionOperationPool.isShutdown || executor.isShutdown) {
+        throw new RejectedExecutionException("Worker partition operations have stopped")
+      }
+    }
+    def run(): Unit = {
+      checkRunning()
+      operation(pendingWriterCreations)
+    }
+    val runWhenReady: java.util.function.Function[Void, CompletionStage[Void]] = _ => {
+      checkRunning()
+      // An open or commit can start while destroy is queued or deleting an earlier file.
+      // Stop admission for the entire batch on the cleaner, then yield until active I/O finishes.
+      val pending =
+        if (reserveSlots) Set.empty[CompletableFuture[Void]] else keys.flatMap(prepareSlotDestroy)
+      if (pending.nonEmpty) {
+        CompletableFuture.allOf(pending.toSeq: _*).thenRunAsync(() => run(), executor)
+      } else {
+        run()
+        CompletableFuture.completedFuture(null)
+      }
+    }
+
+    CompletableFuture.allOf(predecessors.toSeq: _*)
+      .thenComposeAsync(runWhenReady, executor)
+      .whenComplete { (_, failure) =>
+        try {
+          if (failure != null) {
+            val cause = failure match {
+              case wrapped: CompletionException => wrapped.getCause
+              case error => error
             }
-            operation(pendingWriterCreations)
-          },
-          deferredPartitionOperationPool)
-        .whenComplete { (_, failure) =>
-          try {
-            if (failure != null) {
-              val cause = failure match {
-                case wrapped: CompletionException => wrapped.getCause
-                case error => error
-              }
-              logWarning(s"Deferred partition operation for $shuffleKey failed.", cause)
-              context.sendFailure(cause)
-            }
-          } finally {
-            // A canceled creation may still be running. Keep the partition reserved until it
-            // finishes its rollback, so a retry cannot race with deletion of that writer.
-            CompletableFuture.allOf(pendingWriterCreations.toSeq: _*)
-              .whenComplete { (_, _) => release() }
+            logWarning(s"Deferred partition operation for $shuffleKey failed.", cause)
+            context.sendFailure(cause)
           }
+        } finally {
+          // A canceled creation may still be running. Keep the partition reserved until it
+          // finishes its rollback, so a retry cannot race with deletion of that writer.
+          CompletableFuture.allOf(pendingWriterCreations.toSeq: _*)
+            .whenComplete { (_, _) => release() }
         }
+      }
+  }
+
+  private def prepareSlotDestroy(key: PartitionKey): Option[CompletableFuture[Void]] = {
+    val (shuffleKey, id, mode) = key
+    val location =
+      if (mode == PartitionLocation.Mode.PRIMARY) {
+        partitionLocationInfo.getPrimaryLocation(shuffleKey, id)
+      } else {
+        partitionLocationInfo.getReplicaLocation(shuffleKey, id)
+      }
+    location match {
+      case part: WorkingPartition =>
+        Option(part.getFileWriter).flatMap(w => Option(w.prepareForSlotDestroy()))
+      case _ => None
     }
   }
 
@@ -930,16 +964,7 @@ private[deploy] class Controller(
       context: RpcCallContext,
       shuffleKey: String,
       primaryLocations: jList[String],
-      replicaLocations: jList[String],
-      mockDestroyFailure: Boolean): Unit = {
-    if (mockDestroyFailure) {
-      context.reply(
-        DestroyWorkerSlotsResponse(
-          StatusCode.DESTROY_SLOTS_MOCK_FAILURE,
-          primaryLocations,
-          replicaLocations))
-      return
-    }
+      replicaLocations: jList[String]): Unit = {
     // check whether shuffleKey has registered
     if (!partitionLocationInfo.containsShuffle(shuffleKey)) {
       logWarning(s"Shuffle $shuffleKey not registered!")

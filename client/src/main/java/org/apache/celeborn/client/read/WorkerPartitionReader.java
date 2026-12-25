@@ -24,6 +24,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import org.apache.commons.lang3.tuple.Pair;
 import org.slf4j.Logger;
@@ -70,6 +71,8 @@ public class WorkerPartitionReader implements PartitionReader {
   private final String shuffleKey;
   private final int fetchMaxReqsInFlight;
   private final long fetchTimeoutMs;
+  // Guard the closed check and enqueue together so close() cannot drain the queue between them.
+  private final Object closeLock = new Object();
   private boolean closed = false;
 
   // for test
@@ -103,17 +106,22 @@ public class WorkerPartitionReader implements PartitionReader {
     inflightRequestCount = 0;
     this.metricsCallback = metricsCallback;
     this.partitionReaderWaitLogThreshold = conf.clientPartitionReaderWaitLogThreshold();
-    // only add the buffer to results queue if this reader is not closed.
+    // The results queue owns the retained reference only after enqueue succeeds.
     callback =
         new ChunkReceivedCallback() {
           @Override
           public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
-            // only add the buffer to results queue if this reader is not closed.
-            synchronized (this) {
-              ByteBuf buf = ((NettyManagedBuffer) buffer).getBuf();
+            synchronized (closeLock) {
               if (!closed) {
+                ByteBuf buf = ((NettyManagedBuffer) buffer).getBuf();
+                Pair<Integer, ByteBuf> chunk = Pair.of(chunkIndex, buf);
                 buf.retain();
-                results.add(Pair.of(chunkIndex, buf));
+                try {
+                  enqueueChunk(chunk);
+                } catch (Throwable t) {
+                  buf.release();
+                  throw t;
+                }
               }
             }
           }
@@ -234,16 +242,14 @@ public class WorkerPartitionReader implements PartitionReader {
 
   @Override
   public void close() {
-    synchronized (this) {
+    synchronized (closeLock) {
       closed = true;
     }
-    if (results.size() > 0) {
-      results.forEach(
-          chunk -> {
-            chunk.getRight().release();
-          });
+    // Only release chunks that next() has not taken.
+    Pair<Integer, ByteBuf> chunk;
+    while ((chunk = results.poll()) != null) {
+      chunk.getRight().release();
     }
-    results.clear();
     closeStream();
   }
 
@@ -316,6 +322,11 @@ public class WorkerPartitionReader implements PartitionReader {
         }
       }
     }
+  }
+
+  @VisibleForTesting
+  void enqueueChunk(Pair<Integer, ByteBuf> chunk) {
+    results.add(chunk);
   }
 
   private void checkException() throws IOException {

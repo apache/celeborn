@@ -173,6 +173,47 @@ TEST_F(PushStateTest, limitZeroInFlightTimeout) {
   EXPECT_FALSE(addBatchMarks[0]);
 }
 
+TEST_F(PushStateTest, batchStaysInFlightAcrossRevives) {
+  pushState_->addBatch(1, kDefaultBatchSize_, "worker1");
+  pushState_->moveBatch(1, "worker1", "worker2");
+  EXPECT_TRUE(pushState_->limitZeroInFlight());
+  pushState_->moveBatch(1, "worker2", "worker3");
+  EXPECT_TRUE(pushState_->limitZeroInFlight());
+  pushState_->moveBatch(1, "worker3", "worker1");
+  EXPECT_TRUE(pushState_->limitZeroInFlight());
+  pushState_->moveBatch(1, "worker1", "worker4");
+  EXPECT_TRUE(pushState_->limitZeroInFlight());
+  pushState_->removeBatch(1, "worker4");
+  EXPECT_FALSE(pushState_->limitZeroInFlight());
+}
+
+TEST_F(PushStateTest, missingBatchesLeaveCountsUnchanged) {
+  pushState_->addBatch(1, kDefaultBatchSize_, "worker1");
+  pushState_->moveBatch(1, "missing", "worker2");
+  pushState_->moveBatch(2, "worker1", "worker2");
+  pushState_->removeBatch(1, "missing");
+  pushState_->removeBatch(2, "worker1");
+  EXPECT_TRUE(pushState_->limitZeroInFlight());
+  pushState_->removeBatch(1, "worker1");
+  EXPECT_FALSE(pushState_->limitZeroInFlight());
+}
+
+TEST_F(PushStateBytesSizeTest, moveBatchToExistingBatchId) {
+  pushState_->addBatch(1, kMaxBytesSizeTotal_, "worker1");
+  pushState_->addBatch(1, kBatchSize_, "worker2");
+  pushState_->moveBatch(1, "worker1", "worker2");
+  EXPECT_TRUE(pushState_->limitZeroInFlight());
+
+  // Exceed the request limit to check that only the target's bytes remain.
+  pushState_->addBatch(2, 1, "worker2");
+  pushState_->addBatch(3, 1, "worker2");
+  EXPECT_FALSE(pushState_->limitMaxInFlight("worker2"));
+  for (int id = 1; id <= 3; ++id) {
+    pushState_->removeBatch(id, "worker2");
+  }
+  EXPECT_FALSE(pushState_->limitZeroInFlight());
+}
+
 TEST_F(PushStateTest, throwException) {
   const std::string hostAndPushPort = "xx.xx.xx.xx:8080";
   pushState_->setException(std::make_unique<std::exception>());
@@ -254,6 +295,10 @@ TEST_F(PushStateBytesSizeTest, cleanupClearsBytesSizeTracking) {
   pushState_->addBatch(1, kBatchSize_, hostAndPushPort);
   pushState_->cleanup();
 
+  pushState_->addBatch(2, kBatchSize_, hostAndPushPort);
+  pushState_->moveBatch(0, hostAndPushPort, "worker2");
+  pushState_->removeBatch(1, hostAndPushPort);
+  EXPECT_FALSE(pushState_->limitZeroInFlight());
   EXPECT_FALSE(pushState_->limitMaxInFlight(hostAndPushPort));
 }
 

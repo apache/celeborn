@@ -51,7 +51,8 @@ class WorkerStatsSuite extends AnyFunSuite {
       Collections.emptySet(),
       false,
       status,
-      workerStats)
+      workerStats,
+      registrationId = "")
   }
 
   private def decode(pb: PbHeartbeatFromWorker): HeartbeatFromWorker = {
@@ -75,6 +76,21 @@ class WorkerStatsSuite extends AnyFunSuite {
         .addAllField(workerStatus.getFieldList.asScala.filter(_.getNumber <= 2).asJava))
     Descriptors.FileDescriptor.buildFrom(file.build(), descriptor.getDependencies.asScala.toArray)
       .findMessageTypeByName("PbHeartbeatFromWorker")
+  }
+
+  test("heartbeat and reply carry the registration ID, defaulting to empty for old Workers") {
+    val message = heartbeat(Some(stats)).copy(registrationId = "new")
+    val decoded = ControlMessages.fromTransportMessage(
+      ControlMessages.toTransportMessage(message)).asInstanceOf[HeartbeatFromWorker]
+    assert(decoded.registrationId == "new")
+    assert(decoded.workerStatus == status)
+    assert(decoded.workerStats.contains(stats))
+    val reply = ControlMessages.HeartbeatFromWorkerResponse(
+      new java.util.HashSet[String](),
+      registered = true,
+      registrationId = "new")
+    assert(ControlMessages.fromTransportMessage(ControlMessages.toTransportMessage(reply)) == reply)
+    assert(decode(encode(None)).registrationId.isEmpty)
   }
 
   test("round trips numeric and custom metrics inside worker status") {
