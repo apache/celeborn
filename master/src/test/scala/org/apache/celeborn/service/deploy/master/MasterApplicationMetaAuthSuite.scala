@@ -189,6 +189,7 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
 
   test("registered applications cannot issue worker events") {
     val worker = new WorkerInfo("localhost", 18001, 18002, 18003, 18004, 18005)
+    worker.registrationId = "event-registration"
     val disk = new DiskInfo("/event-test", 1024L * 1024 * 1024, 0L, 0L, 0L, StorageInfo.Type.HDD)
     val internal = workerInternalRef()
     assert(internal.askSync[PbRegisterWorkerResponse](RegisterWorker(
@@ -201,7 +202,8 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
       "/default-rack",
       Map(disk.mountPoint -> disk),
       Map.empty,
-      "event-register-worker")).getSuccess)
+      "event-register-worker",
+      worker.registrationId)).getSuccess)
 
     val appId = "worker-event-app"
     val secret = "worker-event-secret"
@@ -219,7 +221,8 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
       util.Collections.emptyMap(),
       util.Collections.emptySet(),
       false,
-      WorkerStatus.normalWorkerStatus())
+      WorkerStatus.normalWorkerStatus(),
+      registrationId = worker.registrationId)
 
     try {
       Seq(WorkerEventType.Immediately, WorkerEventType.Decommission).foreach { event =>
@@ -267,7 +270,8 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
     "/default-rack",
     Map(disk.mountPoint -> disk),
     Map.empty,
-    "origin-register-worker")
+    "origin-register-worker",
+    worker.registrationId)
 
   private def workerLost(worker: WorkerInfo) = WorkerLost(
     worker.host,
@@ -275,10 +279,12 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
     worker.pushPort,
     worker.fetchPort,
     worker.replicatePort,
-    "origin-worker-lost")
+    "origin-worker-lost",
+    worker.registrationId)
 
   private def withWorker(f: (WorkerInfo, DiskInfo, RpcEndpointRef) => Unit): Unit = {
     val worker = new WorkerInfo("localhost", 18101, 18102, 18103, 18104, 18105)
+    worker.registrationId = "origin-registration"
     val disk = new DiskInfo("/origin-test", 1024L * 1024 * 1024, 0L, 0L, 0L, StorageInfo.Type.HDD)
     val internal = workerInternalRef()
     assert(internal.askSync[PbRegisterWorkerResponse](registration(worker, disk)).getSuccess)
@@ -343,7 +349,8 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
                 util.Collections.emptyMap(),
                 util.Collections.emptySet(),
                 false,
-                WorkerStatus.normalWorkerStatus())
+                WorkerStatus.normalWorkerStatus(),
+                registrationId = worker.registrationId)
             case "unavailable" => ReportWorkerUnavailable(workers)
             case "decommission" => ReportWorkerDecommission(workers)
             case "exclude" => WorkerExclude(workers, util.Collections.emptyList(), "exclude")
@@ -386,6 +393,7 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
       assert(!master.statusSystem.workersMap.containsKey(worker.toUniqueId))
 
       val disk = new DiskInfo("/local-test", 1024L * 1024 * 1024, 0L, 0L, 0L, StorageInfo.Type.HDD)
+      worker.registrationId = "local-registration"
       assert(internal.askSync[PbRegisterWorkerResponse](registration(worker, disk)).getSuccess)
       master.self.send(workerLost(worker))
       master.self.askSync[Any](CheckWorkersAvailable())

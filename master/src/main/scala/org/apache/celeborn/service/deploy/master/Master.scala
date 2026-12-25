@@ -521,7 +521,15 @@ private[celeborn] class Master(
       logDebug(s"Received worker lost $host:$rpcPort:$pushPort:$fetchPort:$replicatePort.")
       executeWithLeaderChecker(
         null,
-        handleWorkerLost(null, host, rpcPort, pushPort, fetchPort, replicatePort, requestId))
+        handleWorkerLost(
+          null,
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          pb.getRegistrationId,
+          requestId))
   }
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
@@ -596,7 +604,8 @@ private[celeborn] class Master(
           networkLocation,
           disks,
           userResourceConsumption,
-          requestId))
+          requestId,
+          pbRegisterWorker.getRegistrationId))
 
     case requestSlots @ RequestSlots(applicationId, _, _, _, _, _, _, _, _, _, _, _, _) =>
       logTrace(s"Received RequestSlots request $requestSlots.")
@@ -646,11 +655,13 @@ private[celeborn] class Master(
           highWorkload,
           workerStatus,
           workerStats,
-          requestId) =>
+          requestId,
+          registrationId) =>
       logDebug(s"Received heartbeat from" +
         s" worker $host:$rpcPort:$pushPort:$fetchPort:$replicatePort with $disks.")
       val targetWorker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort)
-      val statsRef = Option(statusSystem.prepareWorkerStatsUpdate(targetWorker))
+      val statsRef =
+        Option(statusSystem.prepareWorkerStatsUpdate(targetWorker, registrationId))
       executeWithLeaderChecker(
         context,
         handleHeartbeatFromWorker(
@@ -663,6 +674,7 @@ private[celeborn] class Master(
           highWorkload,
           workerStatus,
           workerStats,
+          registrationId,
           requestId))
 
     case ReportWorkerUnavailable(failedWorkers: util.List[WorkerInfo], requestId: String) =>
@@ -705,7 +717,15 @@ private[celeborn] class Master(
       logInfo(s"Received worker lost $host:$rpcPort:$pushPort:$fetchPort:$replicatePort.")
       executeWithLeaderChecker(
         context,
-        handleWorkerLost(context, host, rpcPort, pushPort, fetchPort, replicatePort, requestId))
+        handleWorkerLost(
+          context,
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          pb.getRegistrationId,
+          requestId))
 
     case CheckQuota(userIdentifier) =>
       executeWithLeaderChecker(context, handleCheckQuota(userIdentifier, context))
@@ -757,7 +777,8 @@ private[celeborn] class Master(
           worker.pushPort,
           worker.fetchPort,
           worker.replicatePort,
-          MasterClient.genRequestId()))
+          MasterClient.genRequestId(),
+          worker.registrationId))
       }
     }
   }
@@ -794,6 +815,9 @@ private[celeborn] class Master(
     }
   }
 
+  private def registrationIdForLog(id: String): String =
+    if (id.isEmpty) "<empty>" else id
+
   private def handleHeartbeatFromWorker(
       context: RpcCallContext,
       targetWorker: WorkerInfo,
@@ -804,10 +828,14 @@ private[celeborn] class Master(
       highWorkload: Boolean,
       workerStatus: WorkerStatus,
       workerStats: Option[WorkerStats],
+      registrationId: String,
       requestId: String): Unit = {
-    val registered = statusSystem.workersMap.containsKey(targetWorker.toUniqueId)
-    if (!registered) {
-      logWarning(s"Received heartbeat from unknown worker ${targetWorker.toUniqueId}.")
+    val registration = Option(statusSystem.workersMap.get(targetWorker.toUniqueId))
+      .filter(_.registrationId == registrationId)
+    if (registration.isEmpty) {
+      logWarning(
+        s"Ignoring heartbeat for unknown registration ${registrationIdForLog(registrationId)} " +
+          s"of worker ${targetWorker.toUniqueId}.")
     } else {
       statusSystem.handleWorkerHeartbeat(
         targetWorker.host,
@@ -820,6 +848,7 @@ private[celeborn] class Master(
         System.currentTimeMillis(),
         highWorkload,
         workerStatus,
+        registrationId,
         requestId)
       // Later admissions, membership changes and leadership changes detach this reference.
       statsRef.foreach(_.set(workerStats.orNull))
@@ -841,17 +870,16 @@ private[celeborn] class Master(
       "EXPIRE",
       Seq(s"worker=${targetWorker.toUniqueId}"))
 
-    val workerEventInfo = statusSystem.workerEventInfos.get(targetWorker)
-    if (workerEventInfo == null) {
-      context.reply(HeartbeatFromWorkerResponse(
+    val response = statusSystem.workersMap.synchronized {
+      val current = registration.exists(_ eq statusSystem.workersMap.get(targetWorker.toUniqueId))
+      val event = if (current) Option(statusSystem.workerEventInfos.get(targetWorker)) else None
+      HeartbeatFromWorkerResponse(
         expiredShuffleKeys,
-        registered))
-    } else {
-      context.reply(HeartbeatFromWorkerResponse(
-        expiredShuffleKeys,
-        registered,
-        workerEventInfo.getEventType))
+        current,
+        event.map(_.getEventType).getOrElse(WorkerEventType.None),
+        registrationId)
     }
+    context.reply(response)
   }
 
   private def handleReviseLostShuffle(
@@ -894,6 +922,7 @@ private[celeborn] class Master(
       pushPort: Int,
       fetchPort: Int,
       replicatePort: Int,
+      registrationId: String,
       requestId: String): Unit = {
     val targetWorker = new WorkerInfo(
       host,
@@ -908,8 +937,20 @@ private[celeborn] class Master(
     if (worker == null) {
       logWarning(s"Unknown worker $host:$rpcPort:$pushPort:$fetchPort:$replicatePort" +
         s" for WorkerLost handler!")
+    } else if (worker.registrationId == registrationId) {
+      statusSystem.handleWorkerLost(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        registrationId,
+        requestId)
     } else {
-      statusSystem.handleWorkerLost(host, rpcPort, pushPort, fetchPort, replicatePort, requestId)
+      logWarning(
+        s"Ignoring WorkerLost for worker ${targetWorker.toUniqueId} " +
+          s"(incoming registrationId=${registrationIdForLog(registrationId)}, " +
+          s"current registrationId=${registrationIdForLog(worker.registrationId)}).")
     }
     if (context != null) {
       context.reply(WorkerLostResponse(true))
@@ -927,7 +968,8 @@ private[celeborn] class Master(
       networkLocation: String,
       disks: util.Map[String, DiskInfo],
       userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption],
-      requestId: String): Unit = {
+      requestId: String,
+      registrationId: String): Unit = {
     val workerToRegister =
       new WorkerInfo(
         host,
@@ -949,52 +991,37 @@ private[celeborn] class Master(
       return
     }
 
-    if (statusSystem.workersMap.containsKey(workerToRegister.toUniqueId)) {
-      logWarning(s"Receive RegisterWorker while worker" +
-        s" ${workerToRegister.toString()} already exists, re-register.")
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        requestId)
-      context.reply(RegisterWorkerResponse(true, "Worker in snapshot, re-register."))
-    } else if (statusSystem.workerLostEvents.contains(workerToRegister)) {
-      logWarning(s"Receive RegisterWorker while worker $workerToRegister " +
-        s"in workerLostEvents.")
-      statusSystem.workerLostEvents.remove(workerToRegister)
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        requestId)
-      context.reply(RegisterWorkerResponse(true, "Worker in workerLostEvents, re-register."))
-    } else {
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        requestId)
-      logInfo(s"Registered worker $workerToRegister.")
+    val previous = Option(statusSystem.workersMap.get(workerToRegister.toUniqueId))
+    if (registrationId.nonEmpty && previous.exists(_.registrationId == registrationId)) {
       context.reply(RegisterWorkerResponse(true, ""))
+      return
     }
+
+    val message =
+      if (previous.isDefined) {
+        logWarning(
+          s"Receive RegisterWorker while worker $workerToRegister already exists, re-register.")
+        "Worker in snapshot, re-register."
+      } else if (statusSystem.workerLostEvents.remove(workerToRegister)) {
+        logWarning(s"Receive RegisterWorker while worker $workerToRegister in workerLostEvents.")
+        "Worker in workerLostEvents, re-register."
+      } else {
+        ""
+      }
+    statusSystem.handleRegisterWorker(
+      host,
+      rpcPort,
+      pushPort,
+      fetchPort,
+      replicatePort,
+      internalPort,
+      networkLocation,
+      disks,
+      userResourceConsumption,
+      registrationId,
+      requestId)
+    logInfo(s"Registered worker $workerToRegister.")
+    context.reply(RegisterWorkerResponse(true, message))
   }
 
   @VisibleForTesting

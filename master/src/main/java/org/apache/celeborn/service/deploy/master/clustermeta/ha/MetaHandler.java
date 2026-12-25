@@ -205,7 +205,13 @@ public class MetaHandler {
           fetchPort = request.getWorkerLostRequest().getFetchPort();
           replicatePort = request.getWorkerLostRequest().getReplicatePort();
           LOG.debug("Handle worker lost for {} {}", host, pushPort);
-          metaSystem.updateWorkerLostMeta(host, rpcPort, pushPort, fetchPort, replicatePort);
+          metaSystem.updateWorkerLostMeta(
+              host,
+              rpcPort,
+              pushPort,
+              fetchPort,
+              replicatePort,
+              request.getWorkerLostRequest().getRegistrationId());
           break;
 
         case WorkerHeartbeat:
@@ -239,7 +245,8 @@ public class MetaHandler {
               replicatePort,
               internalPort,
               networkLocation,
-              diskInfos);
+              diskInfos,
+              request.getRegisterWorkerRequest().getRegistrationId());
           break;
 
         case ReportWorkerUnavailable:
@@ -338,7 +345,8 @@ public class MetaHandler {
         diskInfos,
         workerHeartbeat.getTime(),
         workerStatus,
-        highWorkload);
+        highWorkload,
+        workerHeartbeat.getRegistrationId());
   }
 
   private void handleAppHeartbeat(PbMetaAppHeartbeatRequest appHeartbeat) {
