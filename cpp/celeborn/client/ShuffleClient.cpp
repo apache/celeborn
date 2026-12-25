@@ -17,13 +17,38 @@
 
 #include "celeborn/client/ShuffleClient.h"
 #include <array>
+#include <atomic>
 #include <limits>
 
+#include "celeborn/client/writer/PushDataCallback.h"
 #include "celeborn/client/writer/PushMergedDataCallback.h"
 #include "celeborn/utils/CelebornUtils.h"
 
 namespace celeborn {
 namespace client {
+namespace {
+std::atomic<uint64_t> localReaderCount{0};
+std::atomic<uint64_t> networkReaderCount{0};
+} // namespace
+
+void ShuffleClient::recordLocalReader() {
+  localReaderCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ShuffleClient::recordNetworkReader() {
+  networkReaderCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ShuffleClient::printReadStats() {
+  const auto local = localReaderCount.load(std::memory_order_relaxed);
+  const auto total = local + networkReaderCount.load(std::memory_order_relaxed);
+  const auto percent = total == 0 ? 0.0 : 100.0 * local / total;
+  VLOG(1) << fmt::format(
+      "Shuffle readers opened in this process: local={}, total={}, local share={:.2f}%",
+      local,
+      total,
+      percent);
+}
 
 ShuffleClientEndpoint::ShuffleClientEndpoint(
     const std::shared_ptr<const conf::CelebornConf>& conf)
