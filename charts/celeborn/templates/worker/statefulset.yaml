@@ -171,7 +171,6 @@ spec:
           name: metrics
           protocol: TCP
         {{- $drain := $drainMount }}
-        {{- if or $drain $zoneMetricLabels .Values.worker.env }}
         env:
         {{- with $zoneMetricLabels }}
         - name: CELEBORN_ZONE_METRIC_LABELS
@@ -199,6 +198,18 @@ spec:
         {{- with .Values.worker.env }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- /* start-worker.sh runs in the foreground under tini only with this set; without it the
+        script daemonizes, the container exits 0 and the pod crash-loops. Set here rather than
+        only in `worker.env`, which is a list that an override replaces wholesale. */}}
+        {{- $noDaemonize := true }}
+        {{- range .Values.worker.env }}
+        {{- if eq .name "CELEBORN_NO_DAEMONIZE" }}
+        {{- $noDaemonize = false }}
+        {{- end }}
+        {{- end }}
+        {{- if $noDaemonize }}
+        - name: CELEBORN_NO_DAEMONIZE
+          value: "true"
         {{- end }}
         {{- with .Values.worker.envFrom }}
         envFrom:
