@@ -975,6 +975,19 @@ class DfsTierWriter(
     }
   }
 
+  protected def minPartSize: Long = DfsTierWriter.minPartSize(storageType)
+
+  // Every flush of an S3 or OSS file uploads one multipart part, and the store rejects the
+  // upload on completion if a part other than the last is below its minimum part size. Memory
+  // pressure, a write that would overflow the buffer and evicting a memory file can all flush a
+  // smaller buffer, so only the final flush may cut a part below that minimum.
+  override def flush(finalFlush: Boolean, rebuildChunkOffsets: Boolean): Unit = {
+    val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
+    if (finalFlush || bufferedBytes >= minPartSize) {
+      super.flush(finalFlush, rebuildChunkOffsets)
+    }
+  }
+
   // .success goes last, after the index and the upload are complete.
   override def closeStreams(): Unit = {
     closeHdfsStream()
@@ -1151,5 +1164,17 @@ private[storage] class CleanupSteps {
     if (interrupted) {
       Thread.currentThread().interrupt()
     }
+  }
+}
+
+object DfsTierWriter {
+  // Smallest part a multipart upload accepts for every part but the last.
+  val S3_MIN_PART_SIZE: Long = 5L * 1024 * 1024
+  val OSS_MIN_PART_SIZE: Long = 100L * 1024
+
+  def minPartSize(storageType: StorageInfo.Type): Long = storageType match {
+    case StorageInfo.Type.S3 => S3_MIN_PART_SIZE
+    case StorageInfo.Type.OSS => OSS_MIN_PART_SIZE
+    case _ => 0L
   }
 }
