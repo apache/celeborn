@@ -17,7 +17,7 @@
 
 package org.apache.celeborn.service.deploy.worker
 
-import java.util.{ArrayList => jArrayList, HashMap => jHashMap, List => jList}
+import java.util.{ArrayDeque, ArrayList => jArrayList, HashMap => jHashMap, List => jList}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.JavaConverters._
@@ -27,6 +27,7 @@ import org.roaringbitmap.RoaringBitmap
 import org.apache.celeborn.common.protocol.StorageInfo
 import org.apache.celeborn.common.protocol.message.ControlMessages.CommitFilesResponse
 import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.rpc.RpcCallContext
 import org.apache.celeborn.common.util.JavaUtils
 import org.apache.celeborn.service.deploy.worker.WriterCommitResult.{Committed, Empty, Failed}
 
@@ -36,6 +37,43 @@ class CommitInfo {
   var response: CommitFilesResponse = _
   // Accessed under this CommitInfo's lock and cleared when the original request finishes.
   private[worker] var progress: CommitFilesProgress = _
+  // Waiters replaced by a newer retry for the same epoch; guarded by this CommitInfo's lock.
+  private[worker] val replacedWaiters = new ArrayDeque[RpcCallContext]()
+
+  // All methods below must be called under this CommitInfo's monitor.
+  private[worker] def registerWaiter(
+      epochWaitTimeMap: ConcurrentHashMap[Long, (Long, RpcCallContext)],
+      epoch: Long,
+      context: RpcCallContext,
+      startTime: Long): Unit = {
+    val previous = epochWaitTimeMap.putIfAbsent(epoch, (startTime, context))
+    if (previous != null) {
+      // Drop a previous retry of this context so it cannot be replied twice.
+      removeReplacedWaiter(context)
+      if (previous._2 ne context) {
+        replacedWaiters.add(previous._2)
+        // Keep the earliest deadline while replacing the waiter observed by the checker.
+        epochWaitTimeMap.put(epoch, (previous._1, context))
+      }
+    }
+  }
+
+  private def removeReplacedWaiter(context: RpcCallContext): Unit = {
+    val iterator = replacedWaiters.iterator()
+    while (iterator.hasNext) {
+      if (iterator.next() eq context) {
+        iterator.remove()
+      }
+    }
+  }
+
+  private[worker] def drainWaiters(current: RpcCallContext): jList[RpcCallContext] = {
+    val waiters = new jArrayList[RpcCallContext]()
+    waiters.add(current)
+    waiters.addAll(replacedWaiters)
+    replacedWaiters.clear()
+    waiters
+  }
 }
 
 object CommitInfo {
@@ -88,23 +126,15 @@ private[worker] class CommitFilesProgress(
     // so IDs, metadata and size estimates always describe the same committed partitions.
     val committedPrimaries = committedPrimaryPartitions.asScala.toMap
     val committedReplicas = committedReplicaPartitions.asScala.toMap
-    val failedPrimaries =
-      if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
-        requestedPrimaryIds.asScala.filterNot { id =>
-          committedPrimaries.contains(id) || emptyFilePrimaryIds.contains(id)
-        }.asJava
-      } else {
-        new jArrayList[String](failedPrimaryIds)
-      }
-    val failedReplicas =
-      if (failureStatus == StatusCode.COMMIT_FILE_EXCEPTION) {
-        requestedReplicaIds.asScala.filterNot { id =>
-          committedReplicas.contains(id) || emptyFileReplicaIds.contains(id)
-        }.asJava
-      } else {
-        new jArrayList[String](failedReplicaIds)
-      }
-    // Keep COMMIT_FILE_EXCEPTION for timeout failures to preserve client worker exclusion.
+    val emptyPrimaries = emptyFilePrimaryIds.asScala.toSet
+    val emptyReplicas = emptyFileReplicaIds.asScala.toSet
+    val failedPrimaries = requestedPrimaryIds.asScala.filterNot { id =>
+      committedPrimaries.contains(id) || emptyPrimaries.contains(id)
+    }.asJava
+    val failedReplicas = requestedReplicaIds.asScala.filterNot { id =>
+      committedReplicas.contains(id) || emptyReplicas.contains(id)
+    }.asJava
+
     val status =
       if (failedPrimaries.isEmpty && failedReplicas.isEmpty) {
         StatusCode.SUCCESS

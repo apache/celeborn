@@ -940,7 +940,10 @@ private[celeborn] class Worker(
         shufflePushDataTimeout.remove(shuffleKey)
         shuffleMapperAttempts.remove(shuffleKey)
         shuffleCommitInfos.remove(shuffleKey)
-        shuffleCommitTime.remove(shuffleKey)
+        val commitTime = shuffleCommitTime.get(shuffleKey)
+        if (commitTime != null) {
+          shuffleCommitTime.remove(shuffleKey, commitTime)
+        }
         workerInfo.releaseSlots(shuffleKey)
         val applicationId = Utils.splitShuffleKey(shuffleKey)._1
         if (!workerInfo.getApplicationIdSet.contains(applicationId)) {

@@ -542,13 +542,20 @@ private[deploy] class Controller(
     }
   }
 
-  private class CommitTask(commit: Runnable, val cleanup: () => Unit)
+  private class CommitTask(
+      commit: Runnable,
+      val cleanup: () => Unit,
+      requestCancelled: AtomicBoolean,
+      workingPartition: WorkingPartition)
     extends CompletableFuture[Void] with Runnable {
     // The single owner task either commits or performs queued rollback.
     private val claimed = new AtomicBoolean(false)
 
     override def run(): Unit = {
-      if (claimed.compareAndSet(false, true)) {
+      val shouldRun = requestCancelled.synchronized {
+        !requestCancelled.get() && claimed.compareAndSet(false, true)
+      }
+      if (shouldRun) {
         try {
           commit.run()
           complete(null)
@@ -559,10 +566,15 @@ private[deploy] class Controller(
     }
 
     def cancelCommit(): Boolean = {
-      val neverStarted = claimed.compareAndSet(false, true)
+      val neverStarted = requestCancelled.synchronized {
+        claimed.compareAndSet(false, true)
+      }
       cancel(false)
       neverStarted
     }
+
+    def failPendingResult(): Unit =
+      workingPartition.completeCommitResult(WriterCommitResult.Failed)
   }
 
   private def commitFiles(
@@ -624,7 +636,9 @@ private[deploy] class Controller(
                   }
                 }
               },
-              () => rollbackOwnedWriter(shuffleKey, location, epoch))
+              () => rollbackOwnedWriter(shuffleKey, location, epoch),
+              requestCancelled,
+              workingPartition)
             commitThreadPool.execute(task)
             tasks.append(task)
           }
@@ -633,17 +647,15 @@ private[deploy] class Controller(
           val recorded = workingPartition.getCommitResult.handle[Void](
             new BiFunction[WriterCommitResult, Throwable, Void] {
               override def apply(result: WriterCommitResult, error: Throwable): Void = {
-                if (!requestCancelled.get()) {
-                  val recordedResult = Option(result).getOrElse {
-                    val cause = Option(error).getOrElse(
-                      new IllegalStateException(s"No commit result for $shuffleKey $uniqueId"))
-                    logError(
-                      s"Commit owner failed for $shuffleKey $uniqueId, treat as failed.",
-                      cause)
-                    WriterCommitResult.Failed
-                  }
-                  progress.recordResult(uniqueId, recordedResult, isPrimary)
+                val recordedResult = Option(result).getOrElse {
+                  val cause = Option(error).getOrElse(
+                    new IllegalStateException(s"No commit result for $shuffleKey $uniqueId"))
+                  logError(
+                    s"Commit owner failed for $shuffleKey $uniqueId, treat as failed.",
+                    cause)
+                  WriterCommitResult.Failed
                 }
+                progress.recordResult(uniqueId, recordedResult, isPrimary)
                 null
               }
             })
@@ -698,6 +710,8 @@ private[deploy] class Controller(
       return
     }
 
+    val timerKey = s"$shuffleKey-$epoch"
+
     def alreadyCommitted(shuffleKey: String, epoch: Long): Boolean = {
       shuffleCommitInfos.containsKey(shuffleKey) && shuffleCommitInfos.get(shuffleKey).containsKey(
         epoch)
@@ -732,6 +746,9 @@ private[deploy] class Controller(
     val progress = commitInfo.synchronized {
       if (commitInfo.status == CommitInfo.COMMIT_FINISHED) {
         logInfo(s"$shuffleKey CommitFinished, just return the response")
+        if (commitInfo.response.status != StatusCode.SUCCESS) {
+          workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
+        }
         context.reply(commitInfo.response)
         return
       } else if (commitInfo.status == CommitInfo.COMMIT_INPROCESS) {
@@ -743,7 +760,7 @@ private[deploy] class Controller(
           JavaUtils.newConcurrentHashMap[Long, (Long, RpcCallContext)]())
         val epochWaitTimeMap = shuffleCommitTime.get(shuffleKey)
         val commitStartWaitTime = System.currentTimeMillis()
-        epochWaitTimeMap.put(epoch, (commitStartWaitTime, context))
+        commitInfo.registerWaiter(epochWaitTimeMap, epoch, context, commitStartWaitTime)
         return
       } else {
         logInfo(
@@ -754,7 +771,9 @@ private[deploy] class Controller(
           replicaIds,
           minPartitionSizeToEstimate)
         commitInfo.status = CommitInfo.COMMIT_INPROCESS
-        workerSource.startTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
+        workerSource.startTimer(
+          WorkerSource.COMMIT_FILES_TIME,
+          timerKey)
         commitInfo.progress
       }
     }
@@ -783,6 +802,7 @@ private[deploy] class Controller(
     val tasks = primaryTasks ++ replicaTasks
 
     def reply(failureStatus: StatusCode = StatusCode.PARTIAL_SUCCESS): Unit = {
+      tasks.foreach(_.failPendingResult())
       val releasedSlots = workerInfo.synchronized {
         // A duplicate epoch shares the owner's result but must not release its slots.
         def ownedIds(ids: jList[String], isPrimary: Boolean): jList[String] = {
@@ -846,7 +866,9 @@ private[deploy] class Controller(
       try {
         context.reply(response)
       } finally {
-        workerSource.stopTimer(WorkerSource.COMMIT_FILES_TIME, shuffleKey)
+        workerSource.stopTimer(
+          WorkerSource.COMMIT_FILES_TIME,
+          timerKey)
       }
     }
 
@@ -854,7 +876,9 @@ private[deploy] class Controller(
       val timeout = timer.newTimeout(
         new TimerTask {
           override def run(timeout: Timeout): Unit = {
-            requestCancelled.set(true)
+            requestCancelled.synchronized {
+              requestCancelled.set(true)
+            }
             future.cancel(true)
             logWarning(s"After waiting $shuffleCommitTimeout ms, cancel all commit file jobs.")
           }
@@ -1011,38 +1035,80 @@ private[deploy] class Controller(
       while (epochIterator.hasNext && shuffleCommitInfos.containsKey(shuffleKey)) {
         val epochWaitTimeEntry = epochIterator.next()
         val epoch = epochWaitTimeEntry.getKey
-        val (commitStartWaitTime, context) = epochWaitTimeEntry.getValue
+        val observedWaiter = epochWaitTimeEntry.getValue
+        val commitStartWaitTime = observedWaiter._1
         try {
-          val commitInfo = shuffleCommitInfos.get(shuffleKey).get(epoch)
-          commitInfo.synchronized {
-            if (commitInfo.status == CommitInfo.COMMIT_FINISHED) {
-              context.reply(commitInfo.response)
-              epochIterator.remove()
-            } else {
-              if (currentTime - commitStartWaitTime >= shuffleCommitTimeout) {
-                val replyResponse = commitInfo.progress.buildResponse(
-                  StatusCode.COMMIT_FILE_EXCEPTION)
-                // Only the original request finalizes the commit and releases its slots.
-                // A waiting retry must not replace the cached response with a partial snapshot.
-                context.reply(replyResponse)
-                epochIterator.remove()
+          val shuffleCommitInfoMap = shuffleCommitInfos.get(shuffleKey)
+          val commitInfo =
+            if (shuffleCommitInfoMap == null) null else shuffleCommitInfoMap.get(epoch)
+          if (commitInfo == null) {
+            epochWaitTimeMap.remove(epoch, observedWaiter)
+          } else {
+            commitInfo.synchronized {
+              val currentWaiter = epochWaitTimeMap.get(epoch)
+              // A newer retry may have replaced the observed waiter before we got the lock.
+              if ((currentWaiter ne null) && (currentWaiter eq observedWaiter)) {
+                val commitFinished = commitInfo.status == CommitInfo.COMMIT_FINISHED
+                val timedOut =
+                  !commitFinished && currentTime - commitStartWaitTime >= shuffleCommitTimeout
+                if (commitFinished || timedOut) {
+                  // Detach every waiter before building the response so the entry and its
+                  // replaced waiters are always retired together, even if building fails.
+                  val waiters = commitInfo.drainWaiters(currentWaiter._2)
+                  epochWaitTimeMap.remove(epoch, currentWaiter)
 
-                if (replyResponse.status != StatusCode.SUCCESS) {
-                  workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
+                  val replyResponse =
+                    try {
+                      val response =
+                        if (commitFinished) commitInfo.response
+                        else commitInfo.progress.buildResponse(StatusCode.COMMIT_FILE_EXCEPTION)
+                      Option(response).getOrElse(
+                        CommitFilesResponse(
+                          StatusCode.COMMIT_FILE_EXCEPTION,
+                          List.empty[String].asJava,
+                          List.empty[String].asJava,
+                          List.empty[String].asJava,
+                          List.empty[String].asJava))
+                    } catch {
+                      case NonFatal(error) =>
+                        logWarning(
+                          s"Exception occurs when building CommitFiles response for " +
+                            s"shuffleKey-epoch:$shuffleKey-$epoch, error: $error")
+                        CommitFilesResponse(
+                          StatusCode.COMMIT_FILE_EXCEPTION,
+                          List.empty[String].asJava,
+                          List.empty[String].asJava,
+                          List.empty[String].asJava,
+                          List.empty[String].asJava)
+                    }
+
+                  waiters.asScala.foreach { waiter =>
+                    if (replyResponse.status != StatusCode.SUCCESS) {
+                      workerSource.incCounter(WorkerSource.COMMIT_FILES_FAIL_COUNT)
+                    }
+                    try {
+                      waiter.reply(replyResponse)
+                    } catch {
+                      case NonFatal(error) =>
+                        logWarning(
+                          s"Exception occurs when replying CommitFiles for shuff" +
+                            s"leKey-epoch:$shuffleKey-$epoch, error: $error")
+                    }
+                  }
                 }
               }
             }
           }
         } catch {
-          case error: Exception =>
-            epochIterator.remove()
+          case NonFatal(error) =>
+            // Keep the entry and its replaced waiters together so the next tick can retry.
             logWarning(
               s"Exception occurs when checkCommitTimeout for shuffleKey-epoch:$shuffleKey-$epoch, error: $error")
         }
       }
       if (!shuffleCommitInfos.containsKey(shuffleKey)) {
         logWarning(s"Shuffle $shuffleKey commit expired when checkCommitTimeout.")
-        commitTimeIterator.remove()
+        shuffleCommitTime.remove(shuffleKey, timeMapEntry.getValue)
       }
     }
   }
