@@ -32,6 +32,7 @@ class CelebornClientSource(conf: CelebornConf) extends AbstractSource(conf, Role
   Seq(
     REGISTERED_SHUFFLE_COUNT,
     REVIVE_COUNT,
+    REVIVE_FAILURE_COUNT,
     SHUFFLE_FETCH_FAILURE_COUNT,
     STAGE_RERUN_COUNT,
     SHUFFLE_DATA_LOST_COUNT,
@@ -62,6 +63,7 @@ object CelebornClientSource {
 
   val REGISTERED_SHUFFLE_COUNT = "ClientRegisteredShuffleCount"
   val REVIVE_COUNT = "ClientReviveCount"
+  val REVIVE_FAILURE_COUNT = "ClientReviveFailureCount"
   val SHUFFLE_FETCH_FAILURE_COUNT = "ClientShuffleFetchFailureCount"
   val STAGE_RERUN_COUNT = "ClientStageRerunCount"
   val SHUFFLE_DATA_LOST_COUNT = "ClientShuffleDataLostCount"
