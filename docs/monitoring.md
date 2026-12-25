@@ -125,6 +125,10 @@ These metrics are exposed by Celeborn master.
     | PartitionSize                | The size of estimated shuffle partition.                                                  |
     | OfferSlotsTime               | The time for masters to handle `RequestSlots` request when registering shuffle.           |
     | RequestSlotsFailed           | The count of failed `RequestSlots` requests, labeled by the failure status code.           |
+    | KubernetesZoneTaggedWorkerCount        | The count of workers tagged with their zone by `KubernetesZoneTagsProvider`.          |
+    | KubernetesZoneUnresolvedWorkerCount    | The count of registered workers `KubernetesZoneTagsProvider` could not map to a zone. |
+    | KubernetesZoneTagsLastRefreshTime      | The time in milliseconds of the last successful `KubernetesZoneTagsProvider` refresh. |
+    | KubernetesZoneTagsRefreshFailureCount  | The count of `KubernetesZoneTagsProvider` refreshes that kept the previous tags.      |
 
   - namespace=CPU
 
