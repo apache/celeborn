@@ -102,6 +102,14 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
   }
 
   @Test
+  public void testCommitIndexIsNotBehindAppliedIndex() throws Exception {
+    StateMachine stateMachine = ratisServer.getMasterStateMachine();
+    long applied = stateMachine.getLastAppliedTermIndex().getIndex();
+    long committed = ratisServer.getLastCommittedIndex();
+    Assert.assertTrue("committed=" + committed + " applied=" + applied, committed >= applied);
+  }
+
+  @Test
   public void testTakeSnapshot() {
     final StateMachine stateMachine = ratisServer.getMasterStateMachine();
 
