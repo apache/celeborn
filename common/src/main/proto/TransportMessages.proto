@@ -191,6 +191,7 @@ message PbWorkerInfo {
   int32 internalPort = 8;
   string networkLocation = 9;
   int64 nextInterruptionNotice = 10; // Unix timestamp when disruption is expected to be initiated
+  string registrationId = 13;
 }
 
 message PbFileGroup {
@@ -209,6 +210,7 @@ message PbRegisterWorker {
   map<string, PbResourceConsumption> userResourceConsumption = 8;
   int32 internalPort = 10;
   string networkLocation = 11;
+  string registrationId = 13;
 }
 
 message PbMetaRegisterWorkerRequest {
@@ -221,6 +223,7 @@ message PbMetaRegisterWorkerRequest {
   map<string, PbResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   string networkLocation = 9;
+  string registrationId = 11;
 }
 
 message PbHeartbeatFromWorker {
@@ -236,6 +239,7 @@ message PbHeartbeatFromWorker {
   map<string, int64> estimatedAppDiskUsage = 10;
   bool highWorkload = 11;
   PbWorkerStatus workerStatus = 12;
+  string registrationId = 13;
 }
 
 message PbMetaWorkerHeartbeatRequest {
@@ -250,6 +254,7 @@ message PbMetaWorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   PbWorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message PbWorkerStatus {
@@ -272,6 +277,7 @@ message PbHeartbeatFromWorkerResponse {
   repeated string expiredShuffleKeys = 1;
   bool registered = 2;
   WorkerEventType workerEventType = 3;
+  string registrationId = 4;
 }
 
 message PbWorkerEventInfo {
@@ -671,6 +677,7 @@ message PbWorkerLost {
   int32 fetchPort = 4;
   int32 replicatePort = 5;
   string requestId = 6;
+  string registrationId = 7;
 }
 
 message PbWorkerLostResponse {
@@ -1107,6 +1114,7 @@ message PbWorkerAddress {
   int32 fetchPort = 4;
   int32 replicatePort = 5;
   int32 internalPort = 6;
+  string registrationId = 7;
 }
 
 enum PbMetaRequestStatus {

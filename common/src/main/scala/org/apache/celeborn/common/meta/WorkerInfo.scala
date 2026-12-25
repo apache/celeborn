@@ -45,6 +45,7 @@ class WorkerInfo(
   with Logging {
   var networkLocation = NetworkTopology.DEFAULT_RACK
   var nextInterruptionNotice = Long.MaxValue
+  @volatile var registrationId: String = ""
   var lastHeartbeat: Long = 0
   var workerStatus = WorkerStatus.normalWorkerStatus()
   var isHighWorkLoad: Boolean = false;
@@ -57,6 +58,8 @@ class WorkerInfo(
     if (_userResourceConsumption != null)
       JavaUtils.newConcurrentHashMap[UserIdentifier, ResourceConsumption](_userResourceConsumption)
     else null
+  private var hasResourceReport =
+    userResourceConsumption != null && !userResourceConsumption.isEmpty
   var endpoint: RpcEndpointRef = null
 
   def this(
@@ -245,6 +248,13 @@ class WorkerInfo(
       JavaUtils.newConcurrentHashMap[String, DiskInfo](diskInfos)
     }
 
+  private[celeborn] def initializeUserResourceConsumption(
+      usage: util.Map[UserIdentifier, ResourceConsumption]): Unit = {
+    if (!hasResourceReport) {
+      updateThenGetUserResourceConsumption(usage)
+    }
+  }
+
   def updateThenGetUserResourceConsumption(resourceConsumptions: util.Map[
     UserIdentifier,
     ResourceConsumption]): util.Map[UserIdentifier, ResourceConsumption] = {
@@ -253,6 +263,7 @@ class WorkerInfo(
         userResourceConsumption.put(identifier, ResourceConsumption(0, 0, 0, 0))
     }
     userResourceConsumption.putAll(resourceConsumptions)
+    hasResourceReport = true
     userResourceConsumption
   }
 

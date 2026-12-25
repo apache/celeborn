@@ -114,7 +114,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         util.Collections.emptyMap[UserIdentifier, ResourceConsumption](),
         Set(legacyKey, validKey).asJava,
         highWorkload = false,
-        workerStatus = currentWorker.workerStatusManager.currentWorkerStatus)
+        workerStatus = currentWorker.workerStatusManager.currentWorkerStatus,
+        registrationId = info.registrationId)
       assert(master.self.askSync[HeartbeatFromWorkerResponse](heartbeat).expiredShuffleKeys.isEmpty)
       Seq(legacyId, validId).foreach(id => master.statusSystem.appHeartbeatTime.put(id, 0L))
       master.self.send(CheckForApplicationTimeOut)
@@ -418,6 +419,7 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     // Recorded at the moment the re-registration RPC is issued, so the test asserts the
     // ordering of the flag clear rather than only its final value.
     val flagWhenReRegistering = new AtomicBoolean(true)
+    val firstAttempt = new AtomicBoolean(true)
     val mockInitializer = {
       // Old syntax needed for scala 2.11
       new MockInitializer[MasterClient] {
@@ -425,7 +427,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
           val answer = new Answer[PbRegisterWorkerResponse] {
             override def answer(invocation: InvocationOnMock): PbRegisterWorkerResponse = {
               flagWhenReRegistering.set(worker.registeredInMasterView.get())
-              PbRegisterWorkerResponse.newBuilder().setSuccess(true).build()
+              PbRegisterWorkerResponse.newBuilder().setSuccess(
+                !firstAttempt.getAndSet(false)).build()
             }
           }
           Mockito.doAnswer(answer)
@@ -439,14 +442,28 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     val mockedMasterClient = mockConstruction(classOf[MasterClient], mockInitializer)
     try {
       worker = new Worker(conf, workerArgs)
+      worker.workerInfo.registrationId = "old-registration"
       worker.registered.set(true)
       assert(worker.registeredInMasterView.get())
 
       // WorkerEventType.None keeps doTransition a no-op; other events spawn an exit thread.
       worker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(
+          new JHashSet[String](),
+          registered = false,
+          registrationId = "other"))
+      assert(worker.workerInfo.registrationId == "old-registration")
+      worker.handleHeartbeatResponse(
         HeartbeatFromWorkerResponse(new JHashSet[String](), registered = false))
 
       assert(!flagWhenReRegistering.get(), "master-view flag must be cleared before re-registering")
+      val registration = ArgumentCaptor.forClass(classOf[PbRegisterWorker])
+      verify(mockedMasterClient.constructed().get(0), Mockito.times(2))
+        .askSync(registration.capture(), ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+      assert(worker.workerInfo.registrationId.nonEmpty && worker.workerInfo.registrationId != "old-registration")
+      registration.getAllValues.asScala.foreach { request =>
+        assert(request.getRegistrationId == worker.workerInfo.registrationId)
+      }
       // `registered` gates RPC serving and must survive the re-registration.
       assert(worker.registered.get())
       // Re-registration succeeded, so readiness is restored.

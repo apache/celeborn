@@ -152,6 +152,7 @@ message WorkerLostRequest {
   int32 pushPort = 3;
   int32 fetchPort = 4 ;
   int32 replicatePort = 5;
+  string registrationId = 7;
 }
 
 message WorkerHeartbeatRequest {
@@ -166,6 +167,7 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message WorkerStatus {
@@ -193,6 +195,7 @@ message RegisterWorkerRequest {
   map<string, ResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   optional string networkLocation = 9;
+  string registrationId = 11;
 }
 
 message ReportWorkerUnavailableRequest {

@@ -308,6 +308,7 @@ object PbSerDeUtils {
     if (masterPersistWorkerNetworkLocation) {
       workerInfo.networkLocation = pbWorkerInfo.getNetworkLocation
     }
+    workerInfo.registrationId = pbWorkerInfo.getRegistrationId
     // If the next interruption notice is not specified in the message, set to max.
     if (pbWorkerInfo.getNextInterruptionNotice == 0) {
       workerInfo.nextInterruptionNotice = Long.MaxValue
@@ -332,6 +333,7 @@ object PbSerDeUtils {
       builder.setNetworkLocation(workerInfo.networkLocation)
     }
     builder.setNextInterruptionNotice(workerInfo.nextInterruptionNotice)
+    builder.setRegistrationId(workerInfo.registrationId)
 
     if (!eliminateUserResourceConsumption) {
       builder.putAllUserResourceConsumption(
