@@ -152,6 +152,7 @@ message WorkerLostRequest {
   int32 pushPort = 3;
   int32 fetchPort = 4 ;
   int32 replicatePort = 5;
+  reserved 6; // Ratis reads field 6 as PbWorkerAddress.internalPort.
   string registrationId = 7;
 }
 

@@ -815,6 +815,9 @@ private[celeborn] class Master(
     }
   }
 
+  private def registrationIdForLog(id: String): String =
+    if (id.isEmpty) "<empty>" else id
+
   private def handleHeartbeatFromWorker(
       context: RpcCallContext,
       targetWorker: WorkerInfo,
@@ -831,7 +834,8 @@ private[celeborn] class Master(
       .filter(_.registrationId == registrationId)
     if (registration.isEmpty) {
       logWarning(
-        s"Ignoring heartbeat for unknown registration $registrationId of worker ${targetWorker.toUniqueId}.")
+        s"Ignoring heartbeat for unknown registration ${registrationIdForLog(registrationId)} " +
+          s"of worker ${targetWorker.toUniqueId}.")
     } else {
       statusSystem.handleWorkerHeartbeat(
         targetWorker.host,
@@ -942,6 +946,11 @@ private[celeborn] class Master(
         replicatePort,
         registrationId,
         requestId)
+    } else {
+      logWarning(
+        s"Ignoring WorkerLost for worker ${targetWorker.toUniqueId} " +
+          s"(incoming registrationId=${registrationIdForLog(registrationId)}, " +
+          s"current registrationId=${registrationIdForLog(worker.registrationId)}).")
     }
     if (context != null) {
       context.reply(WorkerLostResponse(true))
