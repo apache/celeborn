@@ -75,3 +75,40 @@ tests:
       - matchRegex:
           path: data["worker-drain.sh"]
           pattern: \$\{POD_NAME:-\}
+
+  - it: Should not configure zone tags by default
+    asserts:
+      - notMatchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "celeborn.master.tags"
+
+  - it: Should configure the Kubernetes zone tags provider when enabled
+    set:
+      master:
+        zoneTags:
+          enabled: true
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "celeborn.master.tags.providers=org.apache.celeborn.service.deploy.master.tags.kubernetes.KubernetesZoneTagsProvider"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "celeborn.master.tags.kubernetes.namespace=celeborn\n"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "celeborn.master.tags.kubernetes.workerLabelSelector=app.kubernetes.io/instance=celeborn,app.kubernetes.io/name=celeborn,app.kubernetes.io/role=worker\n"
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "celeborn.master.tags.kubernetes.tagPrefix=zone=\n"
+
+  - it: Should use a custom zone tag prefix
+    set:
+      master:
+        zoneTags:
+          enabled: true
+          tagPrefix: az-
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: "celeborn.master.tags.kubernetes.tagPrefix=az-\n"
+

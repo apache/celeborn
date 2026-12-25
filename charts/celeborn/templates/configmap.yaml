@@ -39,6 +39,17 @@ data:
     celeborn.master.ha.node.{{ . }}.host={{ $host }}
     {{- end }}
 
+    {{- if .Values.master.zoneTags.enabled }}
+    {{- $selector := list }}
+    {{- range $key, $val := include "celeborn.worker.selectorLabels" . | fromYaml }}
+    {{- $selector = append $selector (printf "%s=%s" $key $val) }}
+    {{- end }}
+    celeborn.master.tags.providers=org.apache.celeborn.service.deploy.master.tags.kubernetes.KubernetesZoneTagsProvider
+    celeborn.master.tags.kubernetes.namespace={{ .Release.Namespace }}
+    celeborn.master.tags.kubernetes.workerLabelSelector={{ $selector | join "," }}
+    celeborn.master.tags.kubernetes.tagPrefix={{ .Values.master.zoneTags.tagPrefix }}
+    {{- end }}
+
     {{- range $key, $val := .Values.celeborn }}
     {{ $key }}={{ $val }}
     {{- end }}
