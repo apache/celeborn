@@ -110,6 +110,18 @@ function drawCelebornExcludedWorkersTimeline(data) {
 
   var timelines = [graph];
   var shufflesContainer = document.getElementById("celeborn-excluded-workers-shuffles");
+  // An empty label would make the unlabelled bars shorter than the labelled ones.
+  var NO_LABEL = "\u00a0";
+  var shufflesById = {};
+  data.shuffles.forEach(function (shuffle) {
+    shufflesById[shuffle.id] = shuffle;
+  });
+  var measure = document.createElement("canvas").getContext("2d");
+  measure.font = window.getComputedStyle(shufflesContainer).font;
+  function labelWidth(label) {
+    // The padding and borders of a bar.
+    return measure.measureText(label).width + 14;
+  }
   if (hasShuffles) {
     // Lines the shuffles up with the chart, whose time axis starts right of the count axis.
     var alignShuffles = function () {
@@ -120,27 +132,53 @@ function drawCelebornExcludedWorkersTimeline(data) {
     };
     alignShuffles();
     graph.on("changed", alignShuffles);
+    var shuffleItems = new vis.DataSet(data.shuffles.map(function (shuffle) {
+      return {
+        id: shuffle.id,
+        content: NO_LABEL,
+        title: shuffle.title,
+        start: new Date(shuffle.start),
+        end: new Date(shuffle.end === null ? data.end : shuffle.end),
+        className: shuffle.dataLost ? "celeborn-shuffle-lost" :
+          (shuffle.end === null ? "celeborn-shuffle-uncommitted" : "celeborn-shuffle")
+      };
+    }));
     var shuffles = new vis.Timeline(
       shufflesContainer,
-      new vis.DataSet(data.shuffles.map(function (shuffle) {
-        return {
-          id: shuffle.id,
-          content: shuffle.content,
-          title: shuffle.title,
-          start: new Date(shuffle.start),
-          end: new Date(shuffle.end === null ? data.end : shuffle.end),
-          className: shuffle.dataLost ? "celeborn-shuffle-lost" :
-            (shuffle.end === null ? "celeborn-shuffle-uncommitted" : "celeborn-shuffle")
-        };
-      })),
+      shuffleItems,
       Object.assign({
         stack: true,
+        orientation: {axis: "bottom", item: "top"},
         selectable: false,
         maxHeight: "240px",
         verticalScroll: true,
         margin: {item: {horizontal: 0, vertical: 2}}
       }, windowOptions));
     timelines.push(shuffles);
+
+    // Over a long application most shuffles are a few pixels wide, so a shuffle is only
+    // labelled while its label fits in its bar. The full details stay on hover.
+    var labels = {};
+    var labelShuffles = function () {
+      var range = shuffles.getWindow();
+      var plot = shufflesContainer.querySelector(".vis-panel.vis-center");
+      var pixelsPerMs = plot.clientWidth / (range.end - range.start);
+      var updates = [];
+      shuffleItems.forEach(function (item) {
+        var shuffle = shufflesById[item.id];
+        var fits = (item.end - item.start) * pixelsPerMs >= labelWidth(shuffle.content);
+        var label = fits ? shuffle.content : NO_LABEL;
+        if (labels[item.id] !== label) {
+          labels[item.id] = label;
+          updates.push({id: item.id, content: label});
+        }
+      });
+      if (updates.length > 0) {
+        shuffleItems.update(updates);
+      }
+    };
+    labelShuffles();
+    shuffles.on("rangechanged", labelShuffles);
   } else {
     shufflesContainer.style.display = "none";
   }
