@@ -24,12 +24,14 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -121,6 +123,38 @@ public class DummyShuffleClient extends ShuffleClient {
   /** Deterministic fake compression so tests can tell the two byte counts apart. */
   public static int simulatedCompressedLength(int length) {
     return length * 3 / 4;
+  }
+
+  @Override
+  public int pushRawData(
+      int shuffleId,
+      int mapId,
+      int attemptId,
+      int partitionId,
+      ByteBuffer data,
+      int numMappers,
+      int numPartitions,
+      Runnable releaseCallback)
+      throws IOException {
+    Objects.requireNonNull(releaseCallback, "releaseCallback");
+    try {
+      int size = rawBatchSize(Objects.requireNonNull(data, "data").remaining());
+      byte[] bytes = new byte[data.remaining()];
+      data.duplicate().get(bytes);
+      pushDataWithCRC(
+          shuffleId,
+          mapId,
+          attemptId,
+          partitionId,
+          bytes,
+          0,
+          bytes.length,
+          numMappers,
+          numPartitions);
+      return size;
+    } finally {
+      runReleaseCallback(releaseCallback);
+    }
   }
 
   @Override
