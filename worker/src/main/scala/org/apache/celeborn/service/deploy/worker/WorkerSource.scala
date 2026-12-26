@@ -279,6 +279,8 @@ object WorkerSource {
   val DEVICE_OS_TOTAL_CAPACITY = "DeviceOSTotalBytes"
   val DEVICE_CELEBORN_FREE_CAPACITY = "DeviceCelebornFreeBytes"
   val DEVICE_CELEBORN_TOTAL_CAPACITY = "DeviceCelebornTotalBytes"
+  val DEVICE_CELEBORN_EFFECTIVE_CAPACITY = "DeviceCelebornEffectiveCapacityBytes"
+  val DEVICE_CELEBORN_HEALTHY_FREE_CAPACITY = "DeviceCelebornHealthyFreeBytes"
   val PARTITION_FILE_SIZE = "PartitionFileSizeBytes"
   val DISK_STATUS = "DiskStatus"
   val UNHEALTHY_DISK_COUNT = "UnhealthyDiskCount"
