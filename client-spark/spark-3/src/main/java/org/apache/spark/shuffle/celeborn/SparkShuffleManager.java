@@ -305,6 +305,8 @@ public class SparkShuffleManager implements ShuffleManager {
       sortShuffleIds.add(shuffleId);
       handle = sortShuffleManager().registerShuffle(shuffleId, dependency);
     } else {
+      // Celeborn serves the shuffle itself, Spark's push-based shuffle merge is unnecessary.
+      SparkUtils.setShuffleMergeAllowed(dependency, false);
       lifecycleManager.registerAppShuffleDeterminate(
           shuffleId,
           !DeterministicLevel.INDETERMINATE()
