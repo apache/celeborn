@@ -17,7 +17,8 @@
 
 package org.apache.spark.shuffle.celeborn
 
-import org.apache.spark.{SparkConf, SparkContext, SparkVersionUtil}
+import org.apache.spark.{HashPartitioner, ShuffleDependency, SparkConf, SparkContext, SparkVersionUtil}
+import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.internal.SQLConf
 import org.junit
 import org.junit.Assert
@@ -157,6 +158,65 @@ class SparkShuffleManagerSuite extends Logging {
     Assert.assertEquals(
       !SparkVersionUtil.isGreaterThan(3, 3),
       SparkShuffleManager.isUnsafeDraFallback(conf))
+  }
+
+  @junit.Test
+  def testRegisterShuffleDisallowsPushMerge(): Unit = {
+    val conf = new SparkConf().setIfMissing("spark.master", "local")
+      .setIfMissing(
+        "spark.shuffle.manager",
+        "org.apache.spark.shuffle.celeborn.SparkShuffleManager")
+      .set(s"spark.${CelebornConf.MASTER_ENDPOINTS.key}", "localhost:9097")
+      .set(s"spark.${CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED.key}", "false")
+      .set("spark.shuffle.service.enabled", "false")
+      .set("spark.shuffle.push.enabled", "true")
+      // Spark only enables push-based shuffle outside YARN when spark.testing is set, and only
+      // with a serializer that supports relocating serialized objects.
+      .set("spark.testing", "true")
+      .set("spark.serializer", classOf[KryoSerializer].getName)
+      // No Celeborn cluster is running, skip the checks that need one.
+      .set(s"spark.${CelebornConf.QUOTA_ENABLED.key}", "false")
+      .set(s"spark.${CelebornConf.CHECK_WORKER_ENABLED.key}", "false")
+      // Shuffles with 5 or more partitions fall back to Spark's SortShuffleManager.
+      .set(s"spark.${CelebornConf.SPARK_SHUFFLE_FALLBACK_PARTITION_THRESHOLD.key}", "5")
+      .setAppName("test")
+    val sc = new SparkContext(conf)
+    try {
+      val celebornDependency = newShuffleDependency(sc, 4)
+      val fallbackDependency = newShuffleDependency(sc, 10)
+      Assert.assertTrue(isRegisteredWithCeleborn(celebornDependency))
+      Assert.assertFalse(isRegisteredWithCeleborn(fallbackDependency))
+      // SPARK-52923 (Spark 4.2) registers the shuffle after shuffleMergeAllowed is initialized,
+      // so the merge can only be disabled from Spark 4.2.
+      if (SparkVersionUtil.isGreaterThan(4, 1)) {
+        Assert.assertFalse(shuffleMergeAllowed(celebornDependency))
+        Assert.assertTrue(shuffleMergeFinalized(celebornDependency))
+        Assert.assertTrue(shuffleMergeAllowed(fallbackDependency))
+      }
+    } finally {
+      sc.stop()
+    }
+  }
+
+  private def newShuffleDependency(
+      sc: SparkContext,
+      numPartitions: Int): ShuffleDependency[_, _, _] = {
+    new ShuffleDependency(
+      sc.parallelize(1 to 100, 2).map { i => (i, i) },
+      new HashPartitioner(numPartitions))
+  }
+
+  private def isRegisteredWithCeleborn(dependency: ShuffleDependency[_, _, _]): Boolean = {
+    dependency.shuffleHandle.isInstanceOf[CelebornShuffleHandle[_, _, _]]
+  }
+
+  // Accessed by reflection to keep compiling against Spark versions before SPARK-34826.
+  private def shuffleMergeAllowed(dependency: ShuffleDependency[_, _, _]): Boolean = {
+    dependency.getClass.getMethod("shuffleMergeAllowed").invoke(dependency).asInstanceOf[Boolean]
+  }
+
+  private def shuffleMergeFinalized(dependency: ShuffleDependency[_, _, _]): Boolean = {
+    dependency.getClass.getMethod("shuffleMergeFinalized").invoke(dependency).asInstanceOf[Boolean]
   }
 
   @junit.Test
