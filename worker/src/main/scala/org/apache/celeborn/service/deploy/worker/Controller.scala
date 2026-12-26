@@ -50,6 +50,7 @@ private[deploy] class Controller(
     val workerSource: WorkerSource)
   extends RpcEndpoint with Logging {
 
+  private var registered: Option[AtomicBoolean] = None
   var storageManager: StorageManager = _
   var shuffleMapperAttempts: ConcurrentHashMap[String, AtomicIntegerArray] = _
   // shuffleKey -> (epoch -> CommitInfo)
@@ -98,6 +99,7 @@ private[deploy] class Controller(
     asyncReplyPool = worker.asyncReplyPool
     deferredPartitionOperationPool = worker.deferredPartitionOperationPool
     createWriterThreadPool = worker.createWriterThreadPool
+    registered = Some(worker.registered)
     shutdown = worker.shutdown
 
     commitFinishedChecker = worker.commitFinishedChecker
@@ -111,6 +113,8 @@ private[deploy] class Controller(
       workerCommitFilesCheckInterval,
       TimeUnit.MILLISECONDS)
   }
+
+  override def checkRegistered(): Boolean = registered.exists(_.get())
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
     case ReserveSlots(
