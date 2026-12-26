@@ -228,11 +228,17 @@ abstract class TierWriterBase(
 
   def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask
 
+  /** Whether bytes of this file wait in a staging file, so a flush must run without a buffer. */
+  protected def hasStagedBytes: Boolean = false
+
+  /** Flush asked for by the memory manager to release off-heap memory. */
+  def flushOnMemoryPressure(): Unit = flush(false)
+
   def flush(finalFlush: Boolean, rebuildChunkOffsets: Boolean = false): Unit = {
     if (flushBuffer != null) {
       val numBytes = flushBuffer.readableBytes()
       var flushTask: FlushTask = null
-      if (numBytes != 0) {
+      if (numBytes != 0 || hasStagedBytes) {
         if (rebuildChunkOffsets) {
           // this flusher buffer is from memory tier writer, so that we can not keep the buffer
           flushTask = genFlushTask(finalFlush, false)
@@ -818,6 +824,13 @@ class DfsTierWriter(
   private var s3MultipartUploadHandler: MultipartUploadHandler = _
   private var ossMultipartUploadHandler: MultipartUploadHandler = _
   var partNumber: Int = 1
+  private val localStagingEnabled =
+    conf.workerFlusherMultipartLocalStagingEnabled && storageType != StorageInfo.Type.HDFS
+  // Bytes in stagingFile that the next part uploads first. Guarded by flushLock.
+  private var stagingFile: PartStagingFile = _
+  private var stagingDir: File = _
+  private var stagedBytes: Int = 0
+  private var stageNextFlush = false
 
   this.flusherBufferSize =
     if (dfsFileInfo.isS3()) {
@@ -873,14 +886,7 @@ class DfsTierWriter(
     }
     hadoopFs.setReplication(dfsFileInfo.getDfsPath, conf.workerDfsReplicationFactor.toShort);
     if (dfsFileInfo.isS3) {
-      val uri = hadoopFs.getUri
-      val bucketName = uri.getHost
-      val index = dfsFileInfo.getFilePath.indexOf(bucketName)
-      val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
-
-      this.s3MultipartUploadHandler = TierWriterHelper.getS3MultipartUploadHandler(
-        storageManager.s3MultipartUploadHandlerSharedState,
-        key)
+      this.s3MultipartUploadHandler = createS3MultipartUploadHandler()
       s3MultipartUploadHandler.startUpload()
     } else if (dfsFileInfo.isOSS) {
       val configuration = hadoopFs.getConf
@@ -908,6 +914,16 @@ class DfsTierWriter(
     partitionDataWriterContext.getWorkingDir,
     fileInfo.asInstanceOf[DiskFileInfo])
 
+  protected def createS3MultipartUploadHandler(): MultipartUploadHandler = {
+    val uri = hadoopFs.getUri
+    val bucketName = uri.getHost
+    val index = dfsFileInfo.getFilePath.indexOf(bucketName)
+    val key = dfsFileInfo.getFilePath.substring(index + bucketName.length + 1)
+    TierWriterHelper.getS3MultipartUploadHandler(
+      storageManager.s3MultipartUploadHandlerSharedState,
+      key)
+  }
+
   def closeHdfsStream(): Unit = {
     if (hdfsStream != null) {
       hdfsStream.close()
@@ -924,6 +940,8 @@ class DfsTierWriter(
     if (dfsFileInfo.isHdfs) {
       flushTask =
         new HdfsFlushTask(flushBuffer, hdfsStream, dfsFileInfo.getDfsPath(), notifier, true, source)
+    } else if (stageNextFlush) {
+      flushTask = new StagePartTask(flushBuffer, notifier, true, source, stagingFile)
     } else if (dfsFileInfo.isOSS) {
       flushTask = new OssFlushTask(
         flushBuffer,
@@ -932,7 +950,9 @@ class DfsTierWriter(
         source,
         ossMultipartUploadHandler,
         partNumber,
-        finalFlush)
+        finalFlush,
+        stagingFile,
+        stagedBytes)
       partNumber = partNumber + 1
     } else {
       flushTask = new S3FlushTask(
@@ -942,7 +962,9 @@ class DfsTierWriter(
         source,
         s3MultipartUploadHandler,
         partNumber,
-        finalFlush)
+        finalFlush,
+        stagingFile,
+        stagedBytes)
       partNumber = partNumber + 1
     }
     // Count the pending flush once the task is created, so that a failure to create it leaves no
@@ -954,7 +976,8 @@ class DfsTierWriter(
   override def writeInternal(buf: ByteBuf): Unit = {
     val numBytes = buf.readableBytes()
     val flushBufferReadableBytes = flushBuffer.readableBytes
-    if (flushBufferReadableBytes != 0 && flushBufferReadableBytes + numBytes >= flusherBufferSize) {
+    if (flushBufferReadableBytes != 0 &&
+      stagedBytes + flushBufferReadableBytes + numBytes >= flusherBufferSize) {
       flush(false)
     }
     appendToFlushBuffer(buf)
@@ -969,15 +992,82 @@ class DfsTierWriter(
 
   override def finalFlush(): Unit = {
     flushLock.synchronized {
-      if (flushBuffer != null && flushBuffer.readableBytes() > 0) {
+      if (flushBuffer != null && (flushBuffer.readableBytes() > 0 || stagedBytes > 0)) {
         flush(true)
       }
+    }
+  }
+
+  protected def minPartSize: Long = DfsTierWriter.minPartSize(storageType)
+
+  // Every flush of an S3 or OSS file uploads one multipart part, and the store rejects the
+  // upload on completion if a part other than the last is below its minimum part size. Memory
+  // pressure, a write that would overflow the buffer and evicting a memory file can all flush a
+  // smaller buffer, so only the final flush may cut a part below that minimum, counting the
+  // staged bytes the part uploads first. Below it, only a requested stage runs.
+  override def flush(finalFlush: Boolean, rebuildChunkOffsets: Boolean): Unit = {
+    val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
+    if (finalFlush || stageNextFlush || stagedBytes + bufferedBytes >= minPartSize) {
+      super.flush(finalFlush, rebuildChunkOffsets)
+    }
+  }
+
+  // Below the minimum part size, memory pressure stages the buffer on local disk if it can, which
+  // releases its memory; otherwise the buffer stays until it fills or the file is closed.
+  override def flushOnMemoryPressure(): Unit = {
+    flushLock.synchronized {
+      val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
+      if (stagedBytes + bufferedBytes < minPartSize && bufferedBytes > 0 && canStage()) {
+        stageNextFlush = true
+        try {
+          flush(false)
+        } finally {
+          stageNextFlush = false
+        }
+      } else {
+        flush(false)
+      }
+    }
+  }
+
+  override protected def hasStagedBytes: Boolean = stagedBytes > 0
+
+  // Staging needs a healthy local disk, checked on every stage, since staged bytes cannot move.
+  private def canStage(): Boolean = {
+    if (!localStagingEnabled || closed) {
+      return false
+    }
+    val dirs = Option(storageManager.healthyLocalWorkingDirs()).getOrElse(Nil)
+    if (stagingFile != null) {
+      return dirs.contains(stagingDir)
+    }
+    if (dirs.isEmpty) {
+      return false
+    }
+    val dir = dirs(Math.floorMod(filename.hashCode, dirs.size))
+    val (appId, shuffleId) = Utils.splitShuffleKey(shuffleKey)
+    val file = new File(dir, s"$appId/$shuffleId/$filename${PartStagingFile.SUFFIX}")
+    try {
+      stagingFile = new PartStagingFile(file)
+      stagingDir = dir
+      true
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Cannot stage parts of $filename in $file, keeping them in memory.", e)
+        false
+    }
+  }
+
+  private def closeStagingFile(): Unit = {
+    if (stagingFile != null) {
+      stagingFile.close()
     }
   }
 
   // .success goes last, after the index and the upload are complete.
   override def closeStreams(): Unit = {
     closeHdfsStream()
+    closeStagingFile()
     val retryCount = conf.workerWriterHdfsCreateAuxiliaryFileMaxRetries
     val retryWait = conf.workerWriterHdfsCreateAuxiliaryFileRetryWait
     if (dfsFileInfo.isReduceFileMeta) {
@@ -1028,6 +1118,7 @@ class DfsTierWriter(
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, dfsFileInfo)
 
   override def closeResource(waitForFlush: Boolean): Unit = {
+    closeStagingFile()
     if (s3MultipartUploadHandler != null) {
       s3MultipartUploadHandler.close()
     }
@@ -1073,6 +1164,12 @@ class DfsTierWriter(
     if (!flusher.addTask(task, writerCloseTimeoutMs, flushWorkerIndex)) {
       throw new FlushTaskTimeoutException
     }
+    // Staged bytes change only once the flusher owns the task, which then always runs.
+    task match {
+      case staged: StagePartTask => stagedBytes += staged.size
+      case _: S3FlushTask | _: OssFlushTask => stagedBytes = 0
+      case _ =>
+    }
   }
 
   def getFlusher(): Flusher = {
@@ -1082,6 +1179,7 @@ class DfsTierWriter(
   override def handleException(): Unit = {
     val cleanup = new CleanupSteps
     abortMultipartUploads(cleanup)
+    cleanup.attempt(closeStagingFile())
     cleanup.throwIfFailed()
   }
 
@@ -1151,5 +1249,17 @@ private[storage] class CleanupSteps {
     if (interrupted) {
       Thread.currentThread().interrupt()
     }
+  }
+}
+
+object DfsTierWriter {
+  // Smallest part a multipart upload accepts for every part but the last.
+  val S3_MIN_PART_SIZE: Long = 5L * 1024 * 1024
+  val OSS_MIN_PART_SIZE: Long = 100L * 1024
+
+  def minPartSize(storageType: StorageInfo.Type): Long = storageType match {
+    case StorageInfo.Type.S3 => S3_MIN_PART_SIZE
+    case StorageInfo.Type.OSS => OSS_MIN_PART_SIZE
+    case _ => 0L
   }
 }

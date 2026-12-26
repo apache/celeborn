@@ -1431,6 +1431,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def workerFlusherBufferSize: Long = get(WORKER_FLUSHER_BUFFER_SIZE)
   def workerHdfsFlusherBufferSize: Long = get(WORKER_HDFS_FLUSHER_BUFFER_SIZE)
   def workerS3FlusherBufferSize: Long = get(WORKER_S3_FLUSHER_BUFFER_SIZE)
+  def workerFlusherMultipartLocalStagingEnabled: Boolean =
+    get(WORKER_FLUSHER_MULTIPART_LOCAL_STAGING_ENABLED)
   def workerOssFlusherBufferSize: Long = get(WORKER_OSS_FLUSHER_BUFFER_SIZE)
   def workerWriterCloseTimeoutMs: Long = get(WORKER_WRITER_CLOSE_TIMEOUT)
   def workerHddFlusherThreads: Int = get(WORKER_FLUSHER_HDD_THREADS)
@@ -4092,6 +4094,16 @@ object CelebornConf extends Logging {
       .doc("Size of buffer used by a S3 flusher.")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("6m")
+
+  val WORKER_FLUSHER_MULTIPART_LOCAL_STAGING_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.worker.flusher.multipart.localStaging.enabled")
+      .categories("worker")
+      .version("1.0.0")
+      .doc("When a worker is under memory pressure, stage an S3 or OSS buffer that is below " +
+        "the store's minimum part size in a file on a healthy local disk, instead of keeping " +
+        "it in memory until it fills. The next part uploads the staged bytes first.")
+      .booleanConf
+      .createWithDefault(false)
 
   val WORKER_OSS_FLUSHER_BUFFER_SIZE: ConfigEntry[Long] =
     buildConf("celeborn.worker.flusher.oss.buffer.size")

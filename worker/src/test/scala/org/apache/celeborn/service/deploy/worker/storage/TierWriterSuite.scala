@@ -27,7 +27,7 @@ import java.util.concurrent.locks.StampedLock
 import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
 
-import io.netty.buffer.{AbstractByteBufAllocator, ByteBuf, CompositeByteBuf, DuplicatedByteBuf, UnpooledByteBufAllocator}
+import io.netty.buffer.{AbstractByteBufAllocator, ByteBuf, ByteBufUtil, CompositeByteBuf, DuplicatedByteBuf, UnpooledByteBufAllocator}
 import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, Path, RawLocalFileSystem}
@@ -45,6 +45,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.unsafe.Platform
 import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.server.common.service.mpu.MultipartUploadHandler
 import org.apache.celeborn.service.deploy.worker.WorkerSource
@@ -1013,14 +1014,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
   }
 
   /** A DFS flusher the suite can stop; production flushers live as long as the worker. */
-  private class StoppableDfsFlusher(conf: CelebornConf) extends Flusher(
+  private class StoppableDfsFlusher(conf: CelebornConf, reuseCopyBuffer: Boolean = false)
+    extends Flusher(
       new WorkerSource(conf),
       1,
       NettyUtils.getByteBufAllocator(new TransportConf("test", conf), null, true),
       256,
       null,
       "HDFS",
-      false,
+      reuseCopyBuffer,
       conf.workerHdfsFlusherBufferSize) {
     override def processIOException(e: IOException, deviceErrorType: DiskStatus): Unit = {}
 
@@ -1035,9 +1037,11 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
   }
 
   private lazy val dfsFlusher = new StoppableDfsFlusher(new CelebornConf())
+  private lazy val copyBufferDfsFlusher = new StoppableDfsFlusher(new CelebornConf(), true)
 
   override def afterAll(): Unit = {
     dfsFlusher.stop()
+    copyBufferDfsFlusher.stop()
     super.afterAll()
   }
 
@@ -1049,7 +1053,8 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       failOn: String = null,
       failAppendClose: Boolean = false,
       failedDataFileCreates: Int = 0,
-      setReplicationCalls: AtomicInteger = new AtomicInteger())(
+      setReplicationCalls: AtomicInteger = new AtomicInteger(),
+      minimumPartSize: Long = 0L)(
       body: (DfsTierWriter, DiskFileInfo, FileSystem) => Unit): Unit = {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES.key, "0")
@@ -1122,7 +1127,10 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
         fileInfo,
         StorageInfo.Type.HDFS,
         writerContext,
-        storageManager)
+        storageManager) {
+        // Stands in for the S3 or OSS minimum part size on the local file system.
+        override protected def minPartSize: Long = minimumPartSize
+      }
       val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
       dfsTierWriter.numPendingWrites.incrementAndGet()
       dfsTierWriter.write(buf)
@@ -1184,6 +1192,65 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     withDfsTierWriter(failOn = Utils.SUFFIX_HDFS_WRITE_SUCCESS) { (dfsTierWriter, fileInfo, fs) =>
       assert(dfsTierWriter.close() === 1024)
       assert(fs.exists(fileInfo.getDfsIndexPath))
+    }
+  }
+
+  test("S3 and OSS parts but the last are cut at the store's minimum part size") {
+    assert(DfsTierWriter.minPartSize(StorageInfo.Type.S3) === DfsTierWriter.S3_MIN_PART_SIZE)
+    assert(DfsTierWriter.minPartSize(StorageInfo.Type.OSS) === DfsTierWriter.OSS_MIN_PART_SIZE)
+    // HDFS appends to one file, so any buffer size can be flushed.
+    assert(DfsTierWriter.minPartSize(StorageInfo.Type.HDFS) === 0L)
+  }
+
+  test("hdfs tier writer still flushes a small buffer") {
+    withDfsTierWriter() { (dfsTierWriter, fileInfo, fs) =>
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
+      dfsTierWriter.flush(false)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 0)
+      assert(dfsTierWriter.close() === 1024)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+    }
+  }
+
+  test("a flush below the minimum part size keeps the buffer, as memory pressure asks for") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      dfsTierWriter.flush(false)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
+      assert(dfsTierWriter.close() === 1024)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+    }
+  }
+
+  test("an evicted memory file below the minimum part size stays buffered with its offsets") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      // MemoryTierWriter.evict hands its buffer over with this flush.
+      dfsTierWriter.flush(false, true)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
+      assert(fileInfo.getFileLength === 0)
+      assert(dfsTierWriter.close() === 1024)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+      assert(fileInfo.getReduceFileMeta.getChunkOffsets.asScala.map(_.longValue) === Seq(0L, 1024L))
+    }
+  }
+
+  test("a write that overflows the buffer cuts a part only at the minimum part size") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      // Every further 1 KiB write would overflow a 2 KiB buffer and flush what it holds first.
+      dfsTierWriter.flusherBufferSize = 2048
+      def write(expectedBuffered: Int): Unit = {
+        val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+        dfsTierWriter.numPendingWrites.incrementAndGet()
+        dfsTierWriter.write(buf)
+        buf.release()
+        assert(dfsTierWriter.flushBuffer.readableBytes() === expectedBuffered)
+      }
+      write(2048)
+      write(3072)
+      write(4096)
+      // 4 KiB reached the minimum, so it went out as one part before the fifth write.
+      write(1024)
+      assert(dfsTierWriter.close() === 5120)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 5120)
     }
   }
 
@@ -1360,6 +1427,250 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       }
     } finally {
       CongestionController.destroy()
+    }
+  }
+
+  /** Records the parts of a multipart upload, sized the way the real handlers size them. */
+  private class RecordingUploadHandler extends MultipartUploadHandler {
+    val parts = new ConcurrentHashMap[Integer, Array[Byte]]()
+    val finalParts = new ConcurrentHashMap[Integer, java.lang.Boolean]()
+
+    override def startUpload(): Unit = {}
+
+    override def putPart(
+        inputStream: java.io.InputStream,
+        partNumber: Integer,
+        finalFlush: java.lang.Boolean): Unit = {
+      val bytes = new Array[Byte](inputStream.available())
+      var read = 0
+      while (read < bytes.length) {
+        read += inputStream.read(bytes, read, bytes.length - read)
+      }
+      parts.put(partNumber, bytes)
+      finalParts.put(partNumber, finalFlush)
+    }
+
+    override def complete(): Unit = {}
+
+    override def abort(): Unit = {}
+
+    override def close(): Unit = {}
+
+    def uploaded: Array[Byte] =
+      (1 to parts.size()).flatMap(i => parts.get(i).toSeq).toArray
+  }
+
+  private def sparkBatch(size: Int, seed: Int): ByteBuf = {
+    val arr = new Array[Byte](size)
+    new scala.util.Random(seed).nextBytes(arr)
+    Platform.putInt(arr, Platform.BYTE_ARRAY_OFFSET, 0)
+    Platform.putInt(arr, Platform.BYTE_ARRAY_OFFSET + 4, 0)
+    Platform.putInt(arr, Platform.BYTE_ARRAY_OFFSET + 8, seed)
+    Platform.putInt(arr, Platform.BYTE_ARRAY_OFFSET + 12, size - 16)
+    UnpooledByteBufAllocator.DEFAULT.buffer(size).writeBytes(arr)
+  }
+
+  /** Runs `body` on an empty S3 writer whose parts `handler` records. */
+  private def withS3TierWriter(
+      stagingDirs: List[File],
+      stagingEnabled: Boolean = true,
+      flusher: Flusher = dfsFlusher)(
+      body: (DfsTierWriter, RecordingUploadHandler, StorageManager) => Unit): Unit = {
+    val conf = new CelebornConf()
+      .set(CelebornConf.WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES.key, "0")
+      .set(CelebornConf.WORKER_FLUSHER_MULTIPART_LOCAL_STAGING_ENABLED.key, stagingEnabled.toString)
+    val fs = new RawLocalFileSystem()
+    fs.initialize(URI.create("file:///"), new Configuration())
+    val hadoopFsBefore = StorageManager.hadoopFs
+    StorageManager.hadoopFs = Map[StorageInfo.Type, FileSystem](StorageInfo.Type.S3 -> fs).asJava
+    val dir = Files.createTempDirectory("celeborn-s3")
+    val handler = new RecordingUploadHandler
+    try {
+      val userIdentifier = UserIdentifier("`aa`.`bb`")
+      val fileInfo = new DiskFileInfo(
+        userIdentifier,
+        false,
+        new ReduceFileMeta(conf.shuffleChunkSize),
+        dir.resolve("1-0-0").toUri.toString,
+        StorageInfo.Type.S3)
+      val writerContext = new PartitionDataWriterContext(
+        1024 * 1024 * 1024,
+        PartitionSplitMode.SOFT,
+        false,
+        new PartitionLocation(1, 0, "host", 1111, 1112, 1113, 1114, PartitionLocation.Mode.PRIMARY),
+        "app1-1",
+        1,
+        userIdentifier,
+        PartitionType.REDUCE,
+        false,
+        false)
+      val storageManager: StorageManager = Mockito.mock(classOf[StorageManager])
+      when(storageManager.healthyLocalWorkingDirs()).thenReturn(stagingDirs)
+      MemoryManager.initialize(conf, storageManager, null)
+      val writer = new DfsTierWriter(
+        conf,
+        new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled, fileInfo),
+        new AtomicInteger(),
+        new FlushNotifier(),
+        flusher,
+        new WorkerSource(conf),
+        fileInfo,
+        StorageInfo.Type.S3,
+        writerContext,
+        storageManager) {
+        override protected def createS3MultipartUploadHandler(): MultipartUploadHandler = handler
+      }
+      body(writer, handler, storageManager)
+    } finally {
+      StorageManager.hadoopFs = hadoopFsBefore
+      fs.close()
+      FileUtils.deleteDirectory(dir.toFile)
+    }
+  }
+
+  private def writeBatch(
+      writer: DfsTierWriter,
+      buf: ByteBuf,
+      expected: java.io.OutputStream): Unit = {
+    expected.write(ByteBufUtil.getBytes(buf))
+    writer.numPendingWrites.incrementAndGet()
+    writer.write(buf)
+    buf.release()
+  }
+
+  test("s3 tier writer stages small buffers on local disk under memory pressure") {
+    for (flusher <- Seq(dfsFlusher, copyBufferDfsFlusher)) {
+      stagesSmallBuffers(flusher)
+    }
+  }
+
+  private def stagesSmallBuffers(flusher: Flusher): Unit = {
+    val stagingDir = Files.createTempDirectory("celeborn-staging").toFile
+    try {
+      withS3TierWriter(List(stagingDir), flusher = flusher) { (writer, handler, _) =>
+        val diskBufferBefore = MemoryManager.instance.getDiskBufferCounter.get()
+        val expected = new java.io.ByteArrayOutputStream()
+        // 300 KiB batches with a memory-pressure flush after every second one: the buffer never
+        // reaches the 5 MiB minimum part size, so every pressure flush stages it.
+        for (i <- 1 to 60) {
+          writeBatch(writer, sparkBatch(300 * 1024, i), expected)
+          if (i % 2 == 0) {
+            writer.flushOnMemoryPressure()
+            assert(writer.flushBuffer.readableBytes() === 0)
+          }
+        }
+        assert(writer.close() === expected.size())
+
+        val partSizes = (1 to handler.parts.size()).map(handler.parts.get(_).length)
+        assert(partSizes.size > 1)
+        assert(partSizes.init.forall(_ >= DfsTierWriter.S3_MIN_PART_SIZE))
+        assert(handler.finalParts.get(partSizes.size))
+        assert(handler.uploaded.sameElements(expected.toByteArray))
+        assert(MemoryManager.instance.getDiskBufferCounter.get() === diskBufferBefore)
+        assert(FileUtils.listFiles(stagingDir, null, true).isEmpty)
+      }
+    } finally {
+      FileUtils.deleteDirectory(stagingDir)
+    }
+  }
+
+  test("s3 tier writer uploads staged bytes as the last part when its buffer is empty") {
+    val stagingDir = Files.createTempDirectory("celeborn-staging").toFile
+    try {
+      withS3TierWriter(List(stagingDir)) { (writer, handler, _) =>
+        val expected = new java.io.ByteArrayOutputStream()
+        writeBatch(writer, sparkBatch(4096, 1), expected)
+        writer.flushOnMemoryPressure()
+        assert(writer.flushBuffer.readableBytes() === 0)
+
+        assert(writer.close() === 4096)
+        assert(handler.parts.size() === 1)
+        assert(handler.finalParts.get(1))
+        assert(handler.uploaded.sameElements(expected.toByteArray))
+        assert(FileUtils.listFiles(stagingDir, null, true).isEmpty)
+      }
+    } finally {
+      FileUtils.deleteDirectory(stagingDir)
+    }
+  }
+
+  test("s3 tier writer keeps a small buffer in memory when it cannot stage it") {
+    for ((dirs, enabled) <- Seq((Nil, true), (List(new File("unused")), false))) {
+      withS3TierWriter(dirs, stagingEnabled = enabled) { (writer, handler, _) =>
+        val expected = new java.io.ByteArrayOutputStream()
+        writeBatch(writer, sparkBatch(4096, 1), expected)
+        writer.flushOnMemoryPressure()
+        assert(writer.flushBuffer.readableBytes() === 4096)
+
+        assert(writer.close() === 4096)
+        assert(handler.parts.size() === 1)
+        assert(handler.uploaded.sameElements(expected.toByteArray))
+      }
+    }
+  }
+
+  test("destroying an s3 tier writer deletes its staged parts") {
+    val stagingDir = Files.createTempDirectory("celeborn-staging").toFile
+    try {
+      withS3TierWriter(List(stagingDir)) { (writer, _, _) =>
+        writeBatch(writer, sparkBatch(4096, 1), new java.io.ByteArrayOutputStream())
+        writer.flushOnMemoryPressure()
+        // The staging file exists once the flusher has run the staging task.
+        while (writer.notifier.numPendingFlushes.get() > 0) Thread.sleep(5)
+        assert(!FileUtils.listFiles(stagingDir, null, true).isEmpty)
+
+        writer.destroy(new IOException("test"))
+        assert(FileUtils.listFiles(stagingDir, null, true).isEmpty)
+      }
+    } finally {
+      FileUtils.deleteDirectory(stagingDir)
+    }
+  }
+
+  test("s3 tier writer stops staging when its staging disk becomes unhealthy") {
+    val stagingDir = Files.createTempDirectory("celeborn-staging").toFile
+    try {
+      withS3TierWriter(List(stagingDir)) { (writer, handler, storageManager) =>
+        val expected = new java.io.ByteArrayOutputStream()
+        writeBatch(writer, sparkBatch(4096, 1), expected)
+        writer.flushOnMemoryPressure()
+        assert(writer.flushBuffer.readableBytes() === 0)
+
+        when(storageManager.healthyLocalWorkingDirs()).thenReturn(Nil)
+        writeBatch(writer, sparkBatch(4096, 2), expected)
+        writer.flushOnMemoryPressure()
+        assert(writer.flushBuffer.readableBytes() === 4096)
+
+        assert(writer.close() === 8192)
+        assert(handler.uploaded.sameElements(expected.toByteArray))
+      }
+    } finally {
+      FileUtils.deleteDirectory(stagingDir)
+    }
+  }
+
+  test("s3 tier writer fails its file when staging a buffer fails") {
+    val stagingDir = Files.createTempDirectory("celeborn-staging").toFile
+    try {
+      withS3TierWriter(List(stagingDir)) { (writer, _, _) =>
+        writeBatch(writer, sparkBatch(4096, 1), new java.io.ByteArrayOutputStream())
+        writer.flushOnMemoryPressure()
+        while (writer.notifier.numPendingFlushes.get() > 0) Thread.sleep(5)
+        // The staging file's directory is replaced by a file, so the next append cannot open it.
+        val staged = FileUtils.listFiles(stagingDir, null, true).asScala
+          .find(_.getName.endsWith(PartStagingFile.SUFFIX))
+        assert(staged.isDefined)
+        val shuffleDir = staged.get.getParentFile
+        FileUtils.deleteDirectory(shuffleDir)
+        assert(shuffleDir.createNewFile())
+        writeBatch(writer, sparkBatch(4096, 2), new java.io.ByteArrayOutputStream())
+        writer.flushOnMemoryPressure()
+
+        intercept[IOException](writer.close())
+        assert(writer.notifier.hasException)
+      }
+    } finally {
+      FileUtils.deleteDirectory(stagingDir)
     }
   }
 }
