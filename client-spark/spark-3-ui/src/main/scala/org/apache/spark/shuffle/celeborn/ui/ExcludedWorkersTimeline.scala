@@ -93,6 +93,7 @@ private[celeborn] object ExcludedWorkersTimeline {
             background-color: #ffffff; border-color: #97b0f8; border-style: dashed;
           }}
           .vis-item.celeborn-shuffle-lost {{ background-color: #f8d7da; border-color: #dc3545; }}
+          #celeborn-excluded-workers-shuffles .vis-item .vis-item-content {{ padding: 1px 5px; }}
         </style>
         <div style="position: relative;">
           <div id="celeborn-excluded-workers-graph"></div>
