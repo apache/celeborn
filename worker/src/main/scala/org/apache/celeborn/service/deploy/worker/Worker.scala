@@ -343,7 +343,7 @@ private[celeborn] class Worker(
   val registeredInMasterView = new AtomicBoolean(true)
 
   // Whether `initialize()` finished wiring up the push/fetch/replicate handlers and the
-  // controller endpoint. Registration alone is not enough to serve traffic, see the health check.
+  // controller endpoint.
   val initialized = new AtomicBoolean(false)
   val shuffleMapperAttempts: ConcurrentHashMap[String, AtomicIntegerArray] =
     JavaUtils.newConcurrentHashMap[String, AtomicIntegerArray]()
@@ -632,10 +632,25 @@ private[celeborn] class Worker(
     super.initialize()
     logInfo(s"Starting Worker $host:$pushPort:$fetchPort:$replicatePort" +
       s" with ${workerInfo.diskInfos} slots.")
-    registerWithMaster()
     scaleMetricCollector.foreach(_.init(new ScaleMetricCollectorContext(
       memoryManager,
       storageManager)))
+
+    if (conf.workerCreateWriterParallelEnabled) {
+      createWriterThreadPool =
+        ThreadUtils.newDaemonFixedThreadPool(
+          conf.workerCreateWriterParallelThreads,
+          "worker-writer-creator")
+    }
+
+    pushDataHandler.init(this)
+    replicateHandler.init(this)
+    fetchHandler.init(this)
+
+    controller.init(this)
+    rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
+    initialized.set(true)
+    registerWithMaster()
 
     // start heartbeat
     sendHeartbeatTask = forwardMessageScheduler.scheduleWithFixedDelay(
@@ -669,21 +684,6 @@ private[celeborn] class Worker(
         }
       }
     })
-
-    if (conf.workerCreateWriterParallelEnabled) {
-      createWriterThreadPool =
-        ThreadUtils.newDaemonFixedThreadPool(
-          conf.workerCreateWriterParallelThreads,
-          "worker-writer-creator")
-    }
-
-    pushDataHandler.init(this)
-    replicateHandler.init(this)
-    fetchHandler.init(this)
-
-    controller.init(this)
-    rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
-    initialized.set(true)
 
     logInfo("Worker started.")
     rpcEnv.awaitTermination()
@@ -1067,8 +1067,6 @@ private[celeborn] class Worker(
   override def healthCheck(): HandleResponse = {
     val state = workerStatusManager.currentWorkerStatus.getState
     if (!initialized.get()) {
-      // The HTTP server starts and registration completes before the push/fetch handlers and the
-      // controller endpoint are set up, so a probe in that interval must not report healthy.
       (false, "worker is still initializing")
     } else if (!registered.get() || !registeredInMasterView.get()) {
       (false, "worker is not registered with master")
