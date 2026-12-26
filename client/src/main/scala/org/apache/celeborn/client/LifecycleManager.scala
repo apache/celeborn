@@ -39,7 +39,7 @@ import com.google.common.annotations.VisibleForTesting
 import com.google.common.cache.{Cache, CacheBuilder}
 
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
-import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, WorkerStatusListener}
+import org.apache.celeborn.client.listener.{ExcludedWorkersListener, MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, WorkerStatusListener}
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.CelebornConf.ACTIVE_STORAGE_TYPES
@@ -2564,6 +2564,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   @volatile private var partitionReviveListener: Option[PartitionReviveListener] = None
   def registerPartitionReviveListener(listener: PartitionReviveListener): Unit = {
     partitionReviveListener = Some(listener)
+  }
+
+  def registerExcludedWorkersListener(listener: ExcludedWorkersListener): Unit = {
+    workerStatusTracker.registerExcludedWorkersListener(listener)
   }
 
   // Initialize at the end of LifecycleManager construction.

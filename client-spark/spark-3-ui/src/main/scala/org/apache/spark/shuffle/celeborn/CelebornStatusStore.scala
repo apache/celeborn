@@ -21,7 +21,7 @@ import scala.annotation.meta.getter
 import scala.collection.JavaConverters._
 
 import com.fasterxml.jackson.annotation.JsonIgnore
-import org.apache.spark.status.StageDataWrapper
+import org.apache.spark.status.{ApplicationInfoWrapper, StageDataWrapper}
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 
@@ -126,7 +126,8 @@ private[celeborn] case class ShuffleAssignmentUIData(
     workers: Int,
     slots: Int,
     minWorkerSlots: Int,
-    maxWorkerSlots: Int) {
+    maxWorkerSlots: Int,
+    assignedTime: Option[java.lang.Long] = None) {
 
   @JsonIgnore
   @KVIndex
@@ -141,7 +142,8 @@ private[celeborn] case class ShuffleCommitUIData(
     bytes: Option[java.lang.Long] = None,
     minEpoch: Option[Int] = None,
     maxEpoch: Option[Int] = None,
-    sequence: Long = 0L) {
+    sequence: Long = 0L,
+    committedTime: Option[java.lang.Long] = None) {
 
   @JsonIgnore
   @KVIndex
@@ -173,6 +175,17 @@ private[celeborn] case class WorkerRevivesUIData(workerRevives: Map[String, Map[
   @JsonIgnore
   @KVIndex
   def id: String = classOf[WorkerRevivesUIData].getName
+}
+
+private[celeborn] case class ExcludedWorkersUIData(
+    sequence: Long,
+    time: Long,
+    excludedWorkers: Int,
+    shuttingWorkers: Int) {
+
+  @JsonIgnore
+  @KVIndex
+  def id: Long = sequence
 }
 
 /**
@@ -282,6 +295,22 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
     Utils.tryWithResource(store.view(classOf[ShuffleCommitUIData])
       .closeableIterator()) { iter =>
       iter.asScala.toList.sortBy(row => (row.sequence, row.shuffleId)).reverse
+    }
+  }
+
+  def excludedWorkerChanges(): Seq[ExcludedWorkersUIData] = {
+    Utils.tryWithResource(store.view(classOf[ExcludedWorkersUIData]).closeableIterator()) {
+      iter => iter.asScala.toList
+    }
+  }
+
+  /** The application start time, and its end time if it completed. */
+  def applicationTimes(): Option[(Long, Option[Long])] = {
+    Utils.tryWithResource(store.view(classOf[ApplicationInfoWrapper]).max(1).closeableIterator()) {
+      iter =>
+        iter.asScala.toList.flatMap(_.info.attempts.headOption).headOption.map { attempt =>
+          (attempt.startTime.getTime, Some(attempt.endTime.getTime).filter(_ => attempt.completed))
+        }
     }
   }
 
