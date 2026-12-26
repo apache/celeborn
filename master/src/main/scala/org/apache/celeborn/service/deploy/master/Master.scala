@@ -214,13 +214,14 @@ private[celeborn] class Master(
   private val remoteStorageDirs = conf.remoteStorageDirs
   private val masterClientMetricsEnabled = conf.masterClientMetricsEnabled
 
+  private val tagsManager = new TagsManager(Option(configService))
   private val quotaManager = new QuotaManager(
     statusSystem,
     masterSource,
     resourceConsumptionSource,
     conf,
-    configService)
-  private val tagsManager = new TagsManager(Option(configService))
+    configService,
+    tagsManager)
 
   private val slotsAssignMaxWorkers = conf.masterSlotAssignMaxWorkers
   private val splitSlotAssignMaxWorkers = conf.masterSplitSlotAssignMaxWorkers

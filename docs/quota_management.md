@@ -37,6 +37,39 @@ Celeborn supports fine-grained quota management, including four indicators:
 - `celeborn.quota.tenant.hdfsBytesWritten`: Maximum allowed size of HDFS write files, of which default value `Long.MAX_VALUE`.
 - `celeborn.quota.tenant.hdfsFileCount`: Maximum allowed number of HDFS write files, of which default value is `Long.MAX_VALUE`.
 
+## Worker Tag Quota
+
+Besides cluster, tenant and user quotas, a quota can be set on a [worker tag](worker_tags.md). It tracks
+the local disk utilization of the workers that have the tag, regardless of which users write to them:
+
+```
+utilization = shuffle bytes on local disks / (shuffle bytes on local disks + usable space on healthy local disks)
+```
+
+The sums cover all registered workers with the tag, including workers that are excluded because their disks
+are full. Usable space already accounts for the configured disk capacity and reserved space.
+
+- `celeborn.quota.tag.diskUtilizationThreshold`: Default threshold for every tag, in (0, 1]. The default value `1.0` means no limit.
+- `celeborn.quota.tag.<tag>.diskUtilizationThreshold`: Threshold for a single tag, which overrides the default.
+
+Both are system level dynamic configurations. For example, to set the threshold of all tags to 90% and `env=production` to 80%:
+
+```yaml
+-  level: SYSTEM
+   config:
+     celeborn.quota.tag.diskUtilizationThreshold: 0.9
+     celeborn.quota.tag.env=production.diskUtilizationThreshold: 0.8
+   tags:
+     env=production:
+       - 'host1:1111:1112:1113:1114'
+       - 'host2:2221:2222:2223:2224'
+```
+
+When the utilization of a tag reaches its threshold, the `Master` marks the quota of the tag as exceeded and
+logs a warning. It does not reject or interrupt applications yet.
+
+Tag quotas require `celeborn.tags.enabled` and can be turned off with `celeborn.quota.tag.enabled`.
+
 ## User Identifier
 
 The `LifecycleManager` will request the `Master` to check the quota for the current user defined by user setting.
