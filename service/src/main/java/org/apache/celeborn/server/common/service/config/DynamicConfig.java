@@ -249,6 +249,37 @@ public abstract class DynamicConfig {
         ConfigType.BOOLEAN);
   }
 
+  public boolean tagQuotaEnabled() {
+    return getValue(
+        CelebornConf.TAG_QUOTA_ENABLED().key(),
+        CelebornConf.TAG_QUOTA_ENABLED(),
+        Boolean.TYPE,
+        ConfigType.BOOLEAN);
+  }
+
+  public double getTagDiskUtilizationThreshold(String tag) {
+    String defaultKey = CelebornConf.QUOTA_TAG_DISK_UTILIZATION_THRESHOLD().key();
+    double defaultThreshold =
+        getValue(
+            defaultKey,
+            CelebornConf.QUOTA_TAG_DISK_UTILIZATION_THRESHOLD(),
+            Double.TYPE,
+            ConfigType.STRING);
+    defaultThreshold = validThresholdOrElse(defaultKey, defaultThreshold, 1.0);
+    String tagKey = "celeborn.quota.tag." + tag + ".diskUtilizationThreshold";
+    double tagThreshold =
+        getWithDefaultValue(tagKey, defaultThreshold, Double.TYPE, ConfigType.STRING);
+    return validThresholdOrElse(tagKey, tagThreshold, defaultThreshold);
+  }
+
+  private double validThresholdOrElse(String configKey, double threshold, double fallback) {
+    if (threshold > 0 && threshold <= 1) {
+      return threshold;
+    }
+    LOG.warn("Config {} should be in (0, 1] but is {}, use {}", configKey, threshold, fallback);
+    return fallback;
+  }
+
   public Map<String, String> getConfigs() {
     return configs;
   }

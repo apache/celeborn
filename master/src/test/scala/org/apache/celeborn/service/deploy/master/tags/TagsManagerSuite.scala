@@ -44,6 +44,16 @@ class TagsManagerSuite extends CelebornFunSuite {
     DynamicConfigServiceFactory.reset()
   }
 
+  test("no tags in the config service") {
+    val conf = new CelebornConf()
+    conf.set(CelebornConf.DYNAMIC_CONFIG_STORE_BACKEND, "FS")
+    conf.set(
+      CelebornConf.DYNAMIC_CONFIG_STORE_FS_PATH.key,
+      getTestResourceFile("dynamicConfig-quota.yaml").getPath)
+    tagsManager = new TagsManager(Option(DynamicConfigServiceFactory.getConfigService(conf)))
+    assert(tagsManager.getWorkerIdsByTag.isEmpty)
+  }
+
   test("test tags manager") {
     tagsManager = new TagsManager(Option(null))
 

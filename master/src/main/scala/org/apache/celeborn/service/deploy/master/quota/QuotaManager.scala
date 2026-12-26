@@ -26,6 +26,7 @@ import scala.collection.mutable
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
+import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.metrics.source.ResourceConsumptionSource
 import org.apache.celeborn.common.metrics.source.ResourceConsumptionSource._
 import org.apache.celeborn.common.protocol.message.ControlMessages.CheckQuotaResponse
@@ -36,16 +37,19 @@ import org.apache.celeborn.service.deploy.master.MasterSource
 import org.apache.celeborn.service.deploy.master.MasterSource.UPDATE_RESOURCE_CONSUMPTION_TIME
 import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager
 import org.apache.celeborn.service.deploy.master.quota.QuotaStatus._
+import org.apache.celeborn.service.deploy.master.tags.TagsManager
 
 class QuotaManager(
     statusSystem: AbstractMetaManager,
     masterSource: MasterSource,
     resourceConsumptionSource: ResourceConsumptionSource,
     celebornConf: CelebornConf,
-    configService: ConfigService) extends Logging {
+    configService: ConfigService,
+    tagsManager: TagsManager) extends Logging {
 
   val userQuotaStatus: JMap[UserIdentifier, QuotaStatus] = JavaUtils.newConcurrentHashMap()
   val tenantQuotaStatus: JMap[String, QuotaStatus] = JavaUtils.newConcurrentHashMap()
+  val tagQuotaStatus: JMap[String, QuotaStatus] = JavaUtils.newConcurrentHashMap()
   val resourceConsumptionMetricsEnabled = celebornConf.masterResourceConsumptionMetricsEnabled
   @volatile
   var clusterQuotaStatus: QuotaStatus = new QuotaStatus()
@@ -97,6 +101,12 @@ class QuotaManager(
       logInfo(s"application $applicationId quota exceeded, detail: ${status.exceedReason}")
     }
     CheckQuotaResponse(!status.exceed, status.exceedReason)
+  }
+
+  def getTagDiskUtilizationThreshold(tag: String): Double = {
+    Option(configService)
+      .map(_.getSystemConfigFromCache.getTagDiskUtilizationThreshold(tag))
+      .getOrElse(celebornConf.quotaTagDiskUtilizationThreshold)
   }
 
   def getUserStorageQuota(user: UserIdentifier): StorageQuota = {
@@ -259,6 +269,7 @@ class QuotaManager(
       // Clear expired users/tenant quota status
       clearQuotaStatus(activeUsers)
 
+      updateTagQuotaStatus()
       // Expire cluster level exceeded app except already expired app
       clusterQuotaStatus = checkClusterQuotaSpace(clusterResourceConsumption)
       if (interruptShuffleEnabled && clusterQuotaStatus.exceed) {
@@ -310,6 +321,45 @@ class QuotaManager(
       notExpired,
       s"$TENANT_EXHAUSTED Tenant: $tenantId. ")
     appConsumptions
+  }
+
+  private def updateTagQuotaStatus(): Unit = {
+    val limitedTags =
+      if (tagQuotaEnabled) {
+        tagsManager.getWorkerIdsByTag.asScala.toSeq
+          .map { case (tag, workerIds) => (tag, workerIds, getTagDiskUtilizationThreshold(tag)) }
+          .filter { case (_, _, threshold) => threshold < 1.0 }
+      } else {
+        Seq.empty
+      }
+    tagQuotaStatus.keySet().retainAll(limitedTags.map(_._1).toSet.asJava)
+
+    limitedTags.foreach { case (tag, workerIds, threshold) =>
+      val workers = workerIds.asScala.toSeq.flatMap(id => Option(statusSystem.workersMap.get(id)))
+      tagQuotaStatus.put(tag, checkTagDiskUtilization(tag, workers, threshold))
+    }
+  }
+
+  private def checkTagDiskUtilization(
+      tag: String,
+      workers: Seq[WorkerInfo],
+      threshold: Double): QuotaStatus = {
+    val usedBytes = workers.flatMap(_.userResourceConsumption.values().asScala)
+      .map(_.diskBytesWritten.toDouble)
+      .sum
+    val usableBytes = workers.flatMap(_.diskInfos.values().asScala)
+      .filter(disk => !disk.storageType.isDFS && disk.isHealthy)
+      .map(_.actualUsableSpace.toDouble)
+      .sum
+    val utilization = if (usedBytes > 0) usedBytes / (usedBytes + usableBytes) else 0.0
+    if (utilization >= threshold) {
+      val reason = s"$TAG_EXHAUSTED Tag: $tag. " +
+        f"DISK_UTILIZATION(${utilization * 100}%.2f%%) reaches threshold(${threshold * 100}%.2f%%). "
+      logWarning(reason)
+      QuotaStatus(exceed = true, reason)
+    } else {
+      QuotaStatus()
+    }
   }
 
   def checkClusterResourceConsumption(
@@ -451,6 +501,12 @@ class QuotaManager(
     Option(configService)
       .map(_.getSystemConfigFromCache.tenantQuotaEnabled())
       .getOrElse(celebornConf.tenantQuotaEnabled)
+  }
+
+  def tagQuotaEnabled: Boolean = {
+    celebornConf.tagsEnabled && Option(configService)
+      .map(_.getSystemConfigFromCache.tagQuotaEnabled())
+      .getOrElse(celebornConf.tagQuotaEnabled)
   }
 
   def userQuotaEnabled: Boolean = {

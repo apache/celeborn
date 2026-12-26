@@ -29,4 +29,6 @@ object QuotaStatus {
     "Tenant storage usage reach threshold."
   val USER_EXHAUSTED: String =
     "User storage usage reach threshold."
+  val TAG_EXHAUSTED: String =
+    "Tag storage usage reach threshold."
 }

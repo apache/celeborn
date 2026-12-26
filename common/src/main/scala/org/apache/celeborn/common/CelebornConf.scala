@@ -969,6 +969,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def clusterQuotaEnabled: Boolean = get(CLUSTER_QUOTA_ENABLED)
   def tenantQuotaEnabled: Boolean = get(TENANT_QUOTA_ENABLED)
   def userQuotaEnabled: Boolean = get(USER_QUOTA_ENABLED)
+  def tagQuotaEnabled: Boolean = get(TAG_QUOTA_ENABLED)
+  def quotaTagDiskUtilizationThreshold: Double = get(QUOTA_TAG_DISK_UTILIZATION_THRESHOLD)
   def quotaInterruptShuffleEnabled: Boolean = get(QUOTA_INTERRUPT_SHUFFLE_ENABLED)
 
   // //////////////////////////////////////////////////////
@@ -6665,6 +6667,29 @@ object CelebornConf extends Logging {
       .version("0.6.0")
       .booleanConf
       .createWithDefault(true)
+
+  val TAG_QUOTA_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.quota.tag.enabled")
+      .categories("quota", "master")
+      .doc("Whether to enable worker tag-level quota. Only takes effect when " +
+        "`celeborn.tags.enabled` is true.")
+      .version("0.7.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val QUOTA_TAG_DISK_UTILIZATION_THRESHOLD: ConfigEntry[Double] =
+    buildConf("celeborn.quota.tag.diskUtilizationThreshold")
+      .categories("quota")
+      .dynamic
+      .doc("Default local disk utilization, in (0, 1], at which the quota of a worker tag is " +
+        "exceeded. Utilization is the shuffle bytes on the local disks of all workers with the " +
+        "tag, divided by those bytes plus the remaining usable space. It can be overridden for a " +
+        "single tag with the system level dynamic config " +
+        "`celeborn.quota.tag.<tag>.diskUtilizationThreshold`. 1.0 means no limit.")
+      .version("0.7.0")
+      .doubleConf
+      .checkValue(v => v > 0.0 && v <= 1.0, "Should be in (0.0, 1.0].")
+      .createWithDefault(1.0)
 
   val CONTAINER_INFO_PROVIDER: ConfigEntry[String] =
     buildConf("celeborn.container.info.provider")
