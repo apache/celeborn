@@ -1332,11 +1332,18 @@ private[celeborn] class Master(
         statusSystem.handleAppLost(appId, requestId)
         quotaManager.handleAppLost(appId)
         logInfo(s"Removed application $appId")
-        if (validStorageId && remoteStorageDirs.isDefined) {
-          checkAndCleanExpiredAppDirsOnDFS(appId)
-        }
+        // The application no longer needs its files, so it does not wait for them to be deleted,
+        // which can take minutes on object stores. Directories left by a failure here are removed
+        // by the periodic check for expired application directories.
         if (context != null) {
           context.reply(ApplicationLostResponse(StatusCode.SUCCESS))
+        }
+        if (validStorageId && remoteStorageDirs.isDefined) {
+          try {
+            checkAndCleanExpiredAppDirsOnDFS(appId)
+          } catch {
+            case NonFatal(e) => logWarning(s"Failed to delete the directories of $appId.", e)
+          }
         }
       }
     })
