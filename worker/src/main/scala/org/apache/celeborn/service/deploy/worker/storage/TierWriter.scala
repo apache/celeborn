@@ -63,6 +63,9 @@ abstract class TierWriterBase(
   var flusherBufferSize = 0L
   private val chunkSize: Long = conf.shuffleChunkSize
   val flushLock: AnyRef = new AnyRef
+  // Leading bytes of flushBuffer whose chunk offsets are already recorded, by an eviction that a
+  // DFS tier deferred below the minimum part size. Guarded by flushLock.
+  protected var bytesWithChunkOffsets: Int = 0
 
   @volatile private var closeStarted = false
   @volatile private var deviceFailed = false
@@ -280,15 +283,16 @@ abstract class TierWriterBase(
             throw t
         }
         flushBuffer = nextBuffer
-        if (!rebuildChunkOffsets) {
-          metaHandler.afterFlush(numBytes)
+        if (!rebuildChunkOffsets && numBytes > bytesWithChunkOffsets) {
+          metaHandler.afterFlush(numBytes - bytesWithChunkOffsets)
         }
+        bytesWithChunkOffsets = 0
       }
     }
 
   }
 
-  private def rebuildChunkOffsetsAfterFlush(numBytes: Int): Unit = {
+  protected def rebuildChunkOffsetsAfterFlush(numBytes: Int): Unit = {
     if (numBytes > chunkSize) {
       val dupBuf = flushBuffer.retainedDuplicate()
       try {
@@ -1002,6 +1006,11 @@ class DfsTierWriter(
     val bufferedBytes = if (flushBuffer == null) 0 else flushBuffer.readableBytes()
     if (finalFlush || stageNextFlush || stagedBytes + bufferedBytes >= minPartSize) {
       super.flush(finalFlush, rebuildChunkOffsets)
+    } else if (rebuildChunkOffsets && bufferedBytes > 0) {
+      // The evicted buffer is this tier's first data. Split its batches at chunk boundaries now,
+      // and the flush that uploads them counts only the bytes written after.
+      rebuildChunkOffsetsAfterFlush(bufferedBytes)
+      bytesWithChunkOffsets = bufferedBytes
     }
   }
 
@@ -1055,6 +1064,15 @@ class DfsTierWriter(
     if (stagingFile != null) {
       stagingFile.close()
     }
+  }
+
+  /**
+   * Whether this file holds a buffer that only closing it can upload: with the staged bytes, data
+   * below the minimum part size, which memory pressure could neither flush nor stage.
+   */
+  def holdsUnflushablePart: Boolean = flushLock.synchronized {
+    !closed && flushBuffer != null && flushBuffer.readableBytes() > 0 &&
+    stagedBytes + flushBuffer.readableBytes() < minPartSize
   }
 
   // .success goes last, after the index and the upload are complete.

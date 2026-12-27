@@ -1054,11 +1054,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       failAppendClose: Boolean = false,
       failedDataFileCreates: Int = 0,
       setReplicationCalls: AtomicInteger = new AtomicInteger(),
-      minimumPartSize: Long = 0L)(
+      minimumPartSize: Long = 0L,
+      chunkSize: String = null,
+      flushes: scala.collection.mutable.Buffer[(Int, Boolean)] =
+        scala.collection.mutable.Buffer[(Int, Boolean)]())(
       body: (DfsTierWriter, DiskFileInfo, FileSystem) => Unit): Unit = {
     val conf = new CelebornConf()
       .set(CelebornConf.WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES.key, "0")
       .set(CelebornConf.WORKER_REUSE_HDFS_OUTPUT_STREAM_ENABLED.key, "false")
+    if (chunkSize != null) conf.set(CelebornConf.SHUFFLE_CHUNK_SIZE.key, chunkSize)
     val dataFileCreatesToFail = new AtomicInteger(failedDataFileCreates)
     val fs = new RawLocalFileSystem() {
       override def create(
@@ -1130,6 +1134,12 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
         storageManager) {
         // Stands in for the S3 or OSS minimum part size on the local file system.
         override protected def minPartSize: Long = minimumPartSize
+
+        // Each flush task uploads one multipart part on S3 or OSS.
+        override def genFlushTask(finalFlush: Boolean, keepBuffer: Boolean): FlushTask = {
+          flushes += ((flushBuffer.readableBytes(), finalFlush))
+          super.genFlushTask(finalFlush, keepBuffer)
+        }
       }
       val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
       dfsTierWriter.numPendingWrites.incrementAndGet()
@@ -1226,7 +1236,8 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       // MemoryTierWriter.evict hands its buffer over with this flush.
       dfsTierWriter.flush(false, true)
       assert(dfsTierWriter.flushBuffer.readableBytes() === 1024)
-      assert(fileInfo.getFileLength === 0)
+      // Its chunk offsets are recorded at the hand-over, so its bytes are counted already.
+      assert(fileInfo.getFileLength === 1024)
       assert(dfsTierWriter.close() === 1024)
       assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
       assert(fileInfo.getReduceFileMeta.getChunkOffsets.asScala.map(_.longValue) === Seq(0L, 1024L))
@@ -1251,6 +1262,103 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       write(1024)
       assert(dfsTierWriter.close() === 5120)
       assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 5120)
+    }
+  }
+
+  private def writeBatch(dfsTierWriter: DfsTierWriter): Unit = {
+    val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+    dfsTierWriter.numPendingWrites.incrementAndGet()
+    dfsTierWriter.write(buf)
+    buf.release()
+  }
+
+  test("a deferred eviction larger than the chunk size keeps its chunk boundaries") {
+    withDfsTierWriter(minimumPartSize = 4096, chunkSize = "512") { (dfsTierWriter, fileInfo, _) =>
+      writeBatch(dfsTierWriter)
+      // MemoryTierWriter.evict hands over 2 KiB, more than a chunk but below the minimum.
+      dfsTierWriter.flush(false, true)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 2048)
+      writeBatch(dfsTierWriter)
+      assert(dfsTierWriter.close() === 3072)
+      // Every 1 KiB batch is larger than a chunk, so each one starts a chunk.
+      assert(fileInfo.getReduceFileMeta.getChunkOffsets.asScala.map(_.longValue) ===
+        Seq(0L, 1024L, 2048L, 3072L))
+    }
+  }
+
+  test("a flush at exactly the minimum part size releases the buffer") {
+    withDfsTierWriter(minimumPartSize = 2048) { (dfsTierWriter, fileInfo, fs) =>
+      writeBatch(dfsTierWriter)
+      assert(dfsTierWriter.holdsUnflushablePart === false)
+      dfsTierWriter.flush(false)
+      assert(dfsTierWriter.flushBuffer.readableBytes() === 0)
+      assert(dfsTierWriter.close() === 2048)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 2048)
+    }
+  }
+
+  test("no part but the last is uploaded below the minimum part size") {
+    val flushes = scala.collection.mutable.Buffer[(Int, Boolean)]()
+    withDfsTierWriter(minimumPartSize = 4096, flushes = flushes) { (dfsTierWriter, fileInfo, fs) =>
+      dfsTierWriter.flusherBufferSize = 2048
+      // An eviction, memory pressure, buffer overflows and close, in turn.
+      dfsTierWriter.flush(false, true)
+      (1 to 6).foreach { _ =>
+        writeBatch(dfsTierWriter)
+        dfsTierWriter.flush(false)
+      }
+      assert(dfsTierWriter.close() === 7168)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 7168)
+    }
+    assert(flushes.nonEmpty && flushes.last._2, s"the last part must be the final one: $flushes")
+    flushes.init.foreach { case (bytes, finalFlush) =>
+      assert(!finalFlush && bytes >= 4096, s"a part below the minimum was uploaded: $flushes")
+    }
+  }
+
+  test("a buffer below the minimum part size can only be released by closing the file") {
+    withDfsTierWriter(minimumPartSize = 4096) { (dfsTierWriter, fileInfo, fs) =>
+      val diskBuffer = MemoryManager.instance.getDiskBufferCounter
+      assert(dfsTierWriter.holdsUnflushablePart)
+      val buffered = diskBuffer.get()
+      assert(buffered >= 1024)
+      dfsTierWriter.flush(false)
+      assert(dfsTierWriter.holdsUnflushablePart && diskBuffer.get() === buffered)
+
+      val storagePolicy = Mockito.mock(classOf[StoragePolicy])
+      when(dfsTierWriter.storageManager.storagePolicy).thenReturn(storagePolicy)
+      when(storagePolicy.createFileWriter(
+        any[PartitionDataWriterContext],
+        any[AtomicInteger],
+        any[FlushNotifier])).thenReturn(dfsTierWriter)
+      val conf = new CelebornConf()
+      val writer = new PartitionDataWriter(
+        dfsTierWriter.storageManager,
+        new WorkerSource(conf),
+        conf,
+        DeviceMonitor.EmptyMonitor(),
+        new PartitionDataWriterContext(
+          1024 * 1024,
+          PartitionSplitMode.SOFT,
+          false,
+          new PartitionLocation(1, 0, "host", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY),
+          "app1-1",
+          1,
+          UserIdentifier("`aa`.`bb`"),
+          PartitionType.REDUCE,
+          false,
+          false))
+      assert(writer.holdsUnflushablePart())
+
+      assert(writer.sealIfUnflushable())
+      assert(diskBuffer.get() === buffered - 1024)
+      assert(fs.getFileStatus(fileInfo.getDfsPath).getLen === 1024)
+      // Later pushes are rejected, and PushDataHandler answers them with HARD_SPLIT.
+      assert(!writer.tryIncrementPendingWrites())
+      assert(!writer.holdsUnflushablePart() && !writer.sealIfUnflushable())
+      // The commit reports the sealed file instead of failing on a closed writer.
+      assert(writer.close() === 1024)
+      assert(writer.close() === 1024)
     }
   }
 
