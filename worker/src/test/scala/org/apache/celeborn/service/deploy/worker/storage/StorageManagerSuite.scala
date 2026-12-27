@@ -313,6 +313,42 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("memory pressure closes S3 and OSS files it cannot flush only while pushes are paused") {
+    withDiskFile(gracefulShutdown = false) { (manager, _, _) =>
+      def writer(unflushable: Boolean): PartitionDataWriter = {
+        val w = Mockito.mock(classOf[PartitionDataWriter])
+        Mockito.when(w.holdsUnflushablePart).thenReturn(unflushable)
+        Mockito.when(w.sealIfUnflushable()).thenReturn(true)
+        w
+      }
+      val s3 = writer(unflushable = true)
+      val oss = writer(unflushable = true)
+      val flushable = writer(unflushable = false)
+      val hdfs = writer(unflushable = true)
+      manager.s3Writers.put("s3", s3)
+      manager.s3Writers.put("flushable", flushable)
+      manager.ossWriters.put("oss", oss)
+      manager.hdfsWriters.put("hdfs", hdfs)
+      @volatile var paused = false
+      manager.pushesPaused = () => paused
+      try {
+        manager.onTrim()
+        Seq(s3, oss, flushable, hdfs).foreach(w => Mockito.verify(w).flushOnMemoryPressure())
+        Seq(s3, oss).foreach(w => Mockito.verify(w, Mockito.never()).sealIfUnflushable())
+
+        // Paused pushes cannot fill a buffer below the minimum part size, so closing frees it.
+        paused = true
+        manager.onTrim()
+        Seq(s3, oss).foreach(w => Mockito.verify(w, Mockito.timeout(5000)).sealIfUnflushable())
+        Seq(flushable, hdfs).foreach(w => Mockito.verify(w, Mockito.never()).sealIfUnflushable())
+      } finally {
+        manager.s3Writers.clear()
+        manager.ossWriters.clear()
+        manager.hdfsWriters.clear()
+      }
+    }
+  }
+
   test("updateDiskInfosWithDiskReserveSize") {
     // reserve size set to 5g
     val conf = new CelebornConf().set(WORKER_DISK_RESERVE_SIZE, Utils.byteStringAsBytes("5g"))
