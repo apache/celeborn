@@ -27,6 +27,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
+import org.apache.spark.shuffle.celeborn.ui.SparkUiCompat
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 
@@ -174,7 +175,7 @@ private[celeborn] class CelebornListener(
         return
       }
     }
-    val celebornProps = Utils.redact(
+    val celebornProps = SparkUiCompat.redact(
       conf,
       sparkProps.filter { case (k, _) => k.startsWith("spark.celeborn.") })
       .sortBy(_._1)

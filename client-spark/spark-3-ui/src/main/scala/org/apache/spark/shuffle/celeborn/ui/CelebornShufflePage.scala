@@ -61,7 +61,7 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
               </div>
             </div>
           </div>
-        UIUtils.headerSparkPage(request, "Celeborn Shuffle", errorContent, parent)
+        SparkUiCompat.headerSparkPage(request, "Celeborn Shuffle", errorContent, parent)
     }
   }
 
@@ -257,7 +257,7 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
         {workerRevivesSection}
       </span>
 
-    UIUtils.headerSparkPage(request, "Celeborn Shuffle", content, parent)
+    SparkUiCompat.headerSparkPage(request, "Celeborn Shuffle", content, parent)
   }
 
   private def propertyHeader: Seq[String] = Seq("Name", "Value")
