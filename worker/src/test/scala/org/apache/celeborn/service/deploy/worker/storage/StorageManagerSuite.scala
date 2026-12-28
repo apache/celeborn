@@ -48,12 +48,12 @@ import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOE
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MapFileMeta, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.source.Role
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, PbRegionStart, PbSegmentStart, PbWorkerStatus, StorageInfo, TransportModuleConstants, WorkerEventType}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, DestroyWorkerSlotsResponse, ReserveSlots, ReserveSlotsResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
-import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource, WorkingPartition}
+import org.apache.celeborn.service.deploy.worker.{Controller, Worker, WorkerSource, WorkerStatusManager, WorkingPartition}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 import org.apache.celeborn.service.deploy.worker.shuffledb.DB
 
@@ -3328,6 +3328,74 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("DecommissionThenIdle waits for an accepted reservation and its shuffle") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+      val creating = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val storage = spy(manager)
+      Mockito.doAnswer { invocation: InvocationOnMock =>
+        creating.countDown()
+        assert(resume.await(30, TimeUnit.SECONDS))
+        invocation.callRealMethod()
+      }.when(storage).storagePolicy
+
+      val controller = newSlotController(storage, conf)
+      val worker = mock[Worker]
+      when(worker.controller).thenReturn(controller)
+      when(worker.workerInfo).thenReturn(controller.workerInfo)
+      when(worker.storageManager).thenReturn(storage)
+      when(worker.shutdown).thenReturn(controller.shutdown)
+      val status = new WorkerStatusManager(conf)
+      status.init(worker)
+      val location = localSlotLocation(0)
+      def reserve(): RpcCallContext = {
+        val context = mock[RpcCallContext]
+        controller.receiveAndReply(context)(reserveSlots("draining", 1, location))
+        context
+      }
+      def response(context: RpcCallContext): StatusCode = {
+        val reply = ArgumentCaptor.forClass(classOf[ReserveSlotsResponse])
+        Mockito.verify(context, Mockito.timeout(10000)).reply(reply.capture())
+        reply.getValue.status
+      }
+
+      val deferred = ThreadUtils.newDaemonFixedThreadPool(1, "test-draining-reservations")
+      controller.deferredPartitionOperationPool = deferred
+      try {
+        val first = reserve()
+        assert(creating.await(10, TimeUnit.SECONDS))
+        assert(manager.shuffleKeySet().isEmpty)
+        val queued = reserve()
+        status.doTransition(WorkerEventType.DecommissionThenIdle)
+        assert(status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle)
+        assert(response(reserve()) == StatusCode.WORKER_SHUTDOWN)
+
+        status.doTransition(WorkerEventType.Recommission)
+        assert(status.getWorkerState() == PbWorkerStatus.State.Normal)
+        status.doTransition(WorkerEventType.DecommissionThenIdle)
+        assert(status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle)
+        resume.countDown()
+        assert(response(first) == StatusCode.SUCCESS)
+        assert(response(queued) == StatusCode.WORKER_SHUTDOWN)
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        assert(manager.getFileInfo("draining-1", location.getFileName) != null)
+        status.checkIfNeedTransitionStatus()
+        assert(status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle)
+
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        status.checkIfNeedTransitionStatus()
+        assert(status.getWorkerState() == PbWorkerStatus.State.Idle)
+        assert(response(reserve()) == StatusCode.WORKER_SHUTDOWN)
+        assert(!controller.hasPendingReservations)
+      } finally {
+        resume.countDown()
+        deferred.shutdown()
+        assert(deferred.awaitTermination(20, TimeUnit.SECONDS))
+      }
+    }
+  }
+
   test("parallel reservation timeout rolls back both completed and late writers") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val appId = "app-reservation-timeout"
@@ -3385,6 +3453,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         Mockito.verify(context, Mockito.timeout(10000)).reply(response.capture())
         assert(response.getValue.status == StatusCode.RESERVE_SLOTS_FAILED)
         assert(interrupted.await(10, TimeUnit.SECONDS))
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        assert(controller.hasPendingReservations)
 
         val workingDir = manager.healthyLocalWorkingDirs().head
         val firstFile = new File(workingDir, s"$appId/$shuffleId/${first.getFileName}")
@@ -3405,6 +3475,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(retryFile ne lateFile)
         assert(retryFile.getFile.isFile)
         assert(controller.workerInfo.usedSlots() == 1)
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        assert(!controller.hasPendingReservations)
       } finally {
         finishLate.countDown()
         Seq(deferred, creators).foreach { pool =>
