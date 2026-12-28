@@ -466,6 +466,9 @@ class MemoryTierWriter(
           discardEvictionTarget(file, t)
           throw t
       }
+      // The buffer now belongs to the new tier, which releases it after flushing.
+      flushBuffer = null
+      fileInfo.setBuffer(null)
       MemoryManager.instance.releaseMemoryFileStorage(numBytes)
       MemoryManager.instance.incrementDiskBuffer(numBytes)
       storageManager.unregisterMemoryPartitionWriterAndFileInfo(fileInfo, shuffleKey, filename)
@@ -525,9 +528,19 @@ class MemoryTierWriter(
 
   override def returnBufferInternal(destroy: Boolean): Unit = {
     if (destroy && flushBuffer != null) {
-      flushBuffer.removeComponents(0, flushBuffer.numComponents)
-      flushBuffer.release()
+      // Closing hands the buffer to the file info, even when the close fails. Always release it
+      // there, so that the buffer and its bytes are released exactly once.
+      if (fileInfo.getBuffer == null) {
+        fileInfo.setBuffer(flushBuffer)
+      }
+      StorageManager.releaseMemoryFile(fileInfo)
     }
+  }
+
+  override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
+    super.destroyResources(needsClose, waitForFlush)
+    // Destroy does not return the buffer of a writer that was already closed.
+    StorageManager.releaseMemoryFile(fileInfo)
   }
 
   override def addFlushTask(task: FlushTask): Unit = {
