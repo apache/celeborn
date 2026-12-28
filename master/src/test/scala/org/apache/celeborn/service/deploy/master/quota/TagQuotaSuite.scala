@@ -17,8 +17,6 @@
 
 package org.apache.celeborn.service.deploy.master.quota
 
-import scala.collection.JavaConverters._
-
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
@@ -63,6 +61,7 @@ class TagQuotaSuite extends CelebornFunSuite {
       getTestResourceFile("dynamicConfig-quota-tags.yaml").getPath)
     // Only explicit updateResourceConsumption calls should run after the initial, empty check.
     conf.set(CelebornConf.MASTER_RESOURCE_CONSUMPTION_INTERVAL.key, "1h")
+    conf.setIfMissing(CelebornConf.TAG_QUOTA_ENABLED, true)
     rpcEnv = RpcEnv.create("tag-quota", "rpc", "localhost", 0, conf, "master", None)
     configService = new FsConfigServiceImpl(conf)
     statusSystem = new SingleMasterMetaManager(rpcEnv, conf)

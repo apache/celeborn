@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 -  level: SYSTEM
--  level: SYSTEM
    config:
      celeborn.quota.tag.diskUtilizationThreshold: 0.9
      celeborn.quota.tag.env=prod.diskUtilizationThreshold: 0.8
