@@ -48,8 +48,8 @@ class ReviveManager {
     long interval = conf.clientPushReviveInterval();
     batchReviveRequestScheduler.scheduleWithFixedDelay(
         () -> {
-          Map<Integer, Set<ReviveRequest>> shuffleMap = new HashMap<>();
           do {
+            Map<Integer, Set<ReviveRequest>> shuffleMap = new HashMap<>();
             ArrayList<ReviveRequest> batchRequests = new ArrayList<>();
             requestQueue.drainTo(batchRequests, batchSize);
             for (ReviveRequest req : batchRequests) {
