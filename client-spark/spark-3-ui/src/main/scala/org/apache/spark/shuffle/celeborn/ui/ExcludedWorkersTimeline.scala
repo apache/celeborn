@@ -92,7 +92,6 @@ private[celeborn] object ExcludedWorkersTimeline {
           .vis-item.celeborn-shuffle-uncommitted {{
             background-color: #ffffff; border-color: #97b0f8; border-style: dashed;
           }}
-          .vis-item.celeborn-shuffle-lost {{ background-color: #f8d7da; border-color: #dc3545; }}
           #celeborn-excluded-workers-shuffles .vis-item .vis-item-content {{ padding: 1px 5px; }}
         </style>
         <div style="position: relative;">
@@ -120,7 +119,6 @@ private[celeborn] object ExcludedWorkersTimeline {
       assignment.assignedTime.map { assigned =>
         val commit = commits.get(assignment.shuffleId)
         val result = commit match {
-          case Some(c) if c.dataLost => "final commit lost data"
           case Some(c) => s"final commit took ${UIUtils.formatDuration(c.commitFilesTimeMs)}"
           case None => "not committed"
         }
@@ -134,8 +132,7 @@ private[celeborn] object ExcludedWorkersTimeline {
           s"Shuffle ${assignment.shuffleId}",
           details.mkString(", "),
           assigned.longValue,
-          commit.flatMap(_.committedTime).map(_.longValue),
-          commit.exists(_.dataLost))
+          commit.flatMap(_.committedTime).map(_.longValue))
       }
     }
   }
@@ -146,5 +143,4 @@ private case class ShuffleBar(
     content: String,
     title: String,
     start: Long,
-    end: Option[Long],
-    dataLost: Boolean)
+    end: Option[Long])

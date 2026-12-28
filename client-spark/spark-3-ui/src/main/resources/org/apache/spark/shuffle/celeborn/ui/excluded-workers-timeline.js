@@ -139,8 +139,7 @@ function drawCelebornExcludedWorkersTimeline(data) {
         title: shuffle.title,
         start: new Date(shuffle.start),
         end: new Date(shuffle.end === null ? data.end : shuffle.end),
-        className: shuffle.dataLost ? "celeborn-shuffle-lost" :
-          (shuffle.end === null ? "celeborn-shuffle-uncommitted" : "celeborn-shuffle")
+        className: shuffle.end === null ? "celeborn-shuffle-uncommitted" : "celeborn-shuffle"
       };
     }));
     var shuffles = new vis.Timeline(
