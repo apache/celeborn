@@ -68,8 +68,6 @@ Both are system level dynamic configurations. For example, to set the threshold 
 When the utilization of a tag reaches its threshold, the `Master` marks the quota of the tag as exceeded and
 logs a warning. It does not reject or interrupt applications yet.
 
-Tag quotas require `celeborn.tags.enabled` and can be turned off with `celeborn.quota.tag.enabled`.
-
 ## User Identifier
 
 The `LifecycleManager` will request the `Master` to check the quota for the current user defined by user setting.

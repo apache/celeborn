@@ -108,6 +108,29 @@ class TagQuotaSuite extends CelebornFunSuite {
     }
   }
 
+  test("out-of-range dynamic default falls back to CelebornConf, not unlimited") {
+    tearDown()
+    val conf = new CelebornConf().set(CelebornConf.QUOTA_TAG_DISK_UTILIZATION_THRESHOLD, 0.7)
+    conf.set(CelebornConf.DYNAMIC_CONFIG_STORE_BACKEND, "FS")
+    conf.set(
+      CelebornConf.DYNAMIC_CONFIG_STORE_FS_PATH.key,
+      getTestResourceFile("dynamicConfig-quota-tags-invalid-default.yaml").getPath)
+    conf.set(CelebornConf.MASTER_RESOURCE_CONSUMPTION_INTERVAL.key, "1h")
+    conf.set(CelebornConf.TAG_QUOTA_ENABLED, true)
+    rpcEnv = RpcEnv.create("tag-quota", "rpc", "localhost", 0, conf, "master", None)
+    configService = new FsConfigServiceImpl(conf)
+    statusSystem = new SingleMasterMetaManager(rpcEnv, conf)
+    quotaManager = new QuotaManager(
+      statusSystem,
+      new MasterSource(conf),
+      new ResourceConsumptionSource(conf, Role.MASTER),
+      conf,
+      configService,
+      new TagsManager(Option(configService)))
+    // Dynamic default is 80 (out of range); must use CelebornConf 0.7, not hardcoded 1.0.
+    assert(quotaManager.getTagDiskUtilizationThreshold("other") == 0.7)
+  }
+
   test("utilization is aggregated over the workers of the tag") {
     setUsage(worker1, usedGb = 50, usableGb = 5)
     setUsage(worker2, usedGb = 30, usableGb = 15)
