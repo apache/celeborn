@@ -1025,15 +1025,6 @@ public class HARaftServer {
     this.stepDownExecutor = executor;
   }
 
-  @VisibleForTesting
-  public void resetProgressStepDownRateLimit() {
-    synchronized (leaderProgressLock) {
-      lastProgressStepDownMs = -1L;
-      lastFailedStepDownMs = -1L;
-      progressStepDownTimestamps.clear();
-    }
-  }
-
   public void setDeadlineTime(long increaseWorkerTime, long increaseAppTime) {
     this.workerTimeoutDeadline = System.currentTimeMillis() + increaseWorkerTime;
     this.appTimeoutDeadline = System.currentTimeMillis() + increaseAppTime;
