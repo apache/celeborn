@@ -139,6 +139,15 @@ class DeviceInfoSuite extends CelebornFunSuite {
       Some(MountInfo(36, 35, "253:0", "/mnt/disk1", "//server/share")))
   }
 
+  test("parseMountInfo rejects empty and relative mount points") {
+    // consecutive spaces leave the mount point field empty
+    assert(parse("36 35 253:0 /  /mnt/disk1 rw - xfs /dev/vdb rw").isEmpty)
+    assert(parse("36 35 253:0 /  rw,relatime shared:1 - xfs /dev/vdb rw").isEmpty)
+    assert(parse("36 35 253:0 / mnt/disk1 rw - xfs /dev/vdb rw").isEmpty)
+    assert(parse("36 35 253:0 / \\040/mnt/disk1 rw - xfs /dev/vdb rw").isEmpty)
+    assert(parse("36 35 253:0 / / rw - xfs /dev/vdb rw").map(_.mountPoint) === Some("/"))
+  }
+
   test("parseMountInfo escapes and invalid escapes") {
     assert(parse("36 35 8:1 / /mnt/a\\040b\\011c\\012d\\134e rw - ext4 /dev/my\\040disk rw") ===
       Some(MountInfo(36, 35, "8:1", "/mnt/a b\tc\nd\\e", "/dev/my disk")))

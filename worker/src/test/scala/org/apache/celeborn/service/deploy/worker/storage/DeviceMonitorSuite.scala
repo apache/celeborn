@@ -1010,6 +1010,22 @@ class DeviceMonitorSuite extends CelebornFunSuite {
     }
   }
 
+  test("mountinfo line with an empty mount point does not drop working dirs") {
+    // as a child of the root mount and as a separate tree root
+    Seq(22, 99).foreach { parentId =>
+      withFakeHost { host =>
+        host
+          .addDevice("vda", "252:0")
+          .addDevice("dm-0", "253:0")
+          .addDevice("dm-1", "253:1")
+        val (deviceInfos, diskInfos) = host.discoverAllOrders(
+          mapperMountInfo :+ MountLine(40, parentId, "253:9", "", "/dev/mapper/vg9-lv9"),
+          dirs.asScala.toSeq)
+        assertDmDevicesResolved(deviceInfos, diskInfos)
+      }
+    }
+  }
+
   test("same device mounted twice shares one DeviceInfo; bind mount resolves its device") {
     withFakeHost { host =>
       host

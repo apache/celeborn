@@ -464,7 +464,9 @@ object DeviceInfo {
       tokens.indexWhere(t => t.length == 1 && t(0) == '-'.toByte, 6)
     if (separator < 0 || separator + 2 >= tokens.length ||
       !isAsciiNumber(tokens(0)) || !isAsciiNumber(tokens(1)) ||
-      !isAsciiMajorMinor(tokens(2))) {
+      !isAsciiMajorMinor(tokens(2)) ||
+      // An empty mount point would otherwise cover every absolute path.
+      !tokens(4).headOption.contains('/'.toByte)) {
       None
     } else {
       Some(MountInfo(
