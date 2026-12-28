@@ -654,6 +654,9 @@ public class SparkShuffleManager implements ShuffleManager {
   /** Registers a listener for the LifecycleManager, which is created on the first shuffle. */
   public synchronized void registerExcludedWorkersListener(ExcludedWorkersListener listener) {
     excludedWorkersListener = listener;
+    if (lifecycleManager != null) {
+      lifecycleManager.registerExcludedWorkersListener(listener);
+    }
   }
 
   // for testing

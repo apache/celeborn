@@ -675,6 +675,22 @@ class CelebornListenerSuite {
   }
 
   @Test
+  def excludedWorkersTrimmedToRetainedLimit(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
+
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1001L, 2, 0))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1002L, 2, 1))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1003L, 0, 0))
+
+    assertEquals(
+      Seq(
+        ExcludedWorkersUIData(2L, 1002L, 2, 1),
+        ExcludedWorkersUIData(3L, 1003L, 0, 0)),
+      new CelebornStatusStore(store).excludedWorkerChanges())
+  }
+
+  @Test
   def excludedWorkersGatedOnPluginOptIn(): Unit = {
     val store = new InMemoryStore()
     val listener = new CelebornListener(store, new SparkConf(), requirePluginOptIn = true)

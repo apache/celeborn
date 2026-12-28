@@ -41,16 +41,23 @@ function drawCelebornExcludedWorkersTimeline(data) {
   var SHUTTING = 1;
   var GROUPS = ["excluded", "shutting"];
 
-  var states = [{time: data.start, counts: [0, 0]}].concat(data.changes.map(function (change) {
-    return {time: change.time, counts: [change.excluded, change.shutting]};
-  }));
+  var states = [{time: data.start, counts: [0, 0]}];
+  data.changes.forEach(function (change) {
+    var counts = [change.excluded, change.shutting];
+    var last = states[states.length - 1];
+    if (change.time === last.time) {
+      last.counts = counts;
+    } else {
+      states.push({time: change.time, counts: counts});
+    }
+  });
 
   // Each count holds until the next change, so the line steps instead of interpolating.
   var points = [];
   var maxCount = 0;
   states.forEach(function (state, i) {
     [EXCLUDED, SHUTTING].forEach(function (group) {
-      if (i > 0) {
+      if (i > 0 && state.time > states[i - 1].time) {
         points.push({x: state.time - 1, y: states[i - 1].counts[group], group: GROUPS[group]});
       }
       points.push({x: state.time, y: state.counts[group], group: GROUPS[group]});
@@ -161,6 +168,9 @@ function drawCelebornExcludedWorkersTimeline(data) {
     var labelShuffles = function () {
       var range = shuffles.getWindow();
       var plot = shufflesContainer.querySelector(".vis-panel.vis-center");
+      if (!plot || range.end <= range.start) {
+        return;
+      }
       var pixelsPerMs = plot.clientWidth / (range.end - range.start);
       var updates = [];
       shuffleItems.forEach(function (item) {
@@ -220,7 +230,13 @@ function drawCelebornExcludedWorkersTimeline(data) {
   var tooltip = document.getElementById("celeborn-excluded-workers-tooltip");
   var shownIndex = null;
   graphContainer.addEventListener("mousemove", function (event) {
-    var index = stateAt(graph.getEventProperties(event).time.getTime());
+    var props = graph.getEventProperties(event);
+    if (!props || !props.time || isNaN(props.time.getTime())) {
+      tooltip.style.display = "none";
+      shownIndex = null;
+      return;
+    }
+    var index = stateAt(props.time.getTime());
     if (index === null) {
       tooltip.style.display = "none";
       shownIndex = null;

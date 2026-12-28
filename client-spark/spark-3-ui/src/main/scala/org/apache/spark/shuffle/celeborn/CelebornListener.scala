@@ -152,6 +152,7 @@ private[celeborn] class CelebornListener(
         e.time,
         e.excludedWorkers,
         e.shuttingWorkers))
+      trimShuffles(classOf[ExcludedWorkersUIData])(_.id)
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
     case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
