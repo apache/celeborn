@@ -282,8 +282,8 @@ public abstract class DynamicConfig {
   }
 
   /**
-   * Static CelebornConf threshold used when a dynamic default is missing or out of range.
-   * {@link SystemConfig} overrides this to return the configured CelebornConf value.
+   * Static CelebornConf threshold used when a dynamic default is missing or out of range. {@link
+   * SystemConfig} overrides this to return the configured CelebornConf value.
    */
   protected double staticTagDiskUtilizationThreshold() {
     return Double.parseDouble(
