@@ -51,6 +51,8 @@ class ShuffleClientSuite extends WithShuffleClientSuite with MiniClusterFeature 
       CelebornConf.MASTER_ENDPOINTS.key,
       s"localhost:${celebornConf.get(CelebornConf.MASTER_PORT) + 1}")
     newCelebornConf.set(CelebornConf.MASTER_CLIENT_MAX_RETRIES.key, "0")
+    // Skip the 5s waits between connection attempts, no master is listening on this port.
+    newCelebornConf.set("celeborn.rpc_app.io.maxRetries", "1")
 
     val lifecycleManager: LifecycleManager = new LifecycleManager(APP, newCelebornConf)
     val shuffleClient: ShuffleClientImpl = {
