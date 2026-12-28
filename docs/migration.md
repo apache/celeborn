@@ -37,6 +37,14 @@ license: |
   The upgraded Master omits those keys from cleanup replies. If any remain, a 0.7 Worker can
   spend up to `celeborn.worker.decommission.forceExitTimeout` (6 hours by default) waiting to exit.
 
+- Upgraded clients, Masters and Workers accept only protocol types in Java-serialized RPC
+  requests and responses, including nested exceptions. Custom endpoints should use supported
+  control messages and exception types. An unrecognized remote exception fails the RPC.
+  `celeborn.serializer.deserialization.filter.allowedPackages` can further restrict the types
+  accepted by RPC. Setting `celeborn.serializer.deserialization.filter.enabled` to `false`
+  disables the configured package and resource filters but keeps the RPC type check.
+  Upgrade all peers to apply this check in both directions.
+
 - Since 1.0.0, `celeborn.master.slot.assign.policy` supports custom strategy names registered through
   the `SlotsAssignStrategyProvider` SPI and can be updated through system-level dynamic
   configuration. Existing `ROUNDROBIN` and `LOADAWARE` values remain supported and require no

@@ -17,7 +17,10 @@
 
 package org.apache.celeborn.common.rpc.netty
 
-import java.util.concurrent.{ExecutionException, LinkedBlockingQueue, TimeUnit}
+import java.io.{InvalidClassException, IOException}
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.Date
+import java.util.concurrent.{ExecutionException, LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
 
 import scala.concurrent.duration._
 
@@ -30,10 +33,13 @@ import org.apache.celeborn.common.client.MasterNotLeaderException
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.network.client.TransportClient
+import org.apache.celeborn.common.network.protocol.SerdeVersion
 import org.apache.celeborn.common.network.sasl.SecretRegistry
 import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo
-import org.apache.celeborn.common.protocol.TransportModuleConstants
+import org.apache.celeborn.common.protocol.{PbRegisterWorkerResponse, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.message.ControlMessages.RegisterShuffle
 import org.apache.celeborn.common.rpc._
+import org.apache.celeborn.common.serializer.JavaSerializer
 
 class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
 
@@ -116,6 +122,119 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
       assert(env.address.hostPort.startsWith("example.com:"))
     } finally {
       env.shutdown()
+    }
+  }
+
+  test("RPC accepts both control message encodings and large V1 protobuf payloads") {
+    val netty = env.asInstanceOf[NettyRpcEnv]
+    Seq(SerdeVersion.V1, SerdeVersion.V2).foreach { version =>
+      val message = RegisterShuffle(3, 7, 10, version)
+      val wire = netty.serialize(message)
+      assert(wire.get(wire.position()) == version.getMarker)
+      assert(netty.deserialize[RegisterShuffle](null, wire) == message)
+    }
+    val message = PbRegisterWorkerResponse.newBuilder()
+      .setSuccess(true).setMessage("x" * 16384).build()
+    assert(netty.deserialize[PbRegisterWorkerResponse](null, netty.serialize(message)) == message)
+  }
+
+  test("RPC rejects non-protocol descriptors at the root, in arrays and nested in failures") {
+    val netty = env.asInstanceOf[NettyRpcEnv]
+    def rejected(value: Any, blocked: Class[_]): Unit = {
+      val bytes = netty.serialize(value)
+      val e = intercept[InvalidClassException](netty.deserialize[Any](null, bytes))
+      assert(e.classname == blocked.getName)
+    }
+
+    rejected(new Date(0), classOf[Date])
+    rejected(Some(1), classOf[Some[_]])
+    rejected(env.address, classOf[RpcAddress])
+    rejected(Array.empty[Date], classOf[Array[Date]])
+    rejected(Array.empty[Array[Byte]], classOf[Array[Array[Byte]]])
+    val values = new java.util.ArrayList[AnyRef]()
+    values.add(new Date(0))
+    rejected(values, classOf[Date])
+
+    val unknown = new UnsupportedOperationException("unregistered")
+    rejected(RpcFailure(unknown), unknown.getClass)
+    rejected(RpcFailure(new CelebornException("outer", unknown)), unknown.getClass)
+    val suppressed = new IOException("outer")
+    suppressed.addSuppressed(unknown)
+    rejected(RpcFailure(suppressed), unknown.getClass)
+  }
+
+  test("RPC rejects dynamic proxies before resolving their interfaces") {
+    val netty = env.asInstanceOf[NettyRpcEnv]
+    val handler = new InvocationHandler with Serializable {
+      override def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef = null
+    }
+    val proxy = Proxy.newProxyInstance(
+      getClass.getClassLoader,
+      Array(classOf[Runnable]),
+      handler)
+    val bytes = netty.serialize(proxy)
+    val error = intercept[InvalidClassException](netty.deserialize[Any](null, bytes))
+    assert(error.getMessage.contains("dynamic proxies"))
+  }
+
+  test("RPC type restrictions cannot be widened by package configuration") {
+    val conf = createCelebornConf()
+    conf.set(CelebornConf.SERIALIZER_DESERIALIZATION_FILTER_ALLOWED_PACKAGES, "java.,scala.,[")
+    val restricted = new JavaSerializer(conf).newRpcInstance(NettyRpcEnv.rpcTypes)
+    val lookup = RpcEndpointVerifier.CheckExistence("test")
+    intercept[InvalidClassException](restricted.deserialize[Any](restricted.serialize(lookup)))
+    intercept[InvalidClassException](restricted.deserialize[Any](restricted.serialize(new Date(0))))
+
+    conf.set(CelebornConf.SERIALIZER_DESERIALIZATION_FILTER_ENABLED, false)
+    val rpc = new JavaSerializer(conf).newRpcInstance(NettyRpcEnv.rpcTypes)
+    assert(rpc.deserialize[Any](rpc.serialize(lookup)) == lookup)
+    intercept[InvalidClassException](rpc.deserialize[Any](rpc.serialize(new Date(0))))
+    val generic = new JavaSerializer(conf).newInstance()
+    assert(generic.deserialize[Date](generic.serialize(new Date(0))) == new Date(0))
+  }
+
+  test("remote RPC rejects unknown requests and failures and preserves leader redirects") {
+    val endpoint = env.setupEndpoint(
+      "rpc-types",
+      new RpcEndpoint {
+        override val rpcEnv: RpcEnv = env
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case "redirect" =>
+            val redirect = new MasterNotLeaderException(
+              "master:1",
+              ("leader:2", "leader:2"),
+              ("internal:3", "internal:3"),
+              false,
+              new IOException("election"))
+            redirect.addSuppressed(new IllegalStateException("retry"))
+            context.sendFailure(new CelebornException("redirect", redirect))
+          case "stopped" => context.sendFailure(new RejectedExecutionException("worker stopped"))
+          case "unknown" => context.sendFailure(new UnsupportedOperationException("unknown"))
+          case other => context.reply(other.toString)
+        }
+      })
+    val remote = createRpcEnv(createCelebornConf(), "rpc-type-client", 0)
+    try {
+      val ref = remote.setupEndpointRef(env.address, endpoint.name)
+      val timeout = new RpcTimeout(5.seconds, "rpc-test")
+      val request = intercept[CelebornException](ref.askSync[String](new Date(0), timeout))
+      assert(request.getCause.getMessage.contains(classOf[Date].getName))
+      val failure = intercept[CelebornException](ref.askSync[String]("unknown", timeout))
+      assert(failure.getCause.isInstanceOf[CelebornException])
+      assert(failure.getCause.getCause.isInstanceOf[InvalidClassException])
+      val stopped = intercept[CelebornException](ref.askSync[String]("stopped", timeout))
+      assert(stopped.getCause.isInstanceOf[RejectedExecutionException])
+      val wrapped = intercept[CelebornException](ref.askSync[String]("redirect", timeout))
+      val leader = wrapped.getCause.getCause.asInstanceOf[MasterNotLeaderException]
+      assert(leader.getSuggestedLeaderAddress == "leader:2")
+      assert(leader.getSuggestedInternalLeaderAddress == "internal:3")
+      assert(leader.getCause.getMessage == "election")
+      assert(leader.getSuppressed.head.getMessage == "retry")
+      assert(ref.askSync[String]("ok", timeout) == "ok")
+    } finally {
+      remote.shutdown()
+      remote.awaitTermination()
+      env.stop(endpoint)
     }
   }
 

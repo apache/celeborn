@@ -202,9 +202,15 @@ class JavaSerializer(conf: CelebornConf) extends Serializer with Externalizable 
 
   protected def this() = this(new CelebornConf()) // For deserialization only
 
-  override def newInstance(): SerializerInstance = {
+  override def newInstance(): SerializerInstance = newInstanceWithFilter(deserializerFilter)
+
+  private[celeborn] def newRpcInstance(
+      types: java.util.Map[String, Class[_]]): JavaSerializerInstance =
+    newInstanceWithFilter(new JavaDeserializerFilter(deserializerFilter, types))
+
+  private def newInstanceWithFilter(filter: JavaDeserializerFilter): JavaSerializerInstance = {
     val classLoader = defaultClassLoader.getOrElse(Thread.currentThread.getContextClassLoader)
-    new JavaSerializerInstance(counterReset, extraDebugInfo, classLoader, deserializerFilter)
+    new JavaSerializerInstance(counterReset, extraDebugInfo, classLoader, filter)
   }
 
   override def writeExternal(out: ObjectOutput): Unit = Utils.tryOrIOException {
