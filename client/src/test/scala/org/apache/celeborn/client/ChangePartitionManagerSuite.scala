@@ -17,7 +17,9 @@
 
 package org.apache.celeborn.client
 
+import java.lang.management.ManagementFactory
 import java.util
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 
 import scala.collection.JavaConverters._
 
@@ -25,6 +27,8 @@ import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, anyString
 import org.mockito.Mockito.{doAnswer, mock, never, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
+import org.scalatest.time.{Millis, Seconds, Span}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
@@ -95,17 +99,54 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
     verify(lifecycleManager, never()).incClientCounter(anyString(), anyLong())
   }
 
-  test("revive count is not incremented when slot reservation fails") {
+  test("revive failure count is incremented instead of revive count when slot reservation fails") {
     val (lifecycleManager, manager) = reviveFixture(reserveResult = false)
 
     val context = requestRevive(manager, epoch = 0)
 
-    verify(lifecycleManager, never()).incClientCounter(anyString(), anyLong())
+    verify(lifecycleManager, never()).incClientCounter(
+      org.mockito.ArgumentMatchers.eq(CelebornClientSource.REVIVE_COUNT),
+      anyLong())
+    verify(lifecycleManager).incClientCounter(CelebornClientSource.REVIVE_FAILURE_COUNT, 1L)
     verify(context).reply(
       org.mockito.ArgumentMatchers.eq(0),
       org.mockito.ArgumentMatchers.eq(StatusCode.RESERVE_SLOTS_FAILED),
       org.mockito.ArgumentMatchers.eq(None),
       anyBoolean())
+  }
+
+  test("revive failure count is incremented when no candidate workers are available") {
+    val (lifecycleManager, manager) = reviveFixture(reserveResult = true, hasCandidates = false)
+
+    val context = requestRevive(manager, epoch = 0)
+
+    verify(lifecycleManager, never()).reserveSlotsWithRetry(
+      anyInt(),
+      any[util.HashSet[WorkerInfo]](),
+      any[WorkerResource](),
+      anyBoolean(),
+      anyBoolean())
+    verify(lifecycleManager).incClientCounter(CelebornClientSource.REVIVE_FAILURE_COUNT, 1L)
+    verify(context).reply(
+      org.mockito.ArgumentMatchers.eq(0),
+      org.mockito.ArgumentMatchers.eq(StatusCode.SLOT_NOT_AVAILABLE),
+      org.mockito.ArgumentMatchers.eq(None),
+      anyBoolean())
+  }
+
+  test("revive failure count excludes failed initial allocations") {
+    val (lifecycleManager, manager) = reviveFixture(reserveResult = false)
+
+    manager.handleRequestPartitionLocation(
+      mock(classOf[RequestLocationCallContext]),
+      1,
+      0,
+      -1,
+      null,
+      None,
+      isSegmentGranularityVisible = false)
+
+    verify(lifecycleManager, never()).incClientCounter(anyString(), anyLong())
   }
 
   test("revive count is incremented after successful slot reservation") {
@@ -115,6 +156,9 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
 
     assertReplacementReply(context, nextEpoch = 1)
     verify(lifecycleManager).incClientCounter(CelebornClientSource.REVIVE_COUNT, 1L)
+    verify(lifecycleManager, never()).incClientCounter(
+      org.mockito.ArgumentMatchers.eq(CelebornClientSource.REVIVE_FAILURE_COUNT),
+      anyLong())
   }
 
   test("revive count includes successful soft splits with no cause") {
@@ -147,7 +191,138 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
     verify(lifecycleManager, never()).incClientCounter(anyString(), anyLong())
   }
 
-  private def reviveFixture(reserveResult: Boolean): (LifecycleManager, ChangePartitionManager) = {
+  test("batch handle change partition does not allocate duplicate epoch from stale request set") {
+    val conf = new CelebornConf()
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_ENABLED, true)
+      // Run the first batch on the test thread. Only one worker can pick up the next batch.
+      .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_THREADS, 1)
+
+    val lifecycleManager = mock(classOf[LifecycleManager])
+    val statusTracker = new WorkerStatusTracker(conf, lifecycleManager)
+    val latestLocations =
+      JavaUtils.newConcurrentHashMap[Int, ConcurrentHashMap[Int, PartitionLocation]]()
+    val w1 = worker("w1")
+    when(lifecycleManager.workerStatusTracker).thenReturn(statusTracker)
+    when(lifecycleManager.latestPartitionLocation).thenReturn(latestLocations)
+    when(lifecycleManager.commitManager).thenReturn(mock(classOf[CommitManager]))
+    when(lifecycleManager.workerSnapshots(1)).thenReturn(snapshot(w1))
+
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        val shuffleId = invocation.getArgument[Int](0)
+        val locations = invocation.getArgument[util.List[PartitionLocation]](1)
+        val map = latestLocations.computeIfAbsent(
+          shuffleId,
+          new util.function.Function[Int, ConcurrentHashMap[Int, PartitionLocation]] {
+            override def apply(k: Int): ConcurrentHashMap[Int, PartitionLocation] =
+              JavaUtils.newConcurrentHashMap[Int, PartitionLocation]()
+          })
+        locations.asScala.foreach(loc => map.put(loc.getId, loc))
+      }
+    }).when(lifecycleManager).updateLatestPartitionLocations(
+      anyInt(),
+      any[util.List[PartitionLocation]]())
+
+    val allocatedEpochs = new ConcurrentLinkedQueue[Int]()
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        val partitionId = invocation.getArgument[Int](0)
+        val oldEpoch = invocation.getArgument[Int](1)
+        val slots = invocation.getArgument[WorkerResource](3)
+        val nextEpoch = oldEpoch + 1
+        allocatedEpochs.add(nextEpoch)
+        val replacement = new PartitionLocation(
+          partitionId,
+          nextEpoch,
+          w1.host,
+          w1.rpcPort,
+          w1.pushPort,
+          w1.fetchPort,
+          w1.replicatePort,
+          PartitionLocation.Mode.PRIMARY)
+        slots.put(
+          w1,
+          (util.Collections.singletonList(replacement), new util.ArrayList[PartitionLocation]()))
+      }
+    }).when(lifecycleManager).allocateFromCandidates(
+      anyInt(),
+      anyInt(),
+      any[List[WorkerInfo]](),
+      any[WorkerResource](),
+      anyBoolean())
+
+    when(lifecycleManager.reserveSlotsWithRetry(
+      anyInt(),
+      any[util.HashSet[WorkerInfo]](),
+      any[WorkerResource](),
+      anyBoolean(),
+      anyBoolean())).thenReturn(true)
+
+    val manager = new ChangePartitionManager(conf, lifecycleManager)
+    val context1 = mock(classOf[RequestLocationCallContext])
+    val epoch1Replied = new CountDownLatch(1)
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        epoch1Replied.countDown()
+      }
+    }).when(context1).reply(
+      anyInt(),
+      any[StatusCode](),
+      any[Option[PartitionLocation]](),
+      anyBoolean())
+
+    val firstBatchThread = Thread.currentThread()
+    val requests = new ConcurrentHashMap[Integer, util.Set[ChangePartitionRequest]]() {
+      override def remove(key: AnyRef): util.Set[ChangePartitionRequest] = {
+        if (Thread.currentThread() ne firstBatchThread) {
+          return super.remove(key)
+        }
+
+        // replySuccess holds the partition lock here. Start the next batch while the
+        // epoch 0 request is still visible and wait for it to reach that same lock.
+        manager.start()
+        val threads = ManagementFactory.getThreadMXBean
+        eventually(timeout(Span(10, Seconds)), interval(Span(10, Millis))) {
+          val waitingForLock = threads.getThreadInfo(threads.getAllThreadIds).exists { info =>
+            info != null && info.getThreadName.contains("change-partition-executor") &&
+            info.getThreadState == Thread.State.BLOCKED &&
+            info.getLockOwnerId == firstBatchThread.getId
+          }
+          assert(waitingForLock, "The next batch did not block on the partition lock")
+        }
+
+        // Replace the request before releasing the lock. A batch that read the old set
+        // before acquiring the lock would allocate epoch 1 twice.
+        val completed = super.remove(key)
+        manager.handleRequestPartitionLocation(
+          context1,
+          1,
+          0,
+          1,
+          latestLocations.get(1).get(0),
+          Some(StatusCode.HARD_SPLIT),
+          isSegmentGranularityVisible = false)
+        completed
+      }
+    }
+
+    manager.changePartitionRequests.put(1, requests)
+    val context0 = requestRevive(manager, epoch = 0, cause = Some(StatusCode.HARD_SPLIT))
+    val firstBatch = requests.get(0).asScala.toArray
+    try {
+      manager.handleRequestPartitions(1, firstBatch, isSegmentGranularityVisible = false)
+      assert(epoch1Replied.await(10, TimeUnit.SECONDS))
+      assert(allocatedEpochs.asScala.toList === List(1, 2))
+      assertReplacementReply(context0, nextEpoch = 1)
+      assertReplacementReply(context1, nextEpoch = 2)
+    } finally {
+      manager.stop()
+    }
+  }
+
+  private def reviveFixture(
+      reserveResult: Boolean,
+      hasCandidates: Boolean = true): (LifecycleManager, ChangePartitionManager) = {
     val conf = new CelebornConf()
       .set(CelebornConf.CLIENT_BATCH_HANDLE_CHANGE_PARTITION_ENABLED, false)
     val lifecycleManager = mock(classOf[LifecycleManager])
@@ -158,7 +333,9 @@ class ChangePartitionManagerSuite extends CelebornFunSuite {
         Int,
         util.concurrent.ConcurrentHashMap[Int, PartitionLocation]]())
     when(lifecycleManager.commitManager).thenReturn(mock(classOf[CommitManager]))
-    when(lifecycleManager.workerSnapshots(1)).thenReturn(snapshot(worker("w1")))
+    when(lifecycleManager.workerSnapshots(1)).thenReturn(
+      if (hasCandidates) snapshot(worker("w1"))
+      else new util.HashMap[String, ShufflePartitionLocationInfo]())
     // allocateFromCandidates is a no-op on the mock, so the stub places the replacement location
     // (next epoch) into the slots, as a successful reservation would.
     when(lifecycleManager.reserveSlotsWithRetry(

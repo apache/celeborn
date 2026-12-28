@@ -590,12 +590,16 @@ private[celeborn] class Worker(
         activeShuffleKeys,
         highWorkload,
         workerStatusManager.currentWorkerStatus,
-        workerStats),
+        workerStats,
+        registrationId = workerInfo.registrationId),
       classOf[HeartbeatFromWorkerResponse])
     handleHeartbeatResponse(response)
   }
 
   private[worker] def handleHeartbeatResponse(response: HeartbeatFromWorkerResponse): Unit = {
+    if (response.registrationId.nonEmpty && response.registrationId != workerInfo.registrationId) {
+      return
+    }
     if (!response.expiredShuffleKeys.isEmpty) {
       // A Master being upgraded may still report legacy identifiers as expired.
       val expired = new JHashSet[String](response.expiredShuffleKeys)
@@ -763,6 +767,7 @@ private[celeborn] class Worker(
   }
 
   private def registerWithMaster(): Unit = {
+    workerInfo.registrationId = UUID.randomUUID().toString
     var registerTimeout = conf.registerWorkerTimeout
     val interval = 2000
     var exception: Throwable = null
@@ -782,7 +787,8 @@ private[celeborn] class Worker(
               // StorageManager have update the disk info.
               workerInfo.diskInfos.asScala.toMap,
               handleResourceConsumption().asScala.toMap,
-              MasterClient.genRequestId()),
+              MasterClient.genRequestId(),
+              workerInfo.registrationId),
             classOf[PbRegisterWorkerResponse])
         } catch {
           case throwable: Throwable =>
@@ -1245,7 +1251,8 @@ private[celeborn] class Worker(
           pushPort,
           fetchPort,
           replicatePort,
-          MasterClient.genRequestId()),
+          MasterClient.genRequestId(),
+          workerInfo.registrationId),
         classOf[PbWorkerLostResponse])
     } catch {
       case e: Throwable =>

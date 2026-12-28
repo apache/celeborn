@@ -92,17 +92,19 @@ class ChangePartitionManager(
                         val distinctPartitions = {
                           val requestSet = inBatchPartitions.get(shuffleId)
                           val locksForShuffle = locks.computeIfAbsent(shuffleId, locksRegisterFunc)
-                          requests.asScala.map { case (partitionId, request) =>
+                          requests.keys().asScala.flatMap { partitionId =>
                             locksForShuffle(partitionId % locksForShuffle.length).synchronized {
-                              if (!requestSet.contains(partitionId) && requests.containsKey(
-                                  partitionId)) {
+                              // Fetch the latest request set inside the lock to avoid using
+                              // a stale set captured before acquiring the lock.
+                              val request = requests.get(partitionId)
+                              if (!requestSet.contains(partitionId) && request != null) {
                                 requestSet.add(partitionId)
                                 Some(request.asScala.toArray.maxBy(_.epoch))
                               } else {
                                 None
                               }
                             }
-                          }.filter(_.isDefined).map(_.get).toArray
+                          }.toArray
                         }
                         if (distinctPartitions.nonEmpty) {
                           handleRequestPartitions(
@@ -278,6 +280,10 @@ class ChangePartitionManager(
 
     // remove together to reduce lock time
     def replyFailure(status: StatusCode): Unit = {
+      val reviveFailed = changePartitions.count(_.oldPartition != null)
+      if (reviveFailed > 0) {
+        lifecycleManager.incClientCounter(CelebornClientSource.REVIVE_FAILURE_COUNT, reviveFailed)
+      }
       changePartitions.map { changePartition =>
         val locksForShuffle = locks.computeIfAbsent(shuffleId, locksRegisterFunc)
         locksForShuffle(changePartition.partitionId % locksForShuffle.length).synchronized {

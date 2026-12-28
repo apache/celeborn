@@ -29,6 +29,12 @@ import org.apache.celeborn.common.protocol.StorageInfo;
 
 public class RoundRobinSlotsAssignStrategy implements SlotsAssignStrategy {
 
+  /**
+   * Budgets the available slots of local disks only. {@link SlotsAllocator} places the partitions
+   * that local disks can not take on remote storage. Remote disks have practically unlimited slots,
+   * so budgeting them together with local disks would move a share of every shuffle to remote
+   * storage even when local disks have room.
+   */
   @Override
   public Map<WorkerInfo, List<UsableDiskInfo>> computeSlotBudgets(
       List<WorkerInfo> workers,
@@ -40,7 +46,8 @@ public class RoundRobinSlotsAssignStrategy implements SlotsAssignStrategy {
       List<UsableDiskInfo> usableDisks =
           slotBudgets.computeIfAbsent(worker, v -> new ArrayList<>());
       for (DiskInfo diskInfo : worker.diskInfos().values()) {
-        if (DiskStatus.HEALTHY.equals(diskInfo.status())
+        if (!diskInfo.storageType().isDFS()
+            && DiskStatus.HEALTHY.equals(diskInfo.status())
             && StorageInfo.isAvailable(diskInfo.storageType(), availableStorageTypes)) {
           usableDisks.add(new UsableDiskInfo(diskInfo));
         }

@@ -115,12 +115,17 @@ public class EncryptedMessageWithHeader implements ChunkedInput<ByteBuf> {
         long old = stream.transferredBytes();
         ByteBuf buffer = stream.readChunk(allocator);
         long read = stream.transferredBytes() - old;
-        if (read >= 0) {
+        if (buffer != null) {
           totalBytesTransferred += read;
           assert (totalBytesTransferred <= length());
           return buffer;
         } else {
-          throw new EOFException("Unable to read bytes from ChunkedStream");
+          throw new EOFException(
+              "ChunkedStream ended after "
+                  + (totalBytesTransferred - headerLength)
+                  + " of "
+                  + bodyLength
+                  + " body bytes");
         }
       } else {
         return null;

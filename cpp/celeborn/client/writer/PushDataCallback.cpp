@@ -73,7 +73,6 @@ PushDataCallback::PushDataCallback(
       numPartitions_(numPartitions),
       mapKey_(mapKey),
       batchId_(batchId),
-      batchBytesSize_(databody ? static_cast<int>(databody->size()) : 0),
       databody_(std::move(databody)),
       pushState_(pushState),
       weakClient_(weakClient),
@@ -235,10 +234,11 @@ void PushDataCallback::onFailure(std::unique_ptr<std::exception> exception) {
 
 void PushDataCallback::updateLatestLocation(
     std::shared_ptr<const protocol::PartitionLocation> latestLocation) {
-  pushState_->addBatch(
-      batchId_, batchBytesSize_, latestLocation->hostAndPushPort());
-  pushState_->removeBatch(batchId_, latestLocation_->hostAndPushPort());
-  latestLocation_ = latestLocation;
+  pushState_->moveBatch(
+      batchId_,
+      latestLocation_->hostAndPushPort(),
+      latestLocation->hostAndPushPort());
+  latestLocation_ = std::move(latestLocation);
 }
 
 void PushDataCallback::reviveAndRetryPushData(

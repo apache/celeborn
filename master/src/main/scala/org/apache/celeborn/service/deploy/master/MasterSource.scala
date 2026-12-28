@@ -82,6 +82,7 @@ object MasterSource {
   val STEP_DOWN_REASON_LABEL = "reason"
 
   val RATIS_APPLY_COMPLETED_INDEX = "RatisApplyCompletedIndex"
+  val RATIS_APPLY_LAG = "RatisApplyLag"
 
   val RATIS_PENDING_SUBMIT_COUNT = "RatisPendingSubmitCount"
 

@@ -122,6 +122,7 @@ These metrics are exposed by Celeborn master.
     | IsActiveMaster               | Whether the current master is active.                                                     |
     | RatisApplyCompletedIndex     | The ApplyCompletedIndex of the current master node in HA mode.                            |
     | RatisApplyCompletedIndexDiff | The difference value of ApplyCompletedIndex of the master nodes in HA mode.               |
+    | RatisApplyLag                | The number of log entries committed but not yet applied on the current master in HA mode. |
     | RatisPendingSubmitCount      | The number of in-flight Raft client submit requests on this master in HA mode.            |
     | RatisOldestPendingSubmitAgeMs | The age in milliseconds of the oldest in-flight Raft submit request on this master.      |
     | RatisSubmitTimeoutCount      | The cumulative count of Raft submit requests that timed out waiting for completion.       |
@@ -199,11 +200,13 @@ These metrics are exposed by Celeborn master.
     | ClientShuttingWorkerCount        | The number of workers in shutting-down state as seen by the client.                                                         |
     | ClientRegisteredShuffleCount     | The count of shuffles registered by the client.                                                                             |
     | ClientReviveCount                | The count of partitions revived by the client because of push failures or partition splits.                                 |
+    | ClientReviveFailureCount         | The count of partition revives that failed on the client because no workers were available or reserving slots failed.       |
     | ClientShuffleFetchFailureCount   | The count of shuffle fetch failures accepted by the client.                                                                 |
     | ClientStageRerunCount            | The count of stage reruns triggered by the client from fetch failures or barrier stage failures.                            |
     | ClientShuffleDataLostCount       | The count of shuffle data loss events detected by the client during commit.                                                 |
     | ClientReserveSlotsFailureCount   | The count of times the client failed to reserve slots on workers after all retries.                                         |
     | ClientRequestSlotsFailureCount   | The count of slot requests from the client to the master that failed after retry.                                           |
+    | ClientCommitFilesFailureCount    | The count of CommitFiles requests to workers that failed after all retries.                                                 |
 
 #### Worker
 These metrics are exposed by Celeborn worker.

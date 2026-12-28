@@ -16,7 +16,7 @@
  */
 package org.apache.celeborn.service.deploy.master.quota
 
-import java.util.{Map => JMap}
+import java.util.{HashMap => JHashMap, Map => JMap}
 import java.util.concurrent.TimeUnit
 import java.util.function.Predicate
 
@@ -49,10 +49,12 @@ class QuotaManager(
   val resourceConsumptionMetricsEnabled = celebornConf.masterResourceConsumptionMetricsEnabled
   @volatile
   var clusterQuotaStatus: QuotaStatus = new QuotaStatus()
-  val appQuotaStatus: JMap[String, QuotaStatus] = JavaUtils.newConcurrentHashMap()
+  val appQuotaStatus: JMap[String, AppQuotaStatus] = JavaUtils.newConcurrentHashMap()
   val userResourceConsumptionCache: JMap[UserIdentifier, ResourceConsumption] =
     JavaUtils.newConcurrentHashMap()
-  private val quotaChecker =
+  // Keeps a lost application from being interrupted again by an update in progress.
+  private val appQuotaStatusLock = new Object
+  private[quota] val quotaChecker =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("master-quota-checker")
   quotaChecker.scheduleWithFixedDelay(
     new Runnable {
@@ -68,7 +70,7 @@ class QuotaManager(
     celebornConf.masterResourceConsumptionInterval,
     TimeUnit.MILLISECONDS)
 
-  def handleAppLost(appId: String): Unit = {
+  def handleAppLost(appId: String): Unit = appQuotaStatusLock.synchronized {
     appQuotaStatus.remove(appId)
   }
 
@@ -92,11 +94,12 @@ class QuotaManager(
   }
 
   def checkApplicationQuotaStatus(applicationId: String): CheckQuotaResponse = {
-    val status = appQuotaStatus.getOrDefault(applicationId, QuotaStatus())
-    if (status.exceed) {
-      logInfo(s"application $applicationId quota exceeded, detail: ${status.exceedReason}")
+    Option(appQuotaStatus.get(applicationId)) match {
+      case Some(status) =>
+        logInfo(s"application $applicationId quota exceeded, detail: ${status.exceedReason}")
+        CheckQuotaResponse(false, status.exceedReason)
+      case None => CheckQuotaResponse(true, "")
     }
-    CheckQuotaResponse(!status.exceed, status.exceedReason)
   }
 
   def getUserStorageQuota(user: UserIdentifier): StorageQuota = {
@@ -125,20 +128,22 @@ class QuotaManager(
 
   private def checkUserQuotaSpace(
       user: UserIdentifier,
-      consumption: ResourceConsumption): QuotaStatus = {
-    val quota = getUserStorageQuota(user)
+      consumption: ResourceConsumption,
+      quota: StorageQuota): QuotaStatus = {
     checkQuotaSpace(s"$USER_EXHAUSTED User: $user. ", consumption, quota)
   }
 
   private def checkTenantQuotaSpace(
       tenantId: String,
-      consumption: ResourceConsumption): QuotaStatus = {
-    val quota = getTenantStorageQuota(tenantId)
+      consumption: ResourceConsumption,
+      quota: StorageQuota): QuotaStatus = {
     checkQuotaSpace(s"$TENANT_EXHAUSTED Tenant: $tenantId. ", consumption, quota)
   }
 
-  private def checkClusterQuotaSpace(consumption: ResourceConsumption): QuotaStatus = {
-    checkQuotaSpace(CLUSTER_EXHAUSTED, consumption, getClusterStorageQuota)
+  private def checkClusterQuotaSpace(
+      consumption: ResourceConsumption,
+      quota: StorageQuota): QuotaStatus = {
+    checkQuotaSpace(CLUSTER_EXHAUSTED, consumption, quota)
   }
 
   private def checkQuotaSpace(
@@ -181,7 +186,7 @@ class QuotaManager(
       quota: Long,
       quotaType: String,
       format: Long => String): (Boolean, String) = {
-    val exceed = quota > 0 && value >= quota
+    val exceed = isQuotaExceeded(value, quota)
     var reason = ""
     if (exceed) {
       reason = s"$quotaType(${format(value)}) exceeds quota(${format(quota)}). "
@@ -190,82 +195,192 @@ class QuotaManager(
     (exceed, reason)
   }
 
+  // A quota that is not positive is not enforced.
+  private def isQuotaExceeded(value: Long, quota: Long): Boolean = quota > 0 && value >= quota
+
   private def checkConsumptionExceeded(
       used: ResourceConsumption,
       threshold: StorageQuota): Boolean = {
-    used.diskBytesWritten >= threshold.diskBytesWritten ||
-    used.diskFileCount >= threshold.diskFileCount ||
-    used.hdfsBytesWritten >= threshold.hdfsBytesWritten ||
-    used.hdfsFileCount >= threshold.hdfsFileCount
+    isQuotaExceeded(used.diskBytesWritten, threshold.diskBytesWritten) ||
+    isQuotaExceeded(used.diskFileCount, threshold.diskFileCount) ||
+    isQuotaExceeded(used.hdfsBytesWritten, threshold.hdfsBytesWritten) ||
+    isQuotaExceeded(used.hdfsFileCount, threshold.hdfsFileCount)
   }
+
+  // A lost application is no longer registered, see Master.handleApplicationLost.
+  private[quota] def isAppRegistered(appId: String): Boolean =
+    statusSystem.applicationInfos.containsKey(appId)
 
   def updateResourceConsumption(): Unit = {
     masterSource.sample(UPDATE_RESOURCE_CONSUMPTION_TIME, this.getClass.getSimpleName, Map.empty) {
+      // Read once, so that a config refresh can not change them in the middle of the update.
       val clusterQuota = getClusterStorageQuota
+      val interruptShuffle = interruptShuffleEnabled
+      val userEnabled = userQuotaEnabled
+      val tenantEnabled = tenantQuotaEnabled
+      val clusterEnabled = clusterQuotaEnabled
       var clusterResourceConsumption = ResourceConsumption(0, 0, 0, 0)
       val activeUsers = mutable.Set[UserIdentifier]()
 
-      val tenantResourceConsumptions =
-        statusSystem.availableWorkers.asScala.flatMap { workerInfo =>
-          workerInfo.userResourceConsumption.asScala
-        }.groupBy(_._1.tenantId).toSeq.map { case (tenantId, tenantConsumptionList) =>
-          var tenantResourceConsumption = ResourceConsumption(0, 0, 0, 0)
-          val userResourceConsumptions =
-            tenantConsumptionList.groupBy(_._1).map {
-              case (userIdentifier, userConsumptionList) =>
-                activeUsers.add(userIdentifier)
-                // Step 1: Compute user consumption and set quota status.
-                val resourceConsumptionList = userConsumptionList.map(_._2).toSeq
-                val userResourceConsumption =
-                  computeUserResourceConsumption(resourceConsumptionList)
-
-                // Step 2: Update user resource consumption metrics.
-                // For extract metrics
-                userResourceConsumptionCache.put(userIdentifier, userResourceConsumption)
-                registerUserResourceConsumptionMetrics(userIdentifier)
-
-                // Step 3: Expire user level exceeded app except already expired app
-                clusterResourceConsumption = clusterResourceConsumption.add(userResourceConsumption)
-                tenantResourceConsumption = tenantResourceConsumption.add(userResourceConsumption)
-                val quotaStatus = checkUserQuotaSpace(userIdentifier, userResourceConsumption)
-                userQuotaStatus.put(userIdentifier, quotaStatus)
-                if (interruptShuffleEnabled && quotaStatus.exceed) {
-                  val subResourceConsumptions =
-                    checkUserResourceConsumption(
-                      userIdentifier,
-                      resourceConsumptionList,
-                      userResourceConsumption)
-                  (Some(subResourceConsumptions), resourceConsumptionList)
-                } else {
-                  (None, resourceConsumptionList)
-                }
-            }.toSeq
-
-          val quotaStatus = checkTenantQuotaSpace(tenantId, tenantResourceConsumption)
-          tenantQuotaStatus.put(tenantId, quotaStatus)
-          // Expire tenant level exceeded app except already expired app
-          if (interruptShuffleEnabled && quotaStatus.exceed) {
-            val appConsumptions =
-              checkTenantResourceConsumption(
-                tenantId,
-                userResourceConsumptions,
-                tenantResourceConsumption)
-            (Some(appConsumptions), tenantConsumptionList.map(_._2).toSeq)
-          } else {
-            (None, tenantConsumptionList.map(_._2).toSeq)
-          }
+      // Step 1: Compute the resource consumption and quota status of every user, tenant and the
+      // cluster. Count the reports of every registered worker, including excluded, shutting down
+      // and decommissioning workers that still hold shuffle files, and keep identical reports of
+      // different workers apart. A worker heartbeat replaces its report in several steps under this
+      // lock, so copy the reports under it to never count a partly applied one.
+      val workerResourceConsumptions = statusSystem.workersMap.synchronized {
+        statusSystem.workersMap.values().asScala.toVector.flatMap { workerInfo =>
+          workerInfo.userResourceConsumption.asScala.toVector
         }
+      }
+      val tenantResourceConsumptions =
+        workerResourceConsumptions.groupBy(_._1.tenantId).toSeq.map {
+          case (tenantId, tenantConsumptionList) =>
+            var tenantResourceConsumption = ResourceConsumption(0, 0, 0, 0)
+            val userResourceConsumptions =
+              tenantConsumptionList.groupBy(_._1).toSeq.map {
+                case (userIdentifier, userConsumptionList) =>
+                  activeUsers.add(userIdentifier)
+                  val resourceConsumptionList = userConsumptionList.map(_._2).toSeq
+                  val userResourceConsumption =
+                    computeUserResourceConsumption(resourceConsumptionList)
+
+                  // Update user resource consumption metrics.
+                  userResourceConsumptionCache.put(userIdentifier, userResourceConsumption)
+                  registerUserResourceConsumptionMetrics(userIdentifier)
+
+                  clusterResourceConsumption =
+                    clusterResourceConsumption.add(userResourceConsumption)
+                  tenantResourceConsumption = tenantResourceConsumption.add(userResourceConsumption)
+                  val userQuota = getUserStorageQuota(userIdentifier)
+                  val quotaStatus =
+                    checkUserQuotaSpace(userIdentifier, userResourceConsumption, userQuota)
+                  userQuotaStatus.put(userIdentifier, quotaStatus)
+                  (
+                    userIdentifier,
+                    quotaStatus,
+                    userQuota,
+                    resourceConsumptionList,
+                    userResourceConsumption)
+              }
+
+            val tenantQuota = getTenantStorageQuota(tenantId)
+            val quotaStatus =
+              checkTenantQuotaSpace(tenantId, tenantResourceConsumption, tenantQuota)
+            tenantQuotaStatus.put(tenantId, quotaStatus)
+            (
+              tenantId,
+              quotaStatus,
+              tenantQuota,
+              tenantConsumptionList.map(_._2).toSeq,
+              tenantResourceConsumption,
+              userResourceConsumptions)
+        }
+      clusterQuotaStatus = checkClusterQuotaSpace(clusterResourceConsumption, clusterQuota)
 
       // Clear expired users/tenant quota status
       clearQuotaStatus(activeUsers)
 
-      // Expire cluster level exceeded app except already expired app
-      clusterQuotaStatus = checkClusterQuotaSpace(clusterResourceConsumption)
-      if (interruptShuffleEnabled && clusterQuotaStatus.exceed) {
-        checkClusterResourceConsumption(
-          tenantResourceConsumptions,
-          clusterResourceConsumption,
-          clusterQuota)
+      // Step 2: Stage the next application statuses. Keep the interrupted applications whose
+      // quota scope is still enabled and exceeded, and release the others. Also drop applications
+      // that are no longer registered, as only the leader master calls handleAppLost.
+      def isQuotaScopeExceeded(scope: QuotaScope): Boolean = scope match {
+        case QuotaScope.User(userIdentifier) =>
+          userEnabled && userQuotaStatus.getOrDefault(userIdentifier, QuotaStatus()).exceed
+        case QuotaScope.Tenant(tenantId) =>
+          tenantEnabled && tenantQuotaStatus.getOrDefault(tenantId, QuotaStatus()).exceed
+        case QuotaScope.Cluster => clusterEnabled && clusterQuotaStatus.exceed
+      }
+      val previousAppQuotaStatus = new JHashMap[String, AppQuotaStatus](appQuotaStatus)
+      val nextAppQuotaStatus = new JHashMap[String, AppQuotaStatus]()
+      if (interruptShuffle) {
+        previousAppQuotaStatus.asScala.foreach { case (appId, status) =>
+          if (isQuotaScopeExceeded(status.scope) && isAppRegistered(appId)) {
+            nextAppQuotaStatus.put(appId, status)
+          }
+        }
+      }
+
+      // Step 3: Expire applications of the enabled and exceeded user, tenant and cluster scopes,
+      // except already expired applications.
+      if (interruptShuffle) {
+        val appConsumptions = tenantResourceConsumptions.map {
+          case (
+                tenantId,
+                tenantStatus,
+                tenantQuota,
+                tenantConsumptionList,
+                tenantConsumption,
+                users) =>
+            val userAppConsumptions = users.map {
+              case (
+                    userIdentifier,
+                    userStatus,
+                    userQuota,
+                    resourceConsumptionList,
+                    userConsumption) =>
+                if (userEnabled && userStatus.exceed) {
+                  val subResourceConsumptions = checkUserResourceConsumption(
+                    userIdentifier,
+                    resourceConsumptionList,
+                    userConsumption,
+                    userQuota,
+                    nextAppQuotaStatus)
+                  (Some(subResourceConsumptions), resourceConsumptionList)
+                } else {
+                  (None, resourceConsumptionList)
+                }
+            }
+            if (tenantEnabled && tenantStatus.exceed) {
+              val subResourceConsumptions = checkTenantResourceConsumption(
+                tenantId,
+                userAppConsumptions,
+                tenantConsumption,
+                tenantQuota,
+                nextAppQuotaStatus)
+              (Some(subResourceConsumptions), tenantConsumptionList)
+            } else {
+              (None, tenantConsumptionList)
+            }
+        }
+        if (clusterEnabled && clusterQuotaStatus.exceed) {
+          checkClusterResourceConsumption(
+            appConsumptions,
+            clusterResourceConsumption,
+            clusterQuota,
+            nextAppQuotaStatus)
+        }
+      }
+
+      // Step 4: Publish the final decision once all scopes have been evaluated, so that an
+      // application heartbeat never observes an intermediate status.
+      publishAppQuotaStatus(previousAppQuotaStatus, nextAppQuotaStatus, interruptShuffle)
+    }
+  }
+
+  private def publishAppQuotaStatus(
+      previousAppQuotaStatus: JMap[String, AppQuotaStatus],
+      nextAppQuotaStatus: JMap[String, AppQuotaStatus],
+      interruptShuffle: Boolean): Unit = appQuotaStatusLock.synchronized {
+    nextAppQuotaStatus.asScala.foreach { case (appId, status) =>
+      Option(previousAppQuotaStatus.get(appId)) match {
+        case None =>
+          // Do not interrupt an application that was lost during this update.
+          if (isAppRegistered(appId)) {
+            appQuotaStatus.put(appId, status)
+          }
+        case Some(previous) if previous != status =>
+          // Do not bring back an application that was lost during this update.
+          if (appQuotaStatus.replace(appId, previous, status)) {
+            logInfo(s"Application $appId is interrupted by quota scope ${status.scope} " +
+              s"instead of ${previous.scope}.")
+          }
+        case _ =>
+      }
+    }
+    previousAppQuotaStatus.asScala.foreach { case (appId, previous) =>
+      if (!nextAppQuotaStatus.containsKey(appId) && appQuotaStatus.remove(appId, previous)) {
+        logInfo(s"Application $appId is no longer interrupted by quota, " +
+          s"interruptShuffle enabled: $interruptShuffle, scope: ${previous.scope}.")
       }
     }
   }
@@ -273,26 +388,32 @@ class QuotaManager(
   def checkUserResourceConsumption(
       userIdentifier: UserIdentifier,
       resourceConsumptionList: Seq[ResourceConsumption],
-      usedResourceConsumption: ResourceConsumption): Seq[(String, ResourceConsumption)] = {
+      usedResourceConsumption: ResourceConsumption,
+      userQuota: StorageQuota,
+      nextAppQuotaStatus: JMap[String, AppQuotaStatus]): Seq[(String, ResourceConsumption)] = {
     val appConsumptions = computeSubConsumption(resourceConsumptionList).toSeq
     // Compute expired size
     val (expired, notExpired) = appConsumptions.partition { case (app, _) =>
-      appQuotaStatus.containsKey(app)
+      nextAppQuotaStatus.containsKey(app)
     }
     val notExpiredUserConsumptions =
       expired.map(_._2).foldLeft(usedResourceConsumption)(_.subtract(_))
     expireApplication(
       notExpiredUserConsumptions,
-      getUserStorageQuota(userIdentifier),
+      userQuota,
       notExpired,
-      s"$USER_EXHAUSTED User: $userIdentifier. ")
+      s"$USER_EXHAUSTED User: $userIdentifier. ",
+      QuotaScope.User(userIdentifier),
+      nextAppQuotaStatus)
     appConsumptions
   }
 
   def checkTenantResourceConsumption(
       tenantId: String,
       consumptions: Seq[(Option[Seq[(String, ResourceConsumption)]], Seq[ResourceConsumption])],
-      usedResourceConsumption: ResourceConsumption): Seq[(String, ResourceConsumption)] = {
+      usedResourceConsumption: ResourceConsumption,
+      tenantQuota: StorageQuota,
+      nextAppQuotaStatus: JMap[String, AppQuotaStatus]): Seq[(String, ResourceConsumption)] = {
     val appConsumptions = consumptions.map {
       case (None, subConsumptionList) => computeSubConsumption(subConsumptionList)
       case (Some(subConsumptions), _) => subConsumptions
@@ -300,22 +421,25 @@ class QuotaManager(
 
     // Compute nonExpired app total usage
     val (expired, notExpired) = appConsumptions.partition { case (app, _) =>
-      appQuotaStatus.containsKey(app)
+      nextAppQuotaStatus.containsKey(app)
     }
     val notExpiredResourceConsumption =
       expired.map(_._2).foldLeft(usedResourceConsumption)(_.subtract(_))
     expireApplication(
       notExpiredResourceConsumption,
-      getTenantStorageQuota(tenantId),
+      tenantQuota,
       notExpired,
-      s"$TENANT_EXHAUSTED Tenant: $tenantId. ")
+      s"$TENANT_EXHAUSTED Tenant: $tenantId. ",
+      QuotaScope.Tenant(tenantId),
+      nextAppQuotaStatus)
     appConsumptions
   }
 
   def checkClusterResourceConsumption(
       consumptions: Seq[(Option[Seq[(String, ResourceConsumption)]], Seq[ResourceConsumption])],
       usedResourceConsumption: ResourceConsumption,
-      clusterQuota: StorageQuota): Unit = {
+      clusterQuota: StorageQuota,
+      nextAppQuotaStatus: JMap[String, AppQuotaStatus]): Unit = {
     val appConsumptions = consumptions.map {
       case (None, subConsumptionList) => computeSubConsumption(subConsumptionList)
       case (Some(subConsumptions), _) => subConsumptions
@@ -323,7 +447,7 @@ class QuotaManager(
 
     // Compute nonExpired app total usage
     val (expired, notExpired) = appConsumptions.partition { case (app, _) =>
-      appQuotaStatus.containsKey(app)
+      nextAppQuotaStatus.containsKey(app)
     }
     val notExpiredClusterResourceConsumption =
       expired.map(_._2).foldLeft(usedResourceConsumption)(_.subtract(_))
@@ -331,14 +455,18 @@ class QuotaManager(
       notExpiredClusterResourceConsumption,
       clusterQuota,
       notExpired,
-      CLUSTER_EXHAUSTED)
+      CLUSTER_EXHAUSTED,
+      QuotaScope.Cluster,
+      nextAppQuotaStatus)
   }
 
   private def expireApplication(
       used: ResourceConsumption,
       threshold: StorageQuota,
       appMap: Seq[(String, ResourceConsumption)],
-      expireReason: String): Unit = {
+      expireReason: String,
+      scope: QuotaScope,
+      nextAppQuotaStatus: JMap[String, AppQuotaStatus]): Unit = {
     var nonExpired = used
     if (checkConsumptionExceeded(used, threshold)) {
       val sortedConsumption =
@@ -352,7 +480,7 @@ class QuotaManager(
       for ((appId, consumption) <- sortedConsumption
         if checkConsumptionExceeded(nonExpired, threshold)) {
         val reason = s"$expireReason Used: ${consumption.simpleString}, Threshold: $threshold"
-        appQuotaStatus.put(appId, QuotaStatus(exceed = true, reason))
+        nextAppQuotaStatus.put(appId, AppQuotaStatus(reason, scope))
         nonExpired = nonExpired.subtract(consumption)
       }
     }

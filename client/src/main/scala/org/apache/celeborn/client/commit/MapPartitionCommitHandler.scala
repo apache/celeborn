@@ -69,6 +69,9 @@ class MapPartitionCommitHandler(
     commitRetryScheduler)
   with Logging {
 
+  override protected def onCommitFilesFailure(): Unit =
+    lifecycleManager.incClientCounter(CelebornClientSource.COMMIT_FILES_FAILURE_COUNT)
+
   private val shuffleSucceedPartitionIds = JavaUtils.newConcurrentHashMap[Int, util.Set[Integer]]()
 
   // shuffleId -> in processing partitionId set

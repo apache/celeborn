@@ -17,6 +17,7 @@
 
 package org.apache.celeborn.client
 
+import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, FutureTask, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -30,16 +31,18 @@ import org.mockito.Mockito._
 import org.mockito.invocation.InvocationOnMock
 
 import org.apache.celeborn.CelebornFunSuite
+import org.apache.celeborn.client.commit.CommitHandler
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus.{AVAILABLE, PENDING, SHUFFLE_DATA_LOST, UNAVAILABLE}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.meta.{ShufflePartitionLocationInfo, WorkerInfo}
+import org.apache.celeborn.common.network.client.RpcResponseCallback
 import org.apache.celeborn.common.network.protocol.SerdeVersion
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckQuotaResponse, GetReducerFileGroup, GetReducerFileGroupResponse, HeartbeatFromApplicationResponse, MapperEnd, MapperEndResponse, ReadReducerPartitionEnd, StageEnd}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEndpointRef, RpcEnv}
-import org.apache.celeborn.common.rpc.netty.LocalNettyRpcCallContext
+import org.apache.celeborn.common.rpc.netty.{LocalNettyRpcCallContext, NettyRpcEnv, RemoteNettyRpcCallContext}
 import org.apache.celeborn.common.util.JavaUtils
 
 class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
@@ -68,6 +71,7 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     setField(manager, "unregisterShuffleCallback", None)
     setField(manager, "validateCelebornShuffleIdForClean", None)
     setField(manager, "clientSource", None)
+    setField(manager, "shuffleCommitListener", None)
     manager.registerReportTaskShuffleFetchFailurePreCheck(new java.util.function.Function[
       java.lang.Long,
       Boolean] {
@@ -384,7 +388,128 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     }
   }
 
+  test("overlapping stage-end requests report only one final commit") {
+    withCommitManager { (manager, commit, _) =>
+      val id = 10
+      manager.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+      setField(manager, "latestPartitionLocation", JavaUtils.newConcurrentHashMap())
+      val reports = new AtomicInteger()
+      manager.registerShuffleCommitListener((_, _, _, _, _, _, _) => reports.incrementAndGet())
+      commit.registerShuffle(id, 2, false, 1)
+
+      // Let a second request run after the first has read the stage-end flag.
+      val first = spy[CommitHandler](commit.getCommitHandler(id))
+      val second = new FutureTask[Boolean](() => commit.tryFinalCommit(id))
+      doAnswer((invocation: InvocationOnMock) => {
+        val ended = invocation.callRealMethod()
+        new Thread(second, "concurrent-stage-end").start()
+        second.get(10, TimeUnit.SECONDS)
+        ended
+      }).when(first).isStageEnd(id)
+
+      val committed = first.tryFinalCommit(id, _ => ())
+      assert(committed != second.get(10, TimeUnit.SECONDS))
+      assert(reports.get() == 1)
+    }
+  }
+
   Seq(false, true).foreach { dataLost =>
+    test(s"interrupted commit listener preserves the final fetch status, dataLost=$dataLost") {
+      withCommitManager { (manager, commit, _) =>
+        manager.conf.set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED, true)
+        val statuses = observeFetchStatus(manager)
+        val id = shuffleId(manager, 0).getShuffleId
+        val primary = new PartitionLocation(0, 0, "w1", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY)
+        val replica = new PartitionLocation(0, 0, "w2", 1, 2, 3, 4, PartitionLocation.Mode.REPLICA)
+        val primaries = new ShufflePartitionLocationInfo(primary.getWorker)
+        val replicas = new ShufflePartitionLocationInfo(replica.getWorker)
+        primaries.addPrimaryPartitions(Collections.singletonList(primary))
+        replicas.addReplicaPartitions(Collections.singletonList(replica))
+        val workers = JavaUtils.newConcurrentHashMap[String, ShufflePartitionLocationInfo]()
+        workers.put(primaries.workerInfo.toUniqueId, primaries)
+        workers.put(replicas.workerInfo.toUniqueId, replicas)
+        manager.shuffleAllocatedWorkers.put(id, workers)
+        manager.registeredShuffle.add(id)
+        commit.registerShuffle(id, 2, false, 1)
+
+        // Simulate a completed batch so the final commit needs no worker RPCs.
+        val info = commit.committedPartitionInfo.get(id)
+        info.handledPartitionLocations.add(primary)
+        info.handledPartitionLocations.add(replica)
+        if (dataLost) {
+          info.failedPrimaryPartitionIds.put(primary.getUniqueId, primaries.workerInfo)
+          info.failedReplicaPartitionIds.put(replica.getUniqueId, replicas.workerInfo)
+        }
+        mapperEnd(manager, id, 0)
+        mapperEnd(manager, id, 1)
+        assert(statuses.toList == List((10, id, PENDING)))
+        assert(primaries.getPrimaryPartitions().contains(primary))
+        assert(replicas.getReplicaPartitions().contains(replica))
+
+        val interrupted = new InterruptedException("commit listener interrupted")
+        var reports = 0
+        manager.registerShuffleCommitListener((_, _, _, _, _, _, _) => {
+          reports += 1
+          throw interrupted
+        })
+        val thrown = intercept[InterruptedException] { manager.receive(StageEnd(id)) }
+        assert(thrown eq interrupted)
+        assert(commit.isStageEnd(id))
+        val expected = if (dataLost) SHUFFLE_DATA_LOST else AVAILABLE
+        assert(statuses.toList == List((10, id, PENDING), (10, id, expected)))
+        assert(primaries.getPrimaryPartitions().isEmpty)
+        assert(replicas.getReplicaPartitions().isEmpty)
+
+        manager.receive(StageEnd(id))
+        assert(reports == 1)
+        assert(statuses.size == 2)
+      }
+    }
+
+    Seq(false, true).foreach { stageRerun =>
+      test(
+        s"failed reducer reply preserves stage end, dataLost=$dataLost, stageRerun=$stageRerun") {
+        withCommitManager { (manager, commit, _) =>
+          manager.conf.set(CelebornConf.CLIENT_STAGE_RERUN_ENABLED, stageRerun)
+          val statuses = observeFetchStatus(manager)
+          val commits = mutable.ArrayBuffer.empty[(Int, Boolean)]
+          manager.registerShuffleCommitListener((id, _, _, _, _, _, lost) =>
+            commits += ((id, lost)))
+          val id = if (stageRerun) shuffleId(manager, 0).getShuffleId else 10
+          manager.registeredShuffle.add(id)
+          manager.shuffleAllocatedWorkers.put(id, JavaUtils.newConcurrentHashMap())
+          commit.registerShuffle(id, 2, false, 1)
+          mapperEnd(manager, id, 0)
+          mapperEnd(manager, id, 1)
+          if (dataLost) {
+            commit.committedPartitionInfo.get(id).failedPrimaryPartitionIds.put(
+              "0-0",
+              mock(classOf[WorkerInfo]))
+          }
+          val env = mock(classOf[NettyRpcEnv])
+          when(env.serialize(any())).thenReturn(ByteBuffer.allocate(1))
+          val callback = mock(classOf[RpcResponseCallback])
+          val failure = new IllegalStateException("reducer reply failed")
+          doThrow(failure).when(callback).onSuccess(any())
+          val reader = new RemoteNettyRpcCallContext(env, callback, null, null)
+          manager.receiveAndReply(reader)(GetReducerFileGroup(id, false, SerdeVersion.V1))
+          verify(callback, never()).onSuccess(any())
+          if (stageRerun) assert(statuses.toList == List((10, id, PENDING)))
+          statuses.clear()
+
+          val thrown = intercept[IllegalStateException] { manager.receive(StageEnd(id)) }
+          assert(thrown eq failure)
+          assert(commit.isStageEnd(id))
+          val expected = if (dataLost) SHUFFLE_DATA_LOST else AVAILABLE
+          assert(commits.toList == List((id, dataLost)))
+          assert(statuses.toList == List((10, id, expected)))
+          manager.receive(StageEnd(id))
+          assert(commits.size == 1)
+          assert(statuses.size == 1)
+        }
+      }
+    }
+
     test(s"registered shuffle reports the final commit result, dataLost=$dataLost") {
       withCommitManager { (manager, commit, tracker) =>
         val observations = mutable.ArrayBuffer.empty[(Int, String, Int, FetchStatus)]

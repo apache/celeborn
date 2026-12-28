@@ -282,6 +282,48 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     }
   }
 
+  /**
+   * Notifies the fetch callback when its success handler throws. The request has already been
+   * removed from the outstanding requests, so neither request timeout checks nor connection closure
+   * can fail it.
+   *
+   * <p>The caller rethrows the original error. Any distinct error thrown by the failure callback is
+   * added as a suppressed exception.
+   */
+  private void failAfterSuccessCallbackError(
+      ChunkReceivedCallback listener, int chunkIndex, Throwable cause) {
+    try {
+      listener.onFailure(chunkIndex, cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /** Handles a failed success callback for an RPC or push request. */
+  private void failAfterSuccessCallbackError(RpcResponseCallback listener, Throwable cause) {
+    try {
+      listener.onFailure(cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /**
+   * Avoids self-suppression and duplicate suppression when {@code sendRpcSync} has already attached
+   * the failure before completing its future.
+   */
+  static void addSuppressedIfDistinct(Throwable cause, Throwable suppressed) {
+    if (suppressed == cause) {
+      return;
+    }
+    for (Throwable existing : cause.getSuppressed()) {
+      if (existing == suppressed) {
+        return;
+      }
+    }
+    cause.addSuppressed(suppressed);
+  }
+
   @Override
   public void channelActive() {}
 
@@ -347,6 +389,9 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
       } else {
         try {
           info.callback.onSuccess(resp.streamChunkSlice.chunkIndex, resp.body());
+        } catch (Throwable t) {
+          failAfterSuccessCallbackError(info.callback, resp.streamChunkSlice.chunkIndex, t);
+          throw t;
         } finally {
           resp.body().release();
         }
@@ -372,25 +417,21 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     } else if (message instanceof RpcResponse) {
       RpcResponse resp = (RpcResponse) message;
       PushRequestInfo info = removePushRequest(resp.requestId);
-      if (info == null) {
-        RpcResponseCallback listener = removeRpcRequest(resp.requestId);
-        if (listener == null) {
-          logger.warn(
-              "Ignoring response for RPC {} from {} ({} bytes) since it is not outstanding",
-              resp.requestId,
-              NettyUtils.getRemoteAddress(channel),
-              resp.body().size());
-          resp.body().release();
-        } else {
-          try {
-            listener.onSuccess(resp.body().nioByteBuffer());
-          } finally {
-            resp.body().release();
-          }
-        }
+      RpcResponseCallback listener =
+          info == null ? removeRpcRequest(resp.requestId) : info.callback;
+      if (listener == null) {
+        logger.warn(
+            "Ignoring response for RPC {} from {} ({} bytes) since it is not outstanding",
+            resp.requestId,
+            NettyUtils.getRemoteAddress(channel),
+            resp.body().size());
+        resp.body().release();
       } else {
         try {
-          info.callback.onSuccess(resp.body().nioByteBuffer());
+          listener.onSuccess(resp.body().nioByteBuffer());
+        } catch (Throwable t) {
+          failAfterSuccessCallbackError(listener, t);
+          throw t;
         } finally {
           resp.body().release();
         }

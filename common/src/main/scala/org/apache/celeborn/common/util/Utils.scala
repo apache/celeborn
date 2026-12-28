@@ -696,14 +696,20 @@ object Utils extends Logging {
   /** Application identifiers are used as directory names on local and remote filesystems. */
   def validateApplicationId(applicationId: String): Unit = {
     require(
-      isValidApplicationId(applicationId),
+      isValidStoragePathComponent(applicationId),
       "Application identifier must be well-formed Unicode and non-empty, must not be . or .., and must not contain " +
         "slashes (/ or \\), colons (:), or control characters")
   }
 
-  private def isValidApplicationId(applicationId: String): Boolean = {
-    applicationId != null && applicationId.nonEmpty && applicationId != "." && applicationId != ".." &&
-    applicationId.codePoints().noneMatch { c =>
+  def validateShuffleFileName(fileName: String): Unit = {
+    require(
+      isValidStoragePathComponent(fileName),
+      "Shuffle file name must be a single valid path component")
+  }
+
+  private def isValidStoragePathComponent(name: String): Boolean = {
+    name != null && name.nonEmpty && name != "." && name != ".." &&
+    name.codePoints().noneMatch { c =>
       // codePoints combines a valid surrogate pair and leaves an unpaired surrogate as is.
       c == '/' || c == '\\' || c == ':' || Character.isISOControl(c) ||
       (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)
@@ -725,7 +731,7 @@ object Utils extends Logging {
   /** Only a canonical shuffle key with a valid application ID can identify a cleanup target. */
   def parseShuffleKeyForCleanup(shuffleKey: String): Option[(String, Int)] = {
     Try(splitShuffleKey(shuffleKey)).toOption.filter { case (appId, shuffleId) =>
-      isValidApplicationId(appId) && makeShuffleKey(appId, shuffleId) == shuffleKey
+      isValidStoragePathComponent(appId) && makeShuffleKey(appId, shuffleId) == shuffleKey
     }
   }
 

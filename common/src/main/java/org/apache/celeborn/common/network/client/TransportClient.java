@@ -302,24 +302,24 @@ public class TransportClient implements Closeable {
         new RpcResponseCallback() {
           @Override
           public void onSuccess(ByteBuffer response) {
-            try {
-              ByteBuffer copy = ByteBuffer.allocate(response.remaining());
-              copy.put(response);
-              // flip "copy" to make it readable
-              copy.flip();
-              callback.onSuccess(copy);
-              result.set(null);
-            } catch (Throwable t) {
-              logger.warn("Error in responding RPC callback", t);
-              callback.onFailure(t);
-              result.set(null);
-            }
+            ByteBuffer copy = ByteBuffer.allocate(response.remaining());
+            copy.put(response);
+            // flip "copy" to make it readable
+            copy.flip();
+            callback.onSuccess(copy);
+            result.set(null);
           }
 
           @Override
           public void onFailure(Throwable e) {
-            callback.onFailure(e);
-            result.set(null);
+            try {
+              callback.onFailure(e);
+              result.set(null);
+            } catch (Throwable t) {
+              TransportResponseHandler.addSuppressedIfDistinct(e, t);
+              result.setException(e);
+              throw t;
+            }
           }
         });
 
