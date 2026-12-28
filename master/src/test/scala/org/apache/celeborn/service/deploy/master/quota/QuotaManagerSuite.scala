@@ -1426,7 +1426,8 @@ class QuotaManagerSuite extends CelebornFunSuite
       new MasterSource(isolatedConf),
       new ResourceConsumptionSource(isolatedConf, Role.MASTER),
       isolatedConf,
-      configService) {
+      configService,
+      new TagsManager(Option(configService))) {
       override def getUserStorageQuota(user: UserIdentifier): StorageQuota = {
         val quota = super.getUserStorageQuota(user)
         afterQuotaRead("user")
