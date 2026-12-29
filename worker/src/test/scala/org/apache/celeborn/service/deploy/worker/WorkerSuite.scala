@@ -39,6 +39,7 @@ import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
+import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{ReduceFileMeta, WorkerInfo}
 import org.apache.celeborn.common.protocol._
@@ -412,6 +413,27 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     // timeout but SUCCESS epoch2 can reply
     assert(shuffleCommitTime.get(shuffleKey).get(epoch2) == null)
     assert(epochCommitMap.get(epoch2).response.status == StatusCode.SUCCESS)
+  }
+
+  test("the Worker endpoint is initialized before registration but stays closed on rejection") {
+    val clients = mockConstruction(classOf[MasterClient])
+    try {
+      worker = createWorker(Map(CelebornConf.WORKER_REGISTER_TIMEOUT.key -> "1s"))
+      val master = clients.constructed().get(0)
+      doReturn(PbRegisterWorkerResponse.getDefaultInstance)
+        .when(master)
+        .askSync(
+          ArgumentMatchers.any(classOf[PbRegisterWorker]),
+          ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+
+      intercept[CelebornException](worker.initialize())
+      assert(worker.initialized.get())
+      assert(worker.controller.self != null)
+      assert(!worker.controller.checkRegistered())
+      assert(!worker.healthCheck()._1)
+    } finally {
+      clients.close()
+    }
   }
 
   test("CELEBORN-2447: heartbeat reporting not-registered clears the master-view flag " +
