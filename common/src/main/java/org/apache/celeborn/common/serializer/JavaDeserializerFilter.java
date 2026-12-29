@@ -22,8 +22,13 @@ import java.io.InputStream;
 import java.io.InvalidClassException;
 import java.io.ObjectInputStream;
 import java.io.ObjectStreamClass;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.AbstractMap;
+import java.util.Map;
+import java.util.Objects;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,7 +42,7 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li><b>resolveClass allowlist</b> — enforced on all JDK versions via {@link
  *       #createValidatingInputStream}. Blocks any class whose name does not match an allowed
- *       package prefix.
+ *       package prefix. RPC streams additionally require an exact protocol class match.
  *   <li><b>JVM-level ObjectInputFilter</b> — enforced on JDK 9+ via {@link #apply}. Adds resource
  *       limits (maxdepth, maxarray, maxrefs, maxbytes) and logs rejected classes. Accessed through
  *       reflection to maintain JDK 8 compatibility; gracefully degrades to no-op on older JDKs.
@@ -54,6 +59,7 @@ public class JavaDeserializerFilter {
 
   // JDK 9+ ObjectInputFilter API handles, resolved via reflection for JDK 8 compatibility.
   // All fields are null when running on JDK 8.
+  private static final Method GET_FILTER_METHOD; // ObjectInputStream.getObjectInputFilter
   private static final Method SET_FILTER_METHOD; // ObjectInputStream.setObjectInputFilter
   private static final Method CREATE_FILTER_METHOD; // ObjectInputFilter.Config.createFilter
   private static final Object STATUS_REJECTED; // ObjectInputFilter.Status.REJECTED
@@ -65,6 +71,7 @@ public class JavaDeserializerFilter {
 
   // All-or-nothing initialization: if any lookup fails, all handles remain null (JDK 8 path).
   static {
+    Method getMethod;
     Method setMethod;
     Method createMethod;
     Object rejected;
@@ -76,6 +83,7 @@ public class JavaDeserializerFilter {
     try {
       Class<?> filterCls = Class.forName("java.io.ObjectInputFilter");
       Class<?> filterInfoCls = Class.forName("java.io.ObjectInputFilter$FilterInfo");
+      getMethod = ObjectInputStream.class.getMethod("getObjectInputFilter");
       setMethod = ObjectInputStream.class.getMethod("setObjectInputFilter", filterCls);
       createMethod =
           Class.forName("java.io.ObjectInputFilter$Config").getMethod("createFilter", String.class);
@@ -91,6 +99,7 @@ public class JavaDeserializerFilter {
       }
     } catch (Exception ignored) {
       // JDK 8: ObjectInputFilter does not exist — force all handles to null.
+      getMethod = null;
       setMethod = null;
       createMethod = null;
       rejected = null;
@@ -100,6 +109,7 @@ public class JavaDeserializerFilter {
       filterClasses = null;
       filterCl = null;
     }
+    GET_FILTER_METHOD = getMethod;
     SET_FILTER_METHOD = setMethod;
     CREATE_FILTER_METHOD = createMethod;
     STATUS_REJECTED = rejected;
@@ -111,10 +121,16 @@ public class JavaDeserializerFilter {
   }
 
   private final String[] allowedPackages;
+  private final Map<String, Class<?>> rpcTypes;
+
   /**
    * Cached JDK 9+ ObjectInputFilter proxy that delegates to the base filter and logs rejections.
    */
   private final Object loggingFilter;
+
+  // One immutable pair per serializer. A JVM filter factory can return a different filter
+  // for each stream, so only reuse the proxy for the identical filter instance.
+  private volatile Map.Entry<Object, Object> combinedFilter;
 
   private JavaDeserializerFilter(
       String[] allowedPackages,
@@ -131,6 +147,7 @@ public class JavaDeserializerFilter {
       }
     }
     this.allowedPackages = allowedPackages.clone();
+    this.rpcTypes = null;
     this.loggingFilter =
         CREATE_FILTER_METHOD != null
             ? createLoggingFilter(
@@ -139,15 +156,46 @@ public class JavaDeserializerFilter {
             : null;
   }
 
-  /** Wraps the JDK base filter in a Proxy that logs REJECTED classes at WARN level. */
+  // The protocol type check is mandatory, even when the optional deployment filter is off.
+  JavaDeserializerFilter(JavaDeserializerFilter configured, Map<String, Class<?>> rpcTypes) {
+    this.rpcTypes = Objects.requireNonNull(rpcTypes);
+    this.allowedPackages =
+        configured == null ? DEFAULT_ALLOWED_PACKAGES : configured.allowedPackages;
+    this.loggingFilter = configured == null ? null : configured.loggingFilter;
+  }
+
+  private static Object filterProxy(InvocationHandler checkInput) {
+    return Proxy.newProxyInstance(
+        FILTER_CLASS_LOADER,
+        FILTER_CLASSES,
+        (proxy, method, args) -> {
+          if (method.getDeclaringClass() == Object.class) {
+            switch (method.getName()) {
+              case "equals":
+                return proxy == args[0];
+              case "hashCode":
+                return System.identityHashCode(proxy);
+              case "toString":
+                return "CelebornObjectInputFilter";
+              default:
+                throw new UnsupportedOperationException(method.getName());
+            }
+          }
+          try {
+            return checkInput.invoke(proxy, method, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+  }
+
+  /** Log rejections from the configured JDK filter. */
   private Object createLoggingFilter(String filterPattern) {
     try {
       Object baseFilter = CREATE_FILTER_METHOD.invoke(null, filterPattern);
       Object proxy =
-          Proxy.newProxyInstance(
-              FILTER_CLASS_LOADER,
-              FILTER_CLASSES,
-              (Object p, Method method, Object[] args) -> {
+          filterProxy(
+              (p, method, args) -> {
                 Object result = CHECK_METHOD.invoke(baseFilter, args);
                 if (STATUS_REJECTED.equals(result)) {
                   try {
@@ -233,10 +281,29 @@ public class JavaDeserializerFilter {
       return;
     }
     try {
-      SET_FILTER_METHOD.invoke(inputStream, loggingFilter);
+      Object existing = GET_FILTER_METHOD.invoke(inputStream);
+      SET_FILTER_METHOD.invoke(inputStream, existing == null ? loggingFilter : combine(existing));
     } catch (Exception exception) {
       LOG.error("Failed to apply logging filter.", exception);
     }
+  }
+
+  private Object combine(Object existing) {
+    Map.Entry<Object, Object> cached = combinedFilter;
+    if (cached != null && cached.getKey() == existing) {
+      return cached.getValue();
+    }
+    // A JVM rejection takes precedence. A JVM allow must still pass the Celeborn limits.
+    Object combined =
+        filterProxy(
+            (p, method, args) -> {
+              Object result = CHECK_METHOD.invoke(existing, args);
+              return STATUS_REJECTED.equals(result)
+                  ? result
+                  : CHECK_METHOD.invoke(loggingFilter, args);
+            });
+    combinedFilter = new AbstractMap.SimpleImmutableEntry<>(existing, combined);
+    return combined;
   }
 
   /**
@@ -251,20 +318,30 @@ public class JavaDeserializerFilter {
       protected Class<?> resolveClass(ObjectStreamClass desc)
           throws IOException, ClassNotFoundException {
         String className = desc.getName();
-        Class<?> primitive = resolvePrimitiveClass(className);
-        if (primitive != null) {
-          return primitive;
+        if (rpcTypes == null) {
+          Class<?> primitive = resolvePrimitiveClass(className);
+          if (primitive != null) {
+            return primitive;
+          }
         }
         if (!isClassAllowed(className)) {
           LOG.error("REJECTED class during deserialization: {}.", className);
           throw new InvalidClassException(className, "Blocked");
         }
-        return Class.forName(className, false, classLoader);
+        // Resolve RPC descriptors (including arrays) to the protocol's own class tokens.
+        return rpcTypes == null
+            ? Class.forName(className, false, classLoader)
+            : rpcTypes.get(className);
       }
 
       @Override
       protected Class<?> resolveProxyClass(String[] interfaces)
           throws IOException, ClassNotFoundException {
+        if (rpcTypes != null) {
+          LOG.error(
+              "REJECTED proxy interfaces during RPC deserialization: {}.", (Object) interfaces);
+          throw new InvalidClassException("RPC does not use dynamic proxies");
+        }
         ClassLoader cl =
             classLoader != null ? classLoader : Thread.currentThread().getContextClassLoader();
         Class<?>[] ifaceClasses = new Class<?>[interfaces.length];
@@ -281,6 +358,21 @@ public class JavaDeserializerFilter {
   }
 
   protected boolean isClassAllowed(String className) {
+    if (rpcTypes != null) {
+      Class<?> type = rpcTypes.get(className);
+      if (type == null) {
+        return false;
+      }
+      // Only exact protocol arrays reach this point. Package settings apply to the
+      // component class, not to JVM descriptors such as [B or [Ljava.lang.StackTraceElement;.
+      if (type.isArray()) {
+        Class<?> component = type.getComponentType();
+        if (component.isPrimitive()) {
+          return true;
+        }
+        className = component.getName();
+      }
+    }
     for (String allowedPackage : allowedPackages) {
       if (className.startsWith(allowedPackage)) {
         return true;

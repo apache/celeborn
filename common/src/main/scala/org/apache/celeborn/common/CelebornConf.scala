@@ -6674,9 +6674,9 @@ object CelebornConf extends Logging {
     buildConf("celeborn.serializer.deserialization.filter.enabled")
       .categories("security")
       .version("0.7.0")
-      .doc("Whether to enable deserialization filter to prevent deserialization attacks. " +
-        "When enabled, only classes from allowed packages can be deserialized. " +
-        "This is a critical security feature to prevent Remote Code Execution (RCE) attacks.")
+      .doc("Enable the configured package and resource filters for Java deserialization. " +
+        "RPC always checks Java serialization descriptors against its protocol types, " +
+        "even when this option is disabled.")
       .booleanConf
       .createWithDefault(true)
 
@@ -6684,10 +6684,9 @@ object CelebornConf extends Logging {
     buildConf("celeborn.serializer.deserialization.filter.allowedPackages")
       .categories("security")
       .version("0.7.0")
-      .doc("Comma-separated list of package prefixes allowed for deserialization. " +
-        "Classes from these packages will be allowed to be deserialized. " +
-        "Use with caution - adding packages may expose the system to deserialization attacks. " +
-        "Must match DEFAULT_ALLOWED_PACKAGES in JavaDeserializerFilter.")
+      .doc("Comma-separated list of package prefixes allowed for Java deserialization. " +
+        "For RPC this can further restrict the protocol types. Adding prefixes cannot " +
+        "enable additional RPC types.")
       .stringConf
       .createWithDefault(
         "java.," +
