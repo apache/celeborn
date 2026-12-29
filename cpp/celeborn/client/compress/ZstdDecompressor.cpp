@@ -16,7 +16,6 @@
  */
 
 #include "celeborn/client/compress/ZstdDecompressor.h"
-#include <zlib.h>
 #include <zstd.h>
 #include <cstring>
 #include <iostream>
@@ -61,10 +60,10 @@ int ZstdDecompressor::decompress(const uint8_t* src, uint8_t* dst, int dstOff) {
           std::to_string(compressionMethod));
   }
 
-  uLong actualCheck = crc32(0L, Z_NULL, 0);
-  actualCheck = crc32(actualCheck, dstPtr, originalLen);
+  const uint32_t actualCheck =
+      computeCrc32(dstPtr, static_cast<size_t>(originalLen));
 
-  if (static_cast<uint32_t>(actualCheck) != expectedCheck) {
+  if (static_cast<uint32_t>(expectedCheck) != actualCheck) {
     CELEBORN_FAIL(
         std::string("Checksum mismatch! Expected: ") +
         std::to_string(expectedCheck) +
