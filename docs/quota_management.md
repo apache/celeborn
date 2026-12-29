@@ -24,7 +24,7 @@ and providing a system-level default quota for users without a specific named qu
 This feature ensures control and customization in managing system quotas.
 
 When `celeborn.quota.enabled` is set to true, the `Master` enforces quota limits using the `QuotaManager`.
-Similarly, if this setting is enabled on the client side, the `LifecycleManager` will ask the `Master` to 
+Similarly, if this setting is enabled on the client side, the `LifecycleManager` will ask the `Master` to
 verify whether the current user has sufficient quota before shuffle registration.
 Should there be insufficient quota, the `LifecycleManager` will revert to using Spark's default shuffle service.
 
@@ -49,14 +49,23 @@ utilization = shuffle bytes on local disks / (shuffle bytes on local disks + usa
 The sums cover all registered workers with the tag, including workers that are excluded because their disks
 are full. Usable space already accounts for the configured disk capacity and reserved space.
 
+Worker tag quotas take effect only when both of the following are enabled (both default to `false`):
+
+- `celeborn.tags.enabled`: Must be `true` so that worker tags are active. See [worker tags](worker_tags.md).
+- `celeborn.quota.tag.enabled`: Whether to enable worker tag-level quota. Only takes effect when `celeborn.tags.enabled` is `true`.
+
+Without both set to `true`, threshold configs alone leave tag quota checks disabled.
+
 - `celeborn.quota.tag.diskUtilizationThreshold`: Default threshold for every tag, in (0, 1]. The default value `1.0` means no limit.
 - `celeborn.quota.tag.<tag>.diskUtilizationThreshold`: Threshold for a single tag, which overrides the default.
 
-Both are system level dynamic configurations. For example, to set the threshold of all tags to 90% and `env=production` to 80%:
+The threshold configs are system level dynamic configurations. For example, to enable tag quotas, set the
+threshold of all tags to 90% and `env=production` to 80%:
 
 ```yaml
 -  level: SYSTEM
    config:
+     celeborn.quota.tag.enabled: true
      celeborn.quota.tag.diskUtilizationThreshold: 0.9
      celeborn.quota.tag.env=production.diskUtilizationThreshold: 0.8
    tags:
@@ -64,6 +73,9 @@ Both are system level dynamic configurations. For example, to set the threshold 
        - 'host1:1111:1112:1113:1114'
        - 'host2:2221:2222:2223:2224'
 ```
+
+Also set `celeborn.tags.enabled=true` in the Master static configuration. Following only the YAML thresholds
+above, without both enable flags, silently leaves tag quota checks disabled.
 
 When the utilization of a tag reaches its threshold, the `Master` marks the quota of the tag as exceeded and
 logs a warning. It does not reject or interrupt applications yet.
