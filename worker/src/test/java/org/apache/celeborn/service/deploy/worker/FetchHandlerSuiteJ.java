@@ -17,6 +17,7 @@
 
 package org.apache.celeborn.service.deploy.worker;
 
+import static org.apache.celeborn.common.util.JavaUtils.getLocalHost;
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
@@ -25,12 +26,18 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.base.Throwables;
 import io.netty.channel.Channel;
@@ -46,9 +53,13 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.DiskFileInfo;
 import org.apache.celeborn.common.meta.FileInfo;
+import org.apache.celeborn.common.network.TransportContext;
+import org.apache.celeborn.common.network.buffer.ManagedBuffer;
 import org.apache.celeborn.common.network.buffer.NioManagedBuffer;
+import org.apache.celeborn.common.network.client.ChunkReceivedCallback;
 import org.apache.celeborn.common.network.client.RpcResponseCallback;
 import org.apache.celeborn.common.network.client.TransportClient;
+import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.client.TransportResponseHandler;
 import org.apache.celeborn.common.network.protocol.ChunkFetchFailure;
 import org.apache.celeborn.common.network.protocol.ChunkFetchSuccess;
@@ -61,6 +72,8 @@ import org.apache.celeborn.common.network.protocol.RpcResponse;
 import org.apache.celeborn.common.network.protocol.StreamHandle;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.network.server.TransportRequestHandler;
+import org.apache.celeborn.common.network.server.TransportServer;
+import org.apache.celeborn.common.network.ssl.SslSampleConfigs;
 import org.apache.celeborn.common.network.util.TransportConf;
 import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
@@ -71,6 +84,7 @@ import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.protocol.TransportModuleConstants;
 import org.apache.celeborn.common.unsafe.Platform;
+import org.apache.celeborn.common.util.CelebornExitKind;
 import org.apache.celeborn.common.util.JavaUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager;
@@ -197,6 +211,39 @@ public class FetchHandlerSuiteJ {
       fetchChunkAndCheck(client, channel, fetchHandler, streamHandler);
     } finally {
       cleanup(fileInfo);
+    }
+  }
+
+  @Test
+  public void rejectedLocalReadDoesNotPinTheOriginalFile() throws IOException {
+    Path root = Files.createTempDirectory("local-open");
+    Path file = Files.createDirectories(root.resolve("dummyShuffleKey/123")).resolve(fileName);
+    Files.createSymbolicLink(file, Files.createFile(root.resolve("other")));
+    DiskFileInfo info = new DiskFileInfo(file.toFile(), userIdentifier, conf);
+    info.setLocalStorageRoot(root);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    FetchHandler handler = mockFetchHandler(info);
+    try {
+      TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+      PbOpenStream request =
+          PbOpenStream.newBuilder()
+              .setShuffleKey(shuffleKey)
+              .setFileName(fileName)
+              .setEndIndex(Integer.MAX_VALUE)
+              .setReadLocalShuffle(true)
+              .build();
+      ByteBuffer body =
+          new TransportMessage(MessageType.OPEN_STREAM, request.toByteArray()).toByteBuffer();
+      handler.receive(
+          client,
+          new RpcRequest(dummyRequestId, new NioManagedBuffer(body)),
+          createRpcResponseCallback(channel));
+      assertTrue(channel.readOutbound() instanceof RpcFailure);
+      assertTrue(info.isStreamsEmpty());
+    } finally {
+      handler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      channel.finishAndReleaseAll();
+      JavaUtils.deleteRecursively(root.toFile());
     }
   }
 
@@ -380,6 +427,186 @@ public class FetchHandlerSuiteJ {
     ChunkFetchFailure chunkFetchFailure = channel.readOutbound();
     assertEquals(unregisteredStreamId, chunkFetchFailure.streamChunkSlice.streamId);
     assertTrue(chunkFetchFailure.errorString.contains("not registered"));
+  }
+
+  @Test
+  public void testFetchTruncatedChunkOverSslClosesChannel() throws Exception {
+    File truncatedFile = File.createTempFile("celeborn-truncated", ".data");
+    File healthyFile = File.createTempFile("celeborn-healthy", ".data");
+    TransportContext transportContext = null;
+    TransportServer server = null;
+    TransportClientFactory clientFactory = null;
+    try {
+      Files.write(truncatedFile.toPath(), "abcd".getBytes(StandardCharsets.UTF_8));
+      byte[] healthyBytes = "XYZ".getBytes(StandardCharsets.UTF_8);
+      Files.write(healthyFile.toPath(), healthyBytes);
+
+      CelebornConf sslConf = new CelebornConf();
+      SslSampleConfigs.createDefaultConfigMapForModule(TransportModuleConstants.FETCH_MODULE)
+          .forEach(sslConf::set);
+      TransportConf transportConf =
+          Utils.fromCelebornConf(sslConf, TransportModuleConstants.FETCH_MODULE, 4);
+
+      DiskFileInfo truncatedFileInfo = new DiskFileInfo(truncatedFile, userIdentifier, sslConf);
+      truncatedFileInfo.getReduceFileMeta().addChunkOffset(36L);
+      truncatedFileInfo.updateBytesFlushed(36L);
+
+      DiskFileInfo healthyFileInfo = new DiskFileInfo(healthyFile, userIdentifier, sslConf);
+      healthyFileInfo.getReduceFileMeta().addChunkOffset(healthyBytes.length);
+      healthyFileInfo.updateBytesFlushed(healthyBytes.length);
+
+      WorkerSource workerSource = mock(WorkerSource.class);
+      FetchHandler fetchHandler0 = new FetchHandler(sslConf, transportConf, workerSource);
+      Worker worker = mock(Worker.class);
+      PartitionFilesSorter partitionFilesSorter =
+          new PartitionFilesSorter(MemoryManager.instance(), sslConf, workerSource);
+      StorageManager storageManager = mock(StorageManager.class);
+      Mockito.doReturn(storageManager).when(worker).storageManager();
+      Mockito.doReturn(workerSource).when(worker).workerSource();
+      Mockito.doReturn(partitionFilesSorter).when(worker).partitionsSorter();
+      fetchHandler0.init(worker);
+      FetchHandler fetchHandler = spy(fetchHandler0);
+      Mockito.doReturn(true).when(fetchHandler).checkRegistered();
+      Mockito.doReturn(truncatedFileInfo)
+          .when(fetchHandler)
+          .getRawFileInfo(shuffleKey, "truncatedFile");
+      Mockito.doReturn(healthyFileInfo)
+          .when(fetchHandler)
+          .getRawFileInfo(shuffleKey, "healthyFile");
+
+      transportContext = new TransportContext(transportConf, fetchHandler);
+      server = transportContext.createServer();
+      clientFactory = transportContext.createClientFactory();
+
+      TransportClient client = clientFactory.createClient(getLocalHost(), server.getPort());
+      PbStreamHandler truncatedStream = openStreamOverRpc(client, "truncatedFile");
+      PbStreamHandler healthyStream = openStreamOverRpc(client, "healthyFile");
+
+      CountDownLatch bothDone = new CountDownLatch(2);
+      AtomicReference<Throwable> truncatedError = new AtomicReference<>();
+      AtomicReference<byte[]> truncatedData = new AtomicReference<>();
+      AtomicReference<Throwable> pipelinedError = new AtomicReference<>();
+
+      client.fetchChunk(
+          truncatedStream.getStreamId(),
+          0,
+          5000,
+          new ChunkReceivedCallback() {
+            @Override
+            public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
+              try {
+                byte[] bytes = new byte[(int) buffer.size()];
+                buffer.nioByteBuffer().get(bytes);
+                truncatedData.set(bytes);
+              } catch (IOException e) {
+                truncatedError.set(e);
+              } finally {
+                bothDone.countDown();
+              }
+            }
+
+            @Override
+            public void onFailure(int chunkIndex, Throwable e) {
+              truncatedError.set(e);
+              bothDone.countDown();
+            }
+          });
+      client.fetchChunk(
+          healthyStream.getStreamId(),
+          0,
+          5000,
+          new ChunkReceivedCallback() {
+            @Override
+            public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
+              bothDone.countDown();
+            }
+
+            @Override
+            public void onFailure(int chunkIndex, Throwable e) {
+              pipelinedError.set(e);
+              bothDone.countDown();
+            }
+          });
+
+      assertTrue(
+          "Timed out waiting for truncated TLS fetch to fail", bothDone.await(5, TimeUnit.SECONDS));
+      assertNull(
+          "Truncated chunk must not succeed with bytes from next response", truncatedData.get());
+      assertNotNull(truncatedError.get());
+      assertNotNull(pipelinedError.get());
+      assertFalse(client.isActive());
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (fetchHandler.chunkStreamManager().chunksBeingTransferred() != 0
+          && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertEquals(0, fetchHandler.chunkStreamManager().chunksBeingTransferred());
+
+      TransportClient nextClient = clientFactory.createClient(getLocalHost(), server.getPort());
+      CountDownLatch healthyDone = new CountDownLatch(1);
+      AtomicReference<byte[]> healthyData = new AtomicReference<>();
+      AtomicReference<Throwable> healthyError = new AtomicReference<>();
+      nextClient.fetchChunk(
+          healthyStream.getStreamId(),
+          0,
+          5000,
+          new ChunkReceivedCallback() {
+            @Override
+            public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
+              try {
+                byte[] bytes = new byte[(int) buffer.size()];
+                buffer.nioByteBuffer().get(bytes);
+                healthyData.set(bytes);
+              } catch (IOException e) {
+                healthyError.set(e);
+              } finally {
+                healthyDone.countDown();
+              }
+            }
+
+            @Override
+            public void onFailure(int chunkIndex, Throwable e) {
+              healthyError.set(e);
+              healthyDone.countDown();
+            }
+          });
+
+      assertTrue(
+          "Timed out fetching healthy chunk on new connection",
+          healthyDone.await(5, TimeUnit.SECONDS));
+      assertNull(healthyError.get());
+      assertArrayEquals(healthyBytes, healthyData.get());
+      nextClient.close();
+    } finally {
+      if (clientFactory != null) {
+        clientFactory.close();
+      }
+      if (server != null) {
+        server.close();
+      }
+      if (transportContext != null) {
+        transportContext.close();
+      }
+      JavaUtils.deleteRecursively(truncatedFile);
+      JavaUtils.deleteRecursively(healthyFile);
+    }
+  }
+
+  private PbStreamHandler openStreamOverRpc(TransportClient client, String name)
+      throws IOException {
+    ByteBuffer openStreamByteBuffer =
+        new TransportMessage(
+                MessageType.OPEN_STREAM,
+                PbOpenStream.newBuilder()
+                    .setShuffleKey(shuffleKey)
+                    .setFileName(name)
+                    .setStartIndex(0)
+                    .setEndIndex(Integer.MAX_VALUE)
+                    .build()
+                    .toByteArray())
+            .toByteBuffer();
+    ByteBuffer response = client.sendRpcSync(openStreamByteBuffer, 5000);
+    return TransportMessage.fromByteBuffer(response).getParsedPayload();
   }
 
   private FetchHandler mockFetchHandler(FileInfo fileInfo) {

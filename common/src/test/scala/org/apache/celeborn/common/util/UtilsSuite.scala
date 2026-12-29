@@ -302,6 +302,22 @@ class UtilsSuite extends CelebornFunSuite {
     assert(resp.getMessage == respTrans.getMessage)
   }
 
+  test("route a Curvine URI through the HDFS tier and forward Hadoop settings") {
+    val dir = "cv://analytics/celeborn"
+    val conf = new CelebornConf(false)
+      .set("celeborn.storage.availableTypes", "HDFS")
+      .set("celeborn.storage.hdfs.dir", dir)
+      .set("celeborn.hadoop.fs.cv.impl", "io.curvine.CurvineFileSystem")
+      .set("celeborn.hadoop.fs.cv.analytics.master_addrs", "curvine-master:8995")
+
+    assert(conf.remoteStorageDirs == Some(Set(StorageInfo.Type.HDFS -> dir)))
+    val uri = java.net.URI.create(conf.hdfsDir)
+    val prefix = s"fs.${uri.getScheme}"
+    val hadoopConf = CelebornHadoopUtils.newConfiguration(conf)
+    assert(hadoopConf.get(s"$prefix.impl") == "io.curvine.CurvineFileSystem")
+    assert(hadoopConf.get(s"$prefix.${uri.getAuthority}.master_addrs") == "curvine-master:8995")
+  }
+
   test("validate HDFS compatible fs path") {
     val hdfsPath = "hdfs://xxx:9000/xxxx/xx-xx/x-x-x"
     val simpleHdfsPath = "hdfs:///xxxx/xx-xx/x-x-x"

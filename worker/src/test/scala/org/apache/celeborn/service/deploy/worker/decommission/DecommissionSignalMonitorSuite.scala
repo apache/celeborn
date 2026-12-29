@@ -40,7 +40,7 @@ import org.apache.celeborn.common.protocol.PbWorkerStatus.State
 import org.apache.celeborn.common.protocol.WorkerEventType
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.util.JavaUtils
-import org.apache.celeborn.service.deploy.worker.{Worker, WorkerStatusManager}
+import org.apache.celeborn.service.deploy.worker.{Controller, Worker, WorkerSource, WorkerStatusManager}
 import org.apache.celeborn.service.deploy.worker.storage.StorageManager
 
 class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach {
@@ -64,6 +64,7 @@ class DecommissionSignalMonitorSuite extends AnyFunSuite with BeforeAndAfterEach
       JavaUtils.newConcurrentHashMap[UserIdentifier, ResourceConsumption])
     when(storageManager.shuffleKeySet()).thenReturn(Sets.newHashSet("shuffle"))
     when(worker.storageManager).thenReturn(storageManager)
+    when(worker.controller).thenReturn(new Controller(null, conf, null, new WorkerSource(conf)))
     when(worker.shutdown).thenReturn(new AtomicBoolean())
     when(worker.workerInfo).thenReturn(workerInfo)
     statusManager = new WorkerStatusManager(conf)

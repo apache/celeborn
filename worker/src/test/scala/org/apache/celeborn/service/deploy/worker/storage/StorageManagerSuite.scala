@@ -19,7 +19,7 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.{lang, util}
 import java.io.{File, IOException}
-import java.nio.ByteBuffer
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.{ClosedByInterruptException, ClosedChannelException, FileChannel}
 import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException}
 import java.nio.file.attribute.{BasicFileAttributes, FileTime}
@@ -46,15 +46,16 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{WORKER_DISK_MONITOR_ENABLED, WORKER_DISK_RESERVE_RATIO, WORKER_DISK_RESERVE_SIZE, WORKER_GRACEFUL_SHUTDOWN_ENABLED, WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL, WORKER_STORAGE_DIRS, WORKER_STORAGE_EXPIRE_DIR_TIMEOUT}
 import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
+import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, DiskStatus, MapFileMeta, MemoryFileInfo, ReduceFileMeta, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.source.Role
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, PbRegionStart, PbSegmentStart, PbWorkerStatus, StorageInfo, TransportModuleConstants, WorkerEventType}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, DestroyWorkerSlotsResponse, ReserveSlots, ReserveSlotsResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.{RpcCallContext, RpcEnv}
 import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
-import org.apache.celeborn.service.deploy.worker.{Controller, WorkerSource, WorkingPartition}
+import org.apache.celeborn.service.deploy.worker.{Controller, Worker, WorkerSource, WorkerStatusManager, WorkingPartition}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
+import org.apache.celeborn.service.deploy.worker.shuffledb.DB
 
 trait MockitoHelper extends MockitoSugar {
   def doReturn(toBeReturned: Any): Stubber = {
@@ -86,6 +87,17 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     assert(storageManager.shuffleKeySet().asScala == Set("app-1-0"))
   }
 
+  // Recovery fixtures include legacy or malformed entries that a live writer cannot register.
+  private def seedCheckpoint(
+      manager: StorageManager,
+      key: String,
+      name: String,
+      file: DiskFileInfo): Unit = {
+    manager.committedFileInfos.computeIfAbsent(
+      key,
+      _ => JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()).put(name, file)
+  }
+
   test("restoring a legacy application retires its checkpoint without deleting its files") {
     val root = Files.createTempDirectory("legacy-application-recovery")
     val recoveryDir = Files.createDirectory(root.resolve("recovery"))
@@ -110,7 +122,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           PartitionType.REDUCE,
           partitionSplitEnabled = false)
         manager.notifyFileInfoCommitted("app-1", "0-0-0", valid)
-        manager.notifyFileInfoCommitted(
+        seedCheckpoint(
+          manager,
           "legacy:batch-1",
           "0-0-0",
           new DiskFileInfo(legacyFile.toFile, user, conf))
@@ -145,6 +158,335 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(recovered.getFileInfo("app-1", "1-0-0") == null)
       } finally recovered.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
     } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("restart only restores files matching the configured root, shuffle and partition") {
+    val root = Files.createTempDirectory("shuffle-path-recovery")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(
+        WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH,
+        Files.createDirectory(root.resolve("db")).toString)
+    val user = UserIdentifier("tenant", "user")
+    def withWorker(run: StorageManager => Unit): Unit = {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      try run(manager)
+      finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+    try {
+      val outside = Files.createDirectories(root.resolve("old/app/1"))
+      val original = Files.write(outside.resolve("0-0-0"), Array[Byte](42))
+      withWorker { manager =>
+        val work = manager.localDisksSnapshot().head.dirs.head.toPath
+        val dir = Files.createDirectories(work.resolve("app/1"))
+        def record(id: Int, info: DiskFileInfo): Unit =
+          seedCheckpoint(manager, "app-1", s"$id-0-0", info)
+        def local(path: java.nio.file.Path): DiskFileInfo =
+          new DiskFileInfo(path.toFile, user, conf)
+
+        record(0, local(original))
+        val data = Files.createFile(dir.resolve("1-0-0"))
+        record(1, local(data))
+        record(2, local(data))
+        record(3, local(Files.createSymbolicLink(dir.resolve("3-0-0"), original)))
+        record(
+          4,
+          local(Files.createFile(Files.createDirectory(work.resolve("app/2")).resolve("4-0-0"))))
+        val linked = Files.createSymbolicLink(work.resolve("app/3"), outside)
+        seedCheckpoint(manager, "app-3", "0-0-0", local(linked.resolve("0-0-0")))
+        seedCheckpoint(manager, "app-1", "../1/1-0-0", local(data))
+        seedCheckpoint(
+          manager,
+          "dfs-1",
+          "0-0-0",
+          new DiskFileInfo(
+            user,
+            false,
+            new ReduceFileMeta(1024),
+            "hdfs://old/dfs/1/0-0-0",
+            StorageInfo.Type.HDFS))
+
+        for (id <- Seq(5, 6, 9)) {
+          val info = local(dir.resolve(s"$id-0-0"))
+          Files.write(new File(info.getSortedPath).toPath, Array[Byte](42))
+          info.updateBytesFlushed(if (id == 9) 2L else 1L)
+          if (id != 6) {
+            val index = ByteBuffer.allocate(24).putInt(0).putInt(1).putLong(0L).putLong(1L)
+            Files.write(new File(info.getIndexPath).toPath, index.array())
+          }
+          record(id, info)
+        }
+        for (id <- Seq(7, 8)) {
+          val path = Files.createFile(dir.resolve(s"$id-0-0"))
+          val info = new DiskFileInfo(user, new MapFileMeta(), path.toString)
+          val index = new File(info.getIndexPath).toPath
+          if (id == 7) Files.createFile(index)
+          else Files.createSymbolicLink(index, original)
+          record(id, info)
+        }
+        val truncated = local(Files.write(dir.resolve("10-0-0"), Array[Byte](42)))
+        truncated.updateBytesFlushed(2L)
+        record(10, truncated)
+        val extended = new DiskFileInfo(user, new MapFileMeta(), dir.resolve("11-0-0").toString)
+        Files.write(extended.getFile.toPath, Array[Byte](42))
+        Files.createFile(new File(extended.getIndexPath).toPath)
+        record(11, extended)
+      }
+
+      // Saving a second checkpoint must not reintroduce skipped files.
+      for (_ <- 1 to 2) withWorker { manager =>
+        assert(manager.shuffleKeySet().asScala == Set("app-1"))
+        val files = manager.committedFileInfos.get("app-1")
+        assert(files.keySet().asScala == Set("1-0-0", "5-0-0", "7-0-0"))
+        assert(manager.getFileInfo("app-1", "0-0-0") == null)
+        assert(manager.getFileInfo("app-1", "10-0-0") == null)
+        assert(manager.getFileInfo("app-1", "11-0-0") == null)
+        val recovered = manager.getFileInfo("app-1", "5-0-0")
+        assert(!recovered.addStream(1L))
+        // The sorter's own checkpoint can be absent even when its two outputs survived.
+        val sorter =
+          new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+        try {
+          val sorted = sorter.getSortedFileInfo("app-1", "5-0-0", recovered, 0, Int.MaxValue)
+          assert(sorted.getReduceFileMeta.getLastChunkOffset == 1L)
+          assert(
+            Files.readAllBytes(new File(sorted.getFilePath).toPath).sameElements(Array[Byte](42)))
+        } finally sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        assert(Files.readAllBytes(original).sameElements(Array[Byte](42)))
+      }
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("an unavailable local directory keeps its checkpoint until read or expiry") {
+    val root = Files.createTempDirectory("unavailable-shuffle-recovery")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    def withWorker(run: StorageManager => Unit): Unit = {
+      val manager = new StorageManager(conf, new WorkerSource(conf))
+      try run(manager)
+      finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    }
+    val work = root.resolve("data").resolve(conf.workerWorkingDir)
+    val offline = root.resolve("offline")
+    val name = "0-0-0"
+    try {
+      withWorker { manager =>
+        for (app <- Seq("live", "late", "expired")) {
+          val file = Files.createDirectories(work.resolve(app).resolve("1")).resolve(name)
+          Files.write(file, Array[Byte](42))
+          val info = new DiskFileInfo(file.toFile, UserIdentifier("tenant", "user"), conf)
+          info.updateBytesFlushed(1L)
+          seedCheckpoint(manager, s"$app-1", name, info)
+        }
+      }
+      Files.move(work, offline)
+      withWorker { manager =>
+        assert(manager.getFileInfo("live-1", name) == null)
+        assert(manager.shuffleKeySet().asScala == Set("live-1", "late-1", "expired-1"))
+        manager.cleanupExpiredShuffleKey(new util.HashSet[String](Set("expired-1").asJava))
+        Files.createDirectories(work)
+        Files.createSymbolicLink(work.resolve("live"), offline.resolve("live"))
+        assert(manager.getFileInfo("live-1", name) == null)
+        Files.delete(work.resolve("live"))
+        Files.move(offline.resolve("live"), work.resolve("live"))
+        val data = work.resolve("live").resolve("1").resolve(name)
+        Files.write(data, Array.empty[Byte])
+        assert(manager.getFileInfo("live-1", name) == null)
+        Files.write(data, Array[Byte](42))
+        val live = manager.getFileInfo("live-1", name)
+        assert(Files.readAllBytes(new File(live.getFilePath).toPath).sameElements(Array[Byte](42)))
+        assert(manager.getFileInfo("late-1", name) == null)
+      }
+      Files.move(offline.resolve("late"), work.resolve("late"))
+      withWorker { manager =>
+        assert(manager.getFileInfo("late-1", name).getFileLength == 1L)
+        assert(manager.getFileInfo("expired-1", name) == null)
+        assert(!manager.shuffleKeySet().contains("expired-1"))
+      }
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("a working directory that cannot be listed does not prevent recovery on other disks") {
+    val root = Files.createTempDirectory("unreadable-working-directory")
+    val good = root.resolve("good")
+    val bad = root.resolve("bad")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(good.toString, bad.toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    val work = bad.resolve(conf.workerWorkingDir)
+    try {
+      val first = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        val dir = Files.createDirectories(good.resolve(conf.workerWorkingDir).resolve("app/1"))
+        val file = Files.createFile(dir.resolve("0-0-0"))
+        val info = new DiskFileInfo(file.toFile, UserIdentifier("tenant", "user"), conf)
+        seedCheckpoint(first, "app-1", "0-0-0", info)
+      } finally first.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      // A non-directory makes listFiles return null even when the test runs as root.
+      Files.createDirectories(work.getParent)
+      Files.createFile(work)
+      for (_ <- 1 to 2) {
+        val restarted = new StorageManager(conf, new WorkerSource(conf))
+        try assert(restarted.getFileInfo("app-1", "0-0-0") != null)
+        finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        Files.deleteIfExists(work)
+      }
+    } finally JavaUtils.deleteRecursively(root.toFile)
+  }
+
+  test("a reused REDUCE file name cannot reuse sorted data or indexes across a restart") {
+    val root = Files.createTempDirectory("reused-reduce-file")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    val initialize = MemoryManager.instance() == null
+    def withWorker(run: (StorageManager, PartitionFilesSorter) => Unit): Unit = {
+      val source = new WorkerSource(conf)
+      val manager = new StorageManager(conf, source)
+      manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+      if (MemoryManager.instance() == null) MemoryManager.initialize(conf, manager, null)
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, source)
+      try run(manager, sorter)
+      finally {
+        sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      }
+    }
+    def write(manager: StorageManager, id: Int, value: Byte): Unit = {
+      val writer = localWriter(manager, "app", PartitionType.REDUCE, id = id)
+      // Keep the same length but move the start of map 1 from byte 0 to byte 17.
+      for (map <- Seq(if (value == 41) 1 else 0, 1)) {
+        val bytes = ByteBuffer.allocate(17).order(ByteOrder.nativeOrder())
+          .putInt(map).putInt(0).putInt(0).putInt(1).put(value)
+        val data = Unpooled.wrappedBuffer(bytes.array())
+        assert(writer.tryIncrementPendingWrites())
+        try writer.write(data)
+        finally data.release()
+      }
+      assert(writer.close() == 34)
+    }
+    def check(manager: StorageManager, sorter: PartitionFilesSorter, id: Int, value: Byte): Unit = {
+      val name = s"$id-0-0"
+      val info = manager.getFileInfo("app-1", name).asInstanceOf[DiskFileInfo]
+      val range = sorter.getSortedFileInfo("app-1", name, info, 1, 2)
+      val work = root.resolve("data").resolve(conf.workerWorkingDir)
+      assert(info.getLocalStorageRoot == work)
+      assert(range.asInstanceOf[DiskFileInfo].getLocalStorageRoot == work)
+      assert(Files.readAllBytes(new File(range.getFilePath).toPath).last == value)
+      val start = if (value == 41) 0L else 17L
+      assert(range.getReduceFileMeta.getChunkOffsets.asScala == Seq(start, 34L))
+      Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+        assert(!info.getFile.exists())
+      }
+    }
+    try {
+      withWorker { (manager, sorter) =>
+        for (id <- 0 to 1) {
+          write(manager, id, 41)
+          check(manager, sorter, id, 41)
+          manager.cleanFile("app-1", s"$id-0-0")
+          write(manager, id, 42)
+        }
+        check(manager, sorter, 0, 42)
+      }
+      withWorker { (manager, sorter) =>
+        // The second replacement has never been sorted by this or the previous Worker.
+        check(manager, sorter, 1, 42)
+        check(manager, sorter, 0, 42)
+      }
+    } finally {
+      if (initialize && MemoryManager.instance() != null) {
+        MemoryManager.instance().close()
+        MemoryManager.reset()
+      }
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
+  test("a MAP reader checks both files below the reserved working directory") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val (_, info, dir) = manager.createDiskFile(
+        genPartitionLocation(1, Array(0L)),
+        "map",
+        1,
+        "0-1-0",
+        UserIdentifier("tenant", "user"),
+        PartitionType.MAP,
+        partitionSplitEnabled = false)
+      assert(info.getLocalStorageRoot == dir.toPath)
+      val pool = new ConcurrentHashMap[String, java.util.concurrent.ExecutorService]()
+      def open() = new MapPartitionData(1, 2, pool, 1, info, _ => (), 1)
+      try {
+        val index = new File(info.getIndexPath).toPath
+        Files.createFile(index)
+        open().close()
+        val moved = Files.move(index, dir.toPath.resolve("saved-index"))
+        Files.createSymbolicLink(index, moved)
+        intercept[IOException](open())
+        Files.delete(index)
+        Files.move(moved, index)
+        val path = info.getFile.toPath
+        Files.createSymbolicLink(path, Files.move(path, dir.toPath.resolve("saved-data")))
+        intercept[IOException](open())
+      } finally pool.values().asScala.foreach(_.shutdownNow())
+    }
+  }
+
+  test("a recovered sorted index must cover the whole file before serving any map range") {
+    val root = Files.createTempDirectory("recovered-sorted-index")
+    val conf = new CelebornConf()
+    val source = new WorkerSource(conf)
+    val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, source)
+    try {
+      val path = Files.createDirectories(root.resolve("app/1")).resolve("0-0-0")
+      val info = new DiskFileInfo(path.toFile, UserIdentifier("tenant", "user"), conf)
+      info.updateBytesFlushed(36L)
+      Files.write(new File(info.getSortedPath).toPath, new Array[Byte](36))
+      val index = new File(info.getIndexPath).toPath
+      def entry(map: Int, offset: Long, length: Long): Array[Byte] =
+        ByteBuffer.allocate(24).putInt(map).putInt(1).putLong(offset).putLong(length).array()
+      def read(start: Int, end: Int) =
+        sorter.getSortedFileInfo("app-1", "0-0-0", info, start, end).getReduceFileMeta
+
+      // The index ends on a complete record, so parsing alone cannot detect the missing map.
+      val first = entry(0, 0, 18)
+      Files.write(index, first)
+      LocalShuffleFileOperations.checkRecoveredFile(root, info)
+      intercept[IOException](read(0, Int.MaxValue))
+      intercept[IOException](read(1, 2))
+      Files.write(index, first ++ entry(1, 17, 18))
+      intercept[IOException](read(0, 1))
+
+      // A valid index can be replaced between recovery and the first successful range read.
+      info.setLocalStorageRoot(root)
+      val saved = Files.write(root.resolve("saved-index"), entry(1, 18, 18) ++ first)
+      Files.delete(index)
+      Files.createSymbolicLink(index, saved)
+      intercept[IOException](read(0, 1))
+      Files.delete(index)
+      // Index entries need not be serialized in map order. Failed loads must not be cached.
+      Files.move(saved, index)
+      assert(read(1, 2).getChunkOffsets.asScala == Seq(18L, 36L))
+      assert(read(0, Int.MaxValue).getChunkOffsets.asScala == Seq(0L, 36L))
+    } finally {
+      sorter.close(CelebornExitKind.WORKER_DECOMMISSION)
+      source.destroy()
+      JavaUtils.deleteRecursively(root.toFile)
+    }
   }
 
   test("a second graceful restart recovers only successfully committed memory evictions") {
@@ -235,6 +577,100 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("a failed replacement checkpoint does not interrupt expiry of the batch") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) {
+      (storageManager, _, _) =>
+        val manager = spy(storageManager)
+        val db = mock[DB]
+        Mockito.doThrow(new RuntimeException("checkpoint write failed"))
+          .when(db).put(any[Array[Byte]], any[Array[Byte]], any[Boolean])
+        val field = classOf[StorageManager].getDeclaredField("db")
+        field.setAccessible(true)
+        field.set(manager, db)
+
+        val old = localWriter(manager, "app", PartitionType.REDUCE)
+        old.close()
+        manager.memoryFileInfos.put("app-1", new ConcurrentHashMap[String, MemoryFileInfo]())
+        Mockito.doAnswer(new Answer[java.lang.Boolean] {
+          override def answer(invocation: InvocationOnMock): java.lang.Boolean = {
+            val result = invocation.callRealMethod().asInstanceOf[java.lang.Boolean]
+            localWriter(manager, "app", PartitionType.REDUCE, id = 1).close()
+            result
+          }
+        }).when(manager).cleanFileInternal(
+          "app-1",
+          old.getDiskFileInfo,
+          failOnHdfsDeleteError = false)
+
+        // Process the replacement before the other shuffle created by withDiskFile.
+        manager.cleanupExpiredShuffleKey(new util.LinkedHashSet(Seq("app-1", "app-1-0").asJava))
+        Mockito.verify(db).put(any[Array[Byte]], any[Array[Byte]], any[Boolean])
+        assert(manager.committedFileInfos.get("app-1").containsKey("1-0-0"))
+        assert(!manager.memoryFileInfos.containsKey("app-1"))
+        assert(manager.getFileInfo("app-1-0", "0-0-0") == null)
+    }
+  }
+
+  test("an expired shuffle cannot remove a new commit for the same shuffle key") {
+    val root = Files.createTempDirectory("shuffle-expiry-reuse")
+    val conf = new CelebornConf()
+      .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+      .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
+      .set(WORKER_DISK_MONITOR_ENABLED, false)
+      .set(WORKER_GRACEFUL_SHUTDOWN_ENABLED, true)
+      .set(WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH, root.resolve("db").toString)
+    val initialize = MemoryManager.instance() == null
+    val bytes = Array.fill[Byte](1024)(42)
+    try {
+      val manager = spy(new StorageManager(conf, new WorkerSource(conf)))
+      try {
+        manager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+        if (initialize) MemoryManager.initialize(conf, manager, null)
+        val old = localWriter(manager, "app", PartitionType.REDUCE)
+        assert(old.close() == 0)
+        val info = old.getDiskFileInfo
+        // Register a new writer after expiry detaches the old map but before cleanup returns.
+        Mockito.doAnswer(new Answer[java.lang.Boolean] {
+          override def answer(invocation: InvocationOnMock): java.lang.Boolean = {
+            val result = invocation.callRealMethod().asInstanceOf[java.lang.Boolean]
+            val writer = localWriter(manager, "app", PartitionType.REDUCE, id = 1)
+            val data = Unpooled.wrappedBuffer(bytes)
+            assert(writer.tryIncrementPendingWrites())
+            try writer.write(data)
+            finally data.release()
+            assert(writer.close() == bytes.length)
+            // A checkpoint of the replacement may already be durable when expiry resumes.
+            manager.saveAllCommittedFileInfosToDB()
+            result
+          }
+        }).when(manager).cleanFileInternal("app-1", info, failOnHdfsDeleteError = false)
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        val current = manager.getFileInfo("app-1", "1-0-0")
+        assert(current != null)
+        manager.notifyFileInfoCommitted("app-1", "0-0-0", info)
+        val committed = manager.committedFileInfos.get("app-1")
+        assert(committed.keySet().asScala == Set("1-0-0"))
+        assert(committed.get("1-0-0") eq current)
+        // Do not let the final shutdown flush repair an erroneously deleted DB entry.
+        manager.committedFileInfos.clear()
+      } finally manager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+
+      val restarted = new StorageManager(conf, new WorkerSource(conf))
+      try {
+        assert(restarted.getFileInfo("app-1", "0-0-0") == null)
+        val current = restarted.getFileInfo("app-1", "1-0-0").asInstanceOf[DiskFileInfo]
+        assert(current != null)
+        assert(Files.readAllBytes(current.getFile.toPath).sameElements(bytes))
+      } finally restarted.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+    } finally {
+      if (initialize && MemoryManager.instance() != null) {
+        MemoryManager.instance().close()
+        MemoryManager.reset()
+      }
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
   test(
     "[CELEBORN-2495] cleanup should remove metadata committed while waiting for a writer to close") {
     withDiskFile(gracefulShutdown = true) { (storageManager, fileInfo, conf) =>
@@ -243,6 +679,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
       val cleanupStarted = new CountDownLatch(1)
       val finishClose = new CountDownLatch(1)
       val tier = mock[TierWriterBase]
+      when(tier.fileInfo).thenReturn(fileInfo)
       val policy = mock[StoragePolicy]
       val constructorManager = mock[StorageManager]
       when(constructorManager.storagePolicy).thenReturn(policy)
@@ -548,6 +985,59 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         }
       }
       intercept[IllegalArgumentException](manager.ensureS3DirectoryForShuffleKey("app/child", 1))
+    }
+  }
+
+  test("a failed local writer initialization leaves no writer in disk usage accounting") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      conf.set(CelebornConf.WORKER_COMMIT_FILES_FSYNC.key, "invalid")
+      val error = intercept[CelebornIOException] {
+        localWriter(manager, "retry", PartitionType.MAP)
+      }
+      assert(error.getCause.isInstanceOf[IllegalArgumentException])
+      manager.updateDiskInfos()
+      assert(manager.workingDirWriters.values().asScala.forall(_.isEmpty))
+
+      conf.set(CelebornConf.WORKER_COMMIT_FILES_FSYNC, false)
+      assert(localWriter(manager, "retry", PartitionType.MAP).close() == 0)
+    }
+  }
+
+  test("disk usage skips writers until their local tier is installed") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val disk = manager.localDisksSnapshot().head
+      disk.configuredUsableSpace = 4096L
+      val stats = spy(manager)
+      doReturn((1L << 40, 1L << 40)).when(stats).getFileSystemReportedSpace(any)
+      val samples = mutable.ArrayBuffer.empty[Long]
+      // Sample after registration, before construction or eviction installs the local tier.
+      manager.workingDirWriters.put(
+        disk.dirs.head,
+        new ConcurrentHashMap[String, PartitionDataWriter] {
+          override def put(path: String, writer: PartitionDataWriter): PartitionDataWriter = {
+            val previous = super.put(path, writer)
+            stats.updateDiskInfos()
+            samples += disk.actualUsableSpace
+            previous
+          }
+        })
+
+      def commit(writer: PartitionDataWriter): Unit = {
+        val data = Unpooled.wrappedBuffer(new Array[Byte](1024))
+        assert(writer.tryIncrementPendingWrites())
+        try writer.write(data)
+        finally data.release()
+        assert(writer.close() == 1024)
+      }
+      commit(localWriter(manager, "first", PartitionType.REDUCE))
+      val memory = withMemoryStorage {
+        localWriter(manager, "second", PartitionType.REDUCE, memory = true)
+      }
+      commit(memory)
+      memory.evict(false)
+      assert(samples == Seq(4096L, 3072L))
+      stats.updateDiskInfos()
+      assert(disk.actualUsableSpace == 2048L)
     }
   }
 
@@ -1061,6 +1551,27 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         resume.countDown()
         executor.shutdownNow()
       }
+    }
+  }
+
+  test("an interrupted flush does not stall another partition on the same queue") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      val first = localWriter(manager, "first", PartitionType.REDUCE)
+      val tier = localTier(first)
+      val flusher = tier.getFlusher()
+      // Advance the round-robin selection so both writers use the same queue.
+      (1 until flusher.threadCount).foreach(_ => flusher.getWorkerIndex)
+      val next = localWriter(manager, "next", PartitionType.REDUCE)
+      flushBlock(first) { Thread.currentThread().interrupt() }
+      flushBlock(next) {}
+      Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+        assert(first.getException.isInstanceOf[ClosedByInterruptException])
+        assert(tier.notifier.numPendingFlushes.get() == 0)
+        assert(localTier(next).notifier.numPendingFlushes.get() == 0)
+      }
+      assert(next.close() == 1024)
+      val bytes = Files.readAllBytes(next.getDiskFileInfo.getFile.toPath)
+      assert(bytes.sameElements(Array.fill[Byte](1024)(5)))
     }
   }
 
@@ -1843,6 +2354,243 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("individual release checks the committed data and MAP index independently") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (manager, _, _) =>
+      for (replaceData <- Seq(true, false)) {
+        val app = s"committed-$replaceData"
+        val writer = localWriter(manager, app, PartitionType.MAP)
+        val handler = writer.getMetaHandler.asInstanceOf[MapPartitionMetaHandler]
+        handler.pushDataHandShake(256, 32)
+        writeMapRegion(writer, handler, 0)
+        writer.handleEvents(PbRegionFinish.newBuilder().build())
+        assert(writer.close() > 0)
+        val info = writer.getDiskFileInfo
+        val file = info.getFile.toPath
+        val index = new File(info.getIndexPath).toPath
+        val (replaced, owned) = if (replaceData) (file, index) else (index, file)
+        Files.move(replaced, replaced.resolveSibling("original"))
+        val bytes = Array[Byte](4, 5, 6)
+        Files.write(replaced, bytes)
+        val sorted = Files.write(new File(info.getSortedPath).toPath, bytes)
+        manager.cleanFile(s"$app-1", file.getFileName.toString)
+        assert(!Files.exists(owned))
+        assert(Files.readAllBytes(replaced).sameElements(bytes))
+        assert(Files.readAllBytes(sorted).sameElements(bytes))
+        assert(manager.getFileInfo(s"$app-1", file.getFileName.toString) == null)
+      }
+    }
+  }
+
+  test("a busy directory does not block adding or canceling other shuffle cleanup tasks") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+      val cleaner = sorter.cleaner
+      val executor = Executors.newSingleThreadExecutor()
+      val deleting = new CountDownLatch(1)
+      def committed(app: String): LocalFileReservation = {
+        val writer = localWriter(manager, app, PartitionType.REDUCE)
+        writer.close()
+        writer.getDiskFileInfo.asInstanceOf[LocalFileReservation]
+      }
+      try {
+        val busy = committed("busy")
+        val expired = committed("expired")
+        val other = committed("other")
+        busy.withCleanup {
+          cleaner.add(new sorter.FileSorter(busy, "busy-1-0-0-0", "busy-1") {
+            override def deleteOriginFiles(): Unit = {
+              deleting.countDown()
+              super.deleteOriginFiles()
+            }
+          })
+          assert(deleting.await(5, TimeUnit.SECONDS))
+          executor.submit(new Runnable {
+            override def run(): Unit = {
+              cleaner.add(new sorter.FileSorter(expired, "expired-1-0-0-0", "expired-1"))
+              cleaner.cleanupExpiredShuffleKey(java.util.Collections.singleton("expired-1"))
+              cleaner.add(new sorter.FileSorter(other, "other-1-0-0-0", "other-1"))
+            }
+          }).get(5, TimeUnit.SECONDS)
+        }
+        Eventually.eventually(Eventually.timeout(Span(5000, Millis))) {
+          assert(!busy.getFile.exists() && !other.getFile.exists())
+        }
+        assert(expired.getFile.exists())
+      } finally {
+        executor.shutdownNow()
+        sorter.close(CelebornExitKind.WORKER_DECOMMISSION)
+      }
+    }
+  }
+
+  test("graceful shutdown interrupts a sorter cleanup waiting for the directory") {
+    withDiskFile(gracefulShutdown = true, initializeMemoryManager = true) { (_, info, conf) =>
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+      val deleting = new CountDownLatch(1)
+      val stopped = new CountDownLatch(1)
+      LocalFileReservation.requireReservation(info).withCleanup {
+        try {
+          sorter.cleaner.add(new sorter.FileSorter(info, "app-1-0-0-0-0", "app-1-0") {
+            override def deleteOriginFiles(): Unit = {
+              deleting.countDown()
+              try super.deleteOriginFiles()
+              finally stopped.countDown()
+            }
+          })
+          assert(deleting.await(5, TimeUnit.SECONDS))
+        } finally sorter.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+        assert(stopped.await(5, TimeUnit.SECONDS))
+      }
+      assert(info.getFile.exists())
+    }
+  }
+
+  test("a delayed sorter cannot delete a replacement REDUCE file") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val sorter = new PartitionFilesSorter(MemoryManager.instance(), conf, new WorkerSource(conf))
+      try {
+        val first = localWriter(manager, "reuse", PartitionType.REDUCE)
+        first.close()
+        val old = first.getDiskFileInfo
+        val task = new sorter.FileSorter(old, "reuse-1-0-0-0", "reuse-1")
+        manager.cleanFile("reuse-1", "0-0-0")
+        val replacement = localWriter(manager, "reuse", PartitionType.REDUCE)
+        replacement.close()
+        assert(replacement.getDiskFileInfo.getFile == old.getFile)
+        task.deleteOriginFiles()
+        assert(replacement.getDiskFileInfo.getFile.exists())
+      } finally sorter.close(CelebornExitKind.WORKER_DECOMMISSION)
+    }
+  }
+
+  test("delayed file cleanup preserves the writer that reused a sorted or recovered file name") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val first = localWriter(manager, "reuse", PartitionType.REDUCE)
+      first.close()
+      val old = first.getDiskFileInfo
+      val recovered = new DiskFileInfo(old.getFile, old.getUserIdentifier, conf)
+      LocalFileReservation.requireReservation(old).deleteSortedSource()
+
+      // Expiry has selected the old metadata, but the name is free before writer lookup.
+      val replacement = localWriter(manager, "reuse", PartitionType.REDUCE)
+      val writers = manager.workingDirWriters.values().asScala.head
+      Seq(old, recovered).foreach { stale =>
+        manager.cleanFileInternal("reuse-1", stale)
+        assert(writers.get(old.getFilePath) eq replacement)
+        assert(!replacement.isClosed)
+      }
+      assert(replacement.close() == 0)
+      assert(old.getFile.isFile)
+      manager.cleanFile("reuse-1", "0-0-0")
+      assert(!writers.containsKey(old.getFilePath))
+      assert(!old.getFile.exists())
+    }
+  }
+
+  test("a queued shuffle cleanup rechecks ownership after a new writer commits") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      for (app <- Seq("reuse", "ALIAS")) {
+        val old = app.toLowerCase(java.util.Locale.ROOT)
+        val first = localWriter(manager, old, PartitionType.REDUCE)
+        assert(first.close() == 0)
+        val dir = first.getDiskFileInfo.getFile.getParentFile.toPath
+        withQueuedDiskOperations(manager) { queued =>
+          manager.cleanupExpiredShuffleKey(new util.HashSet[String](Set(s"$old-1").asJava))
+          assert(queued.nonEmpty)
+          val writer = localWriter(manager, app, PartitionType.REDUCE)
+          val bytes = Array.fill[Byte](1024)(5)
+          val data = Unpooled.wrappedBuffer(bytes)
+          assert(writer.tryIncrementPendingWrites())
+          try writer.write(data)
+          finally data.release()
+          assert(writer.close() == bytes.length)
+          queued.synchronized(queued.toList).foreach(_.run())
+          assert(manager.getFileInfo(s"$app-1", "0-0-0") eq writer.getDiskFileInfo)
+          assert(Files.readAllBytes(writer.getDiskFileInfo.getFile.toPath).sameElements(bytes))
+          // Also exercise the alias guard on a case-sensitive test filesystem.
+          assert(Files.isDirectory(dir))
+        }
+      }
+    }
+  }
+
+  test("queued shuffle cleanup cannot follow a replaced application directory") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val app = info.getFile.toPath.getParent.getParent
+      val other = Files.createDirectories(app.resolveSibling("other").resolve("0"))
+      val saved = Files.write(other.resolve("0-0-0"), Array[Byte](1))
+      withQueuedDiskOperations(manager) { queued =>
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        assert(queued.nonEmpty)
+        Files.move(app, app.resolveSibling("retired"))
+        Files.createSymbolicLink(app, other.getParent)
+        queued.synchronized(queued.toList).foreach(_.run())
+        assert(Files.isSymbolicLink(app))
+        assert(Files.readAllBytes(saved).sameElements(Array[Byte](1)))
+      }
+    }
+  }
+
+  test("overlapping application cleanup deletes both case variants and protects the shared key") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val root = info.getFile.toPath.getParent.getParent.getParent
+      val first = Files.createDirectories(root.resolve("orphan")).toFile
+      val second = Files.createDirectories(root.resolve("ORPHAN")).toFile
+      assume(!Files.isSameFile(first.toPath, second.toPath))
+      val cleanup = manager.applicationDirectoryCleanup
+      val cleaner = Executors.newSingleThreadExecutor()
+      val started = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val inline: Executor = (task: Runnable) => {
+        assert(started.await(20, TimeUnit.SECONDS))
+        task.run()
+      }
+      try {
+        cleanup.submit(List(first -> cleaner, second -> inline), Long.MaxValue, Set.empty) { dir =>
+          if (dir == first) {
+            started.countDown()
+            assert(release.await(20, TimeUnit.SECONDS))
+          }
+          FileUtils.deleteDirectory(dir)
+        }
+        assert(!second.exists())
+        assert(cleanup.isDeleting(second))
+      } finally {
+        release.countDown()
+        cleaner.shutdown()
+        assert(cleaner.awaitTermination(20, TimeUnit.SECONDS))
+      }
+      assert(!first.exists())
+      assert(!cleanup.isDeleting(first))
+    }
+  }
+
+  test("application cleanup respects active and newly registered directory aliases") {
+    withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
+      val root = info.getFile.toPath.getParent.getParent.getParent
+      val active = Files.createDirectories(root.resolve("APP-1"))
+      val pending = Files.createDirectory(root.resolve("PENDING"))
+      val orphan = Files.createDirectory(root.resolve("orphan"))
+      Seq(active, pending, orphan).foreach(Files.setLastModifiedTime(_, FileTime.fromMillis(1)))
+      withQueuedDiskOperations(manager) { queued =>
+        manager.cleanupExpiredAppDirs(System.currentTimeMillis())
+        val (_, fresh, _) = manager.createDiskFile(
+          localSlotLocation(0),
+          "pending",
+          1,
+          "0-0-0",
+          UserIdentifier("tenant", "user"),
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+        Files.setLastModifiedTime(pending, FileTime.fromMillis(1))
+        queued.synchronized(queued.toList).foreach(_.run())
+        assert(Files.isDirectory(active) && Files.isDirectory(pending))
+        assert(info.getFile.isFile && fresh.getFile.isFile)
+        assert(!Files.exists(orphan))
+      }
+    }
+  }
+
   test("successful directory cleanup retires pending rollback before case variant reuse") {
     withDiskFile(gracefulShutdown = false) { (manager, info, _) =>
       withQueuedDiskOperations(manager) { queued =>
@@ -2580,6 +3328,74 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("DecommissionThenIdle waits for an accepted reservation and its shuffle") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+      val creating = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val storage = spy(manager)
+      Mockito.doAnswer { invocation: InvocationOnMock =>
+        creating.countDown()
+        assert(resume.await(30, TimeUnit.SECONDS))
+        invocation.callRealMethod()
+      }.when(storage).storagePolicy
+
+      val controller = newSlotController(storage, conf)
+      val worker = mock[Worker]
+      when(worker.controller).thenReturn(controller)
+      when(worker.workerInfo).thenReturn(controller.workerInfo)
+      when(worker.storageManager).thenReturn(storage)
+      when(worker.shutdown).thenReturn(controller.shutdown)
+      val status = new WorkerStatusManager(conf)
+      status.init(worker)
+      val location = localSlotLocation(0)
+      def reserve(): RpcCallContext = {
+        val context = mock[RpcCallContext]
+        controller.receiveAndReply(context)(reserveSlots("draining", 1, location))
+        context
+      }
+      def response(context: RpcCallContext): StatusCode = {
+        val reply = ArgumentCaptor.forClass(classOf[ReserveSlotsResponse])
+        Mockito.verify(context, Mockito.timeout(10000)).reply(reply.capture())
+        reply.getValue.status
+      }
+
+      val deferred = ThreadUtils.newDaemonFixedThreadPool(1, "test-draining-reservations")
+      controller.deferredPartitionOperationPool = deferred
+      try {
+        val first = reserve()
+        assert(creating.await(10, TimeUnit.SECONDS))
+        assert(manager.shuffleKeySet().isEmpty)
+        val queued = reserve()
+        status.doTransition(WorkerEventType.DecommissionThenIdle)
+        assert(status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle)
+        assert(response(reserve()) == StatusCode.WORKER_SHUTDOWN)
+
+        status.doTransition(WorkerEventType.Recommission)
+        assert(status.getWorkerState() == PbWorkerStatus.State.Normal)
+        status.doTransition(WorkerEventType.DecommissionThenIdle)
+        assert(status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle)
+        resume.countDown()
+        assert(response(first) == StatusCode.SUCCESS)
+        assert(response(queued) == StatusCode.WORKER_SHUTDOWN)
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        assert(manager.getFileInfo("draining-1", location.getFileName) != null)
+        status.checkIfNeedTransitionStatus()
+        assert(status.getWorkerState() == PbWorkerStatus.State.InDecommissionThenIdle)
+
+        manager.cleanupExpiredShuffleKey(manager.shuffleKeySet())
+        status.checkIfNeedTransitionStatus()
+        assert(status.getWorkerState() == PbWorkerStatus.State.Idle)
+        assert(response(reserve()) == StatusCode.WORKER_SHUTDOWN)
+        assert(!controller.hasPendingReservations)
+      } finally {
+        resume.countDown()
+        deferred.shutdown()
+        assert(deferred.awaitTermination(20, TimeUnit.SECONDS))
+      }
+    }
+  }
+
   test("parallel reservation timeout rolls back both completed and late writers") {
     withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
       val appId = "app-reservation-timeout"
@@ -2637,6 +3453,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         Mockito.verify(context, Mockito.timeout(10000)).reply(response.capture())
         assert(response.getValue.status == StatusCode.RESERVE_SLOTS_FAILED)
         assert(interrupted.await(10, TimeUnit.SECONDS))
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        assert(controller.hasPendingReservations)
 
         val workingDir = manager.healthyLocalWorkingDirs().head
         val firstFile = new File(workingDir, s"$appId/$shuffleId/${first.getFileName}")
@@ -2657,6 +3475,8 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
         assert(retryFile ne lateFile)
         assert(retryFile.getFile.isFile)
         assert(controller.workerInfo.usedSlots() == 1)
+        deferred.submit((() => ()): Runnable).get(10, TimeUnit.SECONDS)
+        assert(!controller.hasPendingReservations)
       } finally {
         finishLate.countDown()
         Seq(deferred, creators).foreach { pool =>

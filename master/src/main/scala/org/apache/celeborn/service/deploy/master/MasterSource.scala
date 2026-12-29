@@ -80,6 +80,7 @@ object MasterSource {
   val REQUEST_SLOTS_FAILED_COUNT = "RequestSlotsFailed"
 
   val RATIS_APPLY_COMPLETED_INDEX = "RatisApplyCompletedIndex"
+  val RATIS_APPLY_LAG = "RatisApplyLag"
 
   // Capacity
   val DEVICE_CELEBORN_FREE_CAPACITY = "DeviceCelebornFreeBytes"

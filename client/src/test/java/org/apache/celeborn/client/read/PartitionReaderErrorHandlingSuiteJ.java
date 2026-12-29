@@ -17,13 +17,19 @@
 
 package org.apache.celeborn.client.read;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -33,6 +39,8 @@ import java.io.FileOutputStream;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
@@ -42,8 +50,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.local.LocalChannel;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.junit.After;
@@ -56,11 +68,18 @@ import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.read.checkpoint.PartitionReaderCheckpointMetadata;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornIOException;
+import org.apache.celeborn.common.network.buffer.NettyManagedBuffer;
+import org.apache.celeborn.common.network.client.ChunkReceivedCallback;
 import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
+import org.apache.celeborn.common.network.client.TransportResponseHandler;
+import org.apache.celeborn.common.network.protocol.ChunkFetchSuccess;
+import org.apache.celeborn.common.network.protocol.StreamChunkSlice;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StorageInfo;
+import org.apache.celeborn.common.protocol.TransportModuleConstants;
+import org.apache.celeborn.common.read.FetchRequestInfo;
 import org.apache.celeborn.common.util.Utils;
 
 public class PartitionReaderErrorHandlingSuiteJ {
@@ -98,6 +117,55 @@ public class PartitionReaderErrorHandlingSuiteJ {
   }
 
   @Test
+  public void testLocalReaderChecksTheRequestedPartitionAtOpen() throws Exception {
+    Path dir = temporaryFolder.newFolder("app", "1").toPath();
+    for (String name : new String[] {"0-0-0", Utils.getSortedFilePath("0-0-0")}) {
+      Path file = Files.write(dir.resolve(name), new byte[] {42});
+      LocalPartitionReader reader = newLocalReader(file.toFile());
+      try {
+        ByteBuf result = reader.next();
+        try {
+          assertEquals(42, result.readByte());
+        } finally {
+          result.release();
+        }
+      } finally {
+        reader.close();
+      }
+    }
+    Path other = Files.write(dir.resolve("1-0-0"), new byte[] {41});
+    assertLocalOpenFails(other);
+    Path otherShuffle = temporaryFolder.newFolder("app", "2").toPath();
+    assertLocalOpenFails(Files.write(otherShuffle.resolve("0-0-0"), new byte[] {41}));
+    Files.delete(dir.resolve("0-0-0"));
+    assertLocalOpenFails(Files.createSymbolicLink(dir.resolve("0-0-0"), other));
+  }
+
+  @Test
+  public void testLocalReaderRequiresSinglePartitionName() throws Exception {
+    Path dir = temporaryFolder.newFolder("app", "1").toPath();
+    Path file = Files.write(dir.resolve("0-0-0"), new byte[] {42});
+    PartitionLocation location = spy(newLocation(StorageInfo.Type.HDD, file.toString()));
+    when(location.getFileName()).thenReturn("1/0-0-0");
+    assertLocalOpenFails(newLocalReader(file.toFile(), location));
+    Path sorted = Files.write(dir.resolve(Utils.getSortedFilePath("")), new byte[] {42});
+    when(location.getFileName()).thenReturn("");
+    assertLocalOpenFails(newLocalReader(sorted.toFile(), location));
+  }
+
+  private void assertLocalOpenFails(Path file) throws Exception {
+    assertLocalOpenFails(newLocalReader(file.toFile()));
+  }
+
+  private void assertLocalOpenFails(LocalPartitionReader reader) throws Exception {
+    try {
+      assertTrue(awaitNextFailure(reader) instanceof CelebornIOException);
+    } finally {
+      reader.close();
+    }
+  }
+
+  @Test
   public void testLocalBackgroundErrorFailsNext() throws Exception {
     File dataFile = temporaryFolder.newFile("local-partition.data");
     LocalPartitionReader reader = newLocalReader(dataFile);
@@ -115,6 +183,107 @@ public class PartitionReaderErrorHandlingSuiteJ {
       setField(reader, "shuffleChannel", null);
       reader.close();
     }
+  }
+
+  @Test
+  public void testWorkerFetchFailsWithoutLeakingBufferWhenSuccessCallbackThrows() throws Exception {
+    OutOfMemoryError error = new OutOfMemoryError("Java heap space");
+    ByteBuf buf = mock(ByteBuf.class);
+    when(buf.duplicate()).thenReturn(buf);
+    when(buf.retain()).thenThrow(error);
+
+    WorkerPartitionReader reader =
+        newWorkerReaderWithThrowingChunkSuccess(new NettyManagedBuffer(buf), error, null);
+    try {
+      Throwable thrown = awaitNextFailure(reader);
+      assertTrue(thrown instanceof CelebornIOException);
+      assertSame(error, thrown.getCause());
+      verify(buf).release();
+      verify(buf, never()).release(anyInt());
+    } finally {
+      reader.close();
+    }
+  }
+
+  @Test
+  public void testWorkerFetchReleasesRetainedBufferWhenQueuingResultThrows() throws Exception {
+    OutOfMemoryError error = new OutOfMemoryError("Java heap space");
+    ByteBuf buf = Unpooled.buffer(8);
+
+    WorkerPartitionReader reader =
+        newWorkerReaderWithThrowingChunkSuccess(
+            new NettyManagedBuffer(buf),
+            error,
+            chunk -> {
+              throw error;
+            });
+    try {
+      Throwable thrown = awaitNextFailure(reader);
+      assertTrue(thrown instanceof CelebornIOException);
+      assertSame(error, thrown.getCause());
+      assertEquals(0, buf.refCnt());
+    } finally {
+      reader.close();
+    }
+  }
+
+  private WorkerPartitionReader newWorkerReaderWithThrowingChunkSuccess(
+      NettyManagedBuffer managedBuffer,
+      Throwable expectedError,
+      Consumer<Pair<Integer, ByteBuf>> enqueueAction)
+      throws Exception {
+    CelebornConf conf = new CelebornConf();
+    TransportClientFactory clientFactory = mock(TransportClientFactory.class);
+    TransportClient client = mock(TransportClient.class);
+    when(clientFactory.createClient(anyString(), anyInt())).thenReturn(client);
+    when(client.isActive()).thenReturn(true);
+
+    TransportResponseHandler handler =
+        new TransportResponseHandler(
+            Utils.fromCelebornConf(conf, TransportModuleConstants.FETCH_MODULE, 8),
+            new LocalChannel());
+
+    doAnswer(
+            invocation -> {
+              long streamId = invocation.getArgument(0);
+              int chunkIndex = invocation.getArgument(1);
+              ChunkReceivedCallback callback = invocation.getArgument(3);
+              StreamChunkSlice slice = new StreamChunkSlice(streamId, chunkIndex);
+              handler.addFetchRequest(
+                  slice, new FetchRequestInfo(System.currentTimeMillis() + 30000L, callback));
+              assertSame(
+                  expectedError,
+                  assertThrows(
+                      Throwable.class,
+                      () -> handler.handle(new ChunkFetchSuccess(slice, managedBuffer))));
+              return null;
+            })
+        .when(client)
+        .fetchChunk(anyLong(), anyInt(), anyLong(), any(ChunkReceivedCallback.class));
+
+    return new WorkerPartitionReader(
+        conf,
+        "app-1",
+        newLocation(StorageInfo.Type.HDD, "worker-partition"),
+        PbStreamHandler.newBuilder().setStreamId(1L).setNumChunks(1).build(),
+        clientFactory,
+        0,
+        0,
+        0,
+        1,
+        new NoOpMetricsCallback(),
+        0,
+        0,
+        Optional.empty()) {
+      @Override
+      void enqueueChunk(Pair<Integer, ByteBuf> chunk) {
+        if (enqueueAction != null) {
+          enqueueAction.accept(chunk);
+        } else {
+          super.enqueueChunk(chunk);
+        }
+      }
+    };
   }
 
   private DfsPartitionReader newDfsReader(PartitionReaderCheckpointMetadata checkpointMetadata)
@@ -151,6 +320,11 @@ public class PartitionReaderErrorHandlingSuiteJ {
   }
 
   private LocalPartitionReader newLocalReader(File dataFile) throws Exception {
+    return newLocalReader(dataFile, newLocation(StorageInfo.Type.HDD, dataFile.getAbsolutePath()));
+  }
+
+  private LocalPartitionReader newLocalReader(File dataFile, PartitionLocation location)
+      throws Exception {
     TransportClientFactory clientFactory = mock(TransportClientFactory.class);
     when(clientFactory.createClient(anyString(), anyInt(), anyInt()))
         .thenReturn(mock(TransportClient.class));
@@ -165,7 +339,7 @@ public class PartitionReaderErrorHandlingSuiteJ {
     return new LocalPartitionReader(
         new CelebornConf(),
         "app-1",
-        newLocation(StorageInfo.Type.HDD, dataFile.getAbsolutePath()),
+        location,
         streamHandler,
         clientFactory,
         0,

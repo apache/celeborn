@@ -71,6 +71,9 @@ class ReducePartitionCommitHandler(
     commitRetryScheduler)
   with Logging {
 
+  override protected def onCommitFilesFailure(): Unit =
+    lifecycleManager.incClientCounter(CelebornClientSource.COMMIT_FILES_FAILURE_COUNT)
+
   class MultiSerdeVersionRpcContext(val ctx: RpcCallContext, val serdeVersion: SerdeVersion) {}
 
   private val getReducerFileGroupRequest =

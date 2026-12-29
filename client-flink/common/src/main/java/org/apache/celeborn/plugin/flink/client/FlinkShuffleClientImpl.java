@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import scala.Tuple3;
 import scala.reflect.ClassTag$;
@@ -394,9 +395,10 @@ public class FlinkShuffleClientImpl extends ShuffleClientImpl {
     // build callback
     RpcResponseCallback callback =
         new RpcResponseCallback() {
+          private final AtomicBoolean batchRemovalStarted = new AtomicBoolean(false);
+
           @Override
           public void onSuccess(ByteBuffer response) {
-            pushState.removeBatch(nextBatchId, location.hostAndPushPort());
             logger.debug(
                 "Push data byteBuf to {} success for shuffle {} map {} attemptId {} batch {}.",
                 location.hostAndPushPort(),
@@ -404,10 +406,26 @@ public class FlinkShuffleClientImpl extends ShuffleClientImpl {
                 mapId,
                 attemptId,
                 nextBatchId);
+            // Claim batch removal before updating in-flight counters so a partial removal failure
+            // does not cause the subsequent failure callback to remove the batch again.
+            if (batchRemovalStarted.compareAndSet(false, true)) {
+              pushState.removeBatch(nextBatchId, location.hostAndPushPort());
+            }
           }
 
           @Override
           public void onFailure(Throwable e) {
+            if (!batchRemovalStarted.compareAndSet(false, true)) {
+              logger.debug(
+                  "Ignoring failure after batch removal started for push data byteBuf batch {} to {} for shuffle {} map {} attemptId {}.",
+                  nextBatchId,
+                  location.hostAndPushPort(),
+                  shuffleId,
+                  mapId,
+                  attemptId,
+                  e);
+              return;
+            }
             pushState.removeBatch(nextBatchId, location.hostAndPushPort());
             if (pushState.exception.get() != null) {
               return;

@@ -200,7 +200,8 @@ class WorkerStatsHASuite extends AnyFunSuite with Eventually with RandomPortSupp
         false,
         WorkerStatus.normalWorkerStatus(),
         value,
-        MasterClient.genRequestId())
+        MasterClient.genRequestId(),
+        info.registrationId)
     }
 
     def transfer(from: Master, to: Master): Unit = {
@@ -236,7 +237,8 @@ class WorkerStatsHASuite extends AnyFunSuite with Eventually with RandomPortSupp
         info.pushPort,
         info.fetchPort,
         info.replicatePort,
-        MasterClient.genRequestId()))
+        MasterClient.genRequestId(),
+        info.registrationId))
       assert(response.getSuccess)
       eventually {
         masters.filterNot(stoppedMasters).foreach { node =>
@@ -414,9 +416,18 @@ class WorkerStatsHASuite extends AnyFunSuite with Eventually with RandomPortSupp
       }
       cluster.assertRegistered()
       cluster.report(a, Some(pressure(0.6)))
+      val previousRegistration = cluster.worker.workerInfo.registrationId
       cluster.loseWorker(a)
       cluster.collector.report(None)
-      eventually { cluster.assertRegistered() }
+      eventually {
+        cluster.assertRegistered()
+        val info = cluster.worker.workerInfo
+        assert(info.registrationId.nonEmpty && info.registrationId != previousRegistration)
+        cluster.masters.foreach { master =>
+          assert(master.statusSystem.workersMap.get(
+            info.toUniqueId).registrationId == info.registrationId)
+        }
+      }
       assert(cluster.stats(a).isEmpty)
       assert(
         cluster.collector.initializations.get() == 1,

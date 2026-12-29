@@ -206,9 +206,9 @@ private[celeborn] class WorkerStatusManager(conf: CelebornConf) extends Logging 
     transitionState(State.Normal)
   }
 
-  private def decommissionThenIdleFinished(): Boolean = this.synchronized {
-    shutdown.get() && (storageManager.shuffleKeySet().isEmpty || currentWorkerStatus.getState == State.Idle)
-  }
+  private def decommissionThenIdleFinished(): Boolean =
+    shutdown.get() && !worker.controller.hasPendingReservations &&
+      storageManager.shuffleKeySet().isEmpty
 
   def getWorkerState(): State = {
     currentWorkerStatus.getState

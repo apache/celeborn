@@ -349,7 +349,7 @@ private[celeborn] class Worker(
   val registeredInMasterView = new AtomicBoolean(true)
 
   // Whether `initialize()` finished wiring up the push/fetch/replicate handlers and the
-  // controller endpoint. Registration alone is not enough to serve traffic, see the health check.
+  // controller endpoint.
   val initialized = new AtomicBoolean(false)
   val shuffleMapperAttempts: ConcurrentHashMap[String, AtomicIntegerArray] =
     JavaUtils.newConcurrentHashMap[String, AtomicIntegerArray]()
@@ -596,12 +596,16 @@ private[celeborn] class Worker(
         activeShuffleKeys,
         highWorkload,
         workerStatusManager.currentWorkerStatus,
-        workerStats),
+        workerStats,
+        registrationId = workerInfo.registrationId),
       classOf[HeartbeatFromWorkerResponse])
     handleHeartbeatResponse(response)
   }
 
   private[worker] def handleHeartbeatResponse(response: HeartbeatFromWorkerResponse): Unit = {
+    if (response.registrationId.nonEmpty && response.registrationId != workerInfo.registrationId) {
+      return
+    }
     if (!response.expiredShuffleKeys.isEmpty) {
       // A Master being upgraded may still report legacy identifiers as expired.
       val expired = new JHashSet[String](response.expiredShuffleKeys)
@@ -653,10 +657,25 @@ private[celeborn] class Worker(
     super.initialize()
     logInfo(s"Starting Worker $host:$pushPort:$fetchPort:$replicatePort" +
       s" with ${workerInfo.diskInfos} slots.")
-    registerWithMaster()
     scaleMetricCollector.foreach(_.init(new ScaleMetricCollectorContext(
       memoryManager,
       storageManager)))
+
+    if (conf.workerCreateWriterParallelEnabled) {
+      createWriterThreadPool =
+        ThreadUtils.newDaemonFixedThreadPool(
+          conf.workerCreateWriterParallelThreads,
+          "worker-writer-creator")
+    }
+
+    pushDataHandler.init(this)
+    replicateHandler.init(this)
+    fetchHandler.init(this)
+
+    controller.init(this)
+    rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
+    initialized.set(true)
+    registerWithMaster()
 
     // start heartbeat
     sendHeartbeatTask = forwardMessageScheduler.scheduleWithFixedDelay(
@@ -691,21 +710,9 @@ private[celeborn] class Worker(
       }
     })
 
-    if (conf.workerCreateWriterParallelEnabled) {
-      createWriterThreadPool =
-        ThreadUtils.newDaemonFixedThreadPool(
-          conf.workerCreateWriterParallelThreads,
-          "worker-writer-creator")
-    }
-
-    pushDataHandler.init(this)
-    replicateHandler.init(this)
-    fetchHandler.init(this)
+    // Start after registration, so a positive check reports a decommission for a worker the
+    // master already knows.
     decommissionSignalMonitor.start()
-
-    controller.init(this)
-    rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
-    initialized.set(true)
 
     logInfo("Worker started.")
     rpcEnv.awaitTermination()
@@ -792,6 +799,7 @@ private[celeborn] class Worker(
   }
 
   private def registerWithMaster(): Unit = {
+    workerInfo.registrationId = UUID.randomUUID().toString
     var registerTimeout = conf.registerWorkerTimeout
     val interval = 2000
     var exception: Throwable = null
@@ -811,7 +819,8 @@ private[celeborn] class Worker(
               // StorageManager have update the disk info.
               workerInfo.diskInfos.asScala.toMap,
               handleResourceConsumption().asScala.toMap,
-              MasterClient.genRequestId()),
+              MasterClient.genRequestId(),
+              workerInfo.registrationId),
             classOf[PbRegisterWorkerResponse])
         } catch {
           case throwable: Throwable =>
@@ -1090,8 +1099,6 @@ private[celeborn] class Worker(
   override def healthCheck(): HandleResponse = {
     val state = workerStatusManager.currentWorkerStatus.getState
     if (!initialized.get()) {
-      // The HTTP server starts and registration completes before the push/fetch handlers and the
-      // controller endpoint are set up, so a probe in that interval must not report healthy.
       (false, "worker is still initializing")
     } else if (!registered.get() || !registeredInMasterView.get()) {
       (false, "worker is not registered with master")
@@ -1284,7 +1291,8 @@ private[celeborn] class Worker(
           pushPort,
           fetchPort,
           replicatePort,
-          MasterClient.genRequestId()),
+          MasterClient.genRequestId(),
+          workerInfo.registrationId),
         classOf[PbWorkerLostResponse])
     } catch {
       case e: Throwable =>

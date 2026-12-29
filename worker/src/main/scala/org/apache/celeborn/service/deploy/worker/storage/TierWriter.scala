@@ -78,8 +78,6 @@ abstract class TierWriterBase(
     else
       null
 
-  flushBuffer = takeBuffer()
-
   def write(buf: ByteBuf): Unit = {
     ensureNotClosed()
     if (notifier.hasException) {
@@ -314,7 +312,7 @@ abstract class TierWriterBase(
     }
   }
 
-  private def takeBuffer(): CompositeByteBuf = {
+  final protected def takeBuffer(): CompositeByteBuf = {
     var metricsName: String = null
     var fileAbsPath: String = null
     if (metricsCollectCriticalEnabled) {
@@ -434,6 +432,7 @@ class MemoryTierWriter(
   assert(storageType == StorageInfo.Type.MEMORY)
   val memoryFileStorageMaxFileSize: Long = conf.workerMemoryFileStorageMaxFileSize
 
+  flushBuffer = takeBuffer()
   storageManager.registerMemoryPartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     fileInfo)
@@ -467,6 +466,9 @@ class MemoryTierWriter(
           discardEvictionTarget(file, t)
           throw t
       }
+      // The buffer now belongs to the new tier, which releases it after flushing.
+      flushBuffer = null
+      fileInfo.setBuffer(null)
       MemoryManager.instance.releaseMemoryFileStorage(numBytes)
       MemoryManager.instance.incrementDiskBuffer(numBytes)
       storageManager.unregisterMemoryPartitionWriterAndFileInfo(fileInfo, shuffleKey, filename)
@@ -526,9 +528,19 @@ class MemoryTierWriter(
 
   override def returnBufferInternal(destroy: Boolean): Unit = {
     if (destroy && flushBuffer != null) {
-      flushBuffer.removeComponents(0, flushBuffer.numComponents)
-      flushBuffer.release()
+      // Closing hands the buffer to the file info, even when the close fails. Always release it
+      // there, so that the buffer and its bytes are released exactly once.
+      if (fileInfo.getBuffer == null) {
+        fileInfo.setBuffer(flushBuffer)
+      }
+      StorageManager.releaseMemoryFile(fileInfo)
     }
+  }
+
+  override protected def destroyResources(needsClose: Boolean, waitForFlush: Boolean): Unit = {
+    super.destroyResources(needsClose, waitForFlush)
+    // Destroy does not return the buffer of a writer that was already closed.
+    StorageManager.releaseMemoryFile(fileInfo)
   }
 
   override def addFlushTask(task: FlushTask): Unit = {
@@ -569,6 +581,11 @@ class LocalTierWriter(
   flusherBufferSize = conf.workerFlusherBufferSize
   private val flushWorkerIndex: Int = flusher.getWorkerIndex
   private val localWorkingDir: File = partitionDataWriterContext.getWorkingDir
+  val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
+  val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
+
+  // Parse all local settings before acquiring a buffer or registering the writer.
+  flushBuffer = takeBuffer()
   storageManager.registerDiskFilePartitionWriter(
     partitionDataWriterContext.getPartitionDataWriter,
     localWorkingDir,
@@ -588,9 +605,6 @@ class LocalTierWriter(
     }
     channel
   }
-
-  val gatherApiEnabled: Boolean = conf.workerFlusherLocalGatherAPIEnabled
-  val commitFilesFsync: Boolean = conf.workerCommitFilesFsync
 
   override def needEvict(): Boolean = {
     false
@@ -713,9 +727,14 @@ class LocalTierWriter(
     def finish(): Unit = {
       super.destroyResources(needsClose, synchronous)
       if (committed) {
-        // Committed files have released their rollback snapshots. Leave them for directory
-        // cleanup after recovery instead of scheduling a delayed deletion by name.
-        if (diskAvailable) reservation.withCleanup(diskFileInfo.deleteAllFiles(null))
+        // Only the data and the MAP index belong to the writer. The sorter owns its outputs.
+        if (diskAvailable) {
+          try reservation.withCleanup(reservation.deleteOwnedFiles())
+          catch {
+            case e: IOException =>
+              logWarning(s"Leaving $filename for directory cleanup after release failed.", e)
+          }
+        }
       } else {
         // Rollback must leave pre-existing index and sorted files untouched.
         val rollback = StorageManager.DiscardedFile(shuffleKey, reservation)
@@ -822,6 +841,7 @@ class DfsTierWriter(
       conf.workerHdfsFlusherBufferSize
     }
 
+  flushBuffer = takeBuffer()
   try {
     openFile()
   } catch {

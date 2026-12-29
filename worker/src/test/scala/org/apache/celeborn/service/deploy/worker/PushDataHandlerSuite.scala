@@ -22,6 +22,7 @@ import java.util
 import java.util.concurrent.ThreadPoolExecutor
 
 import io.netty.buffer.{ByteBuf, Unpooled}
+import io.netty.channel.local.LocalChannel
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito
@@ -33,10 +34,12 @@ import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, MemoryFileInfo, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.meta.DiskStatus
 import org.apache.celeborn.common.network.buffer.{NettyManagedBuffer, NioManagedBuffer}
-import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient, TransportClientFactory}
-import org.apache.celeborn.common.network.protocol.{PushData, PushMergedData, RpcRequest, TransportMessage}
-import org.apache.celeborn.common.protocol.{MessageType, PartitionLocation, PartitionSplitMode, PbPushMergedDataSplitPartitionInfo, PbRegionStart}
+import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient, TransportClientFactory, TransportResponseHandler}
+import org.apache.celeborn.common.network.protocol.{PushData, PushMergedData, RpcRequest, RpcResponse, TransportMessage}
+import org.apache.celeborn.common.protocol.{MessageType, PartitionLocation, PartitionSplitMode, PbPushMergedDataSplitPartitionInfo, PbRegionStart, TransportModuleConstants}
 import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.util.Utils
+import org.apache.celeborn.common.write.PushRequestInfo
 import org.apache.celeborn.service.deploy.worker.storage.{LocalFlusher, PartitionDataWriter}
 
 /**
@@ -461,6 +464,164 @@ class PushDataHandlerSuite extends AnyFunSuite {
       } finally {
         if (body.refCnt() > 0) body.release(body.refCnt())
         Mockito.clearInvocations(pool, replica)
+      }
+    }
+  }
+
+  private def withReplicaPush(
+      merged: Boolean,
+      configureSource: WorkerSource => Unit = _ => ())(
+      verifyBlock: (PushDataHandler, RpcResponseCallback, RpcResponseCallback) => Unit): Unit = {
+    val pool = mock[ThreadPoolExecutor]
+    val factory = mock[TransportClientFactory]
+    val replica = mock[TransportClient]
+    when(factory.createClient("localhost", 4, 0)).thenReturn(replica)
+    val locations = mock[WorkerPartitionLocationInfo]
+    val handler = buildHandler(
+      partitionSplitEnabled = false,
+      partitionLocationInfo = locations,
+      configureWorker = worker => {
+        worker.conf.set(CelebornConf.WORKER_REPLICATE_RANDOM_CONNECTION_ENABLED, false)
+        worker.shufflePushDataTimeout.put("app-1", 1000L)
+        when(worker.replicateThreadPool).thenReturn(pool)
+        when(worker.replicateClientFactory).thenReturn(factory)
+      })
+    configureSource(handler.workerSource)
+    val writer = buildFileWriter(0)
+    when(writer.tryIncrementPendingWrites()).thenReturn(true)
+    val primary =
+      new PartitionLocation(0, 0, "localhost", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY)
+    primary.setPeer(new PartitionLocation(
+      0,
+      0,
+      "localhost",
+      1,
+      2,
+      3,
+      4,
+      PartitionLocation.Mode.REPLICA))
+    val location = new WorkingPartition(primary, writer)
+    val ids = Array(location.getUniqueId)
+    when(locations.getPrimaryLocation("app-1", location.getUniqueId)).thenReturn(location)
+    when(locations.getPrimaryLocations("app-1", ids)).thenReturn(Array(
+      ids.head -> (location: PartitionLocation)))
+    val body = Unpooled.buffer(16).writeZero(16)
+    val callback = mock[RpcResponseCallback]
+    try {
+      if (merged) {
+        handler.handlePushMergedData(
+          new PushMergedData(
+            PartitionLocation.Mode.PRIMARY.mode(),
+            "app-1",
+            ids,
+            Array(0),
+            new NettyManagedBuffer(body)),
+          callback)
+      } else {
+        handler.handlePushData(
+          new PushData(
+            PartitionLocation.Mode.PRIMARY.mode(),
+            "app-1",
+            location.getUniqueId,
+            new NettyManagedBuffer(body)),
+          callback)
+      }
+      val work = ArgumentCaptor.forClass(classOf[Runnable])
+      verify(pool).submit(work.capture())
+      work.getValue.run()
+      val replicaCallback = ArgumentCaptor.forClass(classOf[RpcResponseCallback])
+      if (merged) {
+        val request = ArgumentCaptor.forClass(classOf[PushMergedData])
+        verify(replica).pushMergedData(
+          request.capture(),
+          org.mockito.ArgumentMatchers.eq(1000L),
+          replicaCallback.capture())
+        request.getValue.body().release()
+      } else {
+        val request = ArgumentCaptor.forClass(classOf[PushData])
+        verify(replica).pushData(
+          request.capture(),
+          org.mockito.ArgumentMatchers.eq(1000L),
+          replicaCallback.capture())
+        request.getValue.body().release()
+      }
+      verifyBlock(handler, callback, replicaCallback.getValue)
+    } finally {
+      if (body.refCnt() > 0) body.release(body.refCnt())
+    }
+  }
+
+  private def deliverReplicaSuccess(
+      merged: Boolean,
+      replicaCallback: RpcResponseCallback): OutOfMemoryError = {
+    val responseHandler = new TransportResponseHandler(
+      Utils.fromCelebornConf(
+        new CelebornConf(),
+        TransportModuleConstants.REPLICATE_MODULE,
+        8),
+      new LocalChannel())
+    try {
+      val replicaPayload =
+        if (merged) {
+          ByteBuffer.wrap(Array(StatusCode.SUCCESS.getValue))
+        } else {
+          ByteBuffer.allocate(0)
+        }
+      responseHandler.addPushRequest(
+        1L,
+        new PushRequestInfo(System.currentTimeMillis() + 30000L, replicaCallback))
+      val thrown = intercept[OutOfMemoryError] {
+        responseHandler.handle(new RpcResponse(1L, new NioManagedBuffer(replicaPayload)))
+      }
+      assert(responseHandler.numOutstandingRequests() == 0)
+      thrown
+    } finally {
+      responseHandler.channelInactive()
+    }
+  }
+
+  for (merged <- Seq(false, true)) {
+    test(s"replica failure with null error message fails originating push (merged: $merged)") {
+      withReplicaPush(merged) { (_, callback, replicaCallback) =>
+        replicaCallback.onFailure(new OutOfMemoryError())
+        val failure = ArgumentCaptor.forClass(classOf[Throwable])
+        verify(callback).onFailure(failure.capture())
+        assert(failure.getValue.isInstanceOf[CelebornIOException])
+        assert(
+          failure.getValue.getMessage == StatusCode.PUSH_DATA_FAIL_NON_CRITICAL_CAUSE_REPLICA.name())
+        verify(callback, never).onSuccess(any(classOf[ByteBuffer]))
+      }
+    }
+
+    test(s"replica timer failure does not send duplicate response (merged: $merged)") {
+      val timerError = new OutOfMemoryError("stopTimer failed")
+      withReplicaPush(
+        merged,
+        source => doThrow(timerError).when(source).stopTimer(any[String], any[String])) {
+        (handler, callback, replicaCallback) =>
+          val thrown = deliverReplicaSuccess(merged, replicaCallback)
+          assert(thrown eq timerError)
+          verify(callback, times(1)).onSuccess(any(classOf[ByteBuffer]))
+          verify(callback, never).onFailure(any(classOf[Throwable]))
+          verify(handler.workerSource, never)
+            .incCounter(WorkerSource.REPLICATE_DATA_FAIL_NON_CRITICAL_CAUSE_COUNT)
+      }
+    }
+
+    test(s"replica response send failure still fails originating push (merged: $merged)") {
+      val sendError = new OutOfMemoryError("send failed")
+      withReplicaPush(merged) { (handler, callback, replicaCallback) =>
+        doThrow(sendError).when(callback).onSuccess(any(classOf[ByteBuffer]))
+        val thrown = deliverReplicaSuccess(merged, replicaCallback)
+        assert(thrown eq sendError)
+        val failure = ArgumentCaptor.forClass(classOf[Throwable])
+        verify(callback, times(1)).onSuccess(any(classOf[ByteBuffer]))
+        verify(callback, times(1)).onFailure(failure.capture())
+        assert(failure.getValue.isInstanceOf[CelebornIOException])
+        assert(
+          failure.getValue.getMessage == StatusCode.PUSH_DATA_FAIL_NON_CRITICAL_CAUSE_REPLICA.name())
+        verify(handler.workerSource, times(1))
+          .incCounter(WorkerSource.REPLICATE_DATA_FAIL_NON_CRITICAL_CAUSE_COUNT)
       }
     }
   }

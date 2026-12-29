@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
@@ -256,10 +255,17 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     registeredAppAndShuffles.remove(appId);
   }
 
-  public AtomicReference<WorkerStats> prepareWorkerStatsUpdate(WorkerInfo worker) {
+  public AtomicReference<WorkerStats> prepareWorkerStatsUpdate(
+      WorkerInfo worker, String registrationId) {
     // Admission order determines the latest observation, not completion order after Raft.
-    return workerStats.computeIfPresent(
-        worker, (key, previous) -> new AtomicReference<>(previous.get()));
+    synchronized (workersMap) {
+      WorkerInfo current = workersMap.get(worker.toUniqueId());
+      if (current == null || !registrationId.equals(current.registrationId())) {
+        return null;
+      }
+      return workerStats.computeIfPresent(
+          worker, (key, previous) -> new AtomicReference<>(previous.get()));
+    }
   }
 
   public void invalidateWorkerStats() {
@@ -270,18 +276,26 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   }
 
   public void updateWorkerLostMeta(
-      String host, int rpcPort, int pushPort, int fetchPort, int replicatePort) {
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      String registrationId) {
     WorkerInfo worker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort);
-    workerLostEvents.add(worker);
-    // remove worker from workers
     synchronized (workersMap) {
+      WorkerInfo current = workersMap.get(worker.toUniqueId());
+      if (current == null || !registrationId.equals(current.registrationId())) {
+        return;
+      }
+      workerLostEvents.add(worker);
       workersMap.remove(worker.toUniqueId());
       workerStats.remove(worker);
       lostWorkers.put(worker, System.currentTimeMillis());
       availableWorkers.remove(worker);
+      excludedWorkers.remove(worker);
+      workerLostEvents.remove(worker);
     }
-    excludedWorkers.remove(worker);
-    workerLostEvents.remove(worker);
   }
 
   public void removeWorkersUnavailableInfoMeta(List<WorkerInfo> unavailableWorkers) {
@@ -335,50 +349,47 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       Map<String, DiskInfo> disks,
       long time,
       WorkerStatus workerStatus,
-      boolean highWorkload) {
+      boolean highWorkload,
+      String registrationId) {
     WorkerInfo worker =
         new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort, -1, disks, null);
-    AtomicLong availableSlots = new AtomicLong();
-    LOG.debug("update worker {}:{} heartbeat {}", host, rpcPort, disks);
     synchronized (workersMap) {
-      Optional<WorkerInfo> workerInfo = Optional.ofNullable(workersMap.get(worker.toUniqueId()));
-      workerInfo.ifPresent(
-          info -> {
-            info.updateThenGetDiskInfos(disks, Option.apply(estimatedPartitionSize));
-            availableSlots.set(info.totalAvailableSlots());
-            info.lastHeartbeat_$eq(time);
-            info.setWorkerStatus(workerStatus);
-            info.setWorkLoad(highWorkload);
-          });
-    }
-
-    WorkerEventInfo workerEventInfo = workerEventInfos.get(worker);
-    if (workerEventInfo != null
-        && WorkerStatusUtils.meetFinalState(workerEventInfo, workerStatus)) {
-      workerEventInfos.remove(worker);
-      if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-        shutdownWorkers.remove(worker);
+      WorkerInfo current = workersMap.get(worker.toUniqueId());
+      if (current == null || !registrationId.equals(current.registrationId())) {
+        return;
       }
-    }
+      current.updateThenGetDiskInfos(disks, Option.apply(estimatedPartitionSize));
+      long availableSlots = current.totalAvailableSlots();
+      current.lastHeartbeat_$eq(time);
+      current.setWorkerStatus(workerStatus);
+      current.setWorkLoad(highWorkload);
 
-    // If using HDFSONLY mode, workers with empty disks should not be put into excluded worker list.
-    if (!hasAvailableStorage(worker) || highWorkload) {
-      if (!excludedWorkers.contains(worker)) {
-        LOG.warn("Worker {} adds to excluded workers, high workload: {}", worker, highWorkload);
-        excludedWorkers.add(worker);
+      WorkerEventInfo event = workerEventInfos.get(worker);
+      if (event != null && WorkerStatusUtils.meetFinalState(event, workerStatus)) {
+        workerEventInfos.remove(worker);
+        if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
+          shutdownWorkers.remove(worker);
+        }
       }
-    } else if (availableSlots.get() > 0 || hasRemoteStorage) {
-      // Only remove the worker from excluded workers when it has available storage and slots.
-      // The slots are derived from the reported usable space regardless of the disk status, so a
-      // worker whose disks are all unhealthy must stay excluded instead of being removed here.
-      excludedWorkers.remove(worker);
-    }
 
-    // release high work load workers when too many excluded workers
-    if (autoReleaseHighWorkLoadEnabled
-        && excludedWorkers.size()
-            >= Math.floor(workersMap.size() * autoReleaseHighWorkLoadRatioThreshold)) {
-      synchronized (workersMap) {
+      // If using HDFSONLY mode, workers with empty disks should not be put into excluded worker
+      // list.
+      if (!hasAvailableStorage(worker) || highWorkload) {
+        if (!excludedWorkers.contains(worker)) {
+          LOG.warn("Worker {} adds to excluded workers, high workload: {}", worker, highWorkload);
+          excludedWorkers.add(worker);
+        }
+      } else if (availableSlots > 0 || hasRemoteStorage) {
+        // Only remove the worker from excluded workers when it has available storage and slots.
+        // The slots are derived from the reported usable space regardless of the disk status, so a
+        // worker whose disks are all unhealthy must stay excluded instead of being removed here.
+        excludedWorkers.remove(worker);
+      }
+
+      // release high work load workers when too many excluded workers
+      if (autoReleaseHighWorkLoadEnabled
+          && excludedWorkers.size()
+              >= Math.floor(workersMap.size() * autoReleaseHighWorkLoadRatioThreshold)) {
         List<WorkerInfo> toRemoved =
             excludedWorkers.stream()
                 .filter(
@@ -394,11 +405,10 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 .collect(Collectors.toList());
         updateExcludedWorkersMeta(new ArrayList<>(), toRemoved);
       }
-    }
 
-    // try to update the available workers if the worker status is Normal
-    if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
-      updateAvailableWorkers(worker);
+      if (workerStatus.getState() == PbWorkerStatus.State.Normal) {
+        updateAvailableWorkers(worker);
+      }
     }
   }
 
@@ -410,7 +420,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       int replicatePort,
       int internalPort,
       String networkLocation,
-      Map<String, DiskInfo> disks) {
+      Map<String, DiskInfo> disks,
+      String registrationId) {
     WorkerInfo workerInfo =
         new WorkerInfo(
             host,
@@ -431,7 +442,20 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
     workerInfo.updateDiskSlots(estimatedPartitionSize);
     synchronized (workersMap) {
-      workersMap.putIfAbsent(workerInfo.toUniqueId(), workerInfo);
+      WorkerInfo previous = workersMap.get(workerInfo.toUniqueId());
+      if (previous != null
+          && !registrationId.isEmpty()
+          && registrationId.equals(previous.registrationId())) {
+        return;
+      }
+      workerInfo.registrationId_$eq(registrationId);
+      if (previous != null && registrationId.isEmpty() && previous.registrationId().isEmpty()) {
+        workerInfo = previous;
+      } else {
+        workersMap.put(workerInfo.toUniqueId(), workerInfo);
+        availableWorkers.remove(workerInfo);
+        workerStats.remove(workerInfo);
+      }
       workerStats.put(workerInfo, new AtomicReference<>());
       shutdownWorkers.remove(workerInfo);
       lostWorkers.remove(workerInfo);
@@ -742,12 +766,20 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       int pushPort,
       int fetchPort,
       int replicatePort,
-      Map<UserIdentifier, ResourceConsumption> resourceConsumptions) {
-    WorkerInfo worker =
-        new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort, -1, null, null);
+      Map<UserIdentifier, ResourceConsumption> resourceConsumptions,
+      String registrationId,
+      boolean fromRegistration) {
+    WorkerInfo worker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort);
     synchronized (workersMap) {
-      Optional<WorkerInfo> workerInfo = Optional.ofNullable(workersMap.get(worker.toUniqueId()));
-      workerInfo.ifPresent(info -> info.updateThenGetUserResourceConsumption(resourceConsumptions));
+      WorkerInfo current = workersMap.get(worker.toUniqueId());
+      if (current == null || !registrationId.equals(current.registrationId())) {
+        return;
+      }
+      if (fromRegistration && !registrationId.isEmpty()) {
+        current.initializeUserResourceConsumption(resourceConsumptions);
+      } else {
+        current.updateThenGetUserResourceConsumption(resourceConsumptions);
+      }
     }
   }
 
