@@ -23,6 +23,7 @@ on:
       - main
       - branch-*
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches:
       - main
       - branch-*
@@ -36,6 +37,7 @@ concurrency:
 
 jobs:
   celeborn_integration_test:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
