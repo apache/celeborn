@@ -34,9 +34,7 @@ import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo
 import org.apache.celeborn.common.protocol.{PbApplicationMeta, PbApplicationMetaRequest, PbRegisterWorkerResponse, PbReviseLostShufflesResponse, PbWorkerEventResponse, RpcNameConstants, StorageInfo, TransportModuleConstants, WorkerEventType}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckQuota, CheckQuotaResponse, CheckWorkersAvailable, HeartbeatFromWorker, HeartbeatFromWorkerResponse, RegisterWorker, RemoveWorkersUnavailableInfo, ReportWorkerDecommission, ReportWorkerUnavailable, ReviseLostShuffles, WorkerEventRequest, WorkerExclude, WorkerLost}
 import org.apache.celeborn.common.rpc.{ClientSaslContextBuilder, RpcAddress, RpcEndpointRef, RpcEnv, RpcSecurityContextBuilder}
-import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RpcFailure}
-import org.apache.celeborn.common.serializer.JavaSerializer
-import org.apache.celeborn.common.util.ByteBufferInputStream
+import org.apache.celeborn.common.rpc.netty.NettyRpcEnv
 
 /**
  * End-to-end authorization checks for application-scoped Master RPCs with auth enabled,
@@ -303,7 +301,7 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
     }
   }
 
-  // Exercise the existing Java object stream path without adding a protobuf codec.
+  // Send the raw Java form of a protobuf message instead of the RPC transport envelope.
   private def askLegacy(env: NettyRpcEnv, message: Any): Unit = {
     val bytes = new ByteArrayOutputStream()
     val header = new DataOutputStream(bytes)
@@ -316,17 +314,7 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
     objects.writeObject(message)
     objects.close()
     val connection = env.createClient(externalAddress)
-    val response = connection.sendRpcSync(ByteBuffer.wrap(bytes.toByteArray), 5000)
-    val input = new JavaSerializer(conf).newInstance()
-      .deserializeStream(new ByteBufferInputStream(response))
-    try {
-      input.readObject[Any]() match {
-        case RpcFailure(cause) => throw cause
-        case _ => // Successful legacy responses need no application payload decoding here.
-      }
-    } finally {
-      input.close()
-    }
+    connection.sendRpcSync(ByteBuffer.wrap(bytes.toByteArray), 5000)
   }
 
   Seq("register", "heartbeat", "unavailable", "decommission", "exclude", "lost", "remove")
@@ -374,7 +362,15 @@ class MasterApplicationMetaAuthSuite extends AnyFunSuite
           assert(!master.statusSystem.manuallyExcludedWorkers.contains(worker))
           assert(!master.statusSystem.shutdownWorkers.contains(worker))
           assert(!master.statusSystem.decommissionWorkers.contains(worker))
-          assertSecurityFailure(failure)
+          if (operation == "exclude") {
+            // The legacy object stream is rejected before dispatch. MasterRpcAuthorizationSuite
+            // separately checks authorization of the decoded PbWorkerExclude.
+            val error = stackTraceOf(failure)
+            assert(error.contains("java.io.InvalidClassException: com.google.protobuf."), error)
+            assert(error.contains("SerializedForm; Blocked"), error)
+          } else {
+            assertSecurityFailure(failure)
+          }
         }
       }
     }
