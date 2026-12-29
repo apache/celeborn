@@ -616,6 +616,31 @@ worker:
   #       limits:
   #         storage: 100Gi
 
+# ADLS Gen2 storage tier, through the Hadoop ABFS connector (the HDFS storage type). Needs an image
+# built with `-Pazure` (official releases starting with 1.0.0, or a custom build; the chart's default
+# `0.7.0` image predates `-Pazure` packaging). See README.md.
+adls:
+  # -- Whether to enable ADLS Gen2 as the HDFS storage tier on masters and workers.
+  enabled: false
+  # -- ADLS Gen2 directory for shuffle data, e.g. `abfss://<container>@<account>.dfs.core.windows.net/celeborn`.
+  # The storage account must have hierarchical namespace enabled.
+  dir: ""
+  auth:
+    # -- How masters and workers authenticate to the storage account: `managedIdentity` or `credentialProvider`.
+    type: managedIdentity
+    managedIdentity:
+      # -- Tenant ID (directory ID) for `MsiTokenProvider`, required by Hadoop 3.3.6 when `adls.auth.type` is `managedIdentity`.
+      tenantId: ""
+      # -- Client ID (application ID) of the managed identity (user-assigned or system-assigned), required by Hadoop 3.3.6 when `adls.auth.type` is `managedIdentity`.
+      clientId: ""
+    credentialProvider:
+      # -- Hadoop credential provider path that holds `fs.azure.account.key.<account>.dfs.core.windows.net`,
+      # e.g. `jceks://file/etc/celeborn/abfs/abfs.jceks`. Selects `SharedKey` auth for the storage account
+      # and appends missing entries to any preexisting `hadoop.security.credential.provider.path` chain
+      # without duplicates. Mount the store into masters and workers with `master.volumes`/`master.volumeMounts`
+      # and `worker.volumes`/`worker.volumeMounts`.
+      path: ""
+
 serviceAccount:
   # -- Whether to create a service account for Celeborn.
   create: false

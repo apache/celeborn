@@ -676,7 +676,8 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     memoryWriters.remove(fileInfo)
     val map = memoryFileInfos.get(shuffleKey)
     if (map != null) {
-      map.remove(fileName)
+      // A replacement may already be registered under the same name.
+      map.remove(fileName, fileInfo)
     }
   }
 
@@ -980,8 +981,12 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         }
       case mInfo: MemoryFileInfo =>
         val memoryWriter = memoryWriters.remove(mInfo)
-        memoryWriter.destroy(new IOException(
-          s"Destroy FileWriter $memoryWriter caused by shuffle $shuffleKey expired."))
+        if (memoryWriter != null) {
+          memoryWriter.destroy(new IOException(
+            s"Destroy FileWriter $memoryWriter caused by shuffle $shuffleKey expired."))
+        }
+        // A file without a registered writer still owns its buffer.
+        StorageManager.releaseMemoryFile(mInfo)
       case _ =>
     }
 
@@ -1032,10 +1037,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       }
       if (memoryFileInfos.containsKey(shuffleKey)) {
         val memoryFileMaps = memoryFileInfos.remove(shuffleKey)
-        memoryFileMaps.asScala.foreach(u => {
-          cleanFileInternal(shuffleKey, u._2)
-          MemoryManager.instance().releaseMemoryFileStorage(u._2.releaseMemoryBuffers())
-        })
+        memoryFileMaps.asScala.foreach(u => cleanFileInternal(shuffleKey, u._2))
       }
     }
   }
@@ -1763,6 +1765,13 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
 }
 
 object StorageManager extends Logging {
+
+  /** Releases the buffer of a memory file and its bytes in the memory file storage, only once. */
+  private[storage] def releaseMemoryFile(fileInfo: MemoryFileInfo): Unit = {
+    val releasedBytes = fileInfo.releaseMemoryBuffers()
+    Option(MemoryManager.instance()).foreach(_.releaseMemoryFileStorage(releasedBytes))
+  }
+
   private[storage] def canClean(disk: DiskInfo): Boolean =
     disk != null && disk.synchronized {
       disk.status == DiskStatus.HEALTHY || disk.status == DiskStatus.HIGH_DISK_USAGE

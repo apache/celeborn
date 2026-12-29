@@ -50,6 +50,7 @@ private[deploy] class Controller(
     val workerSource: WorkerSource)
   extends RpcEndpoint with Logging {
 
+  private var registered: Option[AtomicBoolean] = None
   var storageManager: StorageManager = _
   var shuffleMapperAttempts: ConcurrentHashMap[String, AtomicIntegerArray] = _
   // shuffleKey -> (epoch -> CommitInfo)
@@ -67,7 +68,7 @@ private[deploy] class Controller(
   var cleanThreadPool: ThreadPoolExecutor = _
   var commitFinishedChecker: ScheduledExecutorService = _
   var asyncReplyPool: ScheduledExecutorService = _
-  var deferredPartitionOperationPool: ThreadPoolExecutor = _
+  @volatile var deferredPartitionOperationPool: ThreadPoolExecutor = _
   var createWriterThreadPool: ThreadPoolExecutor = _
   val minPartitionSizeToEstimate = conf.minPartitionSizeToEstimate
   var shutdown: AtomicBoolean = _
@@ -80,8 +81,12 @@ private[deploy] class Controller(
   private type PartitionKey = (String, String, PartitionLocation.Mode)
   private val partitionOperations = mutable.Map.empty[PartitionKey, CompletableFuture[Void]]
   // Bound both the queued reservations and those waiting for a predecessor or rollback.
-  private lazy val reservationPermits =
-    new Semaphore(2 * deferredPartitionOperationPool.getMaximumPoolSize)
+  private lazy val reservationLimit = 2 * deferredPartitionOperationPool.getMaximumPoolSize
+  private lazy val reservationPermits = new Semaphore(reservationLimit)
+
+  private[worker] def hasPendingReservations: Boolean =
+    deferredPartitionOperationPool != null &&
+      reservationPermits.availablePermits() < reservationLimit
 
   def init(worker: Worker): Unit = {
     storageManager = worker.storageManager
@@ -98,6 +103,7 @@ private[deploy] class Controller(
     asyncReplyPool = worker.asyncReplyPool
     deferredPartitionOperationPool = worker.deferredPartitionOperationPool
     createWriterThreadPool = worker.createWriterThreadPool
+    registered = Some(worker.registered)
     shutdown = worker.shutdown
 
     commitFinishedChecker = worker.commitFinishedChecker
@@ -111,6 +117,8 @@ private[deploy] class Controller(
       workerCommitFilesCheckInterval,
       TimeUnit.MILLISECONDS)
   }
+
+  override def checkRegistered(): Boolean = registered.exists(_.get())
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
     case ReserveSlots(
@@ -210,12 +218,19 @@ private[deploy] class Controller(
       operation: ArrayBuffer[CompletableFuture[Void]] => Unit): Unit = {
     val keys = (primaryIds.map(id => (shuffleKey, id, PartitionLocation.Mode.PRIMARY)) ++
       replicaIds.map(id => (shuffleKey, id, PartitionLocation.Mode.REPLICA))).toSet
-    if (reserveSlots && !reservationPermits.tryAcquire()) {
-      workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
-      context.reply(ReserveSlotsResponse(
-        StatusCode.RESERVE_SLOTS_FAILED,
-        "Too many pending slot reservations on this worker."))
-      return
+    if (reserveSlots) {
+      val acquired = reservationPermits.tryAcquire()
+      if (shutdown.get()) {
+        if (acquired) reservationPermits.release()
+        return rejectReservationOnShutdown(context)
+      }
+      if (!acquired) {
+        workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
+        context.reply(ReserveSlotsResponse(
+          StatusCode.RESERVE_SLOTS_FAILED,
+          "Too many pending slot reservations on this worker."))
+        return
+      }
     }
 
     val completion = new CompletableFuture[Void]
@@ -299,6 +314,13 @@ private[deploy] class Controller(
     }
   }
 
+  private def rejectReservationOnShutdown(context: RpcCallContext): Unit = {
+    val msg = "Current worker is shutting down!"
+    logError(s"[handleReserveSlots] $msg")
+    workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
+    context.reply(ReserveSlotsResponse(StatusCode.WORKER_SHUTDOWN, msg))
+  }
+
   private def handleReserveSlots(
       context: RpcCallContext,
       applicationId: String,
@@ -316,11 +338,7 @@ private[deploy] class Controller(
       pendingWriterCreations: ArrayBuffer[CompletableFuture[Void]]): Unit = {
     val shuffleKey = Utils.makeShuffleKey(applicationId, shuffleId)
     if (shutdown.get()) {
-      val msg = "Current worker is shutting down!"
-      logError(s"[handleReserveSlots] $msg")
-      workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
-      context.reply(ReserveSlotsResponse(StatusCode.WORKER_SHUTDOWN, msg))
-      return
+      return rejectReservationOnShutdown(context)
     }
 
     if (storageManager.healthyLocalWorkingDirs().size <= 0 && remoteStorageDirs.isEmpty) {

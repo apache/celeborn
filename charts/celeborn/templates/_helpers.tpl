@@ -130,3 +130,91 @@ maxUnavailable: {{ .maxUnavailable }}
 maxUnavailable: 1
 {{- end -}}
 {{- end -}}
+
+{{/*
+Add a storage type to celeborn.storage.availableTypes in the Celeborn configuration dict "conf",
+unless it is already there. celeborn.storage.activeTypes is the deprecated name of the key.
+*/}}
+{{- define "celeborn.storage.addAvailableType" -}}
+{{- $conf := .conf }}
+{{- $configured := index $conf "celeborn.storage.availableTypes" | default (index $conf "celeborn.storage.activeTypes") | default "HDD" }}
+{{- $types := list }}
+{{- range splitList "," ($configured | toString) }}
+{{- $types = append $types (. | trim | upper) }}
+{{- end }}
+{{- if not (has .type $types) }}
+{{- $types = append $types .type }}
+{{- end }}
+{{- $_ := set $conf "celeborn.storage.availableTypes" (join "," $types) }}
+{{- end }}
+
+{{/*
+Add the ADLS Gen2 settings to the Celeborn configuration dict "conf" when "adls.enabled" is true.
+ADLS Gen2 goes through the Hadoop ABFS connector, so it is the HDFS storage type with an abfss:// dir.
+Authentication is a managed identity or an account key kept in a Hadoop credential provider, never
+an account key in the configuration.
+*/}}
+{{- define "celeborn.adls.conf" -}}
+{{- $conf := .conf }}
+{{- $adls := .adls | default dict }}
+{{- if $adls.enabled }}
+{{- $dir := required "adls.dir is required when adls.enabled is true" $adls.dir }}
+{{- $dirPattern := "^abfss?://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]@[a-z0-9]{3,24}(\\.dfs\\.core\\.([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}|\\.z([1-9]|[1-4][0-9]|50)\\.dfs\\.storage\\.azure\\.net)(/.*)?$" }}
+{{- $container := regexReplaceAll "^abfss?://([^@]+)@.*$" $dir "${1}" }}
+{{- if or (not (regexMatch $dirPattern $dir)) (contains "--" $container) }}
+{{- fail (printf "adls.dir %q must be a valid ADLS Gen2 dfs URI like abfss://<container>@<account>.dfs.core.windows.net/<path> or abfss://<container>@<account>.z<N>.dfs.storage.azure.net/<path>" $dir) }}
+{{- end }}
+{{- range $key, $_ := $conf }}
+{{- if or (eq $key "celeborn.hadoop.fs.azure.account.key") (hasPrefix "celeborn.hadoop.fs.azure.account.key." $key) }}
+{{- fail (printf "%s puts an account key in the configuration; use adls.auth.type=credentialProvider instead" $key) }}
+{{- end }}
+{{- end }}
+{{- $existingHdfsDir := index $conf "celeborn.storage.hdfs.dir" | default "" | toString | trim }}
+{{- if and $existingHdfsDir (ne $existingHdfsDir $dir) }}
+{{- fail (printf "celeborn.storage.hdfs.dir is already set to %q, which conflicts with adls.dir %q; ADLS Gen2 shares the HDFS storage tier, so switch on an idle cluster after removing or updating celeborn.storage.hdfs.dir" $existingHdfsDir $dir) }}
+{{- end }}
+{{- $host := regexReplaceAll "^abfss?://[^@]+@([^/]+).*$" $dir "${1}" }}
+{{- $auth := $adls.auth | default dict }}
+{{- $authType := $auth.type | default "managedIdentity" }}
+{{- if eq $authType "managedIdentity" }}
+{{- $msi := $auth.managedIdentity | default dict }}
+{{- $tenantId := required "adls.auth.managedIdentity.tenantId is required when adls.auth.type is managedIdentity" ($msi.tenantId | default "" | toString | trim) }}
+{{- $clientId := required "adls.auth.managedIdentity.clientId is required when adls.auth.type is managedIdentity" ($msi.clientId | default "" | toString | trim) }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.auth.type.%s" $host) "OAuth" }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth.provider.type.%s" $host) "org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider" }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth2.msi.tenant.%s" $host) $tenantId }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.oauth2.client.id.%s" $host) $clientId }}
+{{- else if eq $authType "credentialProvider" }}
+{{- $rawPath := ($auth.credentialProvider | default dict).path | default "" | toString }}
+{{- $adlsProviders := list }}
+{{- range splitList "," $rawPath }}
+{{- $entry := . | trim }}
+{{- if and $entry (not (has $entry $adlsProviders)) }}
+{{- $adlsProviders = append $adlsProviders $entry }}
+{{- end }}
+{{- end }}
+{{- if eq (len $adlsProviders) 0 }}
+{{- fail "adls.auth.credentialProvider.path is required when adls.auth.type is credentialProvider" }}
+{{- end }}
+{{- $providers := list }}
+{{- $existingPath := index $conf "celeborn.hadoop.hadoop.security.credential.provider.path" | default "" | toString }}
+{{- range splitList "," $existingPath }}
+{{- $entry := . | trim }}
+{{- if and $entry (not (has $entry $providers)) }}
+{{- $providers = append $providers $entry }}
+{{- end }}
+{{- end }}
+{{- range $adlsProviders }}
+{{- if not (has . $providers) }}
+{{- $providers = append $providers . }}
+{{- end }}
+{{- end }}
+{{- $_ := set $conf (printf "celeborn.hadoop.fs.azure.account.auth.type.%s" $host) "SharedKey" }}
+{{- $_ := set $conf "celeborn.hadoop.hadoop.security.credential.provider.path" (join "," $providers) }}
+{{- else }}
+{{- fail (printf "adls.auth.type %q must be managedIdentity or credentialProvider" $authType) }}
+{{- end }}
+{{- $_ := include "celeborn.storage.addAvailableType" (dict "conf" $conf "type" "HDFS") }}
+{{- $_ := set $conf "celeborn.storage.hdfs.dir" $dir }}
+{{- end }}
+{{- end }}
