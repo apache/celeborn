@@ -320,6 +320,51 @@ public class AzureWorkloadIdentityTokenProviderTest {
   }
 
   @Test
+  public void testNonFiniteExpiresInIsRejected() throws IOException {
+    for (String expiresIn :
+        new String[] {"\"NaN\"", "\"Infinity\"", "\"-Infinity\"", "-1", "\"soon\""}) {
+      responses.add(
+          new TokenResponse(
+              200, "{\"access_token\":\"access-token-1\",\"expires_in\":" + expiresIn + "}", null));
+      try {
+        newProvider().getAccessToken();
+        fail("Expected an IOException for expires_in " + expiresIn);
+      } catch (IOException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("no valid expires_in"));
+        assertFalse(e.getMessage(), e.getMessage().contains("access-token-1"));
+      }
+    }
+  }
+
+  @Test
+  public void testOverflowingExpiresInSaturates() throws IOException {
+    for (String expiresIn : new String[] {"9223372036854776", "\"9223372036854775807\"", "1e300"}) {
+      responses.add(
+          new TokenResponse(
+              200, "{\"access_token\":\"access-token-1\",\"expires_in\":" + expiresIn + "}", null));
+      AzureWorkloadIdentityTokenProvider provider = newProvider();
+      assertEquals("access-token-1", provider.getAccessToken());
+      assertEquals(expiresIn, Long.MAX_VALUE, provider.getExpiryTime().getTime());
+    }
+    assertEquals(
+        Long.MAX_VALUE, AzureWorkloadIdentityTokenProvider.expiryMillis(Long.MAX_VALUE - 1L, 1L));
+    assertEquals(
+        now.get() + 3599_000L, AzureWorkloadIdentityTokenProvider.expiryMillis(now.get(), 3599L));
+  }
+
+  @Test
+  public void testParseExpiresInSeconds() {
+    assertEquals(3599L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds("3599"));
+    assertEquals(3599L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds(" 3599.9 "));
+    assertEquals(0L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds("0"));
+    assertEquals(-1L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds(null));
+    assertEquals(-1L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds("NaN"));
+    assertEquals(-1L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds("Infinity"));
+    assertEquals(-1L, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds("-5"));
+    assertEquals(Long.MAX_VALUE, AzureWorkloadIdentityTokenProvider.parseExpiresInSeconds("1e300"));
+  }
+
+  @Test
   public void testResponseWithoutAccessToken() throws IOException {
     responses.add(new TokenResponse(200, "{\"token_type\":\"Bearer\",\"expires_in\":3599}", null));
     try {

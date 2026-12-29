@@ -302,12 +302,12 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
               + status
               + ")");
     }
-    long expiresInSeconds = parseLong(json.get("expires_in"), -1);
+    long expiresInSeconds = parseExpiresInSeconds(json.get("expires_in"));
     if (expiresInSeconds < 0) {
       throw new IOException(
           "The token response from " + tokenEndpoint + " has no valid expires_in");
     }
-    expiryTime = new Date(clock.getAsLong() + expiresInSeconds * 1000L);
+    expiryTime = new Date(expiryMillis(clock.getAsLong(), expiresInSeconds));
     LOG.debug("Got an access token for account {}, valid until {}", accountName, expiryTime);
     return (String) accessToken;
   }
@@ -494,15 +494,30 @@ public class AzureWorkloadIdentityTokenProvider implements CustomTokenProviderAd
     return URLEncoder.encode(value, "UTF-8");
   }
 
-  private static long parseLong(Object value, long defaultValue) {
+  /**
+   * Returns {@code expires_in} as whole seconds, or -1 when it is missing, not a number, not finite
+   * ("NaN", "Infinity") or negative. Values too large for a long saturate at Long.MAX_VALUE.
+   */
+  static long parseExpiresInSeconds(Object value) {
     if (value == null) {
-      return defaultValue;
+      return -1L;
     }
+    double parsed;
     try {
-      return (long) Double.parseDouble(value.toString().trim());
+      parsed = Double.parseDouble(value.toString().trim());
     } catch (NumberFormatException e) {
-      return defaultValue;
+      return -1L;
     }
+    if (!Double.isFinite(parsed) || parsed < 0) {
+      return -1L;
+    }
+    return parsed >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) parsed;
+  }
+
+  /** {@code nowMillis + seconds * 1000}, saturating at Long.MAX_VALUE instead of wrapping. */
+  static long expiryMillis(long nowMillis, long seconds) {
+    long millis = seconds >= Long.MAX_VALUE / 1000L ? Long.MAX_VALUE : seconds * 1000L;
+    return millis > Long.MAX_VALUE - nowMillis ? Long.MAX_VALUE : nowMillis + millis;
   }
 
   /**
