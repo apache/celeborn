@@ -327,8 +327,27 @@ class NettyRpcEnv(
     promise.future.mapTo[T].recover(timeout.addMessageIfTimeout(address))(ThreadUtils.sameThread)
   }
 
-  private[celeborn] def serialize(content: Any): ByteBuffer = {
-    javaSerializerInstance.serialize(content)
+  private[celeborn] def serialize(content: Any): ByteBuffer = content match {
+    case failure @ RpcFailure(error) if NettyRpcEnv.isProtocolException(error) =>
+      // A Raft or protobuf cause must not make a leader redirect unreadable. Keep the
+      // existing RpcFailure wire format and replace only non-protocol nested exceptions.
+      val bytes = new ByteBufferOutputStream()
+      val out = new ObjectOutputStream(bytes) {
+        enableReplaceObject(true)
+
+        override protected def replaceObject(obj: AnyRef): AnyRef = obj match {
+          case cause: Throwable if !NettyRpcEnv.isProtocolException(cause) =>
+            new CelebornException(cause.getMessage)
+          case other => other
+        }
+      }
+      try {
+        out.writeObject(failure)
+      } finally {
+        out.close()
+      }
+      bytes.toByteBuffer
+    case _ => javaSerializerInstance.serialize(content)
   }
 
   /**
@@ -425,7 +444,12 @@ private[celeborn] object NettyRpcEnv extends Logging {
     classOf[CelebornIOException],
     classOf[CelebornRuntimeException],
     classOf[RpcTimeoutException],
+    classOf[RpcEndpointNotFoundException],
+    classOf[RpcEnvStoppedException],
     classOf[OutboxStoppedException],
+    classOf[InterruptedException],
+    classOf[CancellationException],
+    classOf[CompletionException],
     classOf[TimeoutException],
     classOf[ExecutionException],
     classOf[RejectedExecutionException],
@@ -434,6 +458,7 @@ private[celeborn] object NettyRpcEnv extends Logging {
     classOf[NotSerializableException],
     classOf[IllegalArgumentException],
     classOf[IllegalStateException],
+    classOf[UnsupportedOperationException],
     classOf[SecurityException],
     classOf[RuntimeException],
     classOf[Exception],
@@ -447,6 +472,9 @@ private[celeborn] object NettyRpcEnv extends Logging {
     jdk8SuppressedList.getSuperclass,
     java.util.Collections.emptyList[Throwable]().getClass,
     classOf[java.util.ArrayList[_]]).map(cls => cls.getName -> cls).toMap[String, Class[_]].asJava
+
+  private def isProtocolException(error: Throwable): Boolean =
+    rpcTypes.get(error.getClass.getName) == error.getClass
 
   /**
    * When deserializing the [[NettyRpcEndpointRef]], it needs a reference to [[NettyRpcEnv]].

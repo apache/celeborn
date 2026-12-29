@@ -22,8 +22,11 @@ import java.io.InputStream;
 import java.io.InvalidClassException;
 import java.io.ObjectInputStream;
 import java.io.ObjectStreamClass;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.AbstractMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -125,6 +128,10 @@ public class JavaDeserializerFilter {
    */
   private final Object loggingFilter;
 
+  // One immutable pair per serializer. A JVM filter factory can return a different filter
+  // for each stream, so only reuse the proxy for the identical filter instance.
+  private volatile Map.Entry<Object, Object> combinedFilter;
+
   private JavaDeserializerFilter(
       String[] allowedPackages,
       int maxDepth,
@@ -157,15 +164,38 @@ public class JavaDeserializerFilter {
     this.loggingFilter = configured == null ? null : configured.loggingFilter;
   }
 
-  /** Wraps the JDK base filter in a Proxy that logs REJECTED classes at WARN level. */
+  private static Object filterProxy(InvocationHandler checkInput) {
+    return Proxy.newProxyInstance(
+        FILTER_CLASS_LOADER,
+        FILTER_CLASSES,
+        (proxy, method, args) -> {
+          if (method.getDeclaringClass() == Object.class) {
+            switch (method.getName()) {
+              case "equals":
+                return proxy == args[0];
+              case "hashCode":
+                return System.identityHashCode(proxy);
+              case "toString":
+                return "CelebornObjectInputFilter";
+              default:
+                throw new UnsupportedOperationException(method.getName());
+            }
+          }
+          try {
+            return checkInput.invoke(proxy, method, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+  }
+
+  /** Log rejections from the configured JDK filter. */
   private Object createLoggingFilter(String filterPattern) {
     try {
       Object baseFilter = CREATE_FILTER_METHOD.invoke(null, filterPattern);
       Object proxy =
-          Proxy.newProxyInstance(
-              FILTER_CLASS_LOADER,
-              FILTER_CLASSES,
-              (Object p, Method method, Object[] args) -> {
+          filterProxy(
+              (p, method, args) -> {
                 Object result = CHECK_METHOD.invoke(baseFilter, args);
                 if (STATUS_REJECTED.equals(result)) {
                   try {
@@ -252,24 +282,28 @@ public class JavaDeserializerFilter {
     }
     try {
       Object existing = GET_FILTER_METHOD.invoke(inputStream);
-      Object filter = loggingFilter;
-      if (existing != null) {
-        // Installing a stream filter can replace the JVM filter. Preserve its rejections.
-        filter =
-            Proxy.newProxyInstance(
-                FILTER_CLASS_LOADER,
-                FILTER_CLASSES,
-                (p, method, args) -> {
-                  Object result = CHECK_METHOD.invoke(existing, args);
-                  return STATUS_REJECTED.equals(result)
-                      ? result
-                      : CHECK_METHOD.invoke(loggingFilter, args);
-                });
-      }
-      SET_FILTER_METHOD.invoke(inputStream, filter);
+      SET_FILTER_METHOD.invoke(inputStream, existing == null ? loggingFilter : combine(existing));
     } catch (Exception exception) {
       LOG.error("Failed to apply logging filter.", exception);
     }
+  }
+
+  private Object combine(Object existing) {
+    Map.Entry<Object, Object> cached = combinedFilter;
+    if (cached != null && cached.getKey() == existing) {
+      return cached.getValue();
+    }
+    // A JVM rejection takes precedence. A JVM allow must still pass the Celeborn limits.
+    Object combined =
+        filterProxy(
+            (p, method, args) -> {
+              Object result = CHECK_METHOD.invoke(existing, args);
+              return STATUS_REJECTED.equals(result)
+                  ? result
+                  : CHECK_METHOD.invoke(loggingFilter, args);
+            });
+    combinedFilter = new AbstractMap.SimpleImmutableEntry<>(existing, combined);
+    return combined;
   }
 
   /**
@@ -304,6 +338,8 @@ public class JavaDeserializerFilter {
       protected Class<?> resolveProxyClass(String[] interfaces)
           throws IOException, ClassNotFoundException {
         if (rpcTypes != null) {
+          LOG.error(
+              "REJECTED proxy interfaces during RPC deserialization: {}.", (Object) interfaces);
           throw new InvalidClassException("RPC does not use dynamic proxies");
         }
         ClassLoader cl =
@@ -322,8 +358,20 @@ public class JavaDeserializerFilter {
   }
 
   protected boolean isClassAllowed(String className) {
-    if (rpcTypes != null && !rpcTypes.containsKey(className)) {
-      return false;
+    if (rpcTypes != null) {
+      Class<?> type = rpcTypes.get(className);
+      if (type == null) {
+        return false;
+      }
+      // Only exact protocol arrays reach this point. Package settings apply to the
+      // component class, not to JVM descriptors such as [B or [Ljava.lang.StackTraceElement;.
+      if (type.isArray()) {
+        Class<?> component = type.getComponentType();
+        if (component.isPrimitive()) {
+          return true;
+        }
+        className = component.getName();
+      }
     }
     for (String allowedPackage : allowedPackages) {
       if (className.startsWith(allowedPackage)) {

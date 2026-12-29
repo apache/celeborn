@@ -20,7 +20,7 @@ package org.apache.celeborn.common.rpc.netty
 import java.io.{InvalidClassException, IOException}
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.util.Date
-import java.util.concurrent.{ExecutionException, LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
+import java.util.concurrent.{CancellationException, CompletionException, ExecutionException, LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
 
 import scala.concurrent.duration._
 
@@ -30,7 +30,7 @@ import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterNotLeaderException
-import org.apache.celeborn.common.exception.CelebornException
+import org.apache.celeborn.common.exception.{CelebornException, CelebornRuntimeException}
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.network.client.TransportClient
 import org.apache.celeborn.common.network.protocol.SerdeVersion
@@ -140,8 +140,10 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
 
   test("RPC rejects non-protocol descriptors at the root, in arrays and nested in failures") {
     val netty = env.asInstanceOf[NettyRpcEnv]
+    // Model a peer that writes the original causes, without the RPC sender's conversion.
+    val raw = new JavaSerializer(createCelebornConf()).newInstance()
     def rejected(value: Any, blocked: Class[_]): Unit = {
-      val bytes = netty.serialize(value)
+      val bytes = raw.serialize(value)
       val e = intercept[InvalidClassException](netty.deserialize[Any](null, bytes))
       assert(e.classname == blocked.getName)
     }
@@ -155,7 +157,7 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     values.add(new Date(0))
     rejected(values, classOf[Date])
 
-    val unknown = new UnsupportedOperationException("unregistered")
+    val unknown = new ArithmeticException("unregistered")
     rejected(RpcFailure(unknown), unknown.getClass)
     rejected(RpcFailure(new CelebornException("outer", unknown)), unknown.getClass)
     val suppressed = new IOException("outer")
@@ -175,6 +177,44 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     val bytes = netty.serialize(proxy)
     val error = intercept[InvalidClassException](netty.deserialize[Any](null, bytes))
     assert(error.getMessage.contains("dynamic proxies"))
+  }
+
+  test("RPC package restrictions apply to array elements without a JVM array prefix") {
+    val conf = createCelebornConf()
+    conf.set(
+      CelebornConf.SERIALIZER_DESERIALIZATION_FILTER_ALLOWED_PACKAGES,
+      "java.,org.apache.celeborn.")
+    val rpc = new JavaSerializer(conf).newRpcInstance(NettyRpcEnv.rpcTypes)
+    Seq(SerdeVersion.V1, SerdeVersion.V2).foreach { version =>
+      val msg = RegisterShuffle(3, 7, 10, version)
+      assert(rpc.deserialize[RegisterShuffle](rpc.serialize(msg)) == msg)
+    }
+    val failure = RpcFailure(new IOException("retry"))
+    assert(rpc.deserialize[RpcFailure](rpc.serialize(failure)).e.getStackTrace.nonEmpty)
+    intercept[InvalidClassException](rpc.deserialize[Any](rpc.serialize(Array.empty[Array[Byte]])))
+
+    conf.set(
+      CelebornConf.SERIALIZER_DESERIALIZATION_FILTER_ALLOWED_PACKAGES,
+      "org.apache.celeborn.,[")
+    val restricted = new JavaSerializer(conf).newRpcInstance(NettyRpcEnv.rpcTypes)
+    intercept[InvalidClassException] {
+      restricted.deserialize[Any](restricted.serialize(Array.empty[StackTraceElement]))
+    }
+  }
+
+  test("RPC preserves endpoint, interruption and asynchronous failures") {
+    val netty = env.asInstanceOf[NettyRpcEnv]
+    Seq(
+      new RpcEndpointNotFoundException("endpoint"),
+      new RpcEnvStoppedException(),
+      new InterruptedException("interrupted"),
+      new CancellationException("cancelled"),
+      new CompletionException(new IOException("retry")),
+      new UnsupportedOperationException("unsupported")).foreach { error =>
+      val received = netty.deserialize[RpcFailure](null, netty.serialize(RpcFailure(error))).e
+      assert(received.getClass == error.getClass)
+      assert(received.getMessage == error.getMessage)
+    }
   }
 
   test("RPC type restrictions cannot be widened by package configuration") {
@@ -208,8 +248,19 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
               new IOException("election"))
             redirect.addSuppressed(new IllegalStateException("retry"))
             context.sendFailure(new CelebornException("redirect", redirect))
+          case "raft" =>
+            val cause = new com.google.protobuf.InvalidProtocolBufferException("raft response")
+            val failure = new CelebornRuntimeException("raft", new ExecutionException(cause))
+            failure.addSuppressed(new InterruptedException("interrupted"))
+            failure.addSuppressed(cause)
+            context.sendFailure(new MasterNotLeaderException(
+              "master:1",
+              ("leader:2", "leader:2"),
+              ("internal:3", "internal:3"),
+              false,
+              failure))
           case "stopped" => context.sendFailure(new RejectedExecutionException("worker stopped"))
-          case "unknown" => context.sendFailure(new UnsupportedOperationException("unknown"))
+          case "unknown" => context.sendFailure(new ArithmeticException("unknown"))
           case other => context.reply(other.toString)
         }
       })
@@ -230,6 +281,15 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
       assert(leader.getSuggestedInternalLeaderAddress == "internal:3")
       assert(leader.getCause.getMessage == "election")
       assert(leader.getSuppressed.head.getMessage == "retry")
+      val raft = intercept[CelebornException](ref.askSync[String]("raft", timeout))
+      val redirect = raft.getCause.asInstanceOf[MasterNotLeaderException]
+      assert(redirect.getSuggestedLeaderAddress == "leader:2")
+      assert(redirect.getSuggestedInternalLeaderAddress == "internal:3")
+      val cause = redirect.getCause.getCause.getCause
+      assert(cause.isInstanceOf[CelebornException])
+      assert(cause.getMessage == "raft response")
+      assert(redirect.getCause.getSuppressed.head.isInstanceOf[InterruptedException])
+      assert(redirect.getCause.getSuppressed.last eq cause)
       assert(ref.askSync[String]("ok", timeout) == "ok")
     } finally {
       remote.shutdown()

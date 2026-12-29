@@ -19,6 +19,7 @@ package org.apache.celeborn.common.serializer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
@@ -27,16 +28,16 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InvalidClassException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.JavaVersion;
 import org.apache.commons.lang3.SystemUtils;
 import org.junit.Test;
@@ -106,32 +107,57 @@ public class JavaDeserializerFilterSuiteJ {
   public void testJvmAndCelebornFiltersBothApply() throws Exception {
     assumeTrue(SystemUtils.isJavaVersionAtLeast(JavaVersion.JAVA_9));
     // The JVM reads jdk.serialFilter once. Keep the process-wide setting out of other tests.
-    Process process =
-        new ProcessBuilder(
-                Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Djdk.serialFilter=!java.lang.Boolean;*",
-                "-cp",
-                System.getProperty("java.class.path"),
-                JavaDeserializerFilterSuiteJ.class.getName())
-            .redirectErrorStream(true)
-            .start();
-    try (InputStream output = process.getInputStream()) {
-      assertTrue("Filter test timed out", process.waitFor(30, TimeUnit.SECONDS));
-      assertEquals(IOUtils.toString(output, StandardCharsets.UTF_8), 0, process.exitValue());
+    Path output = Files.createTempFile("celeborn-filter-", ".log");
+    try {
+      Process process =
+          new ProcessBuilder(
+                  Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
+                  "-Djdk.serialFilter=!java.lang.Boolean;*",
+                  "-cp",
+                  System.getProperty("java.class.path"),
+                  JavaDeserializerFilterSuiteJ.class.getName())
+              .redirectErrorStream(true)
+              .redirectOutput(output.toFile())
+              .start();
+      try {
+        assertTrue("Filter test timed out", process.waitFor(30, TimeUnit.SECONDS));
+        assertEquals(
+            new String(Files.readAllBytes(output), StandardCharsets.UTF_8), 0, process.exitValue());
+      } finally {
+        process.destroyForcibly();
+      }
     } finally {
-      process.destroyForcibly();
+      Files.deleteIfExists(output);
     }
   }
 
   public static void main(String[] args) throws Exception {
     JavaDeserializerFilter filter =
         JavaDeserializerFilter.create(new String[] {"java."}, 1, 100, 100L, 10000L);
+    Object combined = appliedFilter(filter);
+    Object reused = appliedFilter(filter);
+    assertSame(combined, reused);
+    assertTrue(combined.equals(reused));
+    assertFalse(combined.equals(new Object()));
+    assertEquals(System.identityHashCode(combined), combined.hashCode());
+    assertFalse(combined.toString().isEmpty());
+
     Character value = 'a';
     assertEquals(value, roundTrip(filter, value));
     // Only the JVM rejects Boolean. Only Celeborn's depth limit rejects the nested value.
     assertThrows(InvalidClassException.class, () -> roundTrip(filter, Boolean.TRUE));
     assertThrows(
         InvalidClassException.class, () -> roundTrip(filter, Collections.singletonList(value)));
+  }
+
+  private static Object appliedFilter(JavaDeserializerFilter filter) throws Exception {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    new ObjectOutputStream(bytes).close();
+    try (ObjectInputStream in =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      filter.apply(in);
+      return ObjectInputStream.class.getMethod("getObjectInputFilter").invoke(in);
+    }
   }
 
   private static Object roundTrip(JavaDeserializerFilter filter, Object value) throws Exception {
