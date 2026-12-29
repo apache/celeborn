@@ -18,6 +18,7 @@
 package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.UUID;
 
@@ -25,20 +26,22 @@ import org.junit.After;
 import org.junit.Before;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.util.JavaUtils;
 
 public class RatisBaseSuiteJ {
   HARaftServer ratisServer;
   HAMasterMetaManager metaSystem;
+  private File tmpDir;
 
   @Before
   public void init() throws Exception {
     CelebornConf conf = new CelebornConf();
     metaSystem = new HAMasterMetaManager(null, conf);
     MetaHandler handler = new MetaHandler(metaSystem);
-    File tmpDir1 = File.createTempFile("celeborn-ratis-tmp", "for-test-only");
-    tmpDir1.delete();
-    tmpDir1.mkdirs();
-    conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir1.getAbsolutePath());
+    tmpDir = File.createTempFile("celeborn-ratis-tmp", "for-test-only");
+    tmpDir.delete();
+    tmpDir.mkdirs();
+    conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir.getAbsolutePath());
     String id = UUID.randomUUID().toString();
     int ratisPort = 9999;
     MasterNode masterNode =
@@ -49,9 +52,12 @@ public class RatisBaseSuiteJ {
   }
 
   @After
-  public void shutdown() {
+  public void shutdown() throws IOException {
     if (ratisServer != null) {
       ratisServer.stop();
+    }
+    if (tmpDir != null) {
+      JavaUtils.deleteRecursively(tmpDir);
     }
   }
 }
