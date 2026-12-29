@@ -138,8 +138,14 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleWorkerLost(
-      String host, int rpcPort, int pushPort, int fetchPort, int replicatePort, String requestId) {
-    updateWorkerLostMeta(host, rpcPort, pushPort, fetchPort, replicatePort);
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      String registrationId,
+      String requestId) {
+    updateWorkerLostMeta(host, rpcPort, pushPort, fetchPort, replicatePort, registrationId);
   }
 
   @Override
@@ -160,11 +166,28 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId) {
     updateWorkerHeartbeatMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, disks, time, workerStatus, highWorkload);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        time,
+        workerStatus,
+        highWorkload,
+        registrationId);
     updateWorkerResourceConsumptions(
-        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        userResourceConsumption,
+        registrationId,
+        false);
   }
 
   @Override
@@ -178,11 +201,27 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       String networkLocation,
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
+      String registrationId,
       String requestId) {
     updateRegisterWorkerMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, internalPort, networkLocation, disks);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        internalPort,
+        networkLocation,
+        disks,
+        registrationId);
     updateWorkerResourceConsumptions(
-        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        userResourceConsumption,
+        registrationId,
+        true);
   }
 
   @Override

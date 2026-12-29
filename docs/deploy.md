@@ -30,6 +30,30 @@ CELEBORN_WORKER_OFFHEAP_MEMORY=4g
 ```
 3. Modify configurations in `$CELEBORN_HOME/conf/celeborn-defaults.conf`.
 
+For each local directory in `celeborn.worker.storage.dirs`, the Worker stores shuffle files
+under the subdirectory named by `celeborn.worker.storage.workingDir`. This working root
+may be a mount point or a symbolic link. Application and shuffle directories below it
+must be real directories.
+
+Restrict writes to the working root and its contents to the Worker and trusted administrators.
+Protect the parent directories of both the configured path and its resolved target so that
+other users cannot rename or replace any component. Do not move the root, change its mount,
+or retarget a symbolic link while the Worker is running. The Worker relies on these permissions
+when it checks and opens local paths. Local readers need only directory traversal and file
+read permissions.
+
+To recover shuffle files after a graceful restart, keep the same storage roots and working
+directory. If a local file under a configured root is temporarily unavailable at startup,
+the Worker keeps its checkpoint entry until the shuffle expires. The Worker checks the
+file again on the next read request. If the check fails, that request fails and a later
+request can try again. The Worker does not scan for returning disks.
+
+Recovered paths must match the configured storage, application, shuffle and file name.
+Local data files must match their checkpointed lengths. MAP partitions also need their
+indexes. If sorting removed a REDUCE partition's original file, recovery needs the sorted
+file and its index. The Worker checks that the index covers the entire file when it first
+loads the index.
+
 EXAMPLE: single master cluster
 ```properties
 # used by client and worker to connect to master
@@ -162,6 +186,32 @@ Disks: {/mnt/disk1=DiskInfo(maxSlots: 6679, committed shuffles 0, running applic
 WorkerRef: null
 ```
 
+## Use Curvine for remote shuffle storage
+
+Celeborn can use [Curvine](https://github.com/CurvineIO/curvine) through its HDFS
+storage tier and the Hadoop FileSystem API. This requires no HDFS cluster or FUSE mount.
+
+Use a build of `curvine-hadoop-*-client.jar` that includes the JNI library for your
+platform. Before starting Celeborn, copy the jar to `$CELEBORN_HOME/master-jars/`
+and `$CELEBORN_HOME/worker-jars/`.
+
+For remote-only storage, leave `celeborn.worker.storage.dirs` unset and set these
+four properties in `celeborn-defaults.conf` on the master and workers.
+
+```properties
+celeborn.storage.availableTypes HDFS
+celeborn.storage.hdfs.dir cv://analytics/celeborn
+celeborn.hadoop.fs.cv.impl io.curvine.CurvineFileSystem
+celeborn.hadoop.fs.cv.analytics.master_addrs curvine-master:8995
+```
+
+The Curvine cluster alias (`analytics`) in `cv://analytics/celeborn` must match the
+alias in `celeborn.hadoop.fs.cv.analytics.master_addrs`.
+
+Give each Celeborn cluster its own `celeborn.storage.hdfs.dir` and keep
+`celeborn.worker.storage.workingDir` relative to it. If clusters share a working
+directory, one Celeborn master can delete another cluster's shuffle data.
+
 ## Deploy Spark client
 Celeborn release binary contains clients for Spark 3.x and Spark 4.x, copy the corresponding client jar into Spark's
 `jars/` directory:
@@ -216,6 +266,11 @@ spark.dynamicAllocation.shuffleTracking.enabled true
 # Required Spark version < 4.0.0 or without SPARK-45762, highly recommended to false for ShuffleManager in user-defined jar specified by --jars or spark.jars
 spark.executor.userClassPathFirst false
 ```
+
+To use Curvine, install its Hadoop client jar in `$SPARK_HOME/jars/` on the driver
+and executors. Set the four [Curvine storage properties](#use-curvine-for-remote-shuffle-storage)
+with the `spark.` prefix (for example, `spark.celeborn.hadoop.fs.cv.impl`).
+For a single Celeborn worker, set `spark.celeborn.client.push.replicate.enabled=false`.
 
 With DRA enabled, `AUTO` and `ALWAYS` fallback policies require shuffle tracking unless an external
 shuffle service or Spark shuffle decommissioning is configured. Shuffle decommissioning requires

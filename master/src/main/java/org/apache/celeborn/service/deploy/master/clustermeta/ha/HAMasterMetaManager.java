@@ -358,7 +358,13 @@ public class HAMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleWorkerLost(
-      String host, int rpcPort, int pushPort, int fetchPort, int replicatePort, String requestId) {
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      String registrationId,
+      String requestId) {
     try {
       ResourceRequest request =
           ResourceRequest.newBuilder()
@@ -366,6 +372,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
               .setRequestId(requestId)
               .setWorkerLostRequest(
                   ResourceProtos.WorkerLostRequest.newBuilder()
+                      .setRegistrationId(registrationId)
                       .setHost(host)
                       .setRpcPort(rpcPort)
                       .setPushPort(pushPort)
@@ -421,9 +428,11 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId) {
     ResourceProtos.WorkerHeartbeatRequest workerHeartbeatRequest =
         ResourceProtos.WorkerHeartbeatRequest.newBuilder()
+            .setRegistrationId(registrationId)
             .setHost(host)
             .setRpcPort(rpcPort)
             .setPushPort(pushPort)
@@ -435,9 +444,14 @@ public class HAMasterMetaManager extends AbstractMetaManager {
             .setHighWorkload(highWorkload)
             .build();
     if (heartbeatAggregator != null) {
-      heartbeatAggregator.offerWorkerHeartbeat(workerHeartbeatRequest);
-      updateWorkerResourceConsumptions(
-          host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+      String key = HeartbeatAggregator.workerKey(host, rpcPort, pushPort, fetchPort, replicatePort);
+      synchronized (workersMap) {
+        WorkerInfo current = workersMap.get(key);
+        if (current != null && registrationId.equals(current.registrationId())) {
+          heartbeatAggregator.offerWorkerHeartbeat(workerHeartbeatRequest);
+          current.updateThenGetUserResourceConsumption(userResourceConsumption);
+        }
+      }
       return;
     }
     try {
@@ -448,7 +462,14 @@ public class HAMasterMetaManager extends AbstractMetaManager {
               .setWorkerHeartbeatRequest(workerHeartbeatRequest)
               .build());
       updateWorkerResourceConsumptions(
-          host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          userResourceConsumption,
+          registrationId,
+          false);
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle worker heartbeat for {} failed!", host, e);
       throw e;
@@ -466,6 +487,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       String networkLocation,
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
+      String registrationId,
       String requestId) {
     try {
       ResourceRequest request =
@@ -474,6 +496,7 @@ public class HAMasterMetaManager extends AbstractMetaManager {
               .setRequestId(requestId)
               .setRegisterWorkerRequest(
                   ResourceProtos.RegisterWorkerRequest.newBuilder()
+                      .setRegistrationId(registrationId)
                       .setHost(host)
                       .setRpcPort(rpcPort)
                       .setPushPort(pushPort)
@@ -494,7 +517,14 @@ public class HAMasterMetaManager extends AbstractMetaManager {
         ratisServer.submitRequest(request);
       }
       updateWorkerResourceConsumptions(
-          host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          userResourceConsumption,
+          registrationId,
+          true);
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle worker register for {} failed!", host, e);
       throw e;

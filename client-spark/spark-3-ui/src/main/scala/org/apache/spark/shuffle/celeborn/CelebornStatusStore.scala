@@ -133,6 +133,29 @@ private[celeborn] case class ShuffleAssignmentUIData(
   def id: Int = shuffleId
 }
 
+private[celeborn] case class ShuffleCommitUIData(
+    shuffleId: Int,
+    commitFilesTimeMs: Long,
+    dataLost: Boolean,
+    files: Option[java.lang.Long] = None,
+    bytes: Option[java.lang.Long] = None,
+    minEpoch: Option[Int] = None,
+    maxEpoch: Option[Int] = None,
+    sequence: Long = 0L) {
+
+  @JsonIgnore
+  @KVIndex
+  def id: Int = shuffleId
+
+  @JsonIgnore
+  @KVIndex(ShuffleCommitUIData.COMPLETION_ORDER)
+  def order: Long = sequence
+}
+
+private[celeborn] object ShuffleCommitUIData {
+  final val COMPLETION_ORDER = "completionOrder"
+}
+
 /** Shuffles and slots of each worker, over all shuffles of the application. */
 private[celeborn] case class WorkerSlotsUIData(
     shuffles: Long,
@@ -252,6 +275,13 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
   def shuffleAssignments(): Seq[ShuffleAssignmentUIData] = {
     Utils.tryWithResource(store.view(classOf[ShuffleAssignmentUIData]).closeableIterator()) {
       iter => iter.asScala.toList
+    }
+  }
+
+  def shuffleCommits(): Seq[ShuffleCommitUIData] = {
+    Utils.tryWithResource(store.view(classOf[ShuffleCommitUIData])
+      .closeableIterator()) { iter =>
+      iter.asScala.toList.sortBy(row => (row.sequence, row.shuffleId)).reverse
     }
   }
 

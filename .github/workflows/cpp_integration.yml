@@ -23,6 +23,7 @@ on:
       - main
       - branch-*
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches:
       - main
       - branch-*
@@ -46,6 +47,7 @@ jobs:
           find ./ -iname '*.h' -o -iname '*.cpp' | \
             xargs clang-format-15 -style=file:./.clang-format -n --Werror
   celeborn_cpp_unit_test:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     container: jraaaay/celeborn-cpp-dev:0.4
     steps:
@@ -62,6 +64,7 @@ jobs:
         working-directory: ./cpp/build
         run: ctest
   celeborn_cpp_integration_test:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     container: jraaaay/celeborn-cpp-dev:0.4
     steps:

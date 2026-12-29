@@ -48,7 +48,7 @@ class CelebornRegisteredShufflesSuite extends SparkTestBase {
         .set("spark.celeborn.test.client.mockShuffleLost", "true")
       val sc = new SparkContext(conf)
       val appId = sc.applicationId
-      val live =
+      val (live, liveCommits) =
         try {
           val shuffled = sc.parallelize(Seq(1 -> 2, 2 -> 5, 1 -> 3, 2 -> 7), 2)
             .reduceByKey(_ + _, 2)
@@ -89,15 +89,25 @@ class CelebornRegisteredShufflesSuite extends SparkTestBase {
           assert(attempts == Map(
             s"$id-$stageId-0" -> (oldId, false),
             s"$id-$stageId-1" -> (newId, true)))
-          rows
+          // The injected loss is observed on fetch, after a successful final commit.
+          val commits = eventually(timeout(10.seconds), interval(100.milliseconds)) {
+            val current = store.shuffleCommits()
+            assert(current.map(_.shuffleId).sorted == Seq(oldId, newId).sorted)
+            assert(!current.exists(_.dataLost))
+            // Neither shuffle splits a partition. Epoch zero must survive the UI event.
+            assert(current.forall(c => c.minEpoch.contains(0) && c.maxEpoch.contains(0)))
+            current
+          }
+          (rows, commits)
         } finally {
           sc.stop()
         }
 
       CelebornHistoryServerTestUtils.withAppUI(conf, appId) { ui =>
         assert(ui.getTabs.exists(_.prefix == "celeborn"))
-        val replayed = new CelebornStatusStore(ui.store.store).registeredShuffles()
-        assert(replayed.sortBy(_.stage.map(_.attempt)) == live)
+        val replayed = new CelebornStatusStore(ui.store.store)
+        assert(replayed.registeredShuffles().sortBy(_.stage.map(_.attempt)) == live)
+        assert(replayed.shuffleCommits() == liveCommits)
       }
     } finally {
       Utils.deleteRecursively(logs)

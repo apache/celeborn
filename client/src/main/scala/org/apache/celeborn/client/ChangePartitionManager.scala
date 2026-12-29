@@ -280,6 +280,10 @@ class ChangePartitionManager(
 
     // remove together to reduce lock time
     def replyFailure(status: StatusCode): Unit = {
+      val reviveFailed = changePartitions.count(_.oldPartition != null)
+      if (reviveFailed > 0) {
+        lifecycleManager.incClientCounter(CelebornClientSource.REVIVE_FAILURE_COUNT, reviveFailed)
+      }
       changePartitions.map { changePartition =>
         val locksForShuffle = locks.computeIfAbsent(shuffleId, locksRegisterFunc)
         locksForShuffle(changePartition.partitionId % locksForShuffle.length).synchronized {

@@ -51,6 +51,7 @@ class WorkerStatusManagerSuite extends AnyFunSuite {
       JavaUtils.newConcurrentHashMap[UserIdentifier, ResourceConsumption])
     when(storageManager.shuffleKeySet()).thenReturn(shuffleKeys)
     when(worker.storageManager).thenReturn(storageManager)
+    when(worker.controller).thenReturn(new Controller(null, conf, null, new WorkerSource(conf)))
     when(worker.shutdown).thenReturn(new AtomicBoolean())
     when(worker.workerInfo).thenReturn(workerInfo)
     val statusManager = new WorkerStatusManager(conf)

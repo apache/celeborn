@@ -22,6 +22,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.locks.StampedLock
 
 import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
@@ -256,9 +257,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
     celebornConf.set("celeborn.client.shuffle.rangeReadFilter.enabled", rangeFilter.toString)
     val reduceFileMeta = new ReduceFileMeta(celebornConf.shuffleChunkSize)
     val userIdentifier = UserIdentifier("`aa`.`bb`")
-    val tmpFile = Files.createTempFile("celeborn", "local-test").toString
-    val diskFileInfo =
-      new DiskFileInfo(userIdentifier, false, reduceFileMeta, tmpFile, StorageInfo.Type.HDD)
+    val root = Files.createTempDirectory("celeborn-tier")
+    val diskFileInfo = new LocalFileReservation(
+      userIdentifier,
+      false,
+      reduceFileMeta,
+      root.resolve("data").toString,
+      new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
+      root.toFile,
+      new LocalFileReservation.Shuffle(new StampedLock()))
     val numPendingWriters = new AtomicInteger()
     val flushNotifier = new FlushNotifier()
     val source = new WorkerSource(celebornConf)
@@ -283,6 +290,7 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       PartitionType.REDUCE,
       false,
       false)
+    writerContext.setWorkingDir(diskFileInfo.getFile.getParentFile)
     writerContext.setDeviceMonitor(DeviceMonitor.EmptyMonitor())
 
     val flusher = new LocalFlusher(
@@ -402,19 +410,21 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       false,
       false)
     val dir = Files.createTempDirectory("celeborn-evict")
+    writerContext.setWorkingDir(dir.toFile)
     val filePath = dir.resolve("1-0-0").toString
 
     // Like StoragePolicy, creates the file to evict to on the only disk, and shares the notifier
     // and the pending writes of the memory file, like PartitionDataWriter.
     def createEvictionTarget(): LocalTierWriter = {
       // StorageManager.createDiskFile fails when the file already exists.
-      assert(new File(filePath).createNewFile())
-      val fileInfo = new DiskFileInfo(
+      val fileInfo = new LocalFileReservation(
         userIdentifier,
         false,
         new ReduceFileMeta(conf.shuffleChunkSize),
         filePath,
-        StorageInfo.Type.HDD)
+        new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
+        dir.toFile,
+        new LocalFileReservation.Shuffle(new StampedLock()))
       new LocalTierWriter(
         conf,
         new ReducePartitionMetaHandler(conf.shuffleRangeReadFilterEnabled, fileInfo),
@@ -495,7 +505,9 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       assert(fileInfo.getFile.exists())
       assert(failure.getSuppressed.exists(_.getMessage.startsWith("Failed to delete")))
       // StorageManagerSuite covers the retried deletion.
-      Mockito.verify(storageManager).keepUndeletedDiscardedFile(target.shuffleKey, fileInfo)
+      Mockito.verify(storageManager).keepUndeletedDiscardedFile(StorageManager.DiscardedFile(
+        target.shuffleKey,
+        fileInfo))
 
       fileInfo.getFile.getParentFile.setWritable(true)
       assert(fileInfo.getFile.delete())
@@ -595,6 +607,32 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
           localTierWriter.close()
         }
     }
+  }
+
+  test("a delayed device notification cannot destroy a later eviction to the same disk") {
+    val manager = Mockito.mock(classOf[StorageManager])
+    val policy = Mockito.mock(classOf[StoragePolicy])
+    val writer = partitionDataWriterOver(prepareMemoryWriter, policy, manager)
+    val previous = prepareLocalTierWriter(false)
+    val target = previous.fileInfo.asInstanceOf[LocalFileReservation]
+    when(manager.getDiskFileInfo(any[String], any[String])).thenReturn(target)
+    when(manager.diskInfos).thenReturn(new ConcurrentHashMap[String, DiskInfo]())
+    writer.notifyError("other", DiskStatus.CRITICAL_ERROR)
+    assert(!target.deviceFailed)
+    writer.notifyError(target.disk.mountPoint, DiskStatus.CRITICAL_ERROR)
+    assert(target.deviceFailed)
+    Mockito.verify(manager, Mockito.never()).deferWriterCleanup(any[String], any[Runnable])
+    previous.discard()
+
+    val retry = prepareLocalTierWriter(false)
+    when(policy.getEvictedFileWriter(
+      any[TierWriterBase],
+      any[PartitionDataWriterContext],
+      any[AtomicInteger],
+      any[FlushNotifier])).thenReturn(retry)
+    writer.evict(false)
+    assert(!writer.isClosed && writer.getException == null)
+    writer.close()
   }
 
   test("a device error does not destroy a memory file") {
@@ -717,6 +755,98 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
           any[StorageInfo.Type])
       }
     }
+  }
+
+  test("destroying an uncommitted memory file releases its memory file storage") {
+    val memoryTierWriter = prepareMemoryWriter
+    val memoryManager = MemoryManager.instance()
+    val counterBefore = memoryManager.getMemoryFileStorageCounter
+    (1 to 4).foreach { _ =>
+      val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+      memoryTierWriter.numPendingWrites.incrementAndGet()
+      memoryTierWriter.write(buf)
+      buf.release()
+    }
+    assert(memoryManager.getMemoryFileStorageCounter === counterBefore + 4 * 1024)
+
+    memoryTierWriter.destroy(new IOException("test"))
+
+    assert(memoryManager.getMemoryFileStorageCounter === counterBefore)
+    assert(memoryTierWriter.flushBuffer.refCnt() === 0)
+  }
+
+  Seq(false, true).foreach { failClose =>
+    val closed = if (failClose) "whose close failed" else "that was closed"
+    test(s"destroying a memory writer $closed releases its buffer and bytes once") {
+      val memoryTierWriter = prepareMemoryWriter
+      val memoryManager = MemoryManager.instance()
+      val counterBefore = memoryManager.getMemoryFileStorageCounter
+      val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+      memoryTierWriter.numPendingWrites.incrementAndGet()
+      memoryTierWriter.write(buf)
+      buf.release()
+
+      if (failClose) {
+        memoryTierWriter.notifier.setException(new IOException("test"))
+        intercept[IOException](memoryTierWriter.close())
+      } else {
+        memoryTierWriter.close()
+      }
+      // Even a failed close hands the buffer to the file info.
+      val memoryFileInfo = memoryTierWriter.fileInfo.asInstanceOf[MemoryFileInfo]
+      val buffer = memoryFileInfo.getBuffer
+      assert(buffer.refCnt() === 1)
+      assert(memoryManager.getMemoryFileStorageCounter === counterBefore + 1024)
+      // A reader still holds the buffer, so releasing it twice would free it under the reader.
+      buffer.retain()
+
+      memoryTierWriter.destroy(new IOException("test"))
+
+      assert(memoryManager.getMemoryFileStorageCounter === counterBefore)
+      assert(buffer.refCnt() === 1)
+      // Shuffle expiry releases the file info again.
+      assert(memoryFileInfo.releaseMemoryBuffers() === 0)
+      assert(buffer.release())
+    }
+  }
+
+  Seq(false, true).foreach { committed =>
+    val state = if (committed) "a committed" else "an open"
+    test(s"evicting $state memory file leaves the evicted buffer to the new tier") {
+      val memoryTierWriter = prepareMemoryWriter
+      val localTierWriter = prepareLocalTierWriter(false)
+      val memoryManager = MemoryManager.instance()
+      val counterBefore = memoryManager.getMemoryFileStorageCounter
+      val buf = WriterUtils.generateSparkFormatData(UnpooledByteBufAllocator.DEFAULT, 0)
+      memoryTierWriter.numPendingWrites.incrementAndGet()
+      memoryTierWriter.write(buf)
+      buf.release()
+      if (committed) {
+        memoryTierWriter.close()
+      }
+
+      memoryTierWriter.evict(localTierWriter)
+      // Neither the evicted writer nor its file info may release the evicted bytes again.
+      memoryTierWriter.returnBuffer(true)
+      val memoryFileInfo = memoryTierWriter.fileInfo.asInstanceOf[MemoryFileInfo]
+
+      assert(memoryTierWriter.flushBuffer == null)
+      assert(memoryFileInfo.releaseMemoryBuffers() === 0)
+      assert(memoryManager.getMemoryFileStorageCounter === counterBefore)
+      assert(localTierWriter.close() === 1024)
+    }
+  }
+
+  test("a memory file buffer is released only once") {
+    val memoryFileInfo =
+      new MemoryFileInfo(UserIdentifier("`aa`.`bb`"), false, new ReduceFileMeta(1024))
+    val buffer = UnpooledByteBufAllocator.DEFAULT.compositeBuffer()
+    buffer.addComponent(true, UnpooledByteBufAllocator.DEFAULT.buffer(16).writeZero(16))
+    memoryFileInfo.setBuffer(buffer)
+
+    assert(memoryFileInfo.releaseMemoryBuffers() === 16)
+    assert(memoryFileInfo.releaseMemoryBuffers() === 0)
+    assert(buffer.refCnt() === 0)
   }
 
   test("test local tier writer with range filter on ") {
