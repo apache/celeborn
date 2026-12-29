@@ -58,7 +58,11 @@ public class SlowStartPushStrategy extends PushStrategy {
     private int reqsInFlightBlockThreshold;
 
     public CongestControlContext(int reqsInFlightBlockThreshold) {
-      this.currentMaxReqsInFlight = new AtomicInteger(1);
+      this(reqsInFlightBlockThreshold, 1);
+    }
+
+    public CongestControlContext(int reqsInFlightBlockThreshold, int initialMaxReqsInFlight) {
+      this.currentMaxReqsInFlight = new AtomicInteger(initialMaxReqsInFlight);
       this.continueCongestedNumber = new AtomicInteger(0);
       this.congestionAvoidanceFlag = 0;
       this.reqsInFlightBlockThreshold = reqsInFlightBlockThreshold;
@@ -102,6 +106,7 @@ public class SlowStartPushStrategy extends PushStrategy {
   private static final Logger logger = LoggerFactory.getLogger(SlowStartPushStrategy.class);
 
   private final int maxInFlightPerWorker;
+  private final int initialMaxReqsInFlight;
   private final long initialSleepMills;
   private final long maxSleepMills;
   private final ConcurrentHashMap<String, CongestControlContext> congestControlInfoPerAddress;
@@ -109,6 +114,7 @@ public class SlowStartPushStrategy extends PushStrategy {
   public SlowStartPushStrategy(CelebornConf conf) {
     super(conf);
     this.maxInFlightPerWorker = conf.clientPushMaxReqsInFlightPerWorker();
+    this.initialMaxReqsInFlight = conf.clientPushSlowStartInitialMaxReqsInFlight();
     this.initialSleepMills = conf.clientPushSlowStartInitialSleepTime();
     this.maxSleepMills = conf.clientPushSlowStartMaxSleepMills();
     this.congestControlInfoPerAddress = JavaUtils.newConcurrentHashMap();
@@ -117,7 +123,8 @@ public class SlowStartPushStrategy extends PushStrategy {
   @VisibleForTesting
   protected CongestControlContext getCongestControlContextByAddress(String hostAndPushPort) {
     return congestControlInfoPerAddress.computeIfAbsent(
-        hostAndPushPort, host -> new CongestControlContext(maxInFlightPerWorker));
+        hostAndPushPort,
+        host -> new CongestControlContext(maxInFlightPerWorker, initialMaxReqsInFlight));
   }
 
   @Override

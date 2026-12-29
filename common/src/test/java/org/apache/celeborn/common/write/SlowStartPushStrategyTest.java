@@ -31,6 +31,7 @@ public class SlowStartPushStrategyTest {
     conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "32");
     conf.set(CelebornConf.CLIENT_PUSH_LIMIT_STRATEGY().key(), "slowstart");
     conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_MAX_SLEEP_TIME().key(), "3s");
+    conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(), "1");
     SlowStartPushStrategy strategy = (SlowStartPushStrategy) PushStrategy.getStrategy(conf);
     String dummyHostPort = "test:9087";
     SlowStartPushStrategy.CongestControlContext context =
@@ -86,6 +87,7 @@ public class SlowStartPushStrategyTest {
   public void testCongestStrategy() {
     conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "5");
     conf.set(CelebornConf.CLIENT_PUSH_LIMIT_STRATEGY().key(), "slowstart");
+    conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(), "1");
     conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_MAX_SLEEP_TIME().key(), "4s");
     SlowStartPushStrategy strategy = (SlowStartPushStrategy) PushStrategy.getStrategy(conf);
     String dummyHostPort = "test:9087";
@@ -121,9 +123,44 @@ public class SlowStartPushStrategyTest {
   }
 
   @Test
+  public void testInitialMaxReqsInFlight() {
+    conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "5");
+    conf.set(CelebornConf.CLIENT_PUSH_LIMIT_STRATEGY().key(), "slowstart");
+    String dummyHostPort = "test:9087";
+
+    // unset: a fresh context starts at the full window and does not sleep before sending
+    SlowStartPushStrategy byDefault = (SlowStartPushStrategy) PushStrategy.getStrategy(conf);
+    Assert.assertEquals(5, byDefault.getCurrentMaxReqsInFlight(dummyHostPort));
+    Assert.assertEquals(
+        0, byDefault.getSleepTime(byDefault.getCongestControlContextByAddress(dummyHostPort)));
+
+    // slow start still applies once congestion has halved the window
+    byDefault.onCongestControl(dummyHostPort);
+    Assert.assertEquals(2, byDefault.getCurrentMaxReqsInFlight(dummyHostPort));
+    Assert.assertEquals(
+        380, byDefault.getSleepTime(byDefault.getCongestControlContextByAddress(dummyHostPort)));
+
+    // explicit 1: ramps from 1 as before
+    conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(), "1");
+    SlowStartPushStrategy fromOne = (SlowStartPushStrategy) PushStrategy.getStrategy(conf);
+    Assert.assertEquals(1, fromOne.getCurrentMaxReqsInFlight(dummyHostPort));
+    Assert.assertEquals(
+        440, fromOne.getSleepTime(fromOne.getCongestControlContextByAddress(dummyHostPort)));
+
+    // values below 1 are rejected by the config check
+    conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(), "0");
+    Assert.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            ((SlowStartPushStrategy) PushStrategy.getStrategy(conf))
+                .getCurrentMaxReqsInFlight(dummyHostPort));
+  }
+
+  @Test
   public void testMultiHosts() {
     conf.set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(), "3");
     conf.set(CelebornConf.CLIENT_PUSH_LIMIT_STRATEGY().key(), "slowstart");
+    conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(), "1");
     conf.set(CelebornConf.CLIENT_PUSH_SLOW_START_MAX_SLEEP_TIME().key(), "3s");
     SlowStartPushStrategy strategy = (SlowStartPushStrategy) PushStrategy.getStrategy(conf);
     String dummyHostPort1 = "test1:9087";
