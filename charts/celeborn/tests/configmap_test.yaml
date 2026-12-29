@@ -132,17 +132,17 @@ tests:
           path: data["celeborn-defaults.conf"]
           pattern: "(?m)^\\s*celeborn\\.worker\\.internal\\.port=9095$"
 
-  - it: Should fail when `celeborn.internal.port.enabled` is true and `celeborn.worker.internal.port` is 0
+  - it: Should reject an effective internal RPC port below 1024
     set:
       celeborn:
         celeborn.internal.port.enabled: true
-        celeborn.worker.internal.port: 0
+        celeborn.worker.internal.port: "1023"
       worker:
         recovery:
           enabled: true
     asserts:
       - failedTemplate:
-          errorMessage: worker.recovery requires celeborn.worker.internal.port to be an integer between 1 and 65535, got 0
+          errorMessage: worker.recovery requires celeborn.worker.internal.port to be an integer between 1024 and 65535, got 1023
 
   - it: Should use default recovery ports when `worker.recovery.ports` is absent
     set:
@@ -676,6 +676,14 @@ tests:
       - failedTemplate:
           errorMessage: worker.recovery requires celeborn.worker.fetch.port to be an integer between 1 and 65535, got 0
 
+  - it: Should reject a negative data port
+    set:
+      worker.recovery.enabled: true
+      worker.recovery.ports.replicate: -1
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.replicate.port to be an integer between 1 and 65535, got -1
+
   - it: Should fail when a worker recovery port exceeds 65535
     set:
       celeborn:
@@ -687,16 +695,82 @@ tests:
       - failedTemplate:
           errorMessage: worker.recovery requires celeborn.worker.push.port to be an integer between 1 and 65535, got 65536
 
-  - it: Should fail when a worker recovery port is negative or non-integer
+  - it: Should reject a fixed RPC port below 1024
     set:
       worker:
         recovery:
           enabled: true
           ports:
-            rpc: -1
+            rpc: 443
     asserts:
       - failedTemplate:
-          errorMessage: worker.recovery requires celeborn.worker.rpc.port to be an integer between 1 and 65535, got -1
+          errorMessage: worker.recovery requires celeborn.worker.rpc.port to be an integer between 1024 and 65535, got 443
+
+  - it: Should reject a quoted RPC port above 65535
+    set:
+      worker.recovery.enabled: true
+      worker.recovery.ports.rpc: "65536"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.rpc.port to be an integer between 1024 and 65535, got 65536
+
+  - it: Should accept RPC and internal RPC limits after applying overrides
+    set:
+      celeborn:
+        celeborn.internal.port.enabled: true
+        celeborn.worker.rpc.port: 1024
+      worker:
+        recovery:
+          enabled: true
+          ports:
+            rpc: 443
+            internal: "65535"
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.rpc\.port=1024$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.internal\.port=65535$'
+
+  - it: Should accept the HTTP maximum and the full fixed data-port range
+    set:
+      celeborn:
+        celeborn.worker.http.port: "65534"
+      worker:
+        recovery:
+          enabled: true
+          ports:
+            fetch: 1
+            push: "65535"
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.http\.port=65534$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.fetch\.port=1$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.push\.port=65535$'
+
+  - it: Should accept the HTTP minimum alongside quoted data ports
+    set:
+      worker.recovery.enabled: true
+      worker.recovery.ports.fetch: "65535"
+      worker.recovery.ports.replicate: "1"
+      celeborn:
+        celeborn.worker.http.port: 1024
+    asserts:
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.http\.port=1024$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.fetch\.port=65535$'
+      - matchRegex:
+          path: data["celeborn-defaults.conf"]
+          pattern: '(?m)^celeborn\.worker\.replicate\.port=1$'
 
   - it: Should fail when a worker recovery port is a non-numeric string
     set:
@@ -729,18 +803,27 @@ tests:
           enabled: true
     asserts:
       - failedTemplate:
-          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1 and 65535, got not-a-port
+          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1024 and 65534, got not-a-port
+
+  - it: Should reject a quoted HTTP port below 1024
+    set:
+      worker.recovery.enabled: true
+      celeborn:
+        celeborn.worker.http.port: "1023"
+    asserts:
+      - failedTemplate:
+          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1024 and 65534, got 1023
 
   - it: Should fail when `celeborn.worker.http.port` is out of range while `worker.recovery` is enabled
     set:
       celeborn:
-        celeborn.worker.http.port: 70000
+        celeborn.worker.http.port: 65535
       worker:
         recovery:
           enabled: true
     asserts:
       - failedTemplate:
-          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1 and 65535, got 70000
+          errorMessage: worker.recovery requires celeborn.worker.http.port to be an integer between 1024 and 65534, got 65535
 
   - it: Should fail when a worker recovery port collides with `celeborn.worker.http.port`
     set:

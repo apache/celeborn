@@ -100,23 +100,23 @@ spec:
         {{- end }}
     spec:
       {{- /* Add an init container to chown mount paths of Celeborn workers volume if necessary. */}}
-      {{- $paths := list }}
+      {{- $chownMounts := list }}
       {{- range $volumeMount := .Values.worker.volumeMounts }}
       {{- range $volume := $.Values.worker.volumes }}
       {{- if eq $volume.name $volumeMount.name }}
       {{- if or $volume.hostPath $volume.emptyDir }}
-      {{- $paths = append $paths $volumeMount.mountPath }}
+      {{- $chownMounts = append $chownMounts $volumeMount }}
       {{- end }}
       {{- end }}
       {{- end }}
       {{- end }}
-      {{- if or .Values.worker.extraInitContainers $paths }}
+      {{- if or .Values.worker.extraInitContainers $chownMounts }}
       initContainers:
       {{- end }}
       {{- with .Values.worker.extraInitContainers }}
       {{- toYaml . | nindent 6 }}
       {{- end }}
-      {{- if $paths }}
+      {{- if $chownMounts }}
       - name: chown-celeborn-worker-volume
         image: {{ include "celeborn.image" . }}
         {{- with .Values.image.pullPolicy }}
@@ -126,13 +126,11 @@ spec:
         - chown
         - -R
         - {{ .Values.worker.podSecurityContext.runAsUser | default 10006 }}:{{ .Values.worker.podSecurityContext.runAsGroup | default 10006 }}
-        {{- range $path := $paths }}
-        - {{ $path }}
+        {{- range $chownMounts }}
+        - {{ .mountPath }}
         {{- end }}
-        {{- with .Values.worker.volumeMounts }}
         volumeMounts:
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- toYaml $chownMounts | nindent 8 }}
         {{- with .Values.worker.resources }}
         resources:
           {{- toYaml . | nindent 10 }}

@@ -81,15 +81,15 @@ ports:
 {{- end }}
 
 {{/*
-Validate a single effective worker port for `worker.recovery`. Accepts an integer (or base-10
-integer string without leading zeros) in 1-65535 and returns its canonical decimal value.
+Validate an effective recovery port against its listener's inclusive bounds. Accepts an
+integer or a base-10 integer string without leading zeros and returns its canonical value.
 */}}
 {{- define "celeborn.worker.recovery.validatePort" -}}
 {{- $raw := .value -}}
 {{- $portNum := 0 -}}
 {{- $valid := false -}}
 {{- if or (kindIs "int" $raw) (kindIs "int64" $raw) (kindIs "float64" $raw) -}}
-{{- if and (ge (float64 $raw) (float64 1)) (le (float64 $raw) (float64 65535)) (eq (float64 $raw) (floor $raw)) -}}
+{{- if and (ge (float64 $raw) (float64 .min)) (le (float64 $raw) (float64 .max)) (eq (float64 $raw) (floor $raw)) -}}
 {{- $portNum = int $raw -}}
 {{- $valid = true -}}
 {{- end -}}
@@ -97,14 +97,14 @@ integer string without leading zeros) in 1-65535 and returns its canonical decim
 {{- $rawStr := trim $raw -}}
 {{- if regexMatch "^[1-9][0-9]*$" $rawStr -}}
 {{- $parsed := atoi $rawStr -}}
-{{- if and (ge $parsed 1) (le $parsed 65535) (eq (toString $parsed) $rawStr) -}}
+{{- if and (ge $parsed .min) (le $parsed .max) (eq (toString $parsed) $rawStr) -}}
 {{- $portNum = $parsed -}}
 {{- $valid = true -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if not $valid -}}
-{{- fail (printf "worker.recovery requires %s to be an integer between 1 and 65535, got %v" .key $raw) -}}
+{{- fail (printf "worker.recovery requires %s to be an integer between %d and %d, got %v" .key .min .max $raw) -}}
 {{- end -}}
 {{- $portNum -}}
 {{- end -}}
@@ -113,7 +113,7 @@ integer string without leading zeros) in 1-65535 and returns its canonical decim
 Fixed worker ports when `worker.recovery` is enabled, as YAML keyed by the port's short name
 (rpc, fetch, push, replicate, and internal when `celeborn.internal.port.enabled` is true).
 A port set under `celeborn` wins over `worker.recovery.ports`. Validates that every effective
-active worker port (including `celeborn.worker.http.port`) is an integer in 1-65535 and that no
+active worker port (including `celeborn.worker.http.port`) is in its listener's range and that no
 two active worker ports collide.
 Empty when `worker.recovery` is disabled or absent.
 */}}
@@ -136,7 +136,7 @@ Empty when `worker.recovery` is disabled or absent.
 {{- if hasKey $celeborn $httpKey -}}
 {{- $httpRaw = get $celeborn $httpKey -}}
 {{- end -}}
-{{- $httpPort := include "celeborn.worker.recovery.validatePort" (dict "key" $httpKey "value" $httpRaw) | atoi -}}
+{{- $httpPort := include "celeborn.worker.recovery.validatePort" (dict "key" $httpKey "value" $httpRaw "min" 1024 "max" 65534) | atoi -}}
 {{- $_ := set $seen (toString $httpPort) $httpKey -}}
 {{- range $name := $portNames -}}
 {{- $key := printf "celeborn.worker.%s.port" $name -}}
@@ -147,7 +147,8 @@ Empty when `worker.recovery` is disabled or absent.
 {{- if hasKey $celeborn $key -}}
 {{- $raw = get $celeborn $key -}}
 {{- end -}}
-{{- $portNum := include "celeborn.worker.recovery.validatePort" (dict "key" $key "value" $raw) | atoi -}}
+{{- $min := ternary 1024 1 (or (eq $name "rpc") (eq $name "internal")) -}}
+{{- $portNum := include "celeborn.worker.recovery.validatePort" (dict "key" $key "value" $raw "min" $min "max" 65535) | atoi -}}
 {{- $portKey := toString $portNum -}}
 {{- if hasKey $seen $portKey -}}
 {{- fail (printf "worker.recovery has duplicate port %d for %s and %s" $portNum (get $seen $portKey) $key) -}}

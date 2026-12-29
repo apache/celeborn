@@ -1176,9 +1176,11 @@ tests:
             whenScaled: Delete
             whenDeleted: Retain
 
-  - it: Should render isolated shared PVC `subPathExpr` and `metadata.name` env var across multiple worker replicas with recovery enabled
+  - it: Should chown only the shuffle hostPath and mount the isolated recovery PVC on the worker
     template: worker/statefulset.yaml
     set:
+      celeborn:
+        celeborn.worker.storage.dirs: /shuffle
       worker:
         replicas: 3
         recovery:
@@ -1192,14 +1194,25 @@ tests:
           - name: shared-data
             mountPath: /data
             subPathExpr: $(POD_NAME)
+          - name: shuffle
+            mountPath: /shuffle
         volumes:
           - name: shared-data
             persistentVolumeClaim:
               claimName: worker-shared-data
+          - name: shuffle
+            hostPath:
+              path: /mnt/celeborn-shuffle
+              type: DirectoryOrCreate
     asserts:
       - equal:
           path: spec.replicas
           value: 3
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="chown-celeborn-worker-volume")].volumeMounts
+          value:
+            - name: shuffle
+              mountPath: /shuffle
       - contains:
           path: spec.template.spec.containers[?(@.name=="celeborn")].env
           content:

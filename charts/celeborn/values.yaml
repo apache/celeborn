@@ -330,9 +330,9 @@ worker:
     # Pair it with `celeborn.worker.graceful.shutdown.enabled: true`. A port or
     # `celeborn.worker.graceful.shutdown.recoverPath` set under `celeborn` takes precedence.
     enabled: false
-    # Fixed worker ports, also declared as container ports and on the worker service. Every
-    # active worker port (including `celeborn.worker.http.port`) must be a unique integer in
-    # 1-65535.
+    # Fixed worker ports must be distinct, including `celeborn.worker.http.port`.
+    # RPC and internal RPC accept 1024-65535; HTTP accepts 1024-65534. Fetch, push and
+    # replicate accept 1-65535, but ports below 1024 may require extra bind privileges.
     ports:
       # -- Port for `celeborn.worker.rpc.port`.
       rpc: 9091

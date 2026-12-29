@@ -331,8 +331,13 @@ On Kubernetes two parts of that do not hold by default:
 `worker.recovery.enabled: true` fixes both. It pins the four worker ports (plus
 `celeborn.worker.internal.port` when `celeborn.internal.port.enabled` is `true`) from
 `worker.recovery.ports`, declares them as named container ports on every worker statefulset and
-as ports on the worker service, and validates that every active worker port (including
-`celeborn.worker.http.port`) is a distinct integer in `1-65535`. It sets `recoverPath` to
+as ports on the worker service, and validates the effective ports after applying `celeborn`
+overrides. All active ports must be distinct integers: RPC and internal RPC accept `1024-65535`,
+`celeborn.worker.http.port` accepts `1024-65534`, and push, fetch and replicate accept `1-65535`.
+For the latter three, use `1024` or higher for a non-root worker unless its container can bind
+privileged ports.
+
+The chart sets `recoverPath` to
 `worker.recovery.recoverPath`, or derives `recover` under the first writable per-worker storage
 mount in `worker.volumeMounts` (preferring persistent mounts such as
 `worker.volumeClaimTemplates`, `hostPath`, or a shared `persistentVolumeClaim`/`nfs` volume
@@ -344,8 +349,10 @@ workers, do not point `recoverPath` at a shared PVC or NFS mount without per-pod
 `worker.volumeClaimTemplates`, isolate the mount with `subPathExpr` (for example `$(POD_NAME)`
 with `POD_NAME` from `valueFrom.fieldRef.fieldPath: metadata.name` in `worker.env` or
 `worker.drain.enabled: true`), or set `worker.recovery.recoverPath` explicitly on per-worker
-storage. A port or `recoverPath` already
-set under `celeborn` is kept and takes precedence. It is off by default, so existing releases
+storage. The per-pod directory on a shared volume must be writable by the worker UID or group:
+use `fsGroup` if the storage driver supports it, or provision the directory with those permissions.
+The chart's chown init container does not set ownership on the shared PVC. A port or `recoverPath`
+already set under `celeborn` takes precedence. Recovery is off by default, so existing releases
 keep their current behaviour.
 
 ```yaml
