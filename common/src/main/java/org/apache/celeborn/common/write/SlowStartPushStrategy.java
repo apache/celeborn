@@ -58,7 +58,11 @@ public class SlowStartPushStrategy extends PushStrategy {
     private int reqsInFlightBlockThreshold;
 
     public CongestControlContext(int reqsInFlightBlockThreshold) {
-      this.currentMaxReqsInFlight = new AtomicInteger(1);
+      this(reqsInFlightBlockThreshold, 1);
+    }
+
+    public CongestControlContext(int reqsInFlightBlockThreshold, int initialMaxReqsInFlight) {
+      this.currentMaxReqsInFlight = new AtomicInteger(initialMaxReqsInFlight);
       this.continueCongestedNumber = new AtomicInteger(0);
       this.congestionAvoidanceFlag = 0;
       this.reqsInFlightBlockThreshold = reqsInFlightBlockThreshold;
@@ -102,6 +106,7 @@ public class SlowStartPushStrategy extends PushStrategy {
   private static final Logger logger = LoggerFactory.getLogger(SlowStartPushStrategy.class);
 
   private final int maxInFlightPerWorker;
+  private final int initialMaxReqsInFlight;
   private final long initialSleepMills;
   private final long maxSleepMills;
   private final ConcurrentHashMap<String, CongestControlContext> congestControlInfoPerAddress;
@@ -109,15 +114,44 @@ public class SlowStartPushStrategy extends PushStrategy {
   public SlowStartPushStrategy(CelebornConf conf) {
     super(conf);
     this.maxInFlightPerWorker = conf.clientPushMaxReqsInFlightPerWorker();
+    this.initialMaxReqsInFlight = resolveInitialMaxReqsInFlight(conf);
     this.initialSleepMills = conf.clientPushSlowStartInitialSleepTime();
     this.maxSleepMills = conf.clientPushSlowStartMaxSleepMills();
     this.congestControlInfoPerAddress = JavaUtils.newConcurrentHashMap();
   }
 
+  /**
+   * Window a worker starts with. Unset means the full window, so a fresh push context does not pay
+   * the slow-start ramp (each push sleeps {@code initialSleepTime - 60ms * window} while the window
+   * is below 9); a configured value is kept within [1, maxInFlightPerWorker].
+   */
+  private int resolveInitialMaxReqsInFlight(CelebornConf conf) {
+    int configured =
+        conf.clientPushSlowStartInitialMaxReqsInFlight().getOrElse(() -> maxInFlightPerWorker);
+    if (configured < 1) {
+      logger.warn(
+          "{} is {}, using 1 instead.",
+          CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(),
+          configured);
+      return 1;
+    }
+    if (configured > maxInFlightPerWorker) {
+      logger.warn(
+          "{} is {} which exceeds {}, using {} instead.",
+          CelebornConf.CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT().key(),
+          configured,
+          CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER().key(),
+          maxInFlightPerWorker);
+      return maxInFlightPerWorker;
+    }
+    return configured;
+  }
+
   @VisibleForTesting
   protected CongestControlContext getCongestControlContextByAddress(String hostAndPushPort) {
     return congestControlInfoPerAddress.computeIfAbsent(
-        hostAndPushPort, host -> new CongestControlContext(maxInFlightPerWorker));
+        hostAndPushPort,
+        host -> new CongestControlContext(maxInFlightPerWorker, initialMaxReqsInFlight));
   }
 
   @Override
