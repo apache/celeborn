@@ -19,6 +19,7 @@ package org.apache.celeborn.common.rpc
 
 import java.util.concurrent.ConcurrentMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.collection.JavaConverters._
 
@@ -56,6 +57,9 @@ private[celeborn] class RpcMetricsTracker(
   final private val NAME_LABEL = Map("name" -> name)
 
   private var queueLengthFunc: () => Long = _
+  private val lifecycleLock = new ReentrantReadWriteLock()
+  // Accessed only while holding lifecycleLock.
+  private var closed = false
 
   def init(lengthFunc: () => Long): Unit = {
     queueLengthFunc = lengthFunc
@@ -68,10 +72,19 @@ private[celeborn] class RpcMetricsTracker(
   }
 
   def close(): Unit = {
-    histogramMap.clear()
-    rpcSource.removeGauge(RpcSource.QUEUE_LENGTH, NAME_LABEL)
-    rpcSource.removeTimer(RpcSource.QUEUE_TIME, NAME_LABEL)
-    rpcSource.removeTimer(RpcSource.PROCESS_TIME, NAME_LABEL)
+    val lock = lifecycleLock.writeLock()
+    lock.lock()
+    try {
+      if (!closed) {
+        closed = true
+        histogramMap.clear()
+        rpcSource.removeGauge(RpcSource.QUEUE_LENGTH, NAME_LABEL)
+        rpcSource.removeTimer(RpcSource.QUEUE_TIME, NAME_LABEL)
+        rpcSource.removeTimer(RpcSource.PROCESS_TIME, NAME_LABEL)
+      }
+    } finally {
+      lock.unlock()
+    }
   }
 
   def updateHistogram(name: String, value: Long): Unit = {
@@ -119,14 +132,22 @@ private[celeborn] class RpcMetricsTracker(
     }
     val msgName = messageName(message)
 
-    if (useHistogram) {
-      updateHistogram(RpcSource.QUEUE_TIME, queueTime)
-      updateHistogram(RpcSource.PROCESS_TIME, processTime)
-      updateHistogram(msgName, processTime)
-    } else {
-      rpcSource.updateTimer(RpcSource.QUEUE_TIME, queueTime, NAME_LABEL)
-      rpcSource.updateTimer(RpcSource.PROCESS_TIME, processTime, NAME_LABEL)
-      rpcSource.updateTimer(msgName, processTime)
+    val lock = lifecycleLock.readLock()
+    lock.lock()
+    try {
+      if (!closed) {
+        if (useHistogram) {
+          updateHistogram(RpcSource.QUEUE_TIME, queueTime)
+          updateHistogram(RpcSource.PROCESS_TIME, processTime)
+          updateHistogram(msgName, processTime)
+        } else {
+          rpcSource.updateTimer(RpcSource.QUEUE_TIME, queueTime, NAME_LABEL)
+          rpcSource.updateTimer(RpcSource.PROCESS_TIME, processTime, NAME_LABEL)
+          rpcSource.updateTimer(msgName, processTime)
+        }
+      }
+    } finally {
+      lock.unlock()
     }
   }
 

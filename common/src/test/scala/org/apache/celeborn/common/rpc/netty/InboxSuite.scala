@@ -81,6 +81,40 @@ class InboxSuite extends CelebornFunSuite with BeforeAndAfter {
     endpoint.verifyStopped()
   }
 
+  test("stopped inbox does not recreate RPC metrics while draining messages") {
+    val dispatcher = mock(classOf[Dispatcher])
+    val rpcEnvRef = mock(classOf[NettyRpcEndpointRef])
+    val conf = new CelebornConf()
+    val source = new RpcSource(conf, Role.CLIENT)
+    val inbox = new Inbox(
+      rpcEnvRef,
+      endpoint,
+      conf,
+      new RpcMetricsTracker("testRpc", source, conf))
+
+    try {
+      // Process OnStart first so that the RPC metrics are registered.
+      inbox.process(dispatcher)
+      endpoint.verifyStarted()
+
+      inbox.post(OneWayMessage(null, "hi", RpcMessageOrigin.local()))
+      inbox.stop()
+      assert(source.getAllMetricsNum == 0)
+
+      inbox.process(dispatcher)
+
+      assert(inbox.isEmpty)
+      endpoint.verifySingleReceiveMessage("hi")
+      endpoint.verifyStopped()
+      val metrics = source.getMetrics
+      assert(!metrics.contains("metrics_RpcQueueTime_Count"))
+      assert(!metrics.contains("metrics_RpcProcessTime_Count"))
+      assert(source.getAllMetricsNum == 0)
+    } finally {
+      source.destroy()
+    }
+  }
+
   test("post: with reply") {
     val dispatcher = mock(classOf[Dispatcher])
 
