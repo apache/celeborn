@@ -168,6 +168,10 @@ public class RemoteShuffleInputGate extends IndexedInputGate {
     return CelebornFlinkShim.createFakeChannel(inputGateDelegation, channelIndex);
   }
 
+  public InputChannel getChannel(InputChannelInfo channelInfo) {
+    return getChannel(channelInfo.getInputChannelIdx());
+  }
+
   @Override
   public void sendTaskEvent(TaskEvent event) {
     throw new FlinkRuntimeException("Method should not be called.");

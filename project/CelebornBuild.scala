@@ -551,6 +551,7 @@ object Utils {
     case Some("flink-2.1") => Some(Flink21)
     case Some("flink-2.2") => Some(Flink22)
     case Some("flink-2.3") => Some(Flink23)
+    case Some("flink-2.4") => Some(Flink24)
     case _ => None
   }
 
@@ -1401,6 +1402,16 @@ object Flink23 extends FlinkClientProjects {
   val flinkClientProjectName = "celeborn-client-flink-2_3"
   val flinkClientShadedProjectPath: String = "client-flink/flink-2.3-shaded"
   val flinkClientShadedProjectName: String = "celeborn-client-flink-2_3-shaded"
+}
+
+object Flink24 extends FlinkClientProjects {
+  val flinkVersion = "2.4.0"
+
+  // note that SBT does not allow using the period symbol (.) in project names.
+  val flinkClientProjectPath = "client-flink/flink-2.4"
+  val flinkClientProjectName = "celeborn-client-flink-2_4"
+  val flinkClientShadedProjectPath: String = "client-flink/flink-2.4-shaded"
+  val flinkClientShadedProjectName: String = "celeborn-client-flink-2_4-shaded"
 }
 
 trait FlinkClientProjects {

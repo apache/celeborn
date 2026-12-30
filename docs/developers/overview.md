@@ -89,7 +89,7 @@ Celeborn's primary components(i.e. Master, Worker, Client) are engine irrelevant
 and easy to implement plugins for various engines.
 
 Currently, Celeborn officially supports [Spark](https://spark.apache.org/)(both Spark 3.x and Spark 4.x),
-[Flink](https://flink.apache.org/)(1.18/1.19/1.20/2.0/2.1/2.2/2.3), 
+[Flink](https://flink.apache.org/)(1.18/1.19/1.20/2.0/2.1/2.2/2.3/2.4), 
 [Gluten](https://github.com/apache/gluten) and [Auron](https://github.com/apache/auron). Also, developers are integrating Celeborn with other engines,
 for example [MR3](https://mr3docs.datamonad.com/docs/mr3/).
 

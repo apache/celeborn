@@ -54,5 +54,6 @@ jobs:
           build/mvn spotless:check -Pgoogle-mirror,flink-2.1
           build/mvn spotless:check -Pgoogle-mirror,flink-2.2
           build/mvn spotless:check -Pgoogle-mirror,flink-2.3
+          build/mvn spotless:check -Pgoogle-mirror,flink-2.4
           build/mvn spotless:check -Pgoogle-mirror,spark-3.3
           build/mvn spotless:check -Pgoogle-mirror,mr
