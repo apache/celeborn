@@ -58,6 +58,7 @@ private[celeborn] object ExcludedWorkersTimeline {
       "end" -> end,
       "changes" -> changes.map(change =>
         Map(
+          "sequence" -> change.sequence,
           "time" -> change.time,
           "excluded" -> change.excludedWorkers,
           "shutting" -> change.shuttingWorkers)),

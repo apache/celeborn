@@ -969,10 +969,12 @@ class CelebornPluginSuite {
       val html = page(ui)
       assertTrue(html.contains("<a>Excluded Workers Timeline</a>"))
       assertTrue(html.contains("function drawCelebornExcludedWorkers(data)"))
+      assertTrue(html.contains(""""sequence":1"""))
       assertTrue(html.contains(""""excluded":1,"shutting":1"""))
       assertTrue(html.contains(""""content":"Shuffle 3""""))
       assertTrue(html.contains("Celeborn shuffle 3, Spark shuffle 1"))
       assertTrue(html.contains("not committed"))
+      assertTrue(html.contains("data.changes[0].sequence > 1"))
     } finally {
       sc.stop()
     }

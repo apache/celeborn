@@ -300,7 +300,7 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
 
   def excludedWorkerChanges(): Seq[ExcludedWorkersUIData] = {
     Utils.tryWithResource(store.view(classOf[ExcludedWorkersUIData]).closeableIterator()) {
-      iter => iter.asScala.toList
+      iter => iter.asScala.toList.sortBy(_.sequence)
     }
   }
 

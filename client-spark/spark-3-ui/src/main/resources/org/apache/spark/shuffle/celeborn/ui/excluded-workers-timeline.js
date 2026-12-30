@@ -41,9 +41,17 @@ function drawCelebornExcludedWorkersTimeline(data) {
   var SHUTTING = 1;
   var GROUPS = ["excluded", "shutting"];
 
-  var states = [{time: data.start, counts: [0, 0]}];
+  var historyTrimmed = data.changes.length > 0 && data.changes[0].sequence > 1;
+  var states = [];
+  if (!historyTrimmed) {
+    states.push({time: data.start, counts: [0, 0]});
+  }
   data.changes.forEach(function (change) {
     var counts = [change.excluded, change.shutting];
+    if (states.length === 0) {
+      states.push({time: change.time, counts: counts});
+      return;
+    }
     var last = states[states.length - 1];
     if (change.time === last.time) {
       last.counts = counts;
@@ -227,6 +235,10 @@ function drawCelebornExcludedWorkersTimeline(data) {
       " | Shutting down: " + state.counts[SHUTTING] + "</div>";
   }
 
+  var UNKNOWN_BEFORE =
+    "<div><strong>Unknown</strong></div>" +
+    "<div>Earlier excluded-worker history was not retained.</div>";
+
   var tooltip = document.getElementById("celeborn-excluded-workers-tooltip");
   var shownIndex = null;
   graphContainer.addEventListener("mousemove", function (event) {
@@ -238,11 +250,17 @@ function drawCelebornExcludedWorkersTimeline(data) {
     }
     var index = stateAt(props.time.getTime());
     if (index === null) {
-      tooltip.style.display = "none";
-      shownIndex = null;
-      return;
-    }
-    if (index !== shownIndex) {
+      if (historyTrimmed && states.length > 0 && props.time.getTime() < states[0].time) {
+        if (shownIndex !== -1) {
+          tooltip.innerHTML = UNKNOWN_BEFORE;
+          shownIndex = -1;
+        }
+      } else {
+        tooltip.style.display = "none";
+        shownIndex = null;
+        return;
+      }
+    } else if (index !== shownIndex) {
       tooltip.innerHTML = describe(index);
       shownIndex = index;
     }
