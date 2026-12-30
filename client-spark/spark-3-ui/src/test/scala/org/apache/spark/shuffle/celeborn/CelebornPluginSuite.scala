@@ -82,6 +82,10 @@ class CelebornPluginSuite {
     """(?s)<strong>Revived Partitions: </strong>\s*([^<]+)""".r
       .findFirstMatchIn(html).get.group(1).trim
 
+  private def stageRerunSummary(html: String): String =
+    """(?s)<strong>Fetch Failures / Stage Reruns: </strong>\s*([^<]+)""".r
+      .findFirstMatchIn(html).get.group(1).trim
+
   private def hasWorkerRevives(html: String): Boolean = html.contains("<a>Worker Revives</a>")
 
   @Test
@@ -945,6 +949,89 @@ class CelebornPluginSuite {
     try {
       sc.listenerBus.waitUntilEmpty()
       assertEquals(None, new CelebornStatusStore(sc.statusStore.store).workerRevives())
+      assertEquals(None, new CelebornStatusStore(sc.statusStore.store).stageRerunStats())
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
+  def stageRerunsReportedThroughSparkShuffleManager(): Unit = {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("CelebornPluginSuite")
+      .set("spark.plugins", classOf[CelebornPlugin].getName)
+      .set("spark.shuffle.manager", classOf[SparkShuffleManager].getName)
+      .set("spark.ui.enabled", "false")
+    val sc = new SparkContext(conf)
+    try {
+      sc.listenerBus.waitUntilEmpty()
+      assertEquals(
+        Some(StageRerunUIData(0L, 0L)),
+        new CelebornStatusStore(sc.statusStore.store).stageRerunStats())
+      val ui = createUI(sc)
+      new CelebornUITab(new CelebornStatusStore(sc.statusStore.store), ui)
+      assertEquals(
+        "Fetch Failures: 0 | Stage Reruns: 0",
+        stageRerunSummary(page(ui)))
+
+      val listener =
+        SparkEnv.get.shuffleManager.asInstanceOf[SparkShuffleManager].getStageRerunListener
+      listener.onStageRerunStatsChanged(2L, 1L)
+      sc.listenerBus.post(SparkListenerJobEnd(0, System.currentTimeMillis(), JobSucceeded))
+      sc.listenerBus.waitUntilEmpty()
+
+      assertEquals(
+        Some(StageRerunUIData(2L, 1L)),
+        new CelebornStatusStore(sc.statusStore.store).stageRerunStats())
+      assertEquals(
+        "Fetch Failures: 2 | Stage Reruns: 1",
+        stageRerunSummary(page(ui)))
+    } finally {
+      sc.stop()
+    }
+  }
+
+  @Test
+  def historyServerDistinguishesUnavailableStageRerunsFromZero(): Unit = {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("CelebornPluginSuite")
+      .set("spark.ui.enabled", "false")
+    val sc = new SparkContext(conf)
+    try {
+      val historyPlugin = new CelebornHistoryServerPlugin()
+      val listener = historyPlugin.createListeners(
+        conf,
+        sc.statusStore.store.asInstanceOf[ElementTrackingStore]).head
+        .asInstanceOf[CelebornListener]
+      val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+      val replayBus = new ReplayListenerBus()
+      replayBus.addListener(listener)
+      def replay(event: SparkListenerEvent): Unit = {
+        assertTrue(replayBus.replay(
+          Iterator(mapper.writeValueAsString(event)),
+          "stage-rerun-events",
+          false,
+          _ => true))
+        listener.flush()
+      }
+
+      listener.onEnvironmentUpdate(SparkListenerEnvironmentUpdate(Map(
+        "Spark Properties" -> Seq("spark.plugins" -> classOf[CelebornPlugin].getName))))
+      replay(CelebornShuffleAssignmentEvent(3, 1, Map("w1" -> 2)))
+      val ui = createUI(sc)
+      new CelebornHistoryServerPlugin().setupUI(ui)
+
+      assertEquals("N/A", stageRerunSummary(page(ui)))
+
+      replay(CelebornStageRerunReportingEvent())
+      assertEquals("Fetch Failures: 0 | Stage Reruns: 0", stageRerunSummary(page(ui)))
+
+      replay(CelebornStageRerunEvent(2L, 1L))
+      // Replaying a marker again must not reset the recorded counts.
+      replay(CelebornStageRerunReportingEvent())
+      assertEquals("Fetch Failures: 2 | Stage Reruns: 1", stageRerunSummary(page(ui)))
     } finally {
       sc.stop()
     }

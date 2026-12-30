@@ -39,6 +39,7 @@ import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.listener.PartitionReviveListener;
 import org.apache.celeborn.client.listener.ShuffleAssignmentListener;
 import org.apache.celeborn.client.listener.ShuffleCommitListener;
+import org.apache.celeborn.client.listener.StageRerunListener;
 import org.apache.celeborn.client.listener.ShuffleMappingListener;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
@@ -108,6 +109,7 @@ public class SparkShuffleManager implements ShuffleManager {
   private ShuffleMappingListener shuffleMappingListener;
   private volatile ShuffleRegistrationListener shuffleRegistrationListener;
   private PartitionReviveListener partitionReviveListener;
+  private StageRerunListener stageRerunListener;
   private ShuffleClient shuffleClient;
   private volatile SortShuffleManager _sortShuffleManager;
   private final ConcurrentHashMap.KeySetView<Integer, Boolean> sortShuffleIds =
@@ -212,6 +214,9 @@ public class SparkShuffleManager implements ShuffleManager {
           }
           if (partitionReviveListener != null) {
             lifecycleManager.registerPartitionReviveListener(partitionReviveListener);
+          }
+          if (stageRerunListener != null) {
+            lifecycleManager.registerStageRerunListener(stageRerunListener);
           }
           // Register only when the UI plugin is opted in, otherwise every map task
           // posts an event nobody consumes and each one flushes the event log.
@@ -644,6 +649,15 @@ public class SparkShuffleManager implements ShuffleManager {
   // for testing
   public synchronized PartitionReviveListener getPartitionReviveListener() {
     return partitionReviveListener;
+  }
+
+  public synchronized void registerStageRerunListener(StageRerunListener listener) {
+    stageRerunListener = listener;
+  }
+
+  // for testing
+  public synchronized StageRerunListener getStageRerunListener() {
+    return stageRerunListener;
   }
 
   // for testing

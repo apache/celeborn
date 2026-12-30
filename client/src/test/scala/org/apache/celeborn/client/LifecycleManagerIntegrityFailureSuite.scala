@@ -20,7 +20,7 @@ package org.apache.celeborn.client
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, FutureTask, ThreadPoolExecutor, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import java.util.function.Consumer
 
 import scala.collection.mutable
@@ -72,6 +72,9 @@ class LifecycleManagerIntegrityFailureSuite extends CelebornFunSuite {
     setField(manager, "validateCelebornShuffleIdForClean", None)
     setField(manager, "clientSource", None)
     setField(manager, "shuffleCommitListener", None)
+    setField(manager, "stageRerunListener", None)
+    setField(manager, "fetchFailureCount", new AtomicLong(0L))
+    setField(manager, "stageRerunCount", new AtomicLong(0L))
     manager.registerReportTaskShuffleFetchFailurePreCheck(new java.util.function.Function[
       java.lang.Long,
       Boolean] {

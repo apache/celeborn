@@ -656,4 +656,65 @@ class CelebornListenerSuite {
     store.write(serializer.deserialize(serializer.serialize(empty), classOf[WorkerRevivesUIData]))
     assertEquals(Some(empty), statusStore.workerRevives())
   }
+
+  @Test
+  def stageRerunStatsFromPostedEvents(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornStageRerunEvent(1L, 0L))
+    listener.onOtherEvent(CelebornStageRerunEvent(2L, 1L))
+    listener.flush()
+
+    assertEquals(Some(StageRerunUIData(2L, 1L)), statusStore.stageRerunStats())
+  }
+
+  @Test
+  def stageRerunReportingEventDoesNotResetCounts(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornStageRerunReportingEvent())
+    assertEquals(Some(StageRerunUIData(0L, 0L)), statusStore.stageRerunStats())
+
+    listener.onOtherEvent(CelebornStageRerunEvent(3L, 2L))
+    // Replaying the marker again must not reset the recorded counts.
+    listener.onOtherEvent(CelebornStageRerunReportingEvent())
+    assertEquals(Some(StageRerunUIData(3L, 2L)), statusStore.stageRerunStats())
+  }
+
+  @Test
+  def stageRerunEventJsonRoundTrip(): Unit = {
+    val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+    val event = CelebornStageRerunEvent(4L, 3L)
+    val restored = mapper
+      .readValue(mapper.writeValueAsString(event), classOf[SparkListenerEvent])
+      .asInstanceOf[CelebornStageRerunEvent]
+
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf())
+    listener.onOtherEvent(restored)
+    listener.flush()
+    assertEquals(
+      Some(StageRerunUIData(4L, 3L)),
+      new CelebornStatusStore(store).stageRerunStats())
+  }
+
+  @Test
+  def stageRerunKVStoreRoundTrip(): Unit = {
+    val serializer = new KVStoreScalaSerializer()
+    val stats = StageRerunUIData(5L, 2L)
+    val restored =
+      serializer.deserialize(serializer.serialize(stats), classOf[StageRerunUIData])
+    assertEquals(stats, restored)
+
+    val zeros = StageRerunUIData(0L, 0L)
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    assertEquals(None, statusStore.stageRerunStats())
+    store.write(serializer.deserialize(serializer.serialize(zeros), classOf[StageRerunUIData]))
+    assertEquals(Some(zeros), statusStore.stageRerunStats())
+  }
 }

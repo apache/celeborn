@@ -74,6 +74,8 @@ private[celeborn] class CelebornListener(
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
   private val workerRevives = mutable.HashMap[String, mutable.HashMap[String, Int]]()
+  private var fetchFailures = 0L
+  private var stageReruns = 0L
   private val unreferencedRegistrations = mutable.LinkedHashSet.empty[Int]
   private val unreferencedShuffleStatuses = mutable.LinkedHashSet.empty[(Int, Int)]
 
@@ -146,6 +148,11 @@ private[celeborn] class CelebornListener(
     // Persists an empty record, which tells no revives apart from unreported revives.
     case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
     case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
+    case _: CelebornStageRerunReportingEvent => writeStageRerunStats()
+    case e: CelebornStageRerunEvent =>
+      fetchFailures = e.fetchFailures
+      stageReruns = e.stageReruns
+      writeStageRerunStats()
     case _ =>
   }
 
@@ -220,6 +227,10 @@ private[celeborn] class CelebornListener(
     kvstore.write(WorkerRevivesUIData(workerRevives.map { case (worker, causes) =>
       worker -> causes.toMap
     }.toMap))
+  }
+
+  private def writeStageRerunStats(): Unit = {
+    kvstore.write(StageRerunUIData(fetchFailures, stageReruns))
   }
 
   private def writeRegistration(e: CelebornRegisteredShuffleEvent): Unit = {

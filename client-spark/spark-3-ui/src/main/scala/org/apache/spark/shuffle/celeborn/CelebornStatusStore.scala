@@ -175,6 +175,13 @@ private[celeborn] case class WorkerRevivesUIData(workerRevives: Map[String, Map[
   def id: String = classOf[WorkerRevivesUIData].getName
 }
 
+private[celeborn] case class StageRerunUIData(fetchFailures: Long, stageReruns: Long) {
+
+  @JsonIgnore
+  @KVIndex
+  def id: String = classOf[StageRerunUIData].getName
+}
+
 /**
  * Marker persisted during History Server replay when the application's recorded
  * `spark.plugins` or `spark.plugins.defaultList` contains [[CelebornPlugin]].
@@ -297,6 +304,15 @@ private[celeborn] class CelebornStatusStore(store: KVStore) {
   // None means reporting was unavailable; an empty record means no revives occurred.
   def workerRevives(): Option[WorkerRevivesUIData] = {
     val kClass = classOf[WorkerRevivesUIData]
+    try {
+      Some(store.read(kClass, kClass.getName))
+    } catch {
+      case _: NoSuchElementException => None
+    }
+  }
+
+  def stageRerunStats(): Option[StageRerunUIData] = {
+    val kClass = classOf[StageRerunUIData]
     try {
       Some(store.read(kClass, kClass.getName))
     } catch {
