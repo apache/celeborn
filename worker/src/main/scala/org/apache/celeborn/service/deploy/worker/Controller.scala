@@ -36,7 +36,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.MetricsSystem
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbCheckLostShuffles, PbCheckLostShufflesResponse, StorageInfo}
 import org.apache.celeborn.common.protocol.message.ControlMessages._
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc._
@@ -207,6 +207,10 @@ private[deploy] class Controller(
           handleDestroy(context, shuffleKey, primaryLocations, replicaLocations)
         }
       }
+
+    case pb: PbCheckLostShuffles =>
+      checkAuth(context, pb.getApplicationId)
+      handleCheckLostShuffles(context, pb)
   }
 
   private def runPartitionOperation(
@@ -319,6 +323,27 @@ private[deploy] class Controller(
     logError(s"[handleReserveSlots] $msg")
     workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
     context.reply(ReserveSlotsResponse(StatusCode.WORKER_SHUTDOWN, msg))
+  }
+
+  private def handleCheckLostShuffles(context: RpcCallContext, pb: PbCheckLostShuffles): Unit = {
+    val response = PbCheckLostShufflesResponse.newBuilder()
+    try {
+      // only looks at disk status kept by the device monitor, no disk access
+      val lostShuffleIds = storageManager.checkLostShuffles(
+        pb.getApplicationId,
+        pb.getShuffleIdsList.asScala.map(_.intValue()).toSeq)
+      if (lostShuffleIds.nonEmpty) {
+        logWarning(s"Committed files of application ${pb.getApplicationId} shuffle(s) " +
+          s"${lostShuffleIds.mkString(",")} are on failed disk(s).")
+      }
+      response.setStatus(StatusCode.SUCCESS.getValue)
+        .addAllLostShuffleIds(lostShuffleIds.map(id => Integer.valueOf(id)).asJava)
+    } catch {
+      case t: Throwable =>
+        logError(s"Failed to check lost shuffles of application ${pb.getApplicationId}", t)
+        response.setStatus(StatusCode.REQUEST_FAILED.getValue)
+    }
+    context.reply(response.build())
   }
 
   private def handleReserveSlots(

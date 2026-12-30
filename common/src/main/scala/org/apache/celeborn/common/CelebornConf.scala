@@ -1065,6 +1065,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     new RpcTimeout(
       get(CLIENT_RPC_COMMIT_FILES_ASK_TIMEOUT).milli,
       CLIENT_RPC_COMMIT_FILES_ASK_TIMEOUT.key)
+  def clientRpcCheckLostShufflesAskTimeout: RpcTimeout =
+    new RpcTimeout(
+      get(CLIENT_RPC_CHECK_LOST_SHUFFLES_ASK_TIMEOUT).milli,
+      CLIENT_RPC_CHECK_LOST_SHUFFLES_ASK_TIMEOUT.key)
 
   def endpointVerifierSeparateEnabled: Boolean = get(ENDPOINT_VERIFIER_SEPARATE_ENABLED)
 
@@ -1082,6 +1086,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
 
   def clientFetchMaxRetriesForEachReplica: Int = get(CLIENT_FETCH_MAX_RETRIES_FOR_EACH_REPLICA)
   def clientStageRerunEnabled: Boolean = get(CLIENT_STAGE_RERUN_ENABLED)
+  def clientStageRerunInvalidateDataLostShufflesEnabled: Boolean =
+    get(CLIENT_STAGE_RERUN_INVALIDATE_DATA_LOST_SHUFFLES_ENABLED)
   def clientFetchCleanFailedShuffle: Boolean = get(CLIENT_FETCH_CLEAN_FAILED_SHUFFLE)
   def clientFetchCleanFailedShuffleIntervalMS: Long =
     get(CLIENT_FETCH_CLEAN_FAILED_SHUFFLE_INTERVAL)
@@ -1558,7 +1564,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def testMockDestroySlotsFailure: Boolean = get(TEST_CLIENT_MOCK_DESTROY_SLOTS_FAILURE)
   def testMockCommitFilesFailure: Boolean = get(TEST_MOCK_COMMIT_FILES_FAILURE)
   def testMockShuffleLost: Boolean = get(TEST_CLIENT_MOCK_SHUFFLE_LOST)
-  def testMockShuffleLostShuffle: Int = get(TEST_CLIENT_MOCK_SHUFFLE_LOST_SHUFFLE)
+  def testMockShuffleLostShuffle: Seq[Int] = get(TEST_CLIENT_MOCK_SHUFFLE_LOST_SHUFFLE)
   def testPushPrimaryDataTimeout: Boolean = get(TEST_CLIENT_PUSH_PRIMARY_DATA_TIMEOUT)
   def testPushReplicaDataTimeout: Boolean = get(TEST_WORKER_PUSH_REPLICA_DATA_TIMEOUT)
   def testRetryRevive: Boolean = get(TEST_CLIENT_RETRY_REVIVE)
@@ -5057,15 +5063,16 @@ object CelebornConf extends Logging {
       .booleanConf
       .createWithDefault(false)
 
-  val TEST_CLIENT_MOCK_SHUFFLE_LOST_SHUFFLE: ConfigEntry[Int] =
+  val TEST_CLIENT_MOCK_SHUFFLE_LOST_SHUFFLE: ConfigEntry[Seq[Int]] =
     buildConf("celeborn.test.client.mockShuffleLostShuffle")
       .internal
       .categories("test", "client")
-      .doc("Mock shuffle lost for shuffle")
+      .doc("Mock shuffle lost for the given shuffles, separated by comma.")
       .version("0.5.2")
       .internal
       .intConf
-      .createWithDefault(0)
+      .toSequence
+      .createWithDefault(Seq(0))
 
   val CLIENT_PUSH_REPLICATE_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.client.push.replicate.enabled")
@@ -5462,6 +5469,22 @@ object CelebornConf extends Logging {
       .doc("Whether to enable stage rerun. If true, client throws FetchFailedException instead of CelebornIOException.")
       .booleanConf
       .createWithDefault(true)
+
+  val CLIENT_STAGE_RERUN_INVALIDATE_DATA_LOST_SHUFFLES_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.client.spark.stageRerun.invalidateDataLostShuffles.enabled")
+      .categories("client")
+      .version("1.0.0")
+      .doc("When true, on the first fetch failure reported for a shuffle, LifecycleManager also " +
+        "invalidates every other shuffle of the application whose data is lost, so that Spark " +
+        "recomputes all of them in a single stage resubmission instead of failing the reduce " +
+        "stage once per lost shuffle. Besides the shuffles already known to be lost, the " +
+        "workers hosting the reported shuffle are asked which other committed shuffles of the " +
+        "application have files on a failed disk (e.g. a disk failed after commit). Workers " +
+        "which do not support the request fail it and are skipped. Indeterminate shuffles are " +
+        s"not invalidated this way. Only takes effect when `${CLIENT_STAGE_RERUN_ENABLED.key}` " +
+        s"is true and `${CLIENT_PUSH_REPLICATE_ENABLED.key}` is false.")
+      .booleanConf
+      .createWithDefault(false)
 
   val CLIENT_FETCH_CLEAN_FAILED_SHUFFLE: ConfigEntry[Boolean] =
     buildConf("celeborn.client.spark.fetch.cleanFailedShuffle")
@@ -5866,6 +5889,17 @@ object CelebornConf extends Logging {
       .version("0.4.1")
       .doc("Timeout for CommitHandler commit files.")
       .fallbackConf(RPC_ASK_TIMEOUT)
+
+  val CLIENT_RPC_CHECK_LOST_SHUFFLES_ASK_TIMEOUT: ConfigEntry[Long] =
+    buildConf("celeborn.client.rpc.checkLostShuffles.askTimeout")
+      .categories("client")
+      .version("1.0.0")
+      .doc("Timeout for LifecycleManager asking workers which shuffles are lost, see " +
+        s"`${CLIENT_STAGE_RERUN_INVALIDATE_DATA_LOST_SHUFFLES_ENABLED.key}`. Kept short as it " +
+        "delays the reply to a reported fetch failure, workers which do not answer in time are " +
+        "skipped.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("5s")
 
   val CLIENT_RPC_CACHE_SIZE: ConfigEntry[Int] =
     buildConf("celeborn.client.rpc.cache.size")

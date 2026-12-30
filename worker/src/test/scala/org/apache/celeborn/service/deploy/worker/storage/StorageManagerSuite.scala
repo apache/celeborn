@@ -3616,6 +3616,54 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
     }
   }
 
+  test("checkLostShuffles reports shuffles with files on a disk marked as failed") {
+    val root = Files.createTempDirectory("check-lost-shuffles-")
+    val conf = new CelebornConf().set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
+    val storageManager = new StorageManager(conf, new WorkerSource(conf))
+    try {
+      storageManager.localDisksSnapshot().foreach(_.setUsableSpace(Long.MaxValue))
+      val appId = "app-1"
+      (0 until 3).foreach { shuffleId =>
+        storageManager.createDiskFile(
+          genPartitionLocation(0, Array(0L)),
+          appId,
+          shuffleId,
+          "0-0-0",
+          new UserIdentifier("t1", "u1"),
+          PartitionType.REDUCE,
+          partitionSplitEnabled = false)
+      }
+      def setDiskStatus(status: DiskStatus): Unit =
+        storageManager.localDisksSnapshot().foreach(_.setStatus(status))
+
+      // healthy disk, shuffle 3 is unknown to this worker
+      assert(storageManager.checkLostShuffles(appId, Seq(0, 1, 2, 3)).isEmpty)
+
+      // statuses which do not mean the data is gone
+      Seq(DiskStatus.HIGH_DISK_USAGE, DiskStatus.IO_HANG).foreach { status =>
+        setDiskStatus(status)
+        assert(storageManager.checkLostShuffles(appId, Seq(0, 1, 2, 3)).isEmpty)
+      }
+
+      // every shuffle with a file on a failed disk is lost, only for the asked application
+      Seq(DiskStatus.READ_OR_WRITE_FAILURE, DiskStatus.CRITICAL_ERROR).foreach { status =>
+        setDiskStatus(status)
+        assert(storageManager.checkLostShuffles(appId, Seq(0, 1, 2, 3)) == Seq(0, 1, 2))
+        assert(storageManager.checkLostShuffles(appId, Seq(1)) == Seq(1))
+        assert(storageManager.checkLostShuffles("app-2", Seq(0, 1, 2)).isEmpty)
+      }
+
+      // back to healthy, nothing is reported anymore
+      setDiskStatus(DiskStatus.HEALTHY)
+      assert(storageManager.checkLostShuffles(appId, Seq(0, 1, 2, 3)).isEmpty)
+    } finally {
+      storageManager.localDisksSnapshot().foreach(_.setStatus(DiskStatus.HEALTHY))
+      storageManager.cleanupExpiredShuffleKey(storageManager.shuffleKeySet(), cleanDB = false)
+      storageManager.close(CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN)
+      JavaUtils.deleteRecursively(root.toFile)
+    }
+  }
+
   private def genPartitionLocation(epoch: Int, offsets: Array[Long]): PartitionLocation = {
     val location: PartitionLocation =
       new PartitionLocation(0, epoch, "localhost", 0, 0, 0, 0, PartitionLocation.Mode.PRIMARY)

@@ -581,6 +581,12 @@ object ControlMessages extends Logging {
     case pb: PbReportShuffleFetchFailureResponse =>
       new TransportMessage(MessageType.REPORT_SHUFFLE_FETCH_FAILURE_RESPONSE, pb.toByteArray)
 
+    case pb: PbCheckLostShuffles =>
+      new TransportMessage(MessageType.CHECK_LOST_SHUFFLES, pb.toByteArray)
+
+    case pb: PbCheckLostShufflesResponse =>
+      new TransportMessage(MessageType.CHECK_LOST_SHUFFLES_RESPONSE, pb.toByteArray)
+
     case pb: PbReviseLostShuffles =>
       new TransportMessage(MessageType.REVISE_LOST_SHUFFLES, pb.toByteArray)
 
@@ -1381,6 +1387,12 @@ object ControlMessages extends Logging {
         message.getParsedPayload()
 
       case REPORT_SHUFFLE_FETCH_FAILURE_RESPONSE_VALUE =>
+        message.getParsedPayload()
+
+      case CHECK_LOST_SHUFFLES_VALUE =>
+        message.getParsedPayload()
+
+      case CHECK_LOST_SHUFFLES_RESPONSE_VALUE =>
         message.getParsedPayload()
 
       case UNREGISTER_SHUFFLE_VALUE =>

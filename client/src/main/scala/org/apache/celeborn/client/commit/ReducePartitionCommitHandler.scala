@@ -88,7 +88,7 @@ class ReducePartitionCommitHandler(
 
   private val stageEndTimeout = conf.clientPushStageEndTimeout
   private val mockShuffleLost = conf.testMockShuffleLost
-  private val mockShuffleLostShuffle = conf.testMockShuffleLostShuffle
+  private val mockShuffleLostShuffle = conf.testMockShuffleLostShuffle.toSet
 
   private val rpcCacheSize = conf.clientRpcCacheSize
   private val rpcCacheConcurrencyLevel = conf.clientRpcCacheConcurrencyLevel
@@ -150,9 +150,15 @@ class ReducePartitionCommitHandler(
 
   override def isStageDataLost(shuffleId: Int): Boolean = {
     if (mockShuffleLost) {
-      mockShuffleLostShuffle == shuffleId
+      mockShuffleLostShuffle.contains(shuffleId)
     } else {
       isFinalCommitDataLost(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
+    }
+  }
+
+  override def markStageDataLost(shuffleId: Int): Unit = {
+    if (dataLostShuffleSet.add(shuffleId) && lifecycleManager != null) {
+      lifecycleManager.incClientCounter(CelebornClientSource.SHUFFLE_DATA_LOST_COUNT)
     }
   }
 

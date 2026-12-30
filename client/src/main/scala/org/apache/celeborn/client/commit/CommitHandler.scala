@@ -99,6 +99,12 @@ abstract class CommitHandler(
 
   private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean = false
 
+  /**
+   * Marks an already ended shuffle as data lost, used when its committed files are found to be
+   * lost afterwards.
+   */
+  def markStageDataLost(shuffleId: Int): Unit = {}
+
   def setStageEnd(shuffleId: Int): Unit = {
     throw new UnsupportedOperationException(
       "Failed when do setStageEnd Operation, MapPartition shuffleType don't " +

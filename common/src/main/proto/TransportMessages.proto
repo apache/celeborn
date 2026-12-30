@@ -119,6 +119,8 @@ enum MessageType {
   REGISTER_APPLICATION_INFO = 96;
   REQUEST_WORKERS = 97;
   REQUEST_WORKERS_RESPONSE = 98;
+  CHECK_LOST_SHUFFLES = 99;
+  CHECK_LOST_SHUFFLES_RESPONSE = 100;
 }
 
 enum StreamType {
@@ -466,6 +468,16 @@ message PbReportShuffleFetchFailure {
 
 message PbReportShuffleFetchFailureResponse {
   bool success = 1;
+}
+
+message PbCheckLostShuffles {
+  string applicationId = 1;
+  repeated int32 shuffleIds = 2;
+}
+
+message PbCheckLostShufflesResponse {
+  int32 status = 1;
+  repeated int32 lostShuffleIds = 2;
 }
 
 message PbReportBarrierStageAttemptFailure {

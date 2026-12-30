@@ -128,6 +128,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   // successful sibling task results when rerunning a stage, including results from corrupt data.
   private val failedIntegrityShuffles = JavaUtils.newConcurrentHashMap[Int, String]()
   private val shuffleIdGenerator = new AtomicInteger(0)
+  // Only without replication: with it a file on a failed disk still has its peer.
+  private val invalidateDataLostShufflesEnabled =
+    conf.clientStageRerunInvalidateDataLostShufflesEnabled && !pushReplicateEnabled
+  private val checkLostShufflesAskTimeout = conf.clientRpcCheckLostShufflesAskTimeout
   // app shuffle id -> whether shuffle is determinate, rerun of a indeterminate shuffle gets different result
   private val appShuffleDeterminateMap = JavaUtils.newConcurrentHashMap[Int, Boolean]();
 
@@ -1321,6 +1325,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       throw new UnsupportedOperationException(s"unexpected! unknown appShuffleId $appShuffleId")
     }
     var ret = true
+    var invalidated = false
     shuffleIds.synchronized {
       if (integrityFailure(shuffleIds).isDefined) {
         // A FetchFailed would allow Spark to keep results from corrupt sibling tasks.
@@ -1343,6 +1348,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
               appShuffleIdentifier,
               shuffleId,
               FetchStatus.UNAVAILABLE)
+            // Only the report which invalidates the shuffle triggers the batch invalidation,
+            // and only when the callback succeeded: otherwise the reader does not throw
+            // FetchFailedException and no stage is resubmitted.
+            invalidated = ret
           } else {
             logInfo(
               s"Ignoring fetch failure from appShuffleIdentifier $appShuffleIdentifier shuffleId $shuffleId taskId $taskId")
@@ -1357,9 +1366,156 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       }
     }
 
+    // Must run before replying: the reader throws FetchFailedException once it gets the reply,
+    // and the map outputs of the other lost shuffles have to be unregistered before Spark
+    // resubmits the failed stage, so that all of them are recomputed in the same resubmission.
+    // Runs outside of the lock above, only one shuffleIds lock is held at a time.
+    if (invalidated && invalidateDataLostShufflesEnabled) {
+      // Step 1, find the shuffles lost after their commit: ask the workers for shuffles with
+      // files on a failed disk.
+      checkLostShufflesOnWorkers(shuffleId)
+      // Step 2, invalidate every shuffle known to be lost, by step 1 or since its commit.
+      invalidateOtherDataLostShuffles(appShuffleId)
+    }
+
     val pbReportShuffleFetchFailureResponse =
       PbReportShuffleFetchFailureResponse.newBuilder().setSuccess(ret).build()
     context.reply(pbReportShuffleFetchFailureResponse)
+  }
+
+  /**
+   * Invalidates all the other shuffles of this application whose data is already known to be lost
+   * (commit files reported lost partitions, a worker reported their files on a failed disk, or
+   * the shuffle is allocated on an unknown worker when
+   * celeborn.client.shuffleDataLostOnUnknownWorker.enabled is on), in the same way a reported
+   * fetch failure does. Without this, a reduce stage depending on N lost shuffles fails N times,
+   * one per lost shuffle, and is aborted once spark.stage.maxConsecutiveAttempts is reached.
+   *
+   * Only shuffles whose stage has ended are considered: invalidating a shuffle that is still
+   * being written would leave its map outputs split across two celeborn shuffle ids.
+   *
+   * Indeterminate shuffles are left alone: recomputing one produces different data, so every
+   * stage which already consumed it has to be rolled back. Spark only does that when it handles
+   * a FetchFailed of that very shuffle, unregistering its map outputs here would let finished
+   * tasks keep results computed from the old data. They are still invalidated one by one when a
+   * reader reports them.
+   */
+  private def invalidateOtherDataLostShuffles(reportedAppShuffleId: Int): Unit = {
+    shuffleIdMapping.asScala.foreach { case (otherAppShuffleId, otherShuffleIds) =>
+      if (otherAppShuffleId != reportedAppShuffleId &&
+        appShuffleDeterminateMap.getOrDefault(otherAppShuffleId, false)) {
+        try {
+          otherShuffleIds.synchronized {
+            // shuffles with an integrity failure must surface it as a task failure instead
+            if (integrityFailure(otherShuffleIds).isEmpty) {
+              val lostShuffles = otherShuffleIds.filter { case (_, (shuffleId, valid)) =>
+                valid && isEndedShuffleDataLost(shuffleId)
+              }.toSeq
+              if (lostShuffles.nonEmpty) {
+                val lostShuffleIds = lostShuffles.map(_._2._1).mkString(",")
+                if (invokeAppShuffleTrackerCallback(otherAppShuffleId)) {
+                  lostShuffles.foreach { case (appShuffleIdentifier, (shuffleId, _)) =>
+                    otherShuffleIds.put(appShuffleIdentifier, (shuffleId, false))
+                    reportShuffleMapping(
+                      otherAppShuffleId,
+                      appShuffleIdentifier,
+                      shuffleId,
+                      FetchStatus.UNAVAILABLE)
+                  }
+                  logInfo(s"Invalidated data lost shuffle(s) $lostShuffleIds of appShuffleId " +
+                    s"$otherAppShuffleId together with fetch failure of appShuffleId " +
+                    s"$reportedAppShuffleId")
+                } else {
+                  // keep them valid, they will be handled when a reader reports fetch failure
+                  logWarning(s"Failed to invalidate data lost shuffle(s) $lostShuffleIds of " +
+                    s"appShuffleId $otherAppShuffleId")
+                }
+              }
+            }
+          }
+        } catch {
+          case t: Throwable =>
+            logWarning(s"Failed to check data lost shuffles of appShuffleId $otherAppShuffleId", t)
+        }
+      }
+    }
+  }
+
+  /**
+   * Asks the workers hosting the shuffle which failed to be fetched which other ended shuffles of
+   * this application have committed files on a failed disk, and marks them as data lost. This
+   * covers data lost after a successful commit (e.g. a disk failed afterwards), which
+   * LifecycleManager can not know by itself: only the worker knows which disk a file is on.
+   *
+   * Best effort: workers are asked concurrently, those which fail or do not answer within the
+   * timeout are skipped.
+   */
+  private def checkLostShufflesOnWorkers(reportedShuffleId: Int): Unit = {
+    val reportedShuffleWorkers = shuffleAllocatedWorkers.get(reportedShuffleId)
+    if (reportedShuffleWorkers == null) {
+      return
+    }
+    val futures = reportedShuffleWorkers.asScala.toSeq.flatMap { case (workerId, locationInfo) =>
+      val worker = locationInfo.workerInfo
+      try {
+        val candidates = shuffleAllocatedWorkers.asScala.collect {
+          case (shuffleId, workers)
+              if workers.containsKey(workerId) && registeredShuffle.contains(shuffleId) &&
+                commitManager.isStageEnd(shuffleId) &&
+                !commitManager.getCommitHandler(shuffleId).isStageDataLost(shuffleId) =>
+            shuffleId
+        }.toSeq
+        if (worker.endpoint == null || candidates.isEmpty) {
+          None
+        } else {
+          val request = PbCheckLostShuffles.newBuilder()
+            .setApplicationId(appUniqueId)
+            .addAllShuffleIds(candidates.map(id => Integer.valueOf(id)).asJava)
+            .build()
+          val future =
+            worker.endpoint.ask[PbCheckLostShufflesResponse](request, checkLostShufflesAskTimeout)
+          Some((worker, candidates.toSet, future))
+        }
+      } catch {
+        case t: Throwable =>
+          logWarning(s"Failed to ask worker ${worker.readableAddress()} for lost shuffles", t)
+          None
+      }
+    }
+    futures.foreach { case (worker, candidates, future) =>
+      try {
+        // all workers were asked at the same time and every ask fails by itself after the
+        // timeout, so waiting for them one by one takes about one timeout in total
+        val response = checkLostShufflesAskTimeout.awaitResult(future, worker.endpoint.address)
+        if (response.getStatus == StatusCode.SUCCESS.getValue) {
+          // only trust the answer for the shuffles which were asked
+          val lostShuffleIds =
+            response.getLostShuffleIdsList.asScala.map(_.intValue()).filter(candidates.contains)
+          if (lostShuffleIds.nonEmpty) {
+            logWarning(s"Worker ${worker.readableAddress()} reports committed files of " +
+              s"shuffle(s) ${lostShuffleIds.mkString(",")} on failed disk(s), mark them as " +
+              "data lost")
+            lostShuffleIds.foreach { shuffleId =>
+              commitManager.getCommitHandler(shuffleId).markStageDataLost(shuffleId)
+            }
+          }
+        } else {
+          logWarning(s"Worker ${worker.readableAddress()} failed to check lost shuffles, " +
+            s"status ${response.getStatus}")
+        }
+      } catch {
+        case t: Throwable =>
+          logWarning(
+            s"Failed to get lost shuffles from worker ${worker.readableAddress()}, skip it",
+            t)
+      }
+    }
+  }
+
+  private def isEndedShuffleDataLost(shuffleId: Int): Boolean = {
+    registeredShuffle.contains(shuffleId) &&
+    commitManager.isStageEnd(shuffleId) &&
+    commitManager.getCommitHandler(shuffleId).isStageDataLost(shuffleId)
   }
 
   private def handleReportBarrierStageAttemptFailure(
