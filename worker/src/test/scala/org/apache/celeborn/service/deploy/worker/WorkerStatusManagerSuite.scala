@@ -112,6 +112,7 @@ class WorkerStatusManagerSuite extends AnyFunSuite {
     val storageManager = mock[StorageManager]
     when(storageManager.shuffleKeySet()).thenReturn(shuffleKeys)
     when(worker.storageManager).thenReturn(storageManager)
+    when(worker.controller).thenReturn(new Controller(null, conf, null, new WorkerSource(conf)))
     when(worker.shutdown).thenReturn(new AtomicBoolean())
     when(worker.workerInfo).thenReturn(new WorkerInfo(
       "host",
