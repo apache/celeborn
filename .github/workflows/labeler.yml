@@ -16,45 +16,121 @@
 # specific language governing permissions and limitations
 # under the License.
 #
+# Label open pull requests from the rules in .github/labeler.yml, and keep the
+# "correctness" label in step with the checkbox in the pull request description.
 name: Pull Request Labeler
+
+# Privileged (pull-requests: write): never check out or run pull request code
+# here, and treat pull request descriptions as untrusted data.
 on:
-  pull_request_target:
-    types: [opened, edited, synchronize, labeled, unlabeled, reopened]
+  schedule:
+    # Every 30 minutes, away from the top-of-the-hour peak when GitHub most
+    # often delays scheduled runs.
+    - cron: "5,35 * * * *"
+  workflow_dispatch:
+    inputs:
+      full-sweep:
+        description: "Label every open PR, not just the recently updated ones"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: label-prs
+  cancel-in-progress: false
 
 jobs:
   labeler:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule' || github.repository == 'apache/celeborn'
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
     permissions:
-      contents: read
-      pull-requests: write
+      contents: read        # read .github/labeler.yml
+      pull-requests: write  # list PRs, read their files and edit labels
     steps:
-      - uses: actions/labeler@v5
+      - name: Checkout .github
+        uses: actions/checkout@v7
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          sync-labels: true
+          persist-credentials: false
+          sparse-checkout: |
+            .github
 
-  correctness-label:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - name: Apply or remove correctness label
+      - name: List open PRs
+        id: prs
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          FULL_SWEEP: ${{ inputs.full-sweep }}
+          # Scheduled runs only revisit PRs updated in this window. After an
+          # outage longer than this, run a full sweep by hand.
+          LOOKBACK_HOURS: "2"
         run: |
-          # Extract only the correctness section (up to the next ### heading).
-          # PR_BODY is passed via env so it never touches the shell command string.
-          section=$(printf '%s' "$PR_BODY" | awk '
-            /Does this PR resolve a correctness bug/ { found=1 }
-            found && /^###/ && !/Does this PR resolve/ { exit }
-            found { print }
-          ')
-          if printf '%s' "$section" | grep -iqE -- '^\s*-\s*\[\s*[xX]\s*\]\s*yes\s*$'; then
-            gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label "correctness"
-          else
-            gh pr edit "$PR_NUMBER" --repo "$REPO" --remove-label "correctness" 2>/dev/null || true
+          search=()
+          if [ "$FULL_SWEEP" != "true" ]; then
+            since=$(date -u -d "-${LOOKBACK_HOURS} hours" +%Y-%m-%dT%H:%M:%SZ)
+            search=(--search "updated:>=${since}")
+          fi
+          numbers=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --limit 1000 "${search[@]}" --json number --jq '.[].number')
+          echo "PRs to label: $(echo "$numbers" | grep -c . || true)"
+          {
+            echo 'numbers<<EOF'
+            if [ -n "$numbers" ]; then echo "$numbers"; fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      # Every label in .github/labeler.yml must already exist in the repository:
+      # creating one needs issues: write, and the action stops at the first PR
+      # whose labels it cannot set, leaving the remaining PRs unlabeled.
+      - name: Apply path labels
+        if: steps.prs.outputs.numbers != ''
+        uses: actions/labeler@v7
+        with:
+          repo-token: ${{ github.token }}
+          configuration-path: .github/labeler.yml
+          pr-number: ${{ steps.prs.outputs.numbers }}
+          # Add only, so that labels added by hand are kept.
+          sync-labels: false
+
+      - name: Apply or remove correctness label
+        # Independent of the path labels: run even if that step failed.
+        if: ${{ !cancelled() && steps.prs.outputs.numbers != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBERS: ${{ steps.prs.outputs.numbers }}
+        run: |
+          # Whether "Yes" is checked in the correctness section of the PR
+          # description on stdin (up to the next ### heading).
+          is_correctness() {
+            local section
+            section=$(awk '
+              /Does this PR resolve a correctness bug/ { found=1 }
+              found && /^###/ && !/Does this PR resolve/ { exit }
+              found { print }
+            ')
+            grep -iqE -- '^\s*-\s*\[\s*[xX]\s*\]\s*yes\s*$' <<< "$section"
+          }
+
+          failed=()
+          for number in $PR_NUMBERS; do
+            if ! pr=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json body,labels); then
+              failed+=("$number")
+              continue
+            fi
+            body=$(jq -r '.body // ""' <<< "$pr")
+            labeled=$(jq 'any(.labels[]; .name == "correctness")' <<< "$pr")
+            if is_correctness <<< "$body"; then wanted=true; else wanted=false; fi
+
+            # Edit only on a mismatch: an edit bumps the PR's update time, which
+            # would keep it in the lookback window forever.
+            if [ "$wanted" = "$labeled" ]; then continue; fi
+            if [ "$wanted" = "true" ]; then action=--add-label; else action=--remove-label; fi
+            echo "PR #$number: $action correctness"
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" "$action" correctness ||
+              failed+=("$number")
+          done
+
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::Failed to update the correctness label of PRs: ${failed[*]}"
+            exit 1
           fi
