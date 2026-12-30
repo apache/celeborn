@@ -6672,6 +6672,7 @@ object CelebornConf extends Logging {
   val TAG_QUOTA_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.quota.tag.enabled")
       .categories("quota", "master")
+      .dynamic
       .doc("Whether to enable worker tag-level quota. Only takes effect when " +
         "`celeborn.tags.enabled` is true.")
       .version("0.7.0")

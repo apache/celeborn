@@ -49,10 +49,10 @@ utilization = shuffle bytes on local disks / (shuffle bytes on local disks + usa
 The sums cover all registered workers with the tag, including workers that are excluded because their disks
 are full. Usable space already accounts for the configured disk capacity and reserved space.
 
-Worker tag quotas take effect only when both of the following are enabled (both default to `false`):
+Worker tag quotas take effect only when both of the following are enabled:
 
-- `celeborn.tags.enabled`: Must be `true` so that worker tags are active. See [worker tags](worker_tags.md).
-- `celeborn.quota.tag.enabled`: Whether to enable worker tag-level quota. Only takes effect when `celeborn.tags.enabled` is `true`.
+- `celeborn.tags.enabled` (default `true`): Must be `true` so that worker tags are active. See [worker tags](worker_tags.md).
+- `celeborn.quota.tag.enabled` (default `false`): Whether to enable worker tag-level quota. Only takes effect when `celeborn.tags.enabled` is `true`.
 
 Without both set to `true`, threshold configs alone leave tag quota checks disabled.
 
@@ -74,8 +74,9 @@ threshold of all tags to 90% and `env=production` to 80%:
        - 'host2:2221:2222:2223:2224'
 ```
 
-Also set `celeborn.tags.enabled=true` in the Master static configuration. Following only the YAML thresholds
-above, without both enable flags, silently leaves tag quota checks disabled.
+`celeborn.tags.enabled` already defaults to `true`, so change it in the Master static configuration only if
+worker tags were explicitly disabled. Following only the YAML thresholds above, without
+`celeborn.quota.tag.enabled=true`, silently leaves tag quota checks disabled.
 
 When the utilization of a tag reaches its threshold, the `Master` marks the quota of the tag as exceeded and
 logs a warning. It does not reject or interrupt applications yet.
