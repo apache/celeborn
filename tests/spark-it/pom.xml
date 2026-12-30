@@ -28,6 +28,10 @@
   <packaging>jar</packaging>
   <name>Celeborn Spark Integration Test</name>
 
+  <properties>
+    <celeborn.s3.tests.enabled>false</celeborn.s3.tests.enabled>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>org.apache.celeborn</groupId>
@@ -201,7 +205,38 @@
       <scope>test</scope>
     </dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.scalatest</groupId>
+        <artifactId>scalatest-maven-plugin</artifactId>
+        <configuration>
+          <systemProperties>
+            <celeborn.s3.tests.enabled>${celeborn.s3.tests.enabled}</celeborn.s3.tests.enabled>
+          </systemProperties>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+
   <profiles>
+    <profile>
+      <id>aws</id>
+      <properties>
+        <celeborn.s3.tests.enabled>true</celeborn.s3.tests.enabled>
+      </properties>
+      <dependencies>
+        <!-- Spark 3.0/3.1 use an older Hadoop runtime and keep the S3 suites
+             skipped if hadoop-aws is incompatible with it. -->
+        <dependency>
+          <groupId>org.apache.celeborn</groupId>
+          <artifactId>celeborn-multipart-uploader-s3_${scala.binary.version}</artifactId>
+          <version>${project.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
     <profile>
       <id>spark-3.0</id>
       <dependencies>
@@ -360,18 +395,6 @@
           <artifactId>celeborn-client-spark-3_${scala.binary.version}</artifactId>
           <version>${project.version}</version>
           <type>test-jar</type>
-          <scope>test</scope>
-        </dependency>
-        <!-- S3 e2e tests are only enabled on Spark 4.2, whose Hadoop client is
-             compatible with the hadoop-aws version pulled by the uploader. Spark
-             3.0/3.1 use an older Hadoop and must keep the S3 suites skipped.
-             Note: the uploader module is only part of the build under -Paws, so
-             building this module with the spark-4.2 profile requires enabling
-             -Paws as well (CI always does). -->
-        <dependency>
-          <groupId>org.apache.celeborn</groupId>
-          <artifactId>celeborn-multipart-uploader-s3_${scala.binary.version}</artifactId>
-          <version>${project.version}</version>
           <scope>test</scope>
         </dependency>
       </dependencies>

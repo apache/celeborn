@@ -41,7 +41,11 @@ trait SparkTestBase extends AnyFunSuite
   val Spark3OrNewer = SPARK_VERSION >= "3.0"
   println(s"Spark version is $SPARK_VERSION, Spark3OrNewer: $Spark3OrNewer")
 
-  val isS3LibraryAvailable = isClassPresent("org.apache.hadoop.fs.s3a.S3AFileSystem")
+  private val s3TestsRequired = SPARK_VERSION.startsWith("4.2") &&
+    java.lang.Boolean.getBoolean("celeborn.s3.tests.enabled")
+
+  lazy val isS3LibraryAvailable =
+    isClassPresent("org.apache.hadoop.fs.s3a.S3AFileSystem", required = s3TestsRequired)
 
   // The previously pinned official image (minio/minio:RELEASE.2023-09-04T19-57-37Z) was removed
   // from Docker Hub. This substitute serves the same MinIO API and bundles the `mc` client the
@@ -158,17 +162,17 @@ trait SparkTestBase extends AnyFunSuite
     outMap
   }
 
-  def isClassPresent(className: String): Boolean = {
+  def isClassPresent(className: String, required: Boolean = false): Boolean = {
     try {
       Class.forName(className)
       true
     } catch {
-      case _: ClassNotFoundException => false
-      case e: LinkageError =>
+      case _: ClassNotFoundException if !required => false
+      case e: LinkageError if !required =>
         // The class exists but its dependencies are incompatible with this
         // Spark/Hadoop combination (for example, an older Hadoop runtime being
         // loaded with a newer hadoop-aws). Treat it as unavailable instead of
-        // aborting the whole integration-test module.
+        // aborting the whole integration-test module when S3 is optional.
         logWarning(s"Class $className failed to link: ${e.getMessage}")
         false
     }
