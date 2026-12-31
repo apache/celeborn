@@ -261,7 +261,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("an unavailable local directory keeps its checkpoint until read or expiry") {
-    val root = Files.createTempDirectory("unavailable-shuffle-recovery")
+    val root = Files.createTempDirectory("unavailable-shuffle-recovery").toRealPath()
     val conf = new CelebornConf()
       .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
       .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
@@ -314,7 +314,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("a working directory that cannot be listed does not prevent recovery on other disks") {
-    val root = Files.createTempDirectory("unreadable-working-directory")
+    val root = Files.createTempDirectory("unreadable-working-directory").toRealPath()
     val good = root.resolve("good")
     val bad = root.resolve("bad")
     val conf = new CelebornConf()
@@ -346,7 +346,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("a reused REDUCE file name cannot reuse sorted data or indexes across a restart") {
-    val root = Files.createTempDirectory("reused-reduce-file")
+    val root = Files.createTempDirectory("reused-reduce-file").toRealPath()
     val conf = new CelebornConf()
       .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
       .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
