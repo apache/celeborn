@@ -109,8 +109,15 @@ public class MapPartitionData implements MemoryManager.ReadBufferTargetChangeLis
               .get(diskFileInfo.getStorageType())
               .open(new Path(diskFileInfo.getIndexPath()));
     } else {
-      this.dataChannel = FileChannelUtils.openReadableFileChannel(diskFileInfo.getFilePath());
-      this.indexChannel = FileChannelUtils.openReadableFileChannel(diskFileInfo.getIndexPath());
+      java.nio.file.Path root = diskFileInfo.getLocalStorageRoot();
+      this.dataChannel = FileChannelUtils.openReadableFileChannel(diskFileInfo.getFilePath(), root);
+      try {
+        this.indexChannel =
+            FileChannelUtils.openReadableFileChannel(diskFileInfo.getIndexPath(), root);
+      } catch (IOException | RuntimeException e) {
+        IOUtils.closeQuietly(dataChannel);
+        throw e;
+      }
     }
     MemoryManager.instance().addReadBufferTargetChangeListener(this);
   }

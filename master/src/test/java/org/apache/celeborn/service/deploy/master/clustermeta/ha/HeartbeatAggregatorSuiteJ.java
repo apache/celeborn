@@ -34,9 +34,14 @@ import org.mockito.Mockito;
 
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornRuntimeException;
+import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
+import org.apache.celeborn.common.protocol.PbWorkerStatus;
+import org.apache.celeborn.common.protocol.WorkerEventType;
+import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 
 public class HeartbeatAggregatorSuiteJ {
   private HARaftServer ratisServer;
@@ -113,6 +118,7 @@ public class HeartbeatAggregatorSuiteJ {
         "networkLocation1",
         new HashMap<>(),
         new HashMap<>(),
+        "A",
         UUID.randomUUID().toString() + "#1");
     Thread.sleep(2000);
     Assert.assertEquals(1, metaSystem.workersMap.size());
@@ -132,6 +138,7 @@ public class HeartbeatAggregatorSuiteJ {
         time1,
         false,
         WorkerStatus.normalWorkerStatus(),
+        "A",
         UUID.randomUUID().toString() + "#2");
     metaSystem.handleWorkerHeartbeat(
         "host1",
@@ -144,6 +151,7 @@ public class HeartbeatAggregatorSuiteJ {
         time1,
         false,
         WorkerStatus.normalWorkerStatus(),
+        "A",
         UUID.randomUUID().toString() + "#3");
     metaSystem.handleAppHeartbeat(
         "app-1",
@@ -169,6 +177,7 @@ public class HeartbeatAggregatorSuiteJ {
         time2,
         false,
         WorkerStatus.normalWorkerStatus(),
+        "A",
         UUID.randomUUID().toString() + "#5");
 
     // Wait comfortably past one 1s flush window plus the blocking submit/apply.
@@ -429,6 +438,7 @@ public class HeartbeatAggregatorSuiteJ {
 
   @Test
   public void testWorkerLostAndRegisterWorkerFlushPendingWorkerHeartbeatFirst() throws Exception {
+    String legacyRegistrationId = "";
     metaSystem.handleRegisterWorker(
         "host1",
         1,
@@ -439,6 +449,7 @@ public class HeartbeatAggregatorSuiteJ {
         "networkLocation1",
         new HashMap<>(),
         new HashMap<>(),
+        legacyRegistrationId,
         UUID.randomUUID().toString() + "#1");
     Thread.sleep(2000);
     Assert.assertEquals(1, metaSystem.workersMap.size());
@@ -458,8 +469,10 @@ public class HeartbeatAggregatorSuiteJ {
         staleTime,
         false,
         WorkerStatus.normalWorkerStatus(),
+        legacyRegistrationId,
         UUID.randomUUID().toString() + "#2");
-    metaSystem.handleWorkerLost("host1", 1, 2, 3, 4, UUID.randomUUID().toString() + "#3");
+    metaSystem.handleWorkerLost(
+        "host1", 1, 2, 3, 4, legacyRegistrationId, UUID.randomUUID().toString() + "#3");
     metaSystem.handleRegisterWorker(
         "host1",
         1,
@@ -470,6 +483,7 @@ public class HeartbeatAggregatorSuiteJ {
         "networkLocation1",
         new HashMap<>(),
         new HashMap<>(),
+        legacyRegistrationId,
         UUID.randomUUID().toString() + "#4");
 
     Thread.sleep(2000);
@@ -479,6 +493,70 @@ public class HeartbeatAggregatorSuiteJ {
     Assert.assertTrue(
         "Stale heartbeat should not overwrite the registered worker state",
         workerInfo.lastHeartbeat() > staleTime);
+  }
+
+  @Test
+  public void testBatchAndLossMatchTheCurrentRegistration() {
+    String id = UUID.randomUUID().toString();
+    WorkerStatus normal = WorkerStatus.normalWorkerStatus();
+    WorkerStatus idle = new WorkerStatus(PbWorkerStatus.State.Idle_VALUE, 1L);
+    metaSystem.handleRegisterWorker(
+        "host1", 1, 2, 3, 4, 5, "rack", new HashMap<>(), new HashMap<>(), "A", id + "#1");
+    metaSystem.handleRegisterWorker(
+        "host1", 1, 2, 3, 4, 5, "rack", new HashMap<>(), new HashMap<>(), "B", id + "#2");
+    WorkerInfo current = metaSystem.workersMap.get("host1:1:2:3:4");
+    Assert.assertEquals("B", current.registrationId());
+    UserIdentifier user = new UserIdentifier("tenant", "user");
+    ResourceConsumption usage = new ResourceConsumption(123L, 1L, 0L, 0L, null, 0L, 0L, 0L, 0L);
+    metaSystem.handleWorkerHeartbeat(
+        "host1",
+        1,
+        2,
+        3,
+        4,
+        new HashMap<>(),
+        Collections.singletonMap(user, usage),
+        100L,
+        false,
+        idle,
+        "B",
+        id + "#3");
+    metaSystem.handleWorkerHeartbeat(
+        "host1", 1, 2, 3, 4, new HashMap<>(), new HashMap<>(), 101L, true, normal, "A", id + "#4");
+    metaSystem.handleWorkerLost("host1", 1, 2, 3, 4, "A", id + "#5");
+    Assert.assertSame(current, metaSystem.workersMap.get(current.toUniqueId()));
+    Assert.assertEquals(100L, current.lastHeartbeat());
+
+    ratisServer.submitRequest(
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.BatchHeartbeat)
+            .setRequestId(id + "#6")
+            .setBatchHeartbeatRequest(
+                ResourceProtos.BatchHeartbeatRequest.newBuilder()
+                    .addWorkerHeartbeats(
+                        ResourceProtos.WorkerHeartbeatRequest.newBuilder()
+                            .setHost("host1")
+                            .setRpcPort(1)
+                            .setPushPort(2)
+                            .setFetchPort(3)
+                            .setReplicatePort(4)
+                            .setRegistrationId("A")
+                            .setHighWorkload(true)
+                            .setTime(102L)))
+            .build());
+    Assert.assertEquals(100L, current.lastHeartbeat());
+    Assert.assertEquals(idle, current.getWorkerStatus());
+    Assert.assertFalse(current.isHighWorkLoad());
+    metaSystem.handleWorkerEvent(
+        WorkerEventType.Recommission_VALUE, Collections.singletonList(current), id + "#7");
+    metaSystem.handleRegisterWorker(
+        "host1", 1, 2, 3, 4, 5, "rack", new HashMap<>(), new HashMap<>(), "B", id + "#8");
+    Assert.assertSame(current, metaSystem.workersMap.get(current.toUniqueId()));
+    Assert.assertTrue(metaSystem.workerEventInfos.containsKey(current));
+    Assert.assertEquals(usage, current.userResourceConsumption().get(user));
+    Assert.assertEquals(idle, current.getWorkerStatus());
+    metaSystem.handleWorkerLost("host1", 1, 2, 3, 4, "B", id + "#9");
+    Assert.assertTrue(metaSystem.workersMap.isEmpty());
   }
 
   private long lastAppliedIndex() {

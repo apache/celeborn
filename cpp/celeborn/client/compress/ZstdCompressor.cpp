@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-#include <zlib.h>
 #include <zstd.h>
 
 #include "celeborn/client/compress/ZstdCompressor.h"
@@ -37,8 +36,7 @@ size_t ZstdCompressor::compress(
   const auto dstPtr = dst + dstOffset;
   const auto dstDataPtr = dstPtr + kHeaderLength;
 
-  uLong check = crc32(0L, Z_NULL, 0);
-  check = crc32(check, srcPtr, srcLength);
+  const uint32_t check = computeCrc32(srcPtr, static_cast<size_t>(srcLength));
 
   std::copy_n(kMagic, kMagicLength, dstPtr);
 

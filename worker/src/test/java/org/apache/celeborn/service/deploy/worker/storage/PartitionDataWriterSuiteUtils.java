@@ -43,12 +43,15 @@ import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.service.deploy.worker.WorkerSource;
 
 public class PartitionDataWriterSuiteUtils {
-  private static DiskFileInfo reserveFile(File dir, UserIdentifier user, CelebornConf conf) {
+  private static DiskFileInfo reserveFile(
+      File dir, UserIdentifier user, CelebornConf conf, PartitionDataWriterContext context) {
+    File shuffleDir =
+        new File(new File(dir, context.getAppId()), Integer.toString(context.getShuffleId()));
     return new LocalFileReservation(
         user,
         true,
         new ReduceFileMeta(conf.shuffleChunkSize()),
-        new File(dir, UUID.randomUUID().toString()).getAbsolutePath(),
+        new File(shuffleDir, UUID.randomUUID().toString()).getAbsolutePath(),
         new DiskInfo("/", Long.MAX_VALUE, 0L, 0L, 0L, StorageInfo.Type.HDD),
         dir,
         new LocalFileReservation.Shuffle(new StampedLock()));
@@ -64,7 +67,7 @@ public class PartitionDataWriterSuiteUtils {
       PartitionDataWriterContext context)
       throws IOException {
     context.setWorkingDir(tempDir);
-    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, conf);
+    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, conf, context);
 
     AtomicInteger numPendingWriters = new AtomicInteger();
     FlushNotifier flushNotifier = new FlushNotifier();
@@ -178,7 +181,7 @@ public class PartitionDataWriterSuiteUtils {
     File tempDir = Files.createTempDirectory(null).toFile();
     tempDir.deleteOnExit();
     writerContext.setWorkingDir(tempDir);
-    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, celebornConf);
+    DiskFileInfo fileInfo = reserveFile(tempDir, userIdentifier, celebornConf, writerContext);
     if (!reduceMeta) {
       fileInfo.replaceFileMeta(new MapFileMeta(32 * 1024, 10));
     }

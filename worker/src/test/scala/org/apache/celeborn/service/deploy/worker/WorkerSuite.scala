@@ -39,6 +39,7 @@ import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
+import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{ReduceFileMeta, WorkerInfo}
 import org.apache.celeborn.common.protocol._
@@ -114,7 +115,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
         util.Collections.emptyMap[UserIdentifier, ResourceConsumption](),
         Set(legacyKey, validKey).asJava,
         highWorkload = false,
-        workerStatus = currentWorker.workerStatusManager.currentWorkerStatus)
+        workerStatus = currentWorker.workerStatusManager.currentWorkerStatus,
+        registrationId = info.registrationId)
       assert(master.self.askSync[HeartbeatFromWorkerResponse](heartbeat).expiredShuffleKeys.isEmpty)
       Seq(legacyId, validId).foreach(id => master.statusSystem.appHeartbeatTime.put(id, 0L))
       master.self.send(CheckForApplicationTimeOut)
@@ -131,7 +133,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       // An older Master can include both identifiers in the same reply.
       val nextFile = pendingFile(validKey)
       val mixed = new JHashSet[String](Set(legacyKey, validKey).asJava)
-      currentWorker.handleHeartbeatResponse(HeartbeatFromWorkerResponse(mixed, registered = true))
+      currentWorker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(mixed, registered = true, registrationId = ""))
       Eventually.eventually(waitForCleanup) { assert(!Files.exists(nextFile)) }
       // Local shutdown can also call storage cleanup without a Master reply.
       storage.cleanupExpiredShuffleKey(mixed, cleanDB = false)
@@ -412,12 +415,34 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     assert(epochCommitMap.get(epoch2).response.status == StatusCode.SUCCESS)
   }
 
+  test("the Worker endpoint is initialized before registration but stays closed on rejection") {
+    val clients = mockConstruction(classOf[MasterClient])
+    try {
+      worker = createWorker(Map(CelebornConf.WORKER_REGISTER_TIMEOUT.key -> "1s"))
+      val master = clients.constructed().get(0)
+      doReturn(PbRegisterWorkerResponse.getDefaultInstance)
+        .when(master)
+        .askSync(
+          ArgumentMatchers.any(classOf[PbRegisterWorker]),
+          ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+
+      intercept[CelebornException](worker.initialize())
+      assert(worker.initialized.get())
+      assert(worker.controller.self != null)
+      assert(!worker.controller.checkRegistered())
+      assert(!worker.healthCheck()._1)
+    } finally {
+      clients.close()
+    }
+  }
+
   test("CELEBORN-2447: heartbeat reporting not-registered clears the master-view flag " +
     "before re-registering") {
     conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, "/tmp")
     // Recorded at the moment the re-registration RPC is issued, so the test asserts the
     // ordering of the flag clear rather than only its final value.
     val flagWhenReRegistering = new AtomicBoolean(true)
+    val firstAttempt = new AtomicBoolean(true)
     val mockInitializer = {
       // Old syntax needed for scala 2.11
       new MockInitializer[MasterClient] {
@@ -425,7 +450,8 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
           val answer = new Answer[PbRegisterWorkerResponse] {
             override def answer(invocation: InvocationOnMock): PbRegisterWorkerResponse = {
               flagWhenReRegistering.set(worker.registeredInMasterView.get())
-              PbRegisterWorkerResponse.newBuilder().setSuccess(true).build()
+              PbRegisterWorkerResponse.newBuilder().setSuccess(
+                !firstAttempt.getAndSet(false)).build()
             }
           }
           Mockito.doAnswer(answer)
@@ -439,14 +465,31 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     val mockedMasterClient = mockConstruction(classOf[MasterClient], mockInitializer)
     try {
       worker = new Worker(conf, workerArgs)
+      worker.workerInfo.registrationId = "old-registration"
       worker.registered.set(true)
       assert(worker.registeredInMasterView.get())
 
       // WorkerEventType.None keeps doTransition a no-op; other events spawn an exit thread.
       worker.handleHeartbeatResponse(
-        HeartbeatFromWorkerResponse(new JHashSet[String](), registered = false))
+        HeartbeatFromWorkerResponse(
+          new JHashSet[String](),
+          registered = false,
+          registrationId = "other"))
+      assert(worker.workerInfo.registrationId == "old-registration")
+      worker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(
+          new JHashSet[String](),
+          registered = false,
+          registrationId = worker.workerInfo.registrationId))
 
       assert(!flagWhenReRegistering.get(), "master-view flag must be cleared before re-registering")
+      val registration = ArgumentCaptor.forClass(classOf[PbRegisterWorker])
+      verify(mockedMasterClient.constructed().get(0), Mockito.times(2))
+        .askSync(registration.capture(), ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+      assert(worker.workerInfo.registrationId.nonEmpty && worker.workerInfo.registrationId != "old-registration")
+      registration.getAllValues.asScala.foreach { request =>
+        assert(request.getRegistrationId == worker.workerInfo.registrationId)
+      }
       // `registered` gates RPC serving and must survive the re-registration.
       assert(worker.registered.get())
       // Re-registration succeeded, so readiness is restored.

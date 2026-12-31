@@ -102,6 +102,14 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
   }
 
   @Test
+  public void testCommitIndexIsNotBehindAppliedIndex() throws Exception {
+    StateMachine stateMachine = ratisServer.getMasterStateMachine();
+    long applied = stateMachine.getLastAppliedTermIndex().getIndex();
+    long committed = ratisServer.getLastCommittedIndex();
+    Assert.assertTrue("committed=" + committed + " applied=" + applied, committed >= applied);
+  }
+
+  @Test
   public void testTakeSnapshot() {
     final StateMachine stateMachine = ratisServer.getMasterStateMachine();
 
@@ -475,6 +483,7 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
           "networkLocation1",
           disks1,
           userResourceConsumption1,
+          "registration-" + (1000 + i),
           getNewReqeustId());
     }
     // wait for taking snapshot
@@ -510,6 +519,7 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
           "networkLocation1",
           disks1,
           userResourceConsumption1,
+          "registration-" + (1100 + i),
           getNewReqeustId());
     }
     // wait for sync
@@ -552,6 +562,7 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
           "networkLocation1",
           disks1,
           userResourceConsumption1,
+          "registration-" + (1180 + i),
           getNewReqeustId());
     }
     Thread.sleep(2000);

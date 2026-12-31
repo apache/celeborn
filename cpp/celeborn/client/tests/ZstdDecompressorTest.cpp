@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "celeborn/client/compress/ZstdDecompressor.h"
+#include "celeborn/utils/CelebornException.h"
 
 using namespace celeborn;
 using namespace celeborn::client;
@@ -70,4 +71,22 @@ TEST(ZstdDecompressorTest, DecompressWithRaw) {
   EXPECT_EQ(
       reinterpret_cast<char*>(decompressedData),
       std::string("Hello Celeborn!"));
+}
+
+TEST(ZstdDecompressorTest, DecompressChecksumMismatchThrows) {
+  compress::ZstdDecompressor decompressor;
+
+  std::vector<uint8_t> corrupted = {
+      90,  83,  84,  68,  66,  108, 111, 99,  107, 16,  15,  0,
+      0,   0,   15,  0,   0,   0,   15,  118, 81,  228, 72,  101,
+      108, 108, 111, 32,  67,  101, 108, 101, 98,  111, 114, 110,
+      33,  67,  101, 108, 101, 98,  111, 114, 110, 33,  33,
+  };
+  corrupted[compress::ZstdTrait::kHeaderLength] ^= 0x01;
+
+  const int originalLen = decompressor.getOriginalLen(corrupted.data());
+  std::vector<uint8_t> out(originalLen);
+  EXPECT_THROW(
+      decompressor.decompress(corrupted.data(), out.data(), 0),
+      utils::CelebornException);
 }

@@ -794,6 +794,14 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     get(key, get(legacyKey, haMasterNodeHost(nodeId)))
   }
 
+  def haMasterClientHost(nodeId: String): String = {
+    val key = HA_MASTER_NODE_CLIENT_HOST.key.replace("<id>", nodeId)
+    get(key, haMasterNodeHost(nodeId))
+  }
+
+  def haMasterClientHostConfigured(nodeId: String): Boolean =
+    getOption(HA_MASTER_NODE_CLIENT_HOST.key.replace("<id>", nodeId)).exists(_.nonEmpty)
+
   def haMasterRatisPort(nodeId: String): Int = {
     val key = HA_MASTER_NODE_RATIS_PORT.key.replace("<id>", nodeId)
     val legacyKey = HA_MASTER_NODE_RATIS_PORT.alternatives.head._1.replace("<id>", nodeId)
@@ -2907,6 +2915,18 @@ object CelebornConf extends Logging {
       .stringConf
       .createOptional
 
+  val HA_MASTER_NODE_CLIENT_HOST: OptionalConfigEntry[String] =
+    buildConf("celeborn.master.ha.node.<id>.client.host")
+      .categories("ha")
+      .doc("Externally-reachable host advertised to clients as the leader-redirect address for " +
+        s"master node <id> in HA mode. Only the client-facing redirect hint uses it; Raft peer " +
+        s"traffic keeps using ${HA_MASTER_NODE_RATIS_HOST.key} / ${HA_MASTER_NODE_HOST.key}. " +
+        "Accepts a hostname, an IPv4 address or an IPv6 address, with or without []. If " +
+        s"not provided, fallback to ${HA_MASTER_NODE_HOST.key}.")
+      .version("1.0.0")
+      .stringConf
+      .createOptional
+
   val HA_MASTER_NODE_RATIS_PORT: ConfigEntry[Int] =
     buildConf("celeborn.master.ha.node.<id>.ratis.port")
       .withAlternative("celeborn.ha.master.node.<id>.ratis.port")
@@ -3203,7 +3223,8 @@ object CelebornConf extends Logging {
       .version("0.3.0")
       .doc("Policy for master to assign slots. Built-in policies are roundrobin and loadaware. " +
         "Additional policies can be registered through the SlotsAssignStrategyProvider SPI. " +
-        "Loadaware policy will be ignored when `HDFS` is enabled in `celeborn.storage.availableTypes`")
+        "Loadaware policy falls back to roundrobin when only remote storage (`HDFS`, `S3` or `OSS`) " +
+        "is enabled in `celeborn.storage.availableTypes`, or when no local disk is usable or has available slots")
       .dynamic
       .stringConf
       .transform(_.toUpperCase(Locale.ROOT))
@@ -7159,9 +7180,9 @@ object CelebornConf extends Logging {
     buildConf("celeborn.serializer.deserialization.filter.enabled")
       .categories("security")
       .version("0.7.0")
-      .doc("Whether to enable deserialization filter to prevent deserialization attacks. " +
-        "When enabled, only classes from allowed packages can be deserialized. " +
-        "This is a critical security feature to prevent Remote Code Execution (RCE) attacks.")
+      .doc("Enable the configured package and resource filters for Java deserialization. " +
+        "RPC always checks Java serialization descriptors against its protocol types, " +
+        "even when this option is disabled.")
       .booleanConf
       .createWithDefault(true)
 
@@ -7169,10 +7190,9 @@ object CelebornConf extends Logging {
     buildConf("celeborn.serializer.deserialization.filter.allowedPackages")
       .categories("security")
       .version("0.7.0")
-      .doc("Comma-separated list of package prefixes allowed for deserialization. " +
-        "Classes from these packages will be allowed to be deserialized. " +
-        "Use with caution - adding packages may expose the system to deserialization attacks. " +
-        "Must match DEFAULT_ALLOWED_PACKAGES in JavaDeserializerFilter.")
+      .doc("Comma-separated list of package prefixes allowed for Java deserialization. " +
+        "For RPC this can further restrict the protocol types. Adding prefixes cannot " +
+        "enable additional RPC types.")
       .stringConf
       .createWithDefault(
         "java.," +

@@ -348,20 +348,29 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             }
 
             override def onFailure(e: Throwable): Unit = {
+              if (callbackWithTimer.hasResponded) {
+                logDebug(
+                  s"Ignoring replication failure after push response was sent for shuffle: $shuffleKey, partitionLocation: $location",
+                  e)
+                return
+              }
               logError(
                 s"PushData replication failed for shuffle: $shuffleKey, partitionLocation: $location",
                 e)
               // 1. Throw PUSH_DATA_WRITE_FAIL_REPLICA by replica peer worker
               // 2. Throw PUSH_DATA_TIMEOUT_REPLICA by TransportResponseHandler
               // 3. Throw IOException by channel, convert to PUSH_DATA_CONNECTION_EXCEPTION_REPLICA
-              if (e.getMessage.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
+              val errorMsg = e.getMessage
+              if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_WRITE_FAIL_COUNT)
                 callbackWithTimer.onFailure(e)
-              } else if (e.getMessage.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
+              } else if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
                 unavailablePeers.put(peerWorker, System.currentTimeMillis())
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_TIMEOUT_COUNT)
                 callbackWithTimer.onFailure(e)
-              } else if (ExceptionUtils.connectFail(e.getMessage)) {
+              } else if (ExceptionUtils.connectFail(errorMsg)) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_CONNECTION_EXCEPTION_COUNT)
                 callbackWithTimer.onFailure(
                   new CelebornIOException(StatusCode.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA))
@@ -751,20 +760,29 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
             }
 
             override def onFailure(e: Throwable): Unit = {
+              if (callbackWithTimer.hasResponded) {
+                logDebug(
+                  s"Ignoring replication failure after merged push response was sent for shuffle: $shuffleKey, partitionLocation: $location",
+                  e)
+                return
+              }
               logError(
                 s"PushMergedData replicate failed for shuffle: $shuffleKey, partitionLocation: $location",
                 e)
               // 1. Throw PUSH_DATA_WRITE_FAIL_REPLICA by replica peer worker
               // 2. Throw PUSH_DATA_TIMEOUT_REPLICA by TransportResponseHandler
               // 3. Throw IOException by channel, convert to PUSH_DATA_CONNECTION_EXCEPTION_REPLICA
-              if (e.getMessage.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
+              val errorMsg = e.getMessage
+              if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA.name())) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_WRITE_FAIL_COUNT)
                 pushMergedDataCallback.onFailure(e)
-              } else if (e.getMessage.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
+              } else if (errorMsg != null &&
+                errorMsg.startsWith(StatusCode.PUSH_DATA_TIMEOUT_REPLICA.name())) {
                 unavailablePeers.put(peerWorker, System.currentTimeMillis())
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_TIMEOUT_COUNT)
                 pushMergedDataCallback.onFailure(e)
-              } else if (ExceptionUtils.connectFail(e.getMessage)) {
+              } else if (ExceptionUtils.connectFail(errorMsg)) {
                 workerSource.incCounter(WorkerSource.REPLICATE_DATA_CONNECTION_EXCEPTION_COUNT)
                 pushMergedDataCallback.onFailure(
                   new CelebornIOException(StatusCode.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA))
@@ -898,15 +916,36 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
       callback: RpcResponseCallback)
     extends RpcResponseCallback {
     source.startTimer(metricName, key)
+    // Claim response delivery via CAS before invoking the callback; roll back if sending itself
+    // throws, but keep it set if stopTimer throws afterward so no duplicate failure is sent.
+    private val responseSent = new AtomicBoolean(false)
+
+    def hasResponded: Boolean = responseSent.get()
 
     override def onSuccess(response: ByteBuffer): Unit = {
-      callback.onSuccess(response)
-      source.stopTimer(metricName, key)
+      if (responseSent.compareAndSet(false, true)) {
+        try {
+          callback.onSuccess(response)
+        } catch {
+          case t: Throwable =>
+            responseSent.set(false)
+            throw t
+        }
+        source.stopTimer(metricName, key)
+      }
     }
 
     override def onFailure(e: Throwable): Unit = {
-      callback.onFailure(e)
-      source.stopTimer(metricName, key)
+      if (responseSent.compareAndSet(false, true)) {
+        try {
+          callback.onFailure(e)
+        } catch {
+          case t: Throwable =>
+            responseSent.set(false)
+            throw t
+        }
+        source.stopTimer(metricName, key)
+      }
     }
   }
 

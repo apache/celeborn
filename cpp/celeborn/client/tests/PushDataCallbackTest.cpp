@@ -432,7 +432,9 @@ TEST(PushDataCallbackTest, onFailureCauseFromMessage) {
 namespace {
 std::shared_ptr<PushDataCallback> createCallback(
     std::shared_ptr<PushState> pushState,
-    std::shared_ptr<MockShuffleClient> mockClient) {
+    std::shared_ptr<MockShuffleClient> mockClient,
+    std::unique_ptr<memory::ReadOnlyByteBuffer> body =
+        memory::ReadOnlyByteBuffer::createEmptyBuffer()) {
   return PushDataCallback::create(
       testShuffleId,
       testMapId,
@@ -442,13 +444,67 @@ std::shared_ptr<PushDataCallback> createCallback(
       testNumPartitions,
       testMapKey,
       testBatchId,
-      memory::ReadOnlyByteBuffer::createEmptyBuffer(),
+      std::move(body),
       pushState,
       mockClient->weak_from_this(),
       1,
       testLastestLocation);
 }
 } // namespace
+
+TEST(PushDataCallbackTest, reviveTransfersInFlightBytes) {
+  conf::CelebornConf conf;
+  conf.registerProperty(
+      conf::CelebornConf::kClientPushMaxReqsInFlightTotal, "1");
+  conf.registerProperty(
+      conf::CelebornConf::kClientPushMaxBytesSizeInFlightEnabled, "true");
+  conf.registerProperty(
+      conf::CelebornConf::kClientPushMaxBytesSizeInFlightPerWorker, "4B");
+  conf.registerProperty(
+      conf::CelebornConf::kClientPushMaxBytesSizeInFlightTotal, "6B");
+  conf.registerProperty(
+      conf::CelebornConf::kClientPushLimitInFlightTimeoutMs, "100");
+  auto state = std::make_shared<PushState>(conf);
+  auto client = MockShuffleClient::create();
+  auto location = std::make_shared<protocol::PartitionLocation>();
+  location->host = "new-worker";
+  const auto oldWorker = testLastestLocation->hostAndPushPort();
+  const auto newWorker = location->hostAndPushPort();
+  auto body =
+      memory::ByteBuffer::createReadOnly(folly::IOBuf::copyBuffer("data", 4));
+  state->addBatch(testBatchId, body->remainingSize(), oldWorker);
+  auto callback = createCallback(state, client, std::move(body));
+
+  // Exceed the request limit so admission depends on the byte counters.
+  state->addBatch(testBatchId + 1, 1, oldWorker);
+  state->addBatch(testBatchId + 2, 1, newWorker);
+  callback->updateLatestLocation(location);
+  EXPECT_FALSE(state->limitMaxInFlight(oldWorker));
+  EXPECT_TRUE(state->limitMaxInFlight(newWorker));
+
+  callback->onSuccess(memory::ReadOnlyByteBuffer::createEmptyBuffer());
+  EXPECT_FALSE(state->limitMaxInFlight(newWorker));
+
+  // A leaked 4-byte batch would put the total at 7 bytes, over the limit of 6.
+  state->addBatch(testBatchId + 3, 1, oldWorker);
+  EXPECT_FALSE(state->limitMaxInFlight(oldWorker));
+}
+
+TEST(PushDataCallbackTest, sameWorkerReviveKeepsBatchUntilSuccess) {
+  auto state = makeShortTimeoutPushState();
+  auto client = MockShuffleClient::create();
+  state->addBatch(testBatchId, 16, testLastestLocation->hostAndPushPort());
+  auto callback = createCallback(state, client);
+  auto location = std::make_shared<protocol::PartitionLocation>();
+  location->host = testLastestLocation->host;
+  location->pushPort = testLastestLocation->pushPort;
+  location->epoch = testLastestLocation->epoch + 1;
+
+  callback->updateLatestLocation(location);
+  EXPECT_TRUE(state->limitZeroInFlight());
+  callback->onSuccess(memory::ReadOnlyByteBuffer::createEmptyBuffer());
+  EXPECT_FALSE(state->limitZeroInFlight());
+}
 
 // MAP_ENDED is a successful push: the mapper-end is recorded AND the in-flight
 // batch must be released (mirrors the Java client). Otherwise a trailing

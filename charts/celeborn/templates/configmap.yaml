@@ -39,7 +39,9 @@ data:
     celeborn.master.ha.node.{{ . }}.host={{ $host }}
     {{- end }}
 
-    {{- range $key, $val := .Values.celeborn }}
+    {{- $conf := deepCopy (.Values.celeborn | default dict) }}
+    {{- $_ := include "celeborn.adls.conf" (dict "conf" $conf "adls" .Values.adls) }}
+    {{- range $key, $val := $conf }}
     {{ $key }}={{ $val }}
     {{- end }}
 

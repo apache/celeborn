@@ -21,7 +21,7 @@ import java.nio.ByteBuffer;
 
 /**
  * Callback for the result of a single RPC. This will be invoked once with either success or
- * failure.
+ * failure, except that {@link #onFailure} also follows an {@link #onSuccess} that threw.
  */
 public interface RpcResponseCallback {
   /**
@@ -32,6 +32,12 @@ public interface RpcResponseCallback {
    */
   void onSuccess(ByteBuffer response);
 
-  /** Exception either propagated from server or raised on client side. */
+  /**
+   * Exception either propagated from server or raised on client side.
+   *
+   * <p>This is also called, with the thrown error, after {@link #onSuccess} throws. An
+   * implementation that commits its result before {@code onSuccess} can throw must tolerate this
+   * call.
+   */
   void onFailure(Throwable e);
 }

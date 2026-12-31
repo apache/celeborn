@@ -64,6 +64,7 @@ class PartitionDataWriterSuite extends AnyFunSuite {
       "app-1",
       storageManager,
       fileInfo.getUserIdentifier) {
+    flushBuffer = takeBuffer()
     val draining = new CountDownLatch(1)
     val drainCalls = new AtomicInteger()
     val finalFlushStarted = new CountDownLatch(1)
