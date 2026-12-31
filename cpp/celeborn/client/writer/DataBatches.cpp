@@ -47,6 +47,18 @@ int DataBatches::getTotalSize() const {
   return totalSize_;
 }
 
+std::shared_ptr<DataBatches> DataBatches::drain() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (batches_.empty()) {
+    return nullptr;
+  }
+  auto drained = std::make_shared<DataBatches>();
+  drained->batches_.swap(batches_);
+  drained->totalSize_ = totalSize_;
+  totalSize_ = 0;
+  return drained;
+}
+
 std::vector<DataBatch> DataBatches::requireBatches() {
   std::lock_guard<std::mutex> lock(mutex_);
   totalSize_ = 0;

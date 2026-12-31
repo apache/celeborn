@@ -51,6 +51,9 @@ class DataBatches {
 
   int getTotalSize() const;
 
+  // Take all pending batches, or return nullptr if empty.
+  std::shared_ptr<DataBatches> drain();
+
   std::vector<DataBatch> requireBatches();
 
   std::vector<DataBatch> requireBatches(int requestSize);
