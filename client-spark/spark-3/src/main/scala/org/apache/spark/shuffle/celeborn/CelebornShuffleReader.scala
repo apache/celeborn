@@ -270,7 +270,8 @@ class CelebornShuffleReader[K, C](
               .addStartIndex(startMapIndex)
               .addEndIndex(endMapIndex)
             pbOpenStreamListBuilder.addReadLocalShuffle(
-              localFetchEnabled && location.getHost.equals(localHostAddress))
+              localFetchEnabled &&
+                CelebornInputStream.canReadLocalShuffle(location, localHostAddress))
           case _ =>
             logDebug(s"Empty client for host ${hostPort}")
         }
@@ -357,7 +358,8 @@ class CelebornShuffleReader[K, C](
             .addStartIndex(startMapIndex)
             .addEndIndex(endMapIndex)
           pbOpenStreamList.addReadLocalShuffle(
-            localFetchEnabled && location.getHost.equals(localHostAddress))
+            localFetchEnabled &&
+              CelebornInputStream.canReadLocalShuffle(location, localHostAddress))
         }
         workerRequestMap.put(hostPort, (client, locArr, pbOpenStreamList))
       }

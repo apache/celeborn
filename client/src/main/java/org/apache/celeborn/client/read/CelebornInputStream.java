@@ -56,6 +56,17 @@ import org.apache.celeborn.common.write.LocationPushFailedBatches;
 public abstract class CelebornInputStream extends InputStream {
   private static final Logger logger = LoggerFactory.getLogger(CelebornInputStream.class);
 
+  /**
+   * Whether the file can be read from local disk without the worker, which needs it to be there at
+   * commit. A stream is opened for one way of reading, so the reader has to use the same answer as
+   * the request that opened the stream.
+   */
+  public static boolean canReadLocalShuffle(PartitionLocation location, String localHostAddress) {
+    StorageInfo.Type type = location.getStorageInfo().getType();
+    return (type == StorageInfo.Type.HDD || type == StorageInfo.Type.SSD)
+        && location.getHost().equals(localHostAddress);
+  }
+
   public static CelebornInputStream create(
       CelebornConf conf,
       TransportClientFactory clientFactory,
@@ -663,9 +674,7 @@ public abstract class CelebornInputStream extends InputStream {
         case HDD:
         case SSD:
         case MEMORY:
-          if (enabledReadLocalShuffle
-              && location.getHost().equals(localHostAddress)
-              && storageInfo.getType() != StorageInfo.Type.MEMORY) {
+          if (enabledReadLocalShuffle && canReadLocalShuffle(location, localHostAddress)) {
             logger.debug("Read local shuffle file {}", localHostAddress);
             containLocalRead = true;
             return new LocalPartitionReader(
