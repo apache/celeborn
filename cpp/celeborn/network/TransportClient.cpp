@@ -17,6 +17,8 @@
 
 #include "celeborn/network/TransportClient.h"
 
+#include <folly/futures/ThreadWheelTimekeeper.h>
+
 #include "celeborn/network/FrameDecoder.h"
 #include "celeborn/protocol/TransportMessage.h"
 
@@ -112,8 +114,10 @@ folly::Future<folly::Unit> MessageSerializeHandler::write(
 TransportClient::TransportClient(
     std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
     std::unique_ptr<MessageDispatcher> dispatcher,
-    Timeout defaultTimeout)
-    : client_(std::move(client)),
+    Timeout defaultTimeout,
+    std::shared_ptr<folly::Timekeeper> pushTimekeeper)
+    : pushTimekeeper_(std::move(pushTimekeeper)),
+      client_(std::move(client)),
       dispatcher_(std::move(dispatcher)),
       defaultTimeout_(defaultTimeout) {}
 
@@ -161,7 +165,7 @@ void TransportClient::pushDataAsync(
     auto requestMsg = std::make_unique<PushData>(pushData);
     auto future = dispatcher_->sendPushDataRequest(std::move(requestMsg));
     std::move(future)
-        .within(timeout)
+        .within(timeout, pushTimekeeper_.get())
         .thenValue(
             [_callback = callback](std::unique_ptr<Message> responseMsg) {
               if (responseMsg->type() == Message::RPC_RESPONSE) {
@@ -198,7 +202,7 @@ void TransportClient::pushMergedDataAsync(
     auto requestMsg = std::make_unique<PushMergedData>(pushMergedData);
     auto future = dispatcher_->sendPushDataRequest(std::move(requestMsg));
     std::move(future)
-        .within(timeout)
+        .within(timeout, pushTimekeeper_.get())
         .thenValue(
             [_callback = callback](std::unique_ptr<Message> responseMsg) {
               if (responseMsg->type() == Message::RPC_RESPONSE) {
@@ -285,6 +289,10 @@ TransportClientFactory::TransportClientFactory(
   }
   clientExecutor_ =
       std::make_shared<folly::IOThreadPoolExecutor>(numClientThreads_);
+  // FFI callers may never run folly::init(). Schedule push deadlines on an
+  // existing IO loop so they do not depend on Folly's singleton vault.
+  pushTimekeeper_ = std::make_shared<folly::EventBaseThreadTimekeeper>(
+      *clientExecutor_->getEventBase());
 }
 
 std::shared_ptr<TransportClient> TransportClientFactory::createClient(
@@ -328,7 +336,10 @@ std::shared_ptr<TransportClient> TransportClientFactory::createClient(
       auto dispatcher = std::make_unique<MessageDispatcher>();
       dispatcher->setPipeline(pipeline);
       pool->clients[clientId] = std::make_shared<TransportClient>(
-          std::move(bootstrap), std::move(dispatcher), connectTimeout_);
+          std::move(bootstrap),
+          std::move(dispatcher),
+          connectTimeout_,
+          pushTimekeeper_);
       return pool->clients[clientId];
     } catch (const std::exception& e) {
       std::string errorMsg = fmt::format(

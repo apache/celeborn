@@ -71,10 +71,13 @@ class RpcResponseCallback {
  */
 class TransportClient {
  public:
+  // The factory supplies its IO timekeeper. Standalone clients can keep
+  // using Folly's default timekeeper by omitting it.
   TransportClient(
       std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client,
       std::unique_ptr<MessageDispatcher> dispatcher,
-      Timeout defaultTimeout);
+      Timeout defaultTimeout,
+      std::shared_ptr<folly::Timekeeper> pushTimekeeper = nullptr);
 
   virtual RpcResponse sendRpcRequestSync(const RpcRequest& request) {
     return sendRpcRequestSync(request, defaultTimeout_);
@@ -110,6 +113,8 @@ class TransportClient {
   ~TransportClient() = default;
 
  private:
+  // Keep the timekeeper alive until the bootstrap releases its IO executor.
+  std::shared_ptr<folly::Timekeeper> pushTimekeeper_;
   std::unique_ptr<wangle::ClientBootstrap<SerializePipeline>> client_;
   std::unique_ptr<MessageDispatcher> dispatcher_;
   Timeout defaultTimeout_;
@@ -145,6 +150,9 @@ class TransportClientFactory {
     }
   };
 
+  // Declared before the pool and executor so queued timer callbacks drain
+  // before the last timekeeper reference is released.
+  std::shared_ptr<folly::Timekeeper> pushTimekeeper_;
   int numConnectionsPerPeer_;
   folly::Synchronized<
       std::unordered_map<
