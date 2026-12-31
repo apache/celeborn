@@ -242,6 +242,18 @@ class DeviceInfoSuite extends CelebornFunSuite {
     assert(two.map(_.mountPoint).toSet === Set("/mnt/disk1", "/mnt/disk2"))
   }
 
+  test("getVisibleMount stops on duplicate mount ids") {
+    val mounts = Seq(
+      MountInfo(22, 1, "252:1", "/", "/dev/vda1"),
+      MountInfo(30, 22, "253:0", "/mnt/disk1", "/dev/dm-0"),
+      MountInfo(22, 30, "253:1", "/mnt/disk1", "/dev/dm-1"))
+    Seq(mounts, mounts.reverse).foreach { table =>
+      assert(DeviceInfo.getVisibleMount("/mnt/disk1/data", table) === None)
+      assert(DeviceInfo.getVisibleMount("/mnt/disk2/data", table).map(_.majorMinor) ===
+        Some("252:1"))
+    }
+  }
+
   test("test getVisibleMount") {
     val root = MountInfo(22, 1, "252:1", "/", "/dev/vda1")
     val disk1 = MountInfo(30, 22, "253:0", "/mnt/disk1", "/dev/mapper/vg0-lv0")

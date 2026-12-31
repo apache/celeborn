@@ -64,7 +64,10 @@ celeborn.storage.hdfs.kerberos.keytab /path/to/user.keytab
 
 # The disk monitor resolves each worker dir to its block device (LVM/device-mapper volumes as dm-N) by reading
 # `dev`, `stat` and `inflight` under `celeborn.worker.monitor.disk.sys.block.dir` (default /sys/block); in
-# containers, make sure that directory is visible and readable. IO hang detection is opt-in:
+# containers, make sure that directory is visible and readable, including symlink targets. IO hang detection is
+# opt-in, and does not cover mounts without a block device number of their own, such as btrfs, overlay or tmpfs.
+# The Helm chart and the Docker Compose setup disable the disk monitor, so set both options there:
+# celeborn.worker.monitor.disk.enabled true
 # celeborn.worker.monitor.disk.checklist readwrite,diskusage,iohang
 ```   
 
@@ -112,7 +115,10 @@ celeborn.worker.replicate.fastFail.duration 240s
 
 # The disk monitor resolves each worker dir to its block device (LVM/device-mapper volumes as dm-N) by reading
 # `dev`, `stat` and `inflight` under `celeborn.worker.monitor.disk.sys.block.dir` (default /sys/block); in
-# containers, make sure that directory is visible and readable. IO hang detection is opt-in:
+# containers, make sure that directory is visible and readable, including symlink targets. IO hang detection is
+# opt-in, and does not cover mounts without a block device number of their own, such as btrfs, overlay or tmpfs.
+# The Helm chart and the Docker Compose setup disable the disk monitor, so set both options there:
+# celeborn.worker.monitor.disk.enabled true
 # celeborn.worker.monitor.disk.checklist readwrite,diskusage,iohang
 ```
 

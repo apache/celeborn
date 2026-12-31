@@ -314,7 +314,7 @@ object DeviceInfo {
       logger.warn(
         s"No block devices listed in $sysBlockDir " +
           s"(${CelebornConf.WORKER_DISK_MONITOR_SYS_BLOCK_DIR.key}); " +
-          "device monitoring is unavailable for all disks.")
+          "IO hang detection is unavailable for all disks.")
     }
 
     // major:minor -> listed block device name, from the dev files under sysBlockDir
@@ -518,9 +518,11 @@ object DeviceInfo {
    * regardless of the order of mountinfo lines, including mounts stacked on or
    * attached beneath the same mount point and mounts hidden by a mount on an
    * ancestor directory. It relies on the kernel invariant that a mount stacked on
-   * top of another is always a child of the mount it covers.
+   * top of another is always a child of the mount it covers. A walk that revisits a
+   * mount id means the table is inconsistent, so no mount is returned.
    *
-   * @return the mount visible at `path`, or None if no mount covers it
+   * @return the mount visible at `path`, or None if no mount covers it or the mount
+   *         table is inconsistent
    */
   private[meta] def getVisibleMount(path: String, mountInfos: Seq[MountInfo]): Option[MountInfo] = {
     val mountIds = mountInfos.map(_.mountId).toSet
@@ -530,7 +532,10 @@ object DeviceInfo {
     }
 
     @tailrec
-    def walk(parentId: Option[Int], visible: Option[MountInfo]): Option[MountInfo] = {
+    def walk(
+        parentId: Option[Int],
+        visible: Option[MountInfo],
+        visited: Set[Int]): Option[MountInfo] = {
       val covering =
         children.getOrElse(parentId, Seq.empty).filter(m => isOnMountPoint(path, m.mountPoint))
       if (covering.isEmpty) {
@@ -542,11 +547,15 @@ object DeviceInfo {
         // highest mount id so the result never depends on mountinfo line order.
         val next =
           covering.filter(_.mountPoint.length == minLength).maxBy(_.mountId)
-        walk(Some(next.mountId), Some(next))
+        if (visited.contains(next.mountId)) {
+          None
+        } else {
+          walk(Some(next.mountId), Some(next), visited + next.mountId)
+        }
       }
     }
 
-    walk(None, None)
+    walk(None, None, Set.empty)
   }
 
   private def isOnMountPoint(path: String, mountPoint: String): Boolean = {

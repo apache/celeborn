@@ -1380,7 +1380,7 @@ class DeviceMonitorSuite extends CelebornFunSuite {
       assert(appender.loggingEvents.exists(event =>
         event.getRenderedMessage.contains(
           "No block devices listed") && event.getRenderedMessage.contains(
-          "device monitoring is unavailable for all disks")))
+          "IO hang detection is unavailable for all disks")))
       assertEquals(2, deviceInfos.size())
       assertDiskOnDevice(
         deviceInfos,

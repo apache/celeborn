@@ -17,6 +17,8 @@
 
 package org.apache.celeborn.common.util
 
+import java.util.concurrent.{Callable, ExecutorService}
+
 import org.apache.celeborn.CelebornFunSuite
 
 class ThreadUtilsSuite extends CelebornFunSuite {
@@ -34,6 +36,15 @@ class ThreadUtilsSuite extends CelebornFunSuite {
       assert(thread.getName === expected, s"prefix $prefix")
       assert(thread.isDaemon)
     }
+  }
+
+  test("shutdown hook thread name has no format specifier") {
+    val field = classOf[ShutdownHookManager].getDeclaredField("EXECUTOR")
+    field.setAccessible(true)
+    val name = field.get(null).asInstanceOf[ExecutorService].submit(new Callable[String] {
+      override def call(): String = Thread.currentThread().getName
+    }).get()
+    assert(name === "celeborn-shutdown-hook-0")
   }
 
   test("namedSingleThreadFactory keeps '%' in the name literal") {
