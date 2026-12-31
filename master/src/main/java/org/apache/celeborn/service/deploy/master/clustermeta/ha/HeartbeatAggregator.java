@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.slf4j.Logger;
@@ -32,6 +33,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.client.MasterClient;
+import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.util.ThreadUtils;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceRequest;
@@ -169,7 +171,7 @@ public class HeartbeatAggregator {
       } finally {
         pendingLock.unlock();
       }
-      submitBatch(drainedWorkers, drainedApps);
+      submitBatch(drainedWorkers, drainedApps, ratisServer.getSubmitTimeoutMs());
     } finally {
       submissionLock.unlock();
     }
@@ -187,10 +189,14 @@ public class HeartbeatAggregator {
   }
 
   // Flushes pending heartbeats of the affected apps/workers first, then submits the lifecycle
-  // request, all under submissionLock so earlier accepted heartbeats apply first.
+  // request, all under submissionLock so earlier accepted heartbeats apply first. The lock wait and
+  // both submissions share one submit timeout, so callers queued behind a stalled submission fail
+  // before their client gives up.
   private void submitWithOrdering(
       Collection<String> appIds, Collection<String> workerKeys, ResourceRequest lifecycleRequest) {
-    submissionLock.lock();
+    final long timeoutMs = ratisServer.getSubmitTimeoutMs();
+    final long startNs = System.nanoTime();
+    lockForSubmission(timeoutMs);
     try {
       List<ResourceProtos.WorkerHeartbeatRequest> drainedWorkers = new ArrayList<>();
       List<ResourceProtos.AppHeartbeatRequest> drainedApps = new ArrayList<>();
@@ -212,18 +218,51 @@ public class HeartbeatAggregator {
         pendingLock.unlock();
       }
       if (!drainedWorkers.isEmpty() || !drainedApps.isEmpty()) {
-        submitBatch(drainedWorkers, drainedApps);
+        submitBatch(drainedWorkers, drainedApps, remainingMs(timeoutMs, startNs));
       }
-      ratisServer.submitRequest(lifecycleRequest);
+      ratisServer.submitRequest(lifecycleRequest, remainingMs(timeoutMs, startNs));
     } finally {
       submissionLock.unlock();
     }
   }
 
+  private void lockForSubmission(long timeoutMs) {
+    if (timeoutMs <= 0) {
+      submissionLock.lock();
+      return;
+    }
+    try {
+      if (!submissionLock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)) {
+        throw submissionTimeout(timeoutMs);
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new CelebornRuntimeException(e.getMessage(), e);
+    }
+  }
+
+  /** Returns what is left of timeoutMs, or 0 if there is no timeout. */
+  private static long remainingMs(long timeoutMs, long startNs) {
+    if (timeoutMs <= 0) {
+      return 0L;
+    }
+    long remainingMs = timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+    if (remainingMs <= 0) {
+      throw submissionTimeout(timeoutMs);
+    }
+    return remainingMs;
+  }
+
+  private static CelebornRuntimeException submissionTimeout(long timeoutMs) {
+    String message = "Timed out after " + timeoutMs + " ms waiting for earlier Raft submissions";
+    return new CelebornRuntimeException(message, new TimeoutException(message));
+  }
+
   // Caller must hold submissionLock.
   private void submitBatch(
       List<ResourceProtos.WorkerHeartbeatRequest> drainedWorkers,
-      List<ResourceProtos.AppHeartbeatRequest> drainedApps) {
+      List<ResourceProtos.AppHeartbeatRequest> drainedApps,
+      long timeoutMs) {
     if (!ratisServer.isLeader()) {
       return;
     }
@@ -239,7 +278,7 @@ public class HeartbeatAggregator {
                     .build())
             .build();
     long startNs = System.nanoTime();
-    ratisServer.submitRequest(batchRequest);
+    ratisServer.submitRequest(batchRequest, timeoutMs);
     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
     if (elapsedMs > batchIntervalMs) {
       LOG.warn(

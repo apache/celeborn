@@ -3072,8 +3072,9 @@ object CelebornConf extends Logging {
       .categories("ha")
       .version("1.0.0")
       .doc("Enable automatic leader step-down when pending Raft submissions stall beyond " +
-        "celeborn.master.ha.ratis.leader.progress.stall.threshold. Stall detection and " +
-        "/healthz reporting remain active even when automatic step-down is disabled.")
+        "celeborn.master.ha.ratis.leader.progress.stall.threshold, and let /healthz report a " +
+        "stalled leader as unhealthy. When disabled, stalls are only reported through metrics " +
+        "and logs.")
       .booleanConf
       .createWithDefault(false)
 
@@ -3082,7 +3083,10 @@ object CelebornConf extends Logging {
       .categories("ha")
       .version("1.0.0")
       .doc("Duration for which pending Raft submissions may remain uncompleted or fail to " +
-        "advance the Ratis applied index before the leader is considered stalled.")
+        "advance the Ratis applied index before the leader is considered stalled. Workers and " +
+        "applications do not expire while it is stalled. Keep it below " +
+        "celeborn.master.heartbeat.worker.timeout and " +
+        "celeborn.master.heartbeat.application.timeout.")
       .timeConf(TimeUnit.MILLISECONDS)
       .checkValue(_ > 0, "must be positive")
       .createWithDefaultString("30s")

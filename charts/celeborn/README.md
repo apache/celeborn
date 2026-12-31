@@ -474,12 +474,12 @@ worker:
 
 The reasoning behind that shape:
 
-- The master check reports healthy once the master HTTP service is up, except on an HA leader
+- The master check reports healthy once the master HTTP service is up. If you set
+  `celeborn.master.ha.ratis.leader.progress.check.enabled` to `true`, it also fails on an HA leader
   whose Raft submissions have stalled for longer than
-  `celeborn.master.ha.ratis.leader.progress.stall.threshold`. The liveness probe above therefore
-  restarts a leader that stays stalled for a further `failureThreshold` x `periodSeconds` - 60s
-  above - even when `celeborn.master.ha.ratis.leader.progress.check.enabled` is `false`. Followers
-  are not affected. Pair the liveness probe with a startup probe, which holds it off while a
+  `celeborn.master.ha.ratis.leader.progress.stall.threshold`. The liveness probe above then
+  restarts a leader that has not stepped down after a further `failureThreshold` x `periodSeconds`,
+  60s above. Followers are not affected. Pair the liveness probe with a startup probe, which holds it off while a
   master waits for the DNS records of its peers; that can take a while if one replica is slow to
   be scheduled. The startup probe allows `failureThreshold` x `periodSeconds` - 300s above.
 - The worker readiness check is the reason the probes exist: it reports healthy only after the

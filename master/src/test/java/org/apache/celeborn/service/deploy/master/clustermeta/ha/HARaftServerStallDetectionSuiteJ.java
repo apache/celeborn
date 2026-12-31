@@ -317,10 +317,16 @@ public class HARaftServerStallDetectionSuiteJ {
       AtomicLong clock = new AtomicLong(10_000L);
       server.setMonotonicTimeMsSupplier(clock::get);
 
+      // The real index also moves for Ratis' own entries, such as those written after an election.
+      AtomicLong appliedIndex = new AtomicLong(5L);
+      server.setAppliedIndexSupplier(appliedIndex::get);
+
       AtomicInteger stepDownCalls = new AtomicInteger(0);
+      AtomicReference<String> reasonAtStepDown = new AtomicReference<>("");
       server.setStepDownExecutor(
           () -> {
             stepDownCalls.incrementAndGet();
+            reasonAtStepDown.set(server.getLeaderStallReason());
             return true;
           });
 
@@ -344,12 +350,30 @@ public class HARaftServerStallDetectionSuiteJ {
 
       clock.set(12_100L);
       Assert.assertEquals(600L, server.getOldestPendingSubmitAgeMs());
+
+      // Progress restarts the interval, so nothing is stalled until it passes again.
+      appliedIndex.incrementAndGet();
       server.checkLeaderProgress();
-      Assert.assertTrue(server.isLeaderStalled());
+      Assert.assertFalse(server.getLeaderStallReason(), server.isLeaderStalled());
+      clock.set(13_400L);
+      server.checkLeaderProgress();
+      Assert.assertFalse(server.getLeaderStallReason(), server.isLeaderStalled());
+
+      // req3 replaces req2, so that only the applied index condition can report the stall.
+      CompletableFuture<RaftClientReply> req3 = new CompletableFuture<>();
+      server.setClientRequestSubmitter(r -> req3);
+      Assert.assertThrows(
+          CelebornRuntimeException.class, () -> server.submitRequest(newTestRequest()));
+      req2.completeExceptionally(new IOException("failed without apply"));
+      clock.set(14_100L);
+      Assert.assertEquals(700L, server.getOldestPendingSubmitAgeMs());
+      server.checkLeaderProgress();
+      Assert.assertTrue(
+          reasonAtStepDown.get(), reasonAtStepDown.get().contains("noApplyProgressMs=2000"));
       Assert.assertEquals(1, stepDownCalls.get());
       Assert.assertEquals(1L, server.getStepDownCount(HARaftServer.StepDownReason.PROGRESS_STALL));
 
-      req2.completeExceptionally(new IOException("cleanup"));
+      req3.completeExceptionally(new IOException("cleanup"));
     } finally {
       server.stop();
     }
@@ -403,6 +427,7 @@ public class HARaftServerStallDetectionSuiteJ {
     try {
       AtomicLong clock = new AtomicLong(10_000L);
       server.setMonotonicTimeMsSupplier(clock::get);
+      server.setAppliedIndexSupplier(() -> 5L);
       AtomicInteger attempts = new AtomicInteger();
       server.setStepDownExecutor(() -> attempts.incrementAndGet() > 1);
       CompletableFuture<RaftClientReply> first = new CompletableFuture<>();
@@ -438,6 +463,82 @@ public class HARaftServerStallDetectionSuiteJ {
     } finally {
       server.stop();
     }
+  }
+
+  @Test
+  public void testExpiryIsSuspendedWhileStalledAndExtendedOnRecovery() throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT().key(), "50ms");
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD().key(), "1000ms");
+    conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL().key(), "60s");
+    HARaftServer server = startSingleNodeLeader(conf);
+    try {
+      AtomicLong clock = new AtomicLong(10_000L);
+      server.setMonotonicTimeMsSupplier(clock::get);
+      // The deadlines set by the election have passed.
+      server.setDeadlineTime(-1_000L, -1_000L);
+      CompletableFuture<RaftClientReply> stalled = new CompletableFuture<>();
+      server.setClientRequestSubmitter(r -> stalled);
+      Assert.assertThrows(
+          CelebornRuntimeException.class, () -> server.submitRequest(newTestRequest()));
+      server.checkLeaderProgress();
+      Assert.assertTrue(server.getWorkerTimeoutDeadline() < System.currentTimeMillis());
+
+      clock.addAndGet(1_000L);
+      server.checkLeaderProgress();
+      Assert.assertTrue(server.isLeaderStalled());
+      Assert.assertEquals(Long.MAX_VALUE, server.getWorkerTimeoutDeadline());
+      Assert.assertEquals(Long.MAX_VALUE, server.getAppTimeoutDeadline());
+
+      long recoveredAt = System.currentTimeMillis();
+      stalled.completeExceptionally(new IOException("recovered"));
+      Assert.assertFalse(server.isLeaderStalled());
+      long workerDeadline = server.getWorkerTimeoutDeadline();
+      long appDeadline = server.getAppTimeoutDeadline();
+      Assert.assertTrue(workerDeadline >= recoveredAt + conf.workerHeartbeatTimeout());
+      Assert.assertTrue(appDeadline >= recoveredAt + conf.appHeartbeatTimeoutMs());
+      Assert.assertTrue(workerDeadline < Long.MAX_VALUE && appDeadline < Long.MAX_VALUE);
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
+  public void testPeriodicCheckSurvivesFailures() throws Exception {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT().key(), "50ms");
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD().key(), "1000ms");
+    conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL().key(), "50ms");
+    HARaftServer server = startSingleNodeLeader(conf);
+    try {
+      AtomicInteger failures = new AtomicInteger();
+      server.setAppliedIndexSupplier(
+          () -> {
+            if (failures.incrementAndGet() <= 2) {
+              throw new AssertionError("injected");
+            }
+            return 5L;
+          });
+      CompletableFuture<RaftClientReply> stalled = new CompletableFuture<>();
+      server.setClientRequestSubmitter(r -> stalled);
+      Assert.assertThrows(
+          CelebornRuntimeException.class, () -> server.submitRequest(newTestRequest()));
+      long deadline = System.currentTimeMillis() + 15_000L;
+      while (!server.isLeaderStalled() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(50L);
+      }
+      Assert.assertTrue("The scheduled check should keep running", server.isLeaderStalled());
+      stalled.completeExceptionally(new IOException("cleanup"));
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
+  public void testInvalidSubmitTimeoutFailsStartup() {
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT().key(), "-1s");
+    Assert.assertThrows(IllegalArgumentException.class, () -> startSingleNodeLeader(conf));
   }
 
   @Test

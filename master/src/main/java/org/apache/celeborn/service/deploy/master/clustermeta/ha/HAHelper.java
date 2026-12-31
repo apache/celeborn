@@ -97,7 +97,7 @@ public class HAHelper {
     }
   }
 
-  private static boolean isSubmitTimeout(Throwable cause) {
+  public static boolean isSubmitTimeout(Throwable cause) {
     Throwable current = cause;
     while (current != null) {
       if (current instanceof TimeoutException) {

@@ -918,6 +918,8 @@ private[celeborn] class Master(
         context.reply(ReviseLostShufflesResponse(true, ""))
       }
     } catch {
+      // Let the leader checker return a retryable failure.
+      case e: Exception if HAHelper.isSubmitTimeout(e) => throw e
       case e: Exception =>
         context.reply(ReviseLostShufflesResponse(false, e.getMessage))
     }
@@ -1343,18 +1345,20 @@ private[celeborn] class Master(
           false
       }
     nonEagerHandler.submit(new Runnable {
-      override def run(): Unit = {
-        workersAssignedToApp.remove(appId)
-        statusSystem.handleAppLost(appId, requestId)
-        quotaManager.handleAppLost(appId)
-        logInfo(s"Removed application $appId")
-        if (validStorageId && remoteStorageDirs.isDefined) {
-          checkAndCleanExpiredAppDirsOnDFS(appId)
-        }
-        if (context != null) {
-          context.reply(ApplicationLostResponse(StatusCode.SUCCESS))
-        }
-      }
+      // The caller's leader check has already returned, so failures must be reported from here.
+      override def run(): Unit = executeWithLeaderChecker(
+        context, {
+          workersAssignedToApp.remove(appId)
+          statusSystem.handleAppLost(appId, requestId)
+          quotaManager.handleAppLost(appId)
+          logInfo(s"Removed application $appId")
+          if (validStorageId && remoteStorageDirs.isDefined) {
+            checkAndCleanExpiredAppDirsOnDFS(appId)
+          }
+          if (context != null) {
+            context.reply(ApplicationLostResponse(StatusCode.SUCCESS))
+          }
+        })
     })
   }
 
@@ -1874,7 +1878,10 @@ private[celeborn] class Master(
 
   override def healthCheck(): HandleResponse = {
     val ratisServer = getRatisServer
-    if (ratisServer != null && ratisServer.isLeaderStalled && ratisServer.isLeader) {
+    // Without automatic step-down a stall is only reported through metrics and logs, so that a
+    // liveness probe does not restart leaders one after another while shared storage is slow.
+    if (ratisServer != null && ratisServer.isLeaderStalled &&
+      ratisServer.isLeaderProgressCheckEnabled && ratisServer.isLeader) {
       (false, ratisServer.getLeaderStallReason)
     } else {
       super.healthCheck()

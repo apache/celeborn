@@ -52,9 +52,9 @@ The response body reports the reason when the service is not able to serve:
 
 The check differs by role:
 
-- **Master**: healthy once its HTTP service is available, unless in HA mode this node is the
-  active Raft leader and its Raft submissions are detected as stalled beyond
-  `celeborn.master.ha.ratis.leader.progress.stall.threshold` (in which case it returns `503`).
+- **Master**: healthy once its HTTP service is available. The exception is an HA master with
+  `celeborn.master.ha.ratis.leader.progress.check.enabled=true` that is the Raft leader and whose
+  Raft submissions have stalled beyond `celeborn.master.ha.ratis.leader.progress.stall.threshold`.
   Followers and cold-starting masters remain healthy so peer discovery and quorum formation are
   unaffected. Use `/api/v1/ratis` and `/api/v1/masters` to monitor quorum and leadership.
 - **Worker**: healthy only when it is registered with the master and its state is `Normal`. This

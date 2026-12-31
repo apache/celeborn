@@ -43,7 +43,9 @@ private[api] class HealthResource extends ApiRequestContext {
     "Check whether the service is able to serve. Returns 200 when the service is healthy " +
       "and 503 otherwise, which is intended to be consumed by a readiness probe. " +
       "The master reports healthy once its HTTP service is available, including when it is " +
-      "a follower. The worker reports healthy only when it is registered with the master and " +
+      "a follower. The exception is an HA leader with stalled Raft submissions, which is " +
+      "reported as not able to serve if automatic leader step-down is enabled. " +
+      "The worker reports healthy only when it is registered with the master and " +
       "its state is Normal, so a worker that is decommissioning, idle or exiting is reported " +
       "as not able to serve.")
   @ApiResponse(
