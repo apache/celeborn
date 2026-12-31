@@ -46,7 +46,6 @@ import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
-import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.common.protocol.StreamType;
@@ -85,9 +84,8 @@ public class DfsPartitionReader implements PartitionReader {
 
   public DfsPartitionReader(
       CelebornConf conf,
-      String shuffleKey,
       PartitionLocation location,
-      PbStreamHandler pbStreamHandler,
+      PbStreamHandler streamHandler,
       TransportClientFactory clientFactory,
       int startMapIndex,
       int endMapIndex,
@@ -104,51 +102,46 @@ public class DfsPartitionReader implements PartitionReader {
     this.metricsCallback = metricsCallback;
     this.partitionReaderWaitLogThreshold = conf.clientPartitionReaderWaitLogThreshold();
     this.location = location;
-    if (location.getStorageInfo() != null
-        && location.getStorageInfo().getType() == StorageInfo.Type.S3) {
-      this.hadoopFs = ShuffleClient.getHadoopFs(conf).get(StorageInfo.Type.S3);
-    } else if (location.getStorageInfo() != null
-        && location.getStorageInfo().getType() == StorageInfo.Type.OSS) {
-      this.hadoopFs = ShuffleClient.getHadoopFs(conf).get(StorageInfo.Type.OSS);
+    this.streamHandler = streamHandler;
+    // Older workers do not say where the file is. Then it is where it was at commit.
+    boolean located = streamHandler.getStorageType() != 0;
+    StorageInfo.Type storageType =
+        located
+            ? StorageInfo.typesMap.get(streamHandler.getStorageType())
+            : location.getStorageInfo().getType();
+    boolean rangeRead = endMapIndex != Integer.MAX_VALUE && endMapIndex != -1;
+    String filePath = location.getStorageInfo().getFilePath();
+    if (located) {
+      dataFilePath = new Path(streamHandler.getFullPath());
     } else {
-      this.hadoopFs = ShuffleClient.getHadoopFs(conf).get(StorageInfo.Type.HDFS);
+      dataFilePath = new Path(rangeRead ? Utils.getSortedFilePath(filePath) : filePath);
+    }
+    this.hadoopFs = ShuffleClient.getHadoopFs(conf).get(storageType);
+    if (hadoopFs == null) {
+      throw new CelebornIOException(
+          String.format(
+              "Cannot read %s, because this client is not set up for %s. Add %s to %s and set %s.",
+              dataFilePath,
+              storageType,
+              storageType,
+              CelebornConf.ACTIVE_STORAGE_TYPES().key(),
+              dirConfigKey(storageType)));
     }
 
-    long fetchTimeoutMs = conf.clientFetchTimeoutMs();
     try {
       client = clientFactory.createClient(location.getHost(), location.getFetchPort());
-      if (pbStreamHandler == null) {
-        TransportMessage openStream =
-            new TransportMessage(
-                MessageType.OPEN_STREAM,
-                PbOpenStream.newBuilder()
-                    .setShuffleKey(shuffleKey)
-                    .setFileName(location.getFileName())
-                    .setStartIndex(startMapIndex)
-                    .setEndIndex(endMapIndex)
-                    .build()
-                    .toByteArray());
-        ByteBuffer response = client.sendRpcSync(openStream.toByteBuffer(), fetchTimeoutMs);
-        streamHandler = TransportMessage.fromByteBuffer(response).getParsedPayload();
-        // Parse this message to ensure sort is done.
-      } else {
-        streamHandler = pbStreamHandler;
-      }
     } catch (IOException | InterruptedException e) {
-      throw new IOException(
-          "read shuffle file from DFS failed, filePath: " + location.getStorageInfo().getFilePath(),
-          e);
+      throw new IOException("read shuffle file from DFS failed, filePath: " + dataFilePath, e);
     }
-    if (endMapIndex != Integer.MAX_VALUE && endMapIndex != -1) {
-      dataFilePath = new Path(Utils.getSortedFilePath(location.getStorageInfo().getFilePath()));
-      dfsInputStream = hadoopFs.open(dataFilePath);
+    if (located) {
+      chunkOffsets.addAll(streamHandler.getChunkOffsetsList());
+    } else if (rangeRead) {
       chunkOffsets.addAll(
           getChunkOffsetsFromSortedIndex(conf, location, startMapIndex, endMapIndex));
     } else {
-      dataFilePath = new Path(location.getStorageInfo().getFilePath());
-      dfsInputStream = hadoopFs.open(dataFilePath);
       chunkOffsets.addAll(getChunkOffsetsFromUnsortedIndex(location));
     }
+    dfsInputStream = hadoopFs.open(dataFilePath);
     this.startChunkIndex = startChunkIndex == -1 ? 0 : startChunkIndex;
     this.endChunkIndex =
         endChunkIndex == -1
@@ -169,7 +162,7 @@ public class DfsPartitionReader implements PartitionReader {
     logger.debug(
         "DFS {} total offset count:{} chunk count: {} "
             + "start chunk index:{} end chunk index:{} offsets:{}",
-        location.getStorageInfo().getFilePath(),
+        dataFilePath,
         chunkOffsets.size(),
         this.numChunks,
         this.startChunkIndex,
@@ -178,10 +171,28 @@ public class DfsPartitionReader implements PartitionReader {
     if (this.numChunks > 0) {
       fetchThread =
           ThreadUtils.newDaemonSingleThreadExecutor(
-              "celeborn-client-dfs-partition-fetcher" + location.getStorageInfo().getFilePath());
+              "celeborn-client-dfs-partition-fetcher" + dataFilePath);
       logger.debug("Start dfs read on location {}", location);
       ShuffleClient.incrementTotalReadCounter();
     }
+  }
+
+  private static String dirConfigKey(StorageInfo.Type storageType) {
+    switch (storageType) {
+      case S3:
+        return CelebornConf.S3_DIR().key();
+      case OSS:
+        return CelebornConf.OSS_DIR().key();
+      default:
+        return CelebornConf.HDFS_DIR().key();
+    }
+  }
+
+  /** Whether the stream reads the same file as this reader, with the same chunks. */
+  boolean isReading(PbStreamHandler other) {
+    return streamHandler.getStorageType() == other.getStorageType()
+        && streamHandler.getFullPath().equals(other.getFullPath())
+        && streamHandler.getChunkOffsetsList().equals(other.getChunkOffsetsList());
   }
 
   private List<Long> getChunkOffsetsFromUnsortedIndex(PartitionLocation location)
@@ -273,10 +284,7 @@ public class DfsPartitionReader implements PartitionReader {
                     dfsInputStream = hadoopFs.open(dataFilePath);
                     dfsInputStream.readFully(offset, buffer);
                   } catch (IOException ex) {
-                    logger.warn(
-                        "retry read DFS {} failed, error detail {} ",
-                        location.getStorageInfo().getFilePath(),
-                        e);
+                    logger.warn("retry read DFS {} failed, error detail {} ", dataFilePath, e);
                     exception.set(ex);
                     break;
                   }
@@ -295,7 +303,7 @@ public class DfsPartitionReader implements PartitionReader {
                 exception.set(new CelebornIOException("Fetch thread encountered an error", t));
               }
             }
-            logger.debug("fetch {} is done.", location.getStorageInfo().getFilePath());
+            logger.debug("fetch {} is done.", dataFilePath);
           });
     }
     try {

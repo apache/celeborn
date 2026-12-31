@@ -3429,7 +3429,8 @@ object CelebornConf extends Logging {
     buildConf("celeborn.client.fetch.dfsReadChunkSize")
       .categories("client")
       .version("0.3.1")
-      .doc("Max chunk size for DfsPartitionReader.")
+      .doc("Max chunk size for DfsPartitionReader. Only used with workers that do not return the " +
+        "chunks of a DFS file. Newer workers do, and their chunk size applies instead.")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("8m")
 

@@ -18,7 +18,6 @@
 package org.apache.celeborn.client.read;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.Optional;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -43,7 +42,6 @@ import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
-import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.util.ExceptionUtils;
@@ -87,10 +85,8 @@ public class WorkerPartitionReader implements PartitionReader {
       CelebornConf conf,
       String shuffleKey,
       PartitionLocation location,
-      PbStreamHandler pbStreamHandler,
+      PbStreamHandler streamHandler,
       TransportClientFactory clientFactory,
-      int startMapIndex,
-      int endMapIndex,
       int fetchChunkRetryCnt,
       int fetchChunkMaxRetry,
       MetricsCallback metricsCallback,
@@ -141,22 +137,7 @@ public class WorkerPartitionReader implements PartitionReader {
       throw ie;
     }
 
-    if (pbStreamHandler == null) {
-      TransportMessage openStreamMsg =
-          new TransportMessage(
-              MessageType.OPEN_STREAM,
-              PbOpenStream.newBuilder()
-                  .setShuffleKey(shuffleKey)
-                  .setFileName(location.getFileName())
-                  .setStartIndex(startMapIndex)
-                  .setEndIndex(endMapIndex)
-                  .build()
-                  .toByteArray());
-      ByteBuffer response = client.sendRpcSync(openStreamMsg.toByteBuffer(), fetchTimeoutMs);
-      this.streamHandler = TransportMessage.fromByteBuffer(response).getParsedPayload();
-    } else {
-      this.streamHandler = pbStreamHandler;
-    }
+    this.streamHandler = streamHandler;
     this.startChunkIndex = startChunkIndex == -1 ? 0 : startChunkIndex;
     this.endChunkIndex =
         endChunkIndex == -1

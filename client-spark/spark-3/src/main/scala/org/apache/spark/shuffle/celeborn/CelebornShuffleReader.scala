@@ -258,6 +258,7 @@ class CelebornShuffleReader[K, C](
             }).foreach { client =>
             val pbOpenStreamList = PbOpenStreamList.newBuilder()
             pbOpenStreamList.setShuffleKey(shuffleKey)
+            pbOpenStreamList.setFollowRelocation(true)
             workerRequestMap.put(
               hostPort,
               (client, new JArrayList[PartitionLocation], pbOpenStreamList))
@@ -353,6 +354,7 @@ class CelebornShuffleReader[K, C](
         val locArr = locationsByHostPort(hostPort)
         val pbOpenStreamList = PbOpenStreamList.newBuilder()
         pbOpenStreamList.setShuffleKey(shuffleKey)
+        pbOpenStreamList.setFollowRelocation(true)
         locArr.asScala.foreach { location =>
           pbOpenStreamList.addFileName(location.getFileName)
             .addStartIndex(startMapIndex)

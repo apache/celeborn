@@ -19,6 +19,7 @@ package org.apache.celeborn.client.read;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -528,6 +529,11 @@ public abstract class CelebornInputStream extends InputStream {
           lastException = e;
           shuffleClient.excludeFailedFetchLocation(location.hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
+          if (pbStreamHandler != null) {
+            // Open the file again for the next try, as it may have moved or been sorted since.
+            closeStream(location, pbStreamHandler);
+            pbStreamHandler = null;
+          }
           if (location.hasPeer() && !readSkewPartitionWithoutMapRange) {
             // fetchChunkRetryCnt % 2 == 0 means both replicas have been tried,
             // so sleep before next try.
@@ -540,31 +546,6 @@ public abstract class CelebornInputStream extends InputStream {
                 fetchChunkMaxRetry,
                 location,
                 e);
-            if (pbStreamHandler != null) {
-              try {
-                TransportClient client =
-                    clientFactory.createClient(location.getHost(), location.getFetchPort());
-                TransportMessage bufferStreamEnd =
-                    new TransportMessage(
-                        MessageType.BUFFER_STREAM_END,
-                        PbBufferStreamEnd.newBuilder()
-                            .setStreamType(StreamType.ChunkStream)
-                            .setStreamId(pbStreamHandler.getStreamId())
-                            .build()
-                            .toByteArray());
-                client.sendRpc(bufferStreamEnd.toByteBuffer());
-              } catch (InterruptedException | IOException | RuntimeException ex) {
-                if (isInterruption(ex)) {
-                  throw interruptedIOException(ex);
-                }
-                logger.warn(
-                    "Close {} stream {} failed",
-                    location.hostAndFetchPort(),
-                    pbStreamHandler.getStreamId(),
-                    ex);
-              }
-              pbStreamHandler = null;
-            }
             location = location.getPeer();
           } else {
             logger.warn(
@@ -578,6 +559,54 @@ public abstract class CelebornInputStream extends InputStream {
         }
       }
       throw new CelebornIOException("createPartitionReader failed! " + location, lastException);
+    }
+
+    /** Asks the worker to open the file, and to tell where it is if it has moved to DFS. */
+    private PbStreamHandler openStream(PartitionLocation location, boolean readLocalShuffle)
+        throws IOException, InterruptedException {
+      TransportClient client =
+          clientFactory.createClient(location.getHost(), location.getFetchPort());
+      TransportMessage openStream =
+          new TransportMessage(
+              MessageType.OPEN_STREAM,
+              PbOpenStream.newBuilder()
+                  .setShuffleKey(shuffleKey)
+                  .setFileName(location.getFileName())
+                  .setStartIndex(startMapIndex)
+                  .setEndIndex(endMapIndex)
+                  .setReadLocalShuffle(readLocalShuffle)
+                  .setFollowRelocation(true)
+                  .build()
+                  .toByteArray());
+      ByteBuffer response =
+          client.sendRpcSync(openStream.toByteBuffer(), conf.clientFetchTimeoutMs());
+      return TransportMessage.fromByteBuffer(response).getParsedPayload();
+    }
+
+    private void closeStream(PartitionLocation location, PbStreamHandler streamHandler)
+        throws IOException {
+      try {
+        TransportClient client =
+            clientFactory.createClient(location.getHost(), location.getFetchPort());
+        TransportMessage bufferStreamEnd =
+            new TransportMessage(
+                MessageType.BUFFER_STREAM_END,
+                PbBufferStreamEnd.newBuilder()
+                    .setStreamType(StreamType.ChunkStream)
+                    .setStreamId(streamHandler.getStreamId())
+                    .build()
+                    .toByteArray());
+        client.sendRpc(bufferStreamEnd.toByteBuffer());
+      } catch (InterruptedException | IOException | RuntimeException e) {
+        if (isInterruption(e)) {
+          throw interruptedIOException(e);
+        }
+        logger.warn(
+            "Close {} stream {} failed",
+            location.hostAndFetchPort(),
+            streamHandler.getStreamId(),
+            e);
+      }
     }
 
     private ByteBuf getNextChunk() throws IOException {
@@ -660,8 +689,40 @@ public abstract class CelebornInputStream extends InputStream {
         Optional<PartitionReaderCheckpointMetadata> checkpointMetadata)
         throws IOException, InterruptedException {
 
-      StorageInfo storageInfo = location.getStorageInfo();
+      boolean readLocalShuffle =
+          enabledReadLocalShuffle && canReadLocalShuffle(location, localHostAddress);
+      if (pbStreamHandler != null) {
+        return createReader(
+            location,
+            pbStreamHandler,
+            readLocalShuffle,
+            fetchChunkRetryCnt,
+            fetchChunkMaxRetry,
+            checkpointMetadata);
+      }
+      PbStreamHandler streamHandler = openStream(location, readLocalShuffle);
+      try {
+        return createReader(
+            location,
+            streamHandler,
+            readLocalShuffle,
+            fetchChunkRetryCnt,
+            fetchChunkMaxRetry,
+            checkpointMetadata);
+      } catch (IOException | InterruptedException | RuntimeException e) {
+        closeStream(location, streamHandler);
+        throw e;
+      }
+    }
 
+    private PartitionReader createReader(
+        PartitionLocation location,
+        PbStreamHandler streamHandler,
+        boolean readLocalShuffle,
+        int fetchChunkRetryCnt,
+        int fetchChunkMaxRetry,
+        Optional<PartitionReaderCheckpointMetadata> checkpointMetadata)
+        throws IOException, InterruptedException {
       int startChunkIndex = -1;
       int endChunkIndex = -1;
       if (partitionLocationToChunkRange != null) {
@@ -669,21 +730,34 @@ public abstract class CelebornInputStream extends InputStream {
             partitionLocationToChunkRange.get(location.getUniqueId());
         startChunkIndex = chunkRange.getLeft();
         endChunkIndex = chunkRange.getRight();
+        checkChunkOffsets(location, streamHandler);
       }
-      switch (storageInfo.getType()) {
+
+      // The worker sets the type when the file is on DFS now. Otherwise the file is where it was at
+      // commit, or the worker streams it, or the worker is too old to tell.
+      StorageInfo.Type type =
+          streamHandler.getStorageType() == 0
+              ? location.getStorageInfo().getType()
+              : StorageInfo.typesMap.get(streamHandler.getStorageType());
+      if (type == null) {
+        throw new CelebornIOException(
+            String.format(
+                "Unknown storage type %d to read location %s",
+                streamHandler.getStorageType(), location));
+      }
+      switch (type) {
         case HDD:
         case SSD:
         case MEMORY:
-          if (enabledReadLocalShuffle && canReadLocalShuffle(location, localHostAddress)) {
+          if (readLocalShuffle) {
             logger.debug("Read local shuffle file {}", localHostAddress);
             containLocalRead = true;
             return new LocalPartitionReader(
                 conf,
                 shuffleKey,
                 location,
-                pbStreamHandler,
+                streamHandler,
                 clientFactory,
-                startMapIndex,
                 endMapIndex,
                 callback,
                 startChunkIndex,
@@ -693,35 +767,57 @@ public abstract class CelebornInputStream extends InputStream {
                 conf,
                 shuffleKey,
                 location,
-                pbStreamHandler,
+                streamHandler,
                 clientFactory,
-                startMapIndex,
-                endMapIndex,
                 fetchChunkRetryCnt,
                 fetchChunkMaxRetry,
                 callback,
                 startChunkIndex,
                 endChunkIndex,
-                checkpointMetadata);
+                // A file that was in memory at commit can have other chunks after it moved.
+                currentReader instanceof DfsPartitionReader
+                        || location.getStorageInfo().getType() == StorageInfo.Type.MEMORY
+                    ? Optional.empty()
+                    : checkpointMetadata);
           }
         case S3:
         case OSS:
         case HDFS:
           return new DfsPartitionReader(
               conf,
-              shuffleKey,
               location,
-              pbStreamHandler,
+              streamHandler,
               clientFactory,
               startMapIndex,
               endMapIndex,
               callback,
               startChunkIndex,
               endChunkIndex,
-              checkpointMetadata);
+              // The chunks that were already returned are only the same ones in the same file.
+              currentReader instanceof DfsPartitionReader
+                      && ((DfsPartitionReader) currentReader).isReading(streamHandler)
+                  ? checkpointMetadata
+                  : Optional.empty());
         default:
           throw new CelebornIOException(
-              String.format("Unknown storage info %s to read location %s", storageInfo, location));
+              String.format(
+                  "Unknown storage info %s to read location %s",
+                  location.getStorageInfo(), location));
+      }
+    }
+
+    /**
+     * A chunk range was picked from the offsets recorded at commit. If the file has other offsets
+     * now, the range points to other data, so tasks would miss or repeat some.
+     */
+    private void checkChunkOffsets(PartitionLocation location, PbStreamHandler streamHandler)
+        throws CelebornIOException {
+      if (streamHandler.getChunkOffsetsCount() > 0
+          && !streamHandler
+              .getChunkOffsetsList()
+              .equals(location.getStorageInfo().getChunkOffsets())) {
+        throw new CelebornIOException(
+            "Chunk offsets changed since commit, so the chunk range is not valid for " + location);
       }
     }
 

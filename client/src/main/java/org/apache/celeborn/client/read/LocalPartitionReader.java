@@ -46,7 +46,6 @@ import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
-import org.apache.celeborn.common.protocol.PbOpenStream;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.util.FileChannelUtils;
@@ -82,9 +81,8 @@ public class LocalPartitionReader implements PartitionReader {
       CelebornConf conf,
       String shuffleKey,
       PartitionLocation location,
-      PbStreamHandler pbStreamHandler,
+      PbStreamHandler streamHandler,
       TransportClientFactory clientFactory,
-      int startMapIndex,
       int endMapIndex,
       MetricsCallback metricsCallback,
       int startChunkIndex,
@@ -105,26 +103,9 @@ public class LocalPartitionReader implements PartitionReader {
     this.shuffleKey = shuffleKey;
     this.metricsCallback = metricsCallback;
     this.partitionReaderWaitLogThreshold = conf.clientPartitionReaderWaitLogThreshold();
-    long fetchTimeoutMs = conf.clientFetchTimeoutMs();
     try {
       client = clientFactory.createClient(location.getHost(), location.getFetchPort(), 0);
-      if (pbStreamHandler == null) {
-        TransportMessage openStreamMsg =
-            new TransportMessage(
-                MessageType.OPEN_STREAM,
-                PbOpenStream.newBuilder()
-                    .setShuffleKey(shuffleKey)
-                    .setFileName(location.getFileName())
-                    .setStartIndex(startMapIndex)
-                    .setEndIndex(endMapIndex)
-                    .setReadLocalShuffle(true)
-                    .build()
-                    .toByteArray());
-        ByteBuffer response = client.sendRpcSync(openStreamMsg.toByteBuffer(), fetchTimeoutMs);
-        streamHandler = TransportMessage.fromByteBuffer(response).getParsedPayload();
-      } else {
-        this.streamHandler = pbStreamHandler;
-      }
+      this.streamHandler = streamHandler;
       this.startChunkIndex = startChunkIndex == -1 ? 0 : startChunkIndex;
       this.endChunkIndex =
           endChunkIndex == -1

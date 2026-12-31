@@ -268,8 +268,6 @@ public class PartitionReaderErrorHandlingSuiteJ {
         PbStreamHandler.newBuilder().setStreamId(1L).setNumChunks(1).build(),
         clientFactory,
         0,
-        0,
-        0,
         1,
         new NoOpMetricsCallback(),
         0,
@@ -307,7 +305,6 @@ public class PartitionReaderErrorHandlingSuiteJ {
     when(clientFactory.createClient(anyString(), anyInt())).thenReturn(mock(TransportClient.class));
     return new DfsPartitionReader(
         new CelebornConf(),
-        "app-1",
         newLocation(StorageInfo.Type.HDFS, dataFile.getAbsolutePath()),
         PbStreamHandler.newBuilder().setStreamId(1L).build(),
         clientFactory,
@@ -342,7 +339,6 @@ public class PartitionReaderErrorHandlingSuiteJ {
         location,
         streamHandler,
         clientFactory,
-        0,
         Integer.MAX_VALUE,
         new NoOpMetricsCallback(),
         -1,
