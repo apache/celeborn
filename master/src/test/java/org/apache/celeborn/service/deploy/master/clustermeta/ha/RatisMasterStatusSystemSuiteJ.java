@@ -282,6 +282,7 @@ public class RatisMasterStatusSystemSuiteJ {
   private static final int REPLICATEPORT1 = 1114;
   private static final int INTERNALPORT1 = 1115;
   private static final String NETWORK_LOCATION1 = "networkLocation1";
+  private static final String REGISTRATION_ID1 = "registration-1";
   private static final Map<String, DiskInfo> disks1 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption1 =
       new HashMap<>();
@@ -293,6 +294,7 @@ public class RatisMasterStatusSystemSuiteJ {
   private static final int REPLICATEPORT2 = 2114;
   private static final int INTERNALPORT2 = 2115;
   private static final String NETWORK_LOCATION2 = "networkLocation2";
+  private static final String REGISTRATION_ID2 = "registration-2";
   private static final Map<String, DiskInfo> disks2 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption2 =
       new HashMap<>();
@@ -304,6 +306,7 @@ public class RatisMasterStatusSystemSuiteJ {
   private static final int REPLICATEPORT3 = 3114;
   private static final int INTERNALPORT3 = 3115;
   private static final String NETWORK_LOCATION3 = "networkLocation3";
+  private static final String REGISTRATION_ID3 = "registration-3";
   private static final Map<String, DiskInfo> disks3 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption3 =
       new HashMap<>();
@@ -433,6 +436,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION1,
           disks1,
           userResourceConsumption1,
+          REGISTRATION_ID1,
           getNewReqeustId());
       fail();
     } catch (CelebornRuntimeException e) {
@@ -457,6 +461,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -468,6 +473,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -479,6 +485,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -545,6 +552,7 @@ public class RatisMasterStatusSystemSuiteJ {
         workerInfo1.networkLocation(),
         workerInfo1.diskInfos(),
         workerInfo1.userResourceConsumption(),
+        workerInfo1.registrationId(),
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         workerInfo2.host(),
@@ -556,6 +564,7 @@ public class RatisMasterStatusSystemSuiteJ {
         workerInfo2.networkLocation(),
         workerInfo2.diskInfos(),
         workerInfo2.userResourceConsumption(),
+        workerInfo2.registrationId(),
         getNewReqeustId());
 
     statusSystem.handleWorkerExclude(
@@ -598,6 +607,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -609,6 +619,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -620,10 +631,17 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     statusSystem.handleWorkerLost(
-        HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId());
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
     Thread.sleep(3000L);
 
     Assert.assertEquals(2, STATUSSYSTEM1.workersMap.size());
@@ -650,6 +668,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -661,6 +680,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -672,6 +692,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -758,6 +779,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -769,6 +791,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -780,6 +803,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -848,6 +872,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -859,6 +884,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -870,6 +896,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     Thread.sleep(3000L);
@@ -989,6 +1016,7 @@ public class RatisMasterStatusSystemSuiteJ {
                 NETWORK_LOCATION1,
                 disks1,
                 userResourceConsumption1,
+                REGISTRATION_ID1,
                 getNewReqeustId()));
     waitFor(
         () -> Arrays.stream(systems).allMatch(s -> s.workerStats.containsKey(worker)),
@@ -1003,7 +1031,13 @@ public class RatisMasterStatusSystemSuiteJ {
     submitWhenLeaderReady(
         () ->
             systems[b].handleWorkerLost(
-                HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId()));
+                HOSTNAME1,
+                RPCPORT1,
+                PUSHPORT1,
+                FETCHPORT1,
+                REPLICATEPORT1,
+                REGISTRATION_ID1,
+                getNewReqeustId()));
     waitFor(
         () ->
             Arrays.stream(systems)
@@ -1038,6 +1072,7 @@ public class RatisMasterStatusSystemSuiteJ {
                 new HashMap<>(),
                 System.currentTimeMillis(),
                 gauges,
+                new HashMap<>(),
                 CLIENT_LABELS,
                 getNewReqeustId()));
   }
@@ -1173,7 +1208,10 @@ public class RatisMasterStatusSystemSuiteJ {
 
     @Override
     public void updateApplicationMetrics(
-        String appId, Map<String, String> metricLabels, Map<String, Long> gauges) {
+        String appId,
+        Map<String, String> metricLabels,
+        Map<String, Long> gauges,
+        Map<String, Long> counters) {
       throw new IllegalArgumentException("injected update failure");
     }
 
@@ -1247,6 +1285,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1258,6 +1297,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1269,6 +1309,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -1328,6 +1369,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1339,6 +1381,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1350,6 +1393,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -1425,6 +1469,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
     Thread.sleep(3000L);
@@ -1443,6 +1488,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
     Thread.sleep(3000L);
@@ -1471,6 +1517,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1482,6 +1529,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1493,6 +1541,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     statusSystem.handleWorkerHeartbeat(
@@ -1506,6 +1555,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -1532,6 +1582,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -1561,6 +1612,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -1590,6 +1642,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
     Thread.sleep(3000L);
     Assert.assertEquals(2, statusSystem.excludedWorkers.size());
@@ -1640,6 +1693,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION1,
           disks1,
           userResourceConsumption1,
+          REGISTRATION_ID1,
           getNewReqeustId());
       statusSystem.handleRegisterWorker(
           HOSTNAME2,
@@ -1651,6 +1705,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION2,
           disks2,
           userResourceConsumption2,
+          REGISTRATION_ID2,
           getNewReqeustId());
       statusSystem.handleRegisterWorker(
           HOSTNAME3,
@@ -1662,6 +1717,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION3,
           disks3,
           userResourceConsumption3,
+          REGISTRATION_ID3,
           getNewReqeustId());
 
       Thread.sleep(3000L);
@@ -1678,6 +1734,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1700,6 +1757,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(2, statusSystem.excludedWorkers.size());
@@ -1723,6 +1781,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1745,6 +1804,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(0, statusSystem.excludedWorkers.size());
@@ -1767,6 +1827,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1789,6 +1850,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       // release 2 workers with high workload
@@ -1813,6 +1875,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1835,6 +1898,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       // release worker2
@@ -1858,6 +1922,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(2, statusSystem.excludedWorkers.size());
@@ -1978,6 +2043,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1989,6 +2055,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -2000,6 +2067,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     List<WorkerInfo> failedWorkers = new ArrayList<>();
@@ -2042,6 +2110,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -2053,6 +2122,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -2064,6 +2134,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -2081,7 +2152,13 @@ public class RatisMasterStatusSystemSuiteJ {
     unavailableWorkers.add(workerInfo1);
 
     statusSystem.handleWorkerLost(
-        HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId());
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
     statusSystem.handleReportWorkerUnavailable(unavailableWorkers, getNewReqeustId());
 
     Thread.sleep(3000L);
@@ -2138,6 +2215,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
     String appId2 = "app02";
@@ -2151,6 +2229,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
 
@@ -2168,6 +2247,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
     statusSystem.handleAppHeartbeat(
@@ -2180,6 +2260,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
 
@@ -2197,6 +2278,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
     statusSystem.handleAppHeartbeat(
@@ -2209,6 +2291,7 @@ public class RatisMasterStatusSystemSuiteJ {
         new HashMap<>(),
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
 
@@ -2232,6 +2315,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -2243,6 +2327,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -2254,6 +2339,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -2316,6 +2402,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -2327,6 +2414,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -2338,6 +2426,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -2483,6 +2572,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -2494,6 +2584,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -2505,6 +2596,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     List<WorkerInfo> workers = new ArrayList<>();
@@ -2616,6 +2708,7 @@ public class RatisMasterStatusSystemSuiteJ {
         applicationFallbackCounts,
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
     shuffleFallbackCounts.put(POLICY1, 1L);
@@ -2632,6 +2725,7 @@ public class RatisMasterStatusSystemSuiteJ {
         applicationFallbackCounts,
         dummy,
         Collections.emptyMap(),
+        new HashMap<>(),
         Collections.emptyMap(),
         getNewReqeustId());
 

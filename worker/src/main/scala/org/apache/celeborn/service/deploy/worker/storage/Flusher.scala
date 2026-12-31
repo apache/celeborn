@@ -72,30 +72,17 @@ abstract private[worker] class Flusher(
           if (reuseCopyBuffer) {
             copyBytes = new Array[Byte](maxTaskSize.toInt)
           }
-          while (!stopFlag.get()) {
-            val task = workingQueues(index).take()
-            val key = s"Flusher-$this-${Random.nextInt()}"
-            workerSource.sample(getFlushTimeMetric(), key) {
-              if (!task.notifier.hasException) {
-                try {
-                  val flushBeginTime = System.nanoTime()
-                  lastBeginFlushTime.set(index, flushBeginTime)
-                  task.flush(copyBytes)
-                  if (flushTimeMetric != null) {
-                    val delta = System.nanoTime() - flushBeginTime
-                    flushTimeMetric.update(delta)
-                  }
-                } catch {
-                  case t: Throwable =>
-                    val e = ExceptionUtils.wrapThrowableToIOException(t)
-                    task.notifier.setException(e)
-                    processIOException(e, DiskStatus.READ_OR_WRITE_FAILURE)
-                    logWarning(s"Flusher-$this-thread-$index encounter exception.", t)
-                }
-                lastBeginFlushTime.set(index, -1)
+          while (!stopFlag.get() && !workers(index).isShutdown) {
+            try {
+              val task = workingQueues(index).take()
+              val key = s"Flusher-$this-${Random.nextInt()}"
+              workerSource.sample(getFlushTimeMetric(), key) {
+                flushTask(task, index, copyBytes)
               }
-              Utils.tryLogNonFatalError(returnBuffer(task.buffer, task.keepBuffer))
-              task.notifier.numPendingFlushes.decrementAndGet()
+            } catch {
+              // An interrupted file channel can leave the interrupt flag set for the next take.
+              // Check for shutdown before consuming another partition's task.
+              case _: InterruptedException =>
             }
           }
         }
@@ -106,6 +93,30 @@ abstract private[worker] class Flusher(
       }
     }
     ThreadPoolSource.registerSource(s"$this", workers)
+  }
+
+  private def flushTask(task: FlushTask, index: Int, copyBytes: Array[Byte]): Unit = {
+    try {
+      if (!task.notifier.hasException) {
+        val flushBeginTime = System.nanoTime()
+        lastBeginFlushTime.set(index, flushBeginTime)
+        task.flush(copyBytes)
+        if (flushTimeMetric != null) {
+          val delta = System.nanoTime() - flushBeginTime
+          flushTimeMetric.update(delta)
+        }
+      }
+    } catch {
+      case t: Throwable =>
+        val e = ExceptionUtils.wrapThrowableToIOException(t)
+        task.notifier.setException(e)
+        processIOException(e, DiskStatus.READ_OR_WRITE_FAILURE)
+        logWarning(s"Flusher-$this-thread-$index encounter exception.", t)
+    } finally {
+      lastBeginFlushTime.set(index, -1)
+      try Utils.tryLogNonFatalError(returnBuffer(task.buffer, task.keepBuffer))
+      finally task.notifier.numPendingFlushes.decrementAndGet()
+    }
   }
 
   def getWorkerIndex: Int = {
@@ -128,9 +139,8 @@ abstract private[worker] class Flusher(
         _.consumeBytes(bufferSize))
     buffer.removeComponents(0, buffer.numComponents())
     buffer.clear()
-    if (keepBuffer) {
-      bufferQueue.put(buffer)
-    } else {
+    // A failed write can leave the thread interrupted. Recycling must not block or lose the buffer.
+    if (!keepBuffer || !bufferQueue.offer(buffer)) {
       buffer.release()
     }
   }

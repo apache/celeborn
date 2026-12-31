@@ -32,9 +32,11 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
+import org.apache.celeborn.common.meta.MemoryFileInfo
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
 import org.apache.celeborn.common.util.{CelebornExitKind, Utils}
 import org.apache.celeborn.service.deploy.worker.WorkerSource
+import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 class StorageManagerMixedStorageSuite extends CelebornFunSuite with MockitoSugar {
 
@@ -73,6 +75,7 @@ class StorageManagerMixedStorageSuite extends CelebornFunSuite with MockitoSugar
         }
 
         val writer = mock[PartitionDataWriter]
+        when(writer.getDiskFileInfo).thenReturn(info)
         val writerDestroyed = new AtomicBoolean(false)
         doAnswer { (_: InvocationOnMock) =>
           writerDestroyed.set(true)
@@ -244,6 +247,74 @@ class StorageManagerMixedStorageSuite extends CelebornFunSuite with MockitoSugar
           writer.destroy(new IOException("test cleanup"))
         }
       }
+    }
+  }
+
+  test("cleanFile releases a committed memory file that has no registered writer") {
+    withStorageManager(gracefulShutdown = false) { (storageManager, conf, _) =>
+      val appId = "memory-clean-app"
+      val shuffleKey = Utils.makeShuffleKey(appId, 1)
+      val memoryInfo = storageManager.createMemoryFileInfo(
+        appId,
+        1,
+        "0-0-0",
+        new UserIdentifier("test", "test"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)
+      val buffer = Unpooled.compositeBuffer()
+      buffer.addComponent(true, Unpooled.buffer(4).writeInt(42))
+      memoryInfo.setBuffer(buffer)
+
+      // Other suites may share the global MemoryManager, so only reset one created here.
+      val ownsMemoryManager = MemoryManager.instance() == null
+      val memoryManager = MemoryManager.initialize(conf, storageManager, null)
+      withCleanup {
+        val counterBefore = memoryManager.getMemoryFileStorageCounter
+        memoryManager.incrementMemoryFileStorage(buffer.readableBytes())
+        assert(memoryManager.getMemoryFileStorageCounter == counterBefore + 4)
+
+        storageManager.cleanFile(shuffleKey, "0-0-0")
+
+        assert(memoryManager.getMemoryFileStorageCounter == counterBefore)
+        assert(buffer.refCnt() == 0)
+        assert(memoryInfo.getBuffer == null)
+        assert(storageManager.getFileInfo(shuffleKey, "0-0-0") == null)
+      } {
+        if (ownsMemoryManager) {
+          memoryManager.close()
+          MemoryManager.reset()
+        }
+      }
+    }
+  }
+
+  test("cleaning a memory file keeps a replacement registered under the same name") {
+    withStorageManager(gracefulShutdown = false) { (storageManager, _, _) =>
+      val appId = "memory-replace-app"
+      val shuffleKey = Utils.makeShuffleKey(appId, 1)
+      def createMemoryFile(): MemoryFileInfo = storageManager.createMemoryFileInfo(
+        appId,
+        1,
+        "0-0-0",
+        new UserIdentifier("test", "test"),
+        PartitionType.REDUCE,
+        partitionSplitEnabled = false)
+      val oldInfo = createMemoryFile()
+      var replacement: MemoryFileInfo = null
+      val writer = mock[PartitionDataWriter]
+      doAnswer { (_: InvocationOnMock) =>
+        // A new reservation arrives while the old writer is being destroyed.
+        replacement = createMemoryFile()
+        ()
+      }.when(writer).destroy(any[IOException])
+      storageManager.registerMemoryPartitionWriter(writer, oldInfo)
+
+      storageManager.cleanFile(shuffleKey, "0-0-0")
+      assert(replacement != null)
+      assert(storageManager.getFileInfo(shuffleKey, "0-0-0") eq replacement)
+
+      storageManager.unregisterMemoryPartitionWriterAndFileInfo(oldInfo, shuffleKey, "0-0-0")
+      assert(storageManager.getFileInfo(shuffleKey, "0-0-0") eq replacement)
     }
   }
 

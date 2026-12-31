@@ -18,7 +18,9 @@
 package org.apache.celeborn.service.deploy.worker.congestcontrol;
 
 import java.io.IOException;
+import java.util.Map;
 
+import com.codahale.metrics.Gauge;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -149,6 +151,54 @@ public class TestCongestionController {
 
     Assert.assertFalse(source.gaugeExists(WorkerSource.USER_PRODUCE_SPEED(), user.toMap()));
     clearBufferStatus(controller);
+  }
+
+  @Test
+  public void testWorkerCongestedGauge() {
+    UserIdentifier user = new UserIdentifier("test", "celeborn");
+    UserCongestionControlContext context = controller.getUserCongestionContext(user);
+
+    Assert.assertFalse(controller.isOverHighWatermark());
+    Assert.assertEquals(0, workerCongestedGaugeValue());
+
+    // Worker-level congestion: pending bytes over the high watermark
+    produceBytes(controller, user, 1001);
+    pendingBytes = 1001;
+    controller.checkCongestion();
+    Assert.assertTrue(controller.isUserCongested(context));
+    Assert.assertTrue(controller.isOverHighWatermark());
+    Assert.assertEquals(1, workerCongestedGaugeValue());
+
+    pendingBytes = 0;
+    controller.getProducedBufferStatusHub().add(new BufferStatusHub.BufferStatusNode(1001));
+    controller.checkCongestion();
+    Assert.assertFalse(controller.isUserCongested(context));
+    Assert.assertFalse(controller.isOverHighWatermark());
+    Assert.assertEquals(0, workerCongestedGaugeValue());
+    clearBufferStatus(controller);
+
+    // User-level congestion alone (user produce speed over the user quota
+    // watermark) does not mark the worker-level gauge
+    produceBytes(controller, user, 250000);
+    Assert.assertTrue(controller.isUserCongested(context));
+    Assert.assertFalse(controller.isOverHighWatermark());
+    Assert.assertEquals(0, workerCongestedGaugeValue());
+
+    clearBufferStatus(controller);
+    Assert.assertFalse(controller.isUserCongested(context));
+
+    // The gauge is exported via the worker metrics source
+    String metrics = source.getMetrics();
+    Assert.assertTrue(metrics.contains(WorkerSource.WORKER_CONGESTED()));
+  }
+
+  private int workerCongestedGaugeValue() {
+    for (Map.Entry<String, Gauge> entry : source.metricRegistry().getGauges().entrySet()) {
+      if (entry.getKey().startsWith(WorkerSource.WORKER_CONGESTED())) {
+        return ((Number) entry.getValue().getValue()).intValue();
+      }
+    }
+    throw new AssertionError("WorkerCongested gauge is not registered");
   }
 
   public void produceBytes(

@@ -94,11 +94,13 @@ object ControlMessages extends Logging {
         networkLocation: String,
         disks: Map[String, DiskInfo],
         userResourceConsumption: Map[UserIdentifier, ResourceConsumption],
-        requestId: String): PbRegisterWorker = {
+        requestId: String,
+        registrationId: String): PbRegisterWorker = {
       val pbDisks = disks.values.map(PbSerDeUtils.toPbDiskInfo).asJava
       val pbUserResourceConsumption =
         PbSerDeUtils.toPbUserResourceConsumption(userResourceConsumption.asJava)
       PbRegisterWorker.newBuilder()
+        .setRegistrationId(registrationId)
         .setHost(host)
         .setRpcPort(rpcPort)
         .setPushPort(pushPort)
@@ -125,12 +127,14 @@ object ControlMessages extends Logging {
       highWorkload: Boolean,
       workerStatus: WorkerStatus,
       workerStats: Option[WorkerStats] = None,
-      override var requestId: String = ZERO_UUID) extends MasterRequestMessage
+      override var requestId: String = ZERO_UUID,
+      registrationId: String) extends MasterRequestMessage
 
   case class HeartbeatFromWorkerResponse(
       expiredShuffleKeys: util.HashSet[String],
       registered: Boolean,
-      workerEvent: WorkerEventType = WorkerEventType.None)
+      workerEvent: WorkerEventType = WorkerEventType.None,
+      registrationId: String)
     extends MasterMessage
 
   case class RegisterShuffle(
@@ -290,7 +294,9 @@ object ControlMessages extends Logging {
         pushPort: Int,
         fetchPort: Int,
         replicatePort: Int,
-        requestId: String): PbWorkerLost = PbWorkerLost.newBuilder()
+        requestId: String,
+        registrationId: String): PbWorkerLost = PbWorkerLost.newBuilder()
+      .setRegistrationId(registrationId)
       .setHost(host)
       .setRpcPort(rpcPort)
       .setPushPort(pushPort)
@@ -400,7 +406,8 @@ object ControlMessages extends Logging {
       shouldResponse: Boolean = false,
       clientMetrics: util.Map[String, ClientMetric] =
         java.util.Collections.emptyMap[String, ClientMetric](),
-      metricLabels: util.Map[String, String] = java.util.Collections.emptyMap[String, String]())
+      metricLabels: util.Map[String, String] = java.util.Collections.emptyMap[String, String](),
+      terminal: Boolean = false)
     extends MasterRequestMessage
 
   case class HeartbeatFromApplicationResponse(
@@ -615,11 +622,13 @@ object ControlMessages extends Logging {
           highWorkload,
           workerStatus,
           workerStats,
-          requestId) =>
+          requestId,
+          registrationId) =>
       val pbDisks = disks.map(PbSerDeUtils.toPbDiskInfo).asJava
       val pbUserResourceConsumption =
         PbSerDeUtils.toPbUserResourceConsumption(userResourceConsumption)
       val payload = PbHeartbeatFromWorker.newBuilder()
+        .setRegistrationId(registrationId)
         .setHost(host)
         .setRpcPort(rpcPort)
         .setPushPort(pushPort)
@@ -634,8 +643,9 @@ object ControlMessages extends Logging {
         .build().toByteArray
       new TransportMessage(MessageType.HEARTBEAT_FROM_WORKER, payload)
 
-    case HeartbeatFromWorkerResponse(expiredShuffleKeys, registered, workerEventType) =>
+    case HeartbeatFromWorkerResponse(expiredShuffleKeys, registered, workerEventType, id) =>
       val payload = PbHeartbeatFromWorkerResponse.newBuilder()
+        .setRegistrationId(id)
         .addAllExpiredShuffleKeys(expiredShuffleKeys)
         .setRegistered(registered)
         .setWorkerEventType(workerEventType)
@@ -893,7 +903,8 @@ object ControlMessages extends Logging {
           requestId,
           shouldResponse,
           clientMetrics,
-          metricLabels) =>
+          metricLabels,
+          terminal) =>
       val payload = PbHeartbeatFromApplication.newBuilder()
         .setAppId(appId)
         .setRequestId(requestId)
@@ -909,10 +920,12 @@ object ControlMessages extends Logging {
         .putAllClientMetrics(clientMetrics.asScala.map { case (name, metric) =>
           val pbType = metric.metricType match {
             case MetricType.Gauge => PbMetricType.GAUGE
+            case MetricType.Counter => PbMetricType.COUNTER
           }
           name -> PbClientMetric.newBuilder().setValue(metric.value).setType(pbType).build()
         }.asJava)
         .putAllMetricLabels(metricLabels)
+        .setTerminal(terminal)
         .build().toByteArray
       new TransportMessage(MessageType.HEARTBEAT_FROM_APPLICATION, payload)
 
@@ -1143,7 +1156,8 @@ object ControlMessages extends Logging {
           pbHeartbeatFromWorker.getHighWorkload,
           workerStatus,
           workerStats,
-          pbHeartbeatFromWorker.getRequestId)
+          pbHeartbeatFromWorker.getRequestId,
+          pbHeartbeatFromWorker.getRegistrationId)
 
       case HEARTBEAT_FROM_WORKER_RESPONSE_VALUE =>
         val pbHeartbeatFromWorkerResponse =
@@ -1156,7 +1170,8 @@ object ControlMessages extends Logging {
         HeartbeatFromWorkerResponse(
           expiredShuffleKeys,
           pbHeartbeatFromWorkerResponse.getRegistered,
-          pbHeartbeatFromWorkerResponse.getWorkerEventType)
+          pbHeartbeatFromWorkerResponse.getWorkerEventType,
+          pbHeartbeatFromWorkerResponse.getRegistrationId)
 
       case REGISTER_SHUFFLE_VALUE =>
         val pbRegisterShuffle = PbRegisterShuffle.parseFrom(message.getPayload)
@@ -1415,12 +1430,15 @@ object ControlMessages extends Logging {
                 pbMetric.getType match {
                   case PbMetricType.GAUGE =>
                     Some(name -> ClientMetric(pbMetric.getValue, MetricType.Gauge))
+                  case PbMetricType.COUNTER =>
+                    Some(name -> ClientMetric(pbMetric.getValue, MetricType.Counter))
                   case unknown =>
                     logWarning(s"Unknown PbMetricType $unknown for metric $name, skipping")
                     None
                 }
             }.asJava),
-          new util.HashMap[String, String](pbHeartbeatFromApplication.getMetricLabelsMap))
+          new util.HashMap[String, String](pbHeartbeatFromApplication.getMetricLabelsMap),
+          pbHeartbeatFromApplication.getTerminal)
 
       case HEARTBEAT_FROM_APPLICATION_RESPONSE_VALUE =>
         val pbHeartbeatFromApplicationResponse =

@@ -34,11 +34,68 @@ import org.apache.celeborn.common.identity.{DefaultIdentityProvider, UserIdentif
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.metrics.{ClientMetric, MetricType}
 import org.apache.celeborn.common.network.protocol.SerdeVersion
-import org.apache.celeborn.common.protocol.{PartitionLocation, PbRequestWorkers, PbRequestWorkersResponse, PbReviseLostShuffles, PbReviseLostShufflesResponse, StorageInfo, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PbRegisterApplicationRequest, PbRequestWorkers, PbRequestWorkersResponse, PbReviseLostShuffles, PbReviseLostShufflesResponse, StorageInfo, TransportModuleConstants}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFilesResponse, GetReducerFileGroupResponse, HeartbeatFromApplication, MapperEnd, MapperMetrics, ReviseLostShuffles, ReviseLostShufflesResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 
 class UtilsSuite extends CelebornFunSuite {
+
+  test("RPC application identifiers are checked even when authentication is disabled") {
+    val endpoint = new org.apache.celeborn.common.rpc.RpcEndpoint {
+      override val rpcEnv: org.apache.celeborn.common.rpc.RpcEnv = null
+    }
+    val client =
+      org.mockito.Mockito.mock(classOf[org.apache.celeborn.common.network.client.TransportClient])
+    org.mockito.Mockito.when(client.getClientId).thenReturn(null)
+    val context = new org.apache.celeborn.common.rpc.netty.RemoteNettyRpcCallContext(
+      org.mockito.Mockito.mock(classOf[org.apache.celeborn.common.rpc.netty.NettyRpcEnv]),
+      org.mockito.Mockito.mock(
+        classOf[org.apache.celeborn.common.network.client.RpcResponseCallback]),
+      org.apache.celeborn.common.rpc.RpcAddress("localhost", 1234),
+      client)
+    endpoint.checkAuth(context, "application_123_0001")
+    Seq("", "..", "../outside", "file:outside").foreach { appId =>
+      intercept[IllegalArgumentException] {
+        endpoint.checkAuth(context, appId)
+      }
+    }
+  }
+
+  test("application identifiers must be single directory names") {
+    Seq("application_123_0001", "app-1", "app.v2", "app..v2", "作业-1").foreach {
+      Utils.validateApplicationId
+    }
+    Seq(
+      null,
+      "",
+      ".",
+      "..",
+      "../outside",
+      "/absolute",
+      "app/child",
+      "app\\child",
+      "file:outside",
+      "app\u0000id",
+      "app\nid",
+      "app\n",
+      "app\r\n").foreach { appId =>
+      intercept[IllegalArgumentException] {
+        Utils.validateApplicationId(appId)
+      }
+    }
+  }
+
+  test("application identifiers retain their Unicode characters in registration messages") {
+    val pair = Character.toChars(0x1F642)
+    val id = "app-" + new String(pair)
+    Utils.validateApplicationId(id)
+    val request = PbRegisterApplicationRequest.newBuilder().setId(id).build()
+    assert(PbRegisterApplicationRequest.parseFrom(request.toByteArray).getId == id)
+
+    Seq("app-" + pair(0), "app-" + pair(1), "a" + pair(0) + "b").foreach { malformed =>
+      intercept[IllegalArgumentException](Utils.validateApplicationId(malformed))
+    }
+  }
 
   test("stringToSeq") {
     val seq1 = Seq("asd", "bcd", "def")
@@ -245,6 +302,22 @@ class UtilsSuite extends CelebornFunSuite {
     assert(resp.getMessage == respTrans.getMessage)
   }
 
+  test("route a Curvine URI through the HDFS tier and forward Hadoop settings") {
+    val dir = "cv://analytics/celeborn"
+    val conf = new CelebornConf(false)
+      .set("celeborn.storage.availableTypes", "HDFS")
+      .set("celeborn.storage.hdfs.dir", dir)
+      .set("celeborn.hadoop.fs.cv.impl", "io.curvine.CurvineFileSystem")
+      .set("celeborn.hadoop.fs.cv.analytics.master_addrs", "curvine-master:8995")
+
+    assert(conf.remoteStorageDirs == Some(Set(StorageInfo.Type.HDFS -> dir)))
+    val uri = java.net.URI.create(conf.hdfsDir)
+    val prefix = s"fs.${uri.getScheme}"
+    val hadoopConf = CelebornHadoopUtils.newConfiguration(conf)
+    assert(hadoopConf.get(s"$prefix.impl") == "io.curvine.CurvineFileSystem")
+    assert(hadoopConf.get(s"$prefix.${uri.getAuthority}.master_addrs") == "curvine-master:8995")
+  }
+
   test("validate HDFS compatible fs path") {
     val hdfsPath = "hdfs://xxx:9000/xxxx/xx-xx/x-x-x"
     val simpleHdfsPath = "hdfs:///xxxx/xx-xx/x-x-x"
@@ -261,6 +334,17 @@ class UtilsSuite extends CelebornFunSuite {
     assert(true == Utils.isHdfsPath(juicePath))
     assert(true == Utils.isHdfsPath(sortedJuicePath))
     assert(true == Utils.isHdfsPath(indexJuicePath))
+
+    val abfssPath = "abfss://container@account.dfs.core.windows.net/celeborn/xx-xx/x-x-x"
+    val sortedAbfssPath = abfssPath + ".sorted"
+    val indexAbfssPath = abfssPath + ".index"
+    val abfsPath = "abfs://container@account.dfs.core.windows.net/celeborn/x-x-x"
+    assert(true == Utils.isHdfsPath(abfssPath))
+    assert(true == Utils.isHdfsPath(sortedAbfssPath))
+    assert(true == Utils.isHdfsPath(indexAbfssPath))
+    assert(true == Utils.isHdfsPath(abfsPath))
+    assert(false == Utils.isS3Path(abfssPath))
+    assert(false == Utils.isOssPath(abfssPath))
 
     val ossPath = "oss://xxxx/xx-xx/x-x-x"
     val sortedOssPath = "oss://xxxx/xx-xx/x-x-x.sorted"
@@ -345,6 +429,7 @@ class UtilsSuite extends CelebornFunSuite {
   test("HeartbeatFromApplication carries client metrics through pb serde") {
     val clientMetrics = new util.HashMap[String, ClientMetric]()
     clientMetrics.put("ClientExcludedWorkerCount", ClientMetric(2L, MetricType.Gauge))
+    clientMetrics.put("ClientReviveCount", ClientMetric(17L, MetricType.Counter))
 
     val metricLabels = new util.HashMap[String, String]()
     metricLabels.put("env", "prod")

@@ -24,13 +24,15 @@ import java.util.concurrent._
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.annotation.Nullable
 
-import scala.collection.JavaConverters.seqAsJavaListConverter
+import scala.collection.JavaConverters._
 import scala.concurrent.{Future, Promise}
 import scala.reflect.ClassTag
 import scala.util.{DynamicVariable, Failure, Success}
 import scala.util.control.NonFatal
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.client.MasterNotLeaderException
+import org.apache.celeborn.common.exception.{CelebornException, CelebornIOException, CelebornRuntimeException}
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.network.TransportContext
 import org.apache.celeborn.common.network.client._
@@ -289,7 +291,16 @@ class NettyRpcEnv(
         val rpcMessage = RpcOutboxMessage(
           message.serialize(this),
           onFailure,
-          (client, response) => onSuccess(deserialize[Any](client, response)))
+          (client, response) => {
+            try {
+              onSuccess(deserialize[Any](client, response))
+            } catch {
+              // The transport has already removed this request. Complete the promise here
+              // so a rejected reply cannot turn into a timeout or an I/O retry.
+              case e: InvalidClassException =>
+                onFailure(new CelebornException("Rejected RPC response", e))
+            }
+          })
         postToOutbox(message.receiver, rpcMessage)
         promise.future.failed.foreach {
           case _: TimeoutException => rpcMessage.onTimeout()
@@ -316,8 +327,27 @@ class NettyRpcEnv(
     promise.future.mapTo[T].recover(timeout.addMessageIfTimeout(address))(ThreadUtils.sameThread)
   }
 
-  private[celeborn] def serialize(content: Any): ByteBuffer = {
-    javaSerializerInstance.serialize(content)
+  private[celeborn] def serialize(content: Any): ByteBuffer = content match {
+    case failure @ RpcFailure(error) if NettyRpcEnv.isProtocolException(error) =>
+      // A Raft or protobuf cause must not make a leader redirect unreadable. Keep the
+      // existing RpcFailure wire format and replace only non-protocol nested exceptions.
+      val bytes = new ByteBufferOutputStream()
+      val out = new ObjectOutputStream(bytes) {
+        enableReplaceObject(true)
+
+        override protected def replaceObject(obj: AnyRef): AnyRef = obj match {
+          case cause: Throwable if !NettyRpcEnv.isProtocolException(cause) =>
+            new CelebornException(cause.getMessage)
+          case other => other
+        }
+      }
+      try {
+        out.writeObject(failure)
+      } finally {
+        out.close()
+      }
+      bytes.toByteBuffer
+    case _ => javaSerializerInstance.serialize(content)
   }
 
   /**
@@ -391,6 +421,60 @@ class NettyRpcEnv(
 }
 
 private[celeborn] object NettyRpcEnv extends Logging {
+  // JDK 8 writes an unmodifiable list and its serializable superclass for empty
+  // suppressed exceptions. Later JDKs must also be able to read that representation.
+  private val jdk8SuppressedList =
+    java.util.Collections.unmodifiableList(new java.util.LinkedList[Throwable]()).getClass
+
+  // V1 control messages carry protobuf bytes. Only endpoint lookup, simple replies and
+  // RpcFailure need other Java serialization descriptors. Keep array types exact as well.
+  private[netty] val rpcTypes: java.util.Map[String, Class[_]] = Seq[Class[_]](
+    classOf[TransportMessage],
+    classOf[SerdeVersion],
+    classOf[java.lang.Enum[_]],
+    classOf[Array[Byte]],
+    classOf[RpcEndpointVerifier.CheckExistence],
+    classOf[java.lang.Boolean],
+    classOf[java.lang.Integer],
+    classOf[Number],
+    classOf[String],
+    classOf[RpcFailure],
+    classOf[MasterNotLeaderException],
+    classOf[CelebornException],
+    classOf[CelebornIOException],
+    classOf[CelebornRuntimeException],
+    classOf[RpcTimeoutException],
+    classOf[RpcEndpointNotFoundException],
+    classOf[RpcEnvStoppedException],
+    classOf[OutboxStoppedException],
+    classOf[InterruptedException],
+    classOf[CancellationException],
+    classOf[CompletionException],
+    classOf[TimeoutException],
+    classOf[ExecutionException],
+    classOf[RejectedExecutionException],
+    classOf[IOException],
+    classOf[ObjectStreamException],
+    classOf[NotSerializableException],
+    classOf[IllegalArgumentException],
+    classOf[IllegalStateException],
+    classOf[UnsupportedOperationException],
+    classOf[SecurityException],
+    classOf[RuntimeException],
+    classOf[Exception],
+    classOf[StackOverflowError],
+    classOf[VirtualMachineError],
+    classOf[Error],
+    classOf[Throwable],
+    classOf[StackTraceElement],
+    classOf[Array[StackTraceElement]],
+    jdk8SuppressedList,
+    jdk8SuppressedList.getSuperclass,
+    java.util.Collections.emptyList[Throwable]().getClass,
+    classOf[java.util.ArrayList[_]]).map(cls => cls.getName -> cls).toMap[String, Class[_]].asJava
+
+  private def isProtocolException(error: Throwable): Boolean =
+    rpcTypes.get(error.getClass.getName) == error.getClass
 
   /**
    * When deserializing the [[NettyRpcEndpointRef]], it needs a reference to [[NettyRpcEnv]].
@@ -419,7 +503,7 @@ private[celeborn] class NettyRpcEnvFactory extends RpcEnvFactory with Logging {
     // Use JavaSerializerInstance in multiple threads is safe. However, if we plan to support
     // KryoSerializer in future, we have to use ThreadLocal to store SerializerInstance
     val javaSerializerInstance =
-      new JavaSerializer(celebornConf).newInstance().asInstanceOf[JavaSerializerInstance]
+      new JavaSerializer(celebornConf).newRpcInstance(NettyRpcEnv.rpcTypes)
     val nettyEnv = new NettyRpcEnv(config, javaSerializerInstance)
     val startNettyRpcEnv: Int => (NettyRpcEnv, Int) = { actualPort =>
       if (celebornConf.bindWildcardAddress) {
@@ -705,7 +789,12 @@ private[celeborn] class NettyRpcHandler(
     val addr = client.getChannel.remoteAddress().asInstanceOf[InetSocketAddress]
     if (addr != null) {
       val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
-      nettyEnv.removeOutbox(clientAddr)
+      // When a follower master rejected the registration bootstrap, the Outbox's connect task
+      // fails the pending messages with the MasterNotLeaderException, so the caller can follow
+      // the redirect instead of seeing OutboxStoppedException.
+      if (!client.isRejectedByFollower) {
+        nettyEnv.removeOutbox(clientAddr)
+      }
       dispatcher.postToAll(RemoteProcessDisconnected(clientAddr))
       val remoteEnvAddress = remoteAddresses.remove(clientAddr)
       // If the remove RpcEnv listens to some address, we should also  fire a

@@ -51,8 +51,37 @@ public interface IMetadataHandler {
       Map<String, Long> applicationFallbackCounts,
       long time,
       Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
       Map<String, String> clientMetricLabels,
       String requestId);
+
+  default void handleTerminalAppHeartbeat(
+      String appId,
+      long totalWritten,
+      long fileCount,
+      long shuffleCount,
+      long applicationCount,
+      Map<String, Long> shuffleFallbackCounts,
+      Map<String, Long> applicationFallbackCounts,
+      long time,
+      Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
+      Map<String, String> clientMetricLabels,
+      String requestId) {
+    handleAppHeartbeat(
+        appId,
+        totalWritten,
+        fileCount,
+        shuffleCount,
+        applicationCount,
+        shuffleFallbackCounts,
+        applicationFallbackCounts,
+        time,
+        clientGauges,
+        clientCounters,
+        clientMetricLabels,
+        requestId);
+  }
 
   void handleAppLost(String appId, String requestId);
 
@@ -62,7 +91,13 @@ public interface IMetadataHandler {
   void handleReviseLostShuffles(String appId, List<Integer> shuffles, String requestId);
 
   void handleWorkerLost(
-      String host, int rpcPort, int pushPort, int fetchPort, int replicatePort, String requestId);
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      String registrationId,
+      String requestId);
 
   void handleRemoveWorkersUnavailableInfo(List<WorkerInfo> unavailableWorkers, String requestId);
 
@@ -77,6 +112,7 @@ public interface IMetadataHandler {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId);
 
   void handleRegisterWorker(
@@ -89,6 +125,7 @@ public interface IMetadataHandler {
       String networkLocation,
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
+      String registrationId,
       String requestId);
 
   void handleReportWorkerUnavailable(List<WorkerInfo> failedNodes, String requestId);

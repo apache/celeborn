@@ -343,7 +343,7 @@ private[celeborn] class Worker(
   val registeredInMasterView = new AtomicBoolean(true)
 
   // Whether `initialize()` finished wiring up the push/fetch/replicate handlers and the
-  // controller endpoint. Registration alone is not enough to serve traffic, see the health check.
+  // controller endpoint.
   val initialized = new AtomicBoolean(false)
   val shuffleMapperAttempts: ConcurrentHashMap[String, AtomicIntegerArray] =
     JavaUtils.newConcurrentHashMap[String, AtomicIntegerArray]()
@@ -388,6 +388,9 @@ private[celeborn] class Worker(
       conf.workerCleanThreads)
   val asyncReplyPool: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-rpc-async-replier")
+  val deferredPartitionOperationPool: ThreadPoolExecutor = ThreadUtils.newDaemonCachedThreadPool(
+    "worker-deferred-partition-operation",
+    math.max(2, Runtime.getRuntime.availableProcessors()))
   var createWriterThreadPool: ThreadPoolExecutor = _
   val timer = new HashedWheelTimer(ThreadUtils.namedSingleThreadFactory("worker-timer"))
 
@@ -587,14 +590,25 @@ private[celeborn] class Worker(
         activeShuffleKeys,
         highWorkload,
         workerStatusManager.currentWorkerStatus,
-        workerStats),
+        workerStats,
+        registrationId = workerInfo.registrationId),
       classOf[HeartbeatFromWorkerResponse])
     handleHeartbeatResponse(response)
   }
 
   private[worker] def handleHeartbeatResponse(response: HeartbeatFromWorkerResponse): Unit = {
-    response.expiredShuffleKeys.asScala.foreach(shuffleKey => workerInfo.releaseSlots(shuffleKey))
-    cleanTaskQueue.put(response.expiredShuffleKeys)
+    if (response.registrationId.nonEmpty && response.registrationId != workerInfo.registrationId) {
+      return
+    }
+    if (!response.expiredShuffleKeys.isEmpty) {
+      // A Master being upgraded may still report legacy identifiers as expired.
+      val expired = new JHashSet[String](response.expiredShuffleKeys)
+      expired.removeIf(key => Utils.parseShuffleKeyForCleanup(key).isEmpty)
+      if (!expired.isEmpty) {
+        expired.asScala.foreach(workerInfo.releaseSlots)
+        cleanTaskQueue.put(expired)
+      }
+    }
 
     val workerEvent = response.workerEvent
     workerStatusManager.doTransition(workerEvent)
@@ -618,10 +632,25 @@ private[celeborn] class Worker(
     super.initialize()
     logInfo(s"Starting Worker $host:$pushPort:$fetchPort:$replicatePort" +
       s" with ${workerInfo.diskInfos} slots.")
-    registerWithMaster()
     scaleMetricCollector.foreach(_.init(new ScaleMetricCollectorContext(
       memoryManager,
       storageManager)))
+
+    if (conf.workerCreateWriterParallelEnabled) {
+      createWriterThreadPool =
+        ThreadUtils.newDaemonFixedThreadPool(
+          conf.workerCreateWriterParallelThreads,
+          "worker-writer-creator")
+    }
+
+    pushDataHandler.init(this)
+    replicateHandler.init(this)
+    fetchHandler.init(this)
+
+    controller.init(this)
+    rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
+    initialized.set(true)
+    registerWithMaster()
 
     // start heartbeat
     sendHeartbeatTask = forwardMessageScheduler.scheduleWithFixedDelay(
@@ -655,21 +684,6 @@ private[celeborn] class Worker(
         }
       }
     })
-
-    if (conf.workerCreateWriterParallelEnabled) {
-      createWriterThreadPool =
-        ThreadUtils.newDaemonFixedThreadPool(
-          conf.workerCreateWriterParallelThreads,
-          "worker-writer-creator")
-    }
-
-    pushDataHandler.init(this)
-    replicateHandler.init(this)
-    fetchHandler.init(this)
-
-    controller.init(this)
-    rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
-    initialized.set(true)
 
     logInfo("Worker started.")
     rpcEnv.awaitTermination()
@@ -706,6 +720,7 @@ private[celeborn] class Worker(
         }
         checkFastFailTask = null
       }
+      deferredPartitionOperationPool.shutdown()
       if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
         forwardMessageScheduler.shutdown()
         replicateThreadPool.shutdown()
@@ -752,6 +767,7 @@ private[celeborn] class Worker(
   }
 
   private def registerWithMaster(): Unit = {
+    workerInfo.registrationId = UUID.randomUUID().toString
     var registerTimeout = conf.registerWorkerTimeout
     val interval = 2000
     var exception: Throwable = null
@@ -771,7 +787,8 @@ private[celeborn] class Worker(
               // StorageManager have update the disk info.
               workerInfo.diskInfos.asScala.toMap,
               handleResourceConsumption().asScala.toMap,
-              MasterClient.genRequestId()),
+              MasterClient.genRequestId(),
+              workerInfo.registrationId),
             classOf[PbRegisterWorkerResponse])
         } catch {
           case throwable: Throwable =>
@@ -1050,8 +1067,6 @@ private[celeborn] class Worker(
   override def healthCheck(): HandleResponse = {
     val state = workerStatusManager.currentWorkerStatus.getState
     if (!initialized.get()) {
-      // The HTTP server starts and registration completes before the push/fetch handlers and the
-      // controller endpoint are set up, so a probe in that interval must not report healthy.
       (false, "worker is still initializing")
     } else if (!registered.get() || !registeredInMasterView.get()) {
       (false, "worker is not registered with master")
@@ -1141,6 +1156,8 @@ private[celeborn] class Worker(
     // make master remove this worker from excluded list.
     logInfo("Worker start to shutdown gracefully")
     workerStatusManager.transitionState(State.InGraceFul)
+    // Reject new writes before the master report, which can block on retries.
+    shutdown.set(true)
     try {
       masterClient.askSync(
         ReportWorkerUnavailable(List(workerInfo).asJava),
@@ -1151,7 +1168,6 @@ private[celeborn] class Worker(
           s"Fail report to master, need wait PartitionLocation auto release: \n$partitionLocationInfo",
           e)
     }
-    shutdown.set(true)
     val interval = conf.workerGracefulShutdownCheckSlotsFinishedInterval
     val timeout = conf.workerGracefulShutdownCheckSlotsFinishedTimeoutMs
     var waitTimes = 0
@@ -1193,8 +1209,9 @@ private[celeborn] class Worker(
     if (workerStatusManager.currentWorkerStatus.getState != State.InDecommission) {
       workerStatusManager.transitionState(State.InDecommission)
     }
-    sendWorkerDecommissionToMaster()
+    // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
+    sendWorkerDecommissionToMaster()
     val interval = conf.workerDecommissionCheckInterval
     val timeout = decommissionTimeoutMs
     var waitTimes = 0
@@ -1222,6 +1239,8 @@ private[celeborn] class Worker(
     // make master remove this worker from excluded list.
     logInfo("Worker start to exit immediately")
     workerStatusManager.transitionState(State.InExit)
+    // Reject new writes before the master report, which can block on retries.
+    shutdown.set(true)
     try {
       masterClient.askSync[PbWorkerLostResponse](
         WorkerLost(
@@ -1230,7 +1249,8 @@ private[celeborn] class Worker(
           pushPort,
           fetchPort,
           replicatePort,
-          MasterClient.genRequestId()),
+          MasterClient.genRequestId(),
+          workerInfo.registrationId),
         classOf[PbWorkerLostResponse])
     } catch {
       case e: Throwable =>
@@ -1238,7 +1258,6 @@ private[celeborn] class Worker(
           s"Fail report to master, need wait PartitionLocation auto release: \n$partitionLocationInfo",
           e)
     }
-    shutdown.set(true)
     workerStatusManager.transitionState(State.Exit)
   }
 

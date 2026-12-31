@@ -22,6 +22,8 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.FileChannel
 import java.util
 
+import scala.util.control.NonFatal
+
 import com.google.common.annotations.VisibleForTesting
 import com.google.protobuf.GeneratedMessageV3
 import io.netty.buffer.ByteBuf
@@ -32,7 +34,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo, MapFileMeta, ReduceFileMeta}
 import org.apache.celeborn.common.protocol.{PbPushDataHandShake, PbRegionFinish, PbRegionStart, PbSegmentStart, StorageInfo}
 import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.FileChannelUtils
+import org.apache.celeborn.common.util.Utils
 
 /**
  * It's the specific logic for reduce partition writer, map partition writer and map segment partition writer
@@ -89,6 +91,13 @@ trait PartitionMetaHandler {
   def afterClose(): Unit
 
   def getMapIdBitmap(): Option[RoaringBitmap]
+
+  /**
+   * Carries over metadata accumulated by the handler of a previous storage tier, so a file that is
+   * evicted to another tier keeps describing the data written before the eviction.
+   * @param previous the meta handler of the tier writer being evicted
+   */
+  def inheritFrom(previous: PartitionMetaHandler): Unit = {}
 }
 
 class MapPartitionMetaHandler(
@@ -185,7 +194,7 @@ class MapPartitionMetaHandler(
 
   private def createIndexFile(): FileChannel = {
     if (!diskFileInfo.isDFS) {
-      FileChannelUtils.createWritableFileChannel(diskFileInfo.getIndexPath)
+      LocalFileReservation.requireReservation(diskFileInfo).createIndexFile()
     } else {
       try {
         val hdfsPath = diskFileInfo.getDfsIndexPath
@@ -235,16 +244,27 @@ class MapPartitionMetaHandler(
       try {
         if (indexBuffer.hasRemaining) {
           // map partition synchronously writes file index
-          if (indexChannel != null) while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
-          else if (diskFileInfo.isDFS) {
-            val dfsStream = hadoopFs.append(diskFileInfo.getDfsIndexPath)
-            val indexBytes = new Array[Byte](indexBuffer.remaining)
-            indexBuffer.get(indexBytes)
-            dfsStream.write(indexBytes)
-            dfsStream.close()
+          if (indexChannel != null) {
+            LocalFileReservation.requireReservation(diskFileInfo).writeIndex {
+              while (indexBuffer.hasRemaining) indexChannel.write(indexBuffer)
+            }
+          } else if (diskFileInfo.isDFS) {
+            Utils.tryWithResources(hadoopFs.append(diskFileInfo.getDfsIndexPath)) { dfsStream =>
+              val indexBytes = new Array[Byte](indexBuffer.remaining)
+              indexBuffer.get(indexBytes)
+              dfsStream.write(indexBytes)
+            }
           }
         }
         indexBuffer.clear
+      } catch {
+        case NonFatal(error) =>
+          val failure = error match {
+            case e: IOException => e
+            case _ => new IOException(s"Failed to write index ${diskFileInfo.getIndexPath}", error)
+          }
+          notifier.exception.compareAndSet(null, failure)
+          throw error
       } finally logger.debug(
         s"flushIndex end:${diskFileInfo.getIndexPath}, " +
           s"cost:${System.currentTimeMillis - startTime}")
@@ -319,12 +339,8 @@ class MapPartitionMetaHandler(
   }
 
   override def beforeDestroy(): Unit = {
-    try if (indexChannel != null) indexChannel.close()
-    catch {
-      case e: IOException =>
-        logger.warn(
-          s"Close channel failed for file ${diskFileInfo.getIndexPath} caused by {}.",
-          e.getMessage)
+    if (indexChannel != null) {
+      LocalFileReservation.requireReservation(diskFileInfo).closeIndexFile(indexChannel)
     }
   }
 
@@ -377,6 +393,12 @@ class ReducePartitionMetaHandler(val rangeReadFilter: Boolean, val fileInfo: Fil
     mapIdBitMap
   }
 
+  override def inheritFrom(previous: PartitionMetaHandler): Unit = {
+    for (bitmap <- mapIdBitMap; previousBitmap <- previous.getMapIdBitmap()) {
+      bitmap.or(previousBitmap)
+    }
+  }
+
   override def beforeDestroy(): Unit = {}
 
   override def handleEvent(message: GeneratedMessageV3): Unit = {
@@ -384,7 +406,9 @@ class ReducePartitionMetaHandler(val rangeReadFilter: Boolean, val fileInfo: Fil
   }
 }
 
-class SegmentMapPartitionMetaHandler(diskFileInfo: DiskFileInfo, notifier: FlushNotifier)
+class SegmentMapPartitionMetaHandler(
+    diskFileInfo: DiskFileInfo,
+    notifier: FlushNotifier)
   extends MapPartitionMetaHandler(diskFileInfo, notifier) {
 
   @VisibleForTesting

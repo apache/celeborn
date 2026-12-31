@@ -22,6 +22,7 @@ import java.util.function.Supplier;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.flink.shaded.netty4.io.netty.buffer.CompositeByteBuf;
 import org.apache.flink.shaded.netty4.io.netty.buffer.Unpooled;
@@ -73,6 +74,11 @@ public class TransportFrameDecoderWithBufferSupplier extends ChannelInboundHandl
     this.bufferSizeBytes = bufferSizeBytes;
   }
 
+  @VisibleForTesting
+  int metadataBufferCapacity() {
+    return msgBuf.capacity();
+  }
+
   private int copyByteBuf(io.netty.buffer.ByteBuf source, ByteBuf target, int targetSize) {
     int bytes = Math.min(source.readableBytes(), targetSize - target.readableBytes());
     target.writeBytes(source.readSlice(bytes).nioBuffer());
@@ -83,14 +89,13 @@ public class TransportFrameDecoderWithBufferSupplier extends ChannelInboundHandl
     copyByteBuf(buf, headerBuf, HEADER_SIZE);
     if (!headerBuf.isWritable()) {
       msgSize = headerBuf.readInt();
-      if (msgBuf.capacity() < msgSize) {
-        msgBuf.capacity(msgSize);
-      }
-      msgBuf.clear();
       curType = Message.Type.decode(headerBuf.nioBuffer());
       // type byte is read
       headerBuf.readByte();
       bodySize = headerBuf.readInt();
+      FrameDecoder.validateFrameSize(msgSize, bodySize);
+      // writeBytes grows this buffer as metadata arrives.
+      msgBuf.clear();
       if (bufferSizeBytes != DISABLE_LARGE_BUFFER_SPLIT_SIZE && bodySize > bufferSizeBytes) {
         // if the message body size is larger than bufferSizeBytes, we need to split it into two
         // parts: celeborn header and data buffer

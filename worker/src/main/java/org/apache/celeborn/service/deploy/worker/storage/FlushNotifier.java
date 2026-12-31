@@ -18,12 +18,56 @@
 package org.apache.celeborn.service.deploy.worker.storage;
 
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class FlushNotifier {
   final AtomicInteger numPendingFlushes = new AtomicInteger();
   final AtomicReference<IOException> exception = new AtomicReference<>();
+
+  // Shared across tiers so slot destruction cannot miss a memory-to-disk handoff.
+  private int fileOperations;
+  private boolean slotDestroying;
+  private CompletableFuture<Void> completion;
+
+  synchronized CompletableFuture<Void> prepareForSlotDestroy() {
+    slotDestroying = true;
+    return pendingFileIO();
+  }
+
+  synchronized CompletableFuture<Void> pendingFileIO() {
+    if (fileOperations == 0) {
+      return null;
+    }
+    if (completion == null) {
+      completion = new CompletableFuture<>();
+    }
+    return completion;
+  }
+
+  synchronized boolean tryBeginFileIO() {
+    // An admitted eviction or close may open its channel during the final flush.
+    if (slotDestroying && fileOperations == 0) {
+      return false;
+    }
+    fileOperations++;
+    return true;
+  }
+
+  void endFileIO() {
+    CompletableFuture<Void> done;
+    synchronized (this) {
+      if (--fileOperations != 0) {
+        return;
+      }
+      done = completion;
+      completion = null;
+    }
+    if (done != null) {
+      done.complete(null);
+    }
+  }
 
   void setException(IOException e) {
     exception.set(e);

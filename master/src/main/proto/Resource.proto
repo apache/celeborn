@@ -134,6 +134,7 @@ message AppHeartbeatRequest {
   map<string, int64> applicationFallbackCounts = 9;
   map<string, int64> clientGauges = 10;
   map<string, string> clientMetricLabels = 11;
+  map<string, int64> clientCounters = 12;
 }
 
 message AppLostRequest {
@@ -151,6 +152,8 @@ message WorkerLostRequest {
   int32 pushPort = 3;
   int32 fetchPort = 4 ;
   int32 replicatePort = 5;
+  reserved 6; // Ratis reads field 6 as PbWorkerAddress.internalPort.
+  string registrationId = 7;
 }
 
 message WorkerHeartbeatRequest {
@@ -165,6 +168,7 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message WorkerStatus {
@@ -192,6 +196,7 @@ message RegisterWorkerRequest {
   map<string, ResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   optional string networkLocation = 9;
+  string registrationId = 10;
 }
 
 message ReportWorkerUnavailableRequest {

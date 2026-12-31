@@ -167,6 +167,11 @@ public class TransportClientFactory implements Closeable {
           Thread.currentThread().interrupt();
           throw interruptedException;
         }
+        if (Throwables.getCausalChain(e).stream()
+            .anyMatch(MasterNotLeaderException.class::isInstance)) {
+          // A follower's redirect does not change on retry; fail now so the caller follows it.
+          throw e;
+        }
         numTries++;
         logger.warn(
             "Retry create client, times {}/{} with error: {}",
@@ -394,6 +399,10 @@ public class TransportClientFactory implements Closeable {
               "Attempted to register with a Master that is not the leader after {}: {}",
               Utils.nanoDurationToString(bootstrapTime),
               message);
+          if (processed instanceof MasterNotLeaderException) {
+            // channelInactive must not stop the Outbox: its connect task reports this redirect.
+            client.setRejectedByFollower();
+          }
         } else {
           logger.error(
               "Exception while bootstrapping client after {}",

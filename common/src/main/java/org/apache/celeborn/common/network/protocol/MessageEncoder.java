@@ -22,6 +22,7 @@ import java.util.List;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.FileRegion;
 import io.netty.handler.codec.MessageToMessageEncoder;
 import org.slf4j.Logger;
@@ -44,6 +45,12 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
   public AbstractSource source;
 
   private MessageEncoder() {}
+
+  @Override
+  public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+      throws Exception {
+    super.write(ctx, OutboundPush.unwrap(msg), promise);
+  }
 
   /**
    * * Encodes a Message by invoking its encode() method. For non-data messages, we will add one

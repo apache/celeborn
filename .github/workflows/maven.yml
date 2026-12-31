@@ -9,6 +9,7 @@ on:
       - main
       - branch-*
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches:
       - main
       - branch-*
@@ -21,6 +22,7 @@ jobs:
   # Source distributions have no .git directory; verify they still build via
   # the revisionOnScmFailure fallback.
   source-archive:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v4
@@ -41,6 +43,7 @@ jobs:
           common/target/generated-sources/java-templates/org/apache/celeborn/ProjectConstants.java
 
   service:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -80,6 +83,7 @@ jobs:
       uses: codecov/codecov-action@v3
 
   spark3:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -137,7 +141,7 @@ jobs:
         SPARK_BINARY_VERSION=${{ matrix.spark }}
         SPARK_MAJOR_VERSION=${SPARK_BINARY_VERSION%%.*}
         # enable AWS profile to run end-to-end tests with S3 storage
-        PROFILES="-Pgoogle-mirror,aws,spark-${{ matrix.spark }}"
+        PROFILES="-Pgoogle-mirror,aws,azure,spark-${{ matrix.spark }}"
         TEST_MODULES="client-spark/common,client-spark/spark-${SPARK_MAJOR_VERSION},client-spark/spark-${SPARK_MAJOR_VERSION}-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
         build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
         build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
@@ -151,6 +155,7 @@ jobs:
           **/target/unit-tests.log
 
   spark4:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -183,7 +188,7 @@ jobs:
           SPARK_BINARY_VERSION=${{ matrix.spark }}
           SPARK_MAJOR_VERSION=${SPARK_BINARY_VERSION%%.*}
           # enable AWS profile to run end-to-end tests with S3 storage
-          PROFILES="-Pgoogle-mirror,aws,spark-${{ matrix.spark }}"
+          PROFILES="-Pgoogle-mirror,aws,azure,spark-${{ matrix.spark }}"
           TEST_MODULES="client-spark/common,client-spark/spark-3,client-spark/spark-3-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
@@ -197,6 +202,7 @@ jobs:
             **/target/unit-tests.log
 
   flink1:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -239,6 +245,7 @@ jobs:
             **/target/unit-tests.log
 
   flink2:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -282,6 +289,7 @@ jobs:
             **/target/unit-tests.log
 
   mr:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false

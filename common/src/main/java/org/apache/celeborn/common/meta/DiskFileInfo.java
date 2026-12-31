@@ -39,6 +39,16 @@ public class DiskFileInfo extends FileInfo {
   private static final Logger logger = LoggerFactory.getLogger(DiskFileInfo.class);
   private final String filePath;
   private final StorageInfo.Type storageType;
+  // Set before publishing a local reservation or a validated recovery entry. Never read from disk.
+  private transient java.nio.file.Path localStorageRoot;
+
+  public java.nio.file.Path getLocalStorageRoot() {
+    return localStorageRoot;
+  }
+
+  public void setLocalStorageRoot(java.nio.file.Path root) {
+    localStorageRoot = root;
+  }
 
   public DiskFileInfo(
       UserIdentifier userIdentifier,

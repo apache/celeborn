@@ -20,12 +20,13 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{File, FileInputStream}
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.util.concurrent.locks.StampedLock
 
 import io.netty.buffer.{ByteBuf, UnpooledByteBufAllocator}
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DiskFileInfo, MapFileMeta, ReduceFileMeta}
+import org.apache.celeborn.common.meta.{DiskFileInfo, DiskInfo, MapFileMeta, ReduceFileMeta}
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.unsafe.Platform
 import org.apache.celeborn.service.deploy.worker.storage.WriterUtils.{generateFlinkFormatData, generateSparkFormatData}
@@ -35,17 +36,20 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
   test("test map partition meta handler") {
     val byteBufAllocator = UnpooledByteBufAllocator.DEFAULT
 
-    val tmpFilePath = Files.createTempFile("abc", "def")
+    val tmpFilePath = Files.createTempDirectory("map-meta").resolve("data")
     val fileMeta = new MapFileMeta()
     val notifier = new FlushNotifier()
-    val diskFileInfo = new DiskFileInfo(
+    val diskFileInfo = new LocalFileReservation(
       UserIdentifier.apply("`a`.`b`"),
       true,
       fileMeta,
       tmpFilePath.toString,
-      StorageInfo.Type.HDD)
+      new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
+      tmpFilePath.getParent.toFile,
+      new LocalFileReservation.Shuffle(new StampedLock()))
 
-    val mapMetaHandler = new MapPartitionMetaHandler(diskFileInfo, notifier)
+    val mapMetaHandler =
+      new MapPartitionMetaHandler(diskFileInfo, notifier)
     val pbPushDataHandShake =
       PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build()
     mapMetaHandler.handleEvent(pbPushDataHandShake)
@@ -145,17 +149,20 @@ class PartitionMetaHandlerSuite extends CelebornFunSuite with MockitoHelper {
   test("test map segment partition meta handler") {
     val byteBufAllocator = UnpooledByteBufAllocator.DEFAULT
 
-    val tmpFilePath = Files.createTempFile("abc", "def")
+    val tmpFilePath = Files.createTempDirectory("map-meta").resolve("data")
     val fileMeta = new MapFileMeta()
     val notifier = new FlushNotifier()
-    val diskFileInfo = new DiskFileInfo(
+    val diskFileInfo = new LocalFileReservation(
       UserIdentifier.apply("`a`.`b`"),
       true,
       fileMeta,
       tmpFilePath.toString,
-      StorageInfo.Type.HDD)
+      new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
+      tmpFilePath.getParent.toFile,
+      new LocalFileReservation.Shuffle(new StampedLock()))
 
-    val mapMetaHandler = new SegmentMapPartitionMetaHandler(diskFileInfo, notifier)
+    val mapMetaHandler =
+      new SegmentMapPartitionMetaHandler(diskFileInfo, notifier)
     val pbPushDataHandShake =
       PbPushDataHandShake.newBuilder().setNumPartitions(10).setBufferSize(1024).build()
     mapMetaHandler.handleEvent(pbPushDataHandShake)

@@ -22,13 +22,17 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.InputStream;
 import java.util.Random;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.stream.ChunkedStream;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import org.junit.Test;
 
 import org.apache.celeborn.common.network.buffer.ManagedBuffer;
@@ -143,6 +147,21 @@ public class EncryptedMessageWithHeaderSuiteJ {
     assertEquals(1, header.refCnt());
     headerResult.release();
     assertEquals(0, header.refCnt());
+  }
+
+  @Test
+  public void testChunkedStreamShorterThanBodyLength() {
+    EmbeddedChannel channel = new EmbeddedChannel(new ChunkedWriteHandler());
+    ChunkedStream body = new ChunkedStream(new ByteArrayInputStream(new byte[4]));
+    ByteBuf source = Unpooled.buffer(1);
+    ChannelFuture future =
+        channel.writeAndFlush(
+            new EncryptedMessageWithHeader(
+                new NettyManagedBuffer(source), Unpooled.copyLong(42), body, 10));
+    assertTrue(future.cause() instanceof EOFException);
+    assertEquals("ChunkedStream ended after 4 of 10 body bytes", future.cause().getMessage());
+    assertEquals(0, source.refCnt());
+    channel.finishAndReleaseAll();
   }
 
   // Tests the case where the body is a ByteBuf and that we manage the refcounts of the

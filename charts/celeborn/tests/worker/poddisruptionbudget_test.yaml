@@ -1,0 +1,129 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+suite: Test Celeborn worker pod disruption budget
+
+templates:
+  - worker/poddisruptionbudget.yaml
+
+release:
+  name: celeborn
+  namespace: celeborn
+
+tests:
+  - it: Should not create a worker pod disruption budget by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should not fail when worker.podDisruptionBudget is unset
+    set:
+      worker:
+        podDisruptionBudget: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Should render a single worker budget when worker.zoneAwareReplication is unset
+    set:
+      worker:
+        zoneAwareReplication: null
+        podDisruptionBudget:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - containsDocument:
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          name: celeborn-worker-pdb
+          namespace: celeborn
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+
+  - it: Should create a worker pod disruption budget with maxUnavailable 1 when enabled
+    set:
+      worker:
+        podDisruptionBudget:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - containsDocument:
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          name: celeborn-worker-pdb
+          namespace: celeborn
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - notExists:
+          path: spec.minAvailable
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: celeborn
+            app.kubernetes.io/instance: celeborn
+            app.kubernetes.io/role: worker
+
+  - it: Should prefer minAvailable over maxUnavailable
+    set:
+      worker:
+        podDisruptionBudget:
+          enabled: true
+          minAvailable: 80%
+    asserts:
+      - equal:
+          path: spec.minAvailable
+          value: 80%
+      - notExists:
+          path: spec.maxUnavailable
+
+  - it: Should create one budget per zone statefulset
+    set:
+      worker:
+        zoneAwareReplication:
+          enabled: true
+          zones:
+            - name: us-east-1a
+            - name: us-east-1b
+        podDisruptionBudget:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: celeborn-worker-us-east-1a-pdb
+        documentIndex: 0
+      - equal:
+          path: spec.selector.matchLabels["celeborn.apache.org/zone"]
+          value: us-east-1a
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: celeborn-worker-us-east-1b-pdb
+        documentIndex: 1
+      - equal:
+          path: spec.selector.matchLabels["celeborn.apache.org/zone"]
+          value: us-east-1b
+        documentIndex: 1
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+        documentIndex: 1

@@ -131,6 +131,44 @@ its identity, so:
 
 Treat it as a maintenance-window change rather than a rolling update.
 
+## Pod disruption budgets
+
+Upgrading a node pool drains its nodes, and without a PodDisruptionBudget Kubernetes may evict
+several workers at once - or two of three masters, which loses the Raft quorum and stops the
+cluster until they come back. `master.podDisruptionBudget.enabled` and
+`worker.podDisruptionBudget.enabled` add a `policy/v1` PodDisruptionBudget for the master
+statefulset and for each worker statefulset, so an eviction that would take more pods down than
+the budget allows waits until a replacement pod is Ready.
+
+Each budget takes `minAvailable` or `maxUnavailable`. `minAvailable` wins when it is set;
+otherwise the budget uses `maxUnavailable`, which defaults to 1.
+
+Kubernetes counts a pod toward a disruption budget as soon as its `Ready` condition is true, and
+the chart leaves readiness probes disabled by default. Without a readiness probe, a restarted
+worker counts as healthy while Celeborn is still initializing or registering with the master,
+and a restarted master counts as healthy before its RPC and Ratis process is serving, so a
+second drain can start too early. On a Celeborn image that serves `/healthz`, pair the budgets
+with `master.readinessProbe` and `worker.readinessProbe` (see
+[Health probes](#health-probes)). Enabling `master.readinessProbe` with more than one master
+requires `master.podManagementPolicy: Parallel`, which is immutable on an existing statefulset -
+see [Readiness and pod management policy](#readiness-and-pod-management-policy).
+
+With zone-aware replication, every zone's worker statefulset gets its own independent budget, so
+with the default `maxUnavailable: 1` one worker per zone can be evicted at the same time (and a
+single-worker zone can lose its only worker). Because a shuffle partition's primary and replica
+can live on two of those workers in different zones, concurrent drains across zones can remove
+both copies while applications are still reading them, causing shuffle fetch failures and stage
+recomputation. When live shuffle data must survive maintenance, either serialize node drains one
+zone at a time or use the worker decommission path (`worker.drain.enabled` with
+`worker.drain.alwaysDecommission: true`, or decommissioning workers before draining - see
+[Draining a worker before it is removed](#draining-a-worker-before-it-is-removed)).
+
+A budget only applies to evictions. Deleting a pod, a rolling update and a scale-in from
+`worker.autoscaling` do not go through it. It also holds a node drain for as long as the evicted
+worker takes to come back: with `worker.drain.alwaysDecommission` that is the whole drain, so a
+node upgrade can wait up to `celeborn.worker.decommission.forceExitTimeout` per worker, and
+upgrade tooling with a shorter drain timeout may give up or force the eviction.
+
 ## Draining a worker before it is removed
 
 Deleting a worker pod - by scaling in, rolling out, or draining its node - reaches Celeborn as
@@ -391,6 +429,24 @@ KEDA has settled, or pass `--set worker.replicas=<current>` when upgrading.
 For a continuous-delivery tool, tell it to ignore the field - in Argo CD, `ignoreDifferences`
 on `/spec/replicas` for the worker statefulsets, with `RespectIgnoreDifferences=true`.
 
+### Scaled-in workers keep their volumes
+
+A statefulset keeps the PVCs of a pod it scales in, by Kubernetes default. With PVC-backed
+worker storage (`worker.volumeClaimTemplates`), every scale-in leaves that worker's volumes
+behind, still billed and holding expired shuffle data, until someone deletes them. Set
+`worker.persistentVolumeClaimRetentionPolicy` to have Kubernetes delete them on scale-in while
+keeping them when the statefulset itself is deleted:
+
+```yaml
+worker:
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: Delete
+    whenDeleted: Retain
+```
+
+A rolling restart is not a scale-in, so a restarted worker still finds its volumes. Empty, the
+default, leaves the Kubernetes default (`Retain` for both).
+
 ## Health probes
 
 Both the master and the worker serve `GET /healthz` on their HTTP port, returning `200` when the
@@ -522,6 +578,83 @@ serviceAccount:
   `celeborn.storage.availableTypes`, `celeborn.storage.s3.dir` and
   `celeborn.storage.s3.endpoint.region` (for Spark, with the `spark.` prefix). Its executors
   read S3 partitions directly, so they need read access as well.
+
+## ADLS Gen2 storage
+
+The `adls` values make Azure Data Lake Storage Gen2 a storage tier of the cluster. ADLS Gen2 goes
+through the Hadoop ABFS connector, so Celeborn treats it as the `HDFS` storage type with an
+`abfss://` directory. The image needs `hadoop-azure`: official releases built with `-Pazure`
+(starting with `1.0.0`) include it, or you can use a custom image built with `-Pazure`. The
+chart's default image (`apache/celeborn:0.7.0`) predates `-Pazure` packaging, so set `image.tag`
+(and `image.repository` if using a custom build) explicitly.
+
+```yaml
+image:
+  # Use an official release built with -Pazure (1.0.0 or later) or a custom -Pazure image.
+  # The chart's default image (apache/celeborn:0.7.0) does not include hadoop-azure.
+  repository: apache/celeborn
+  tag: <1.0.0-or-custom-tag>
+
+adls:
+  enabled: true
+  dir: abfss://<container>@<account>.dfs.core.windows.net/celeborn
+  auth:
+    type: managedIdentity
+    managedIdentity:
+      tenantId: <Azure tenant ID>
+      clientId: <client ID of the managed identity>
+```
+
+The chart sets `celeborn.storage.hdfs.dir`, adds `HDFS` to `celeborn.storage.availableTypes`
+(keeping the types already configured, `HDD` by default), and renders the authentication settings
+for the storage account hostname in `adls.dir` (both standard `<account>.dfs.core.*` and Azure DNS
+zone `<account>.z<N>.dfs.storage.azure.net` endpoints). It fails to render when `adls.dir` is not
+a valid ADLS Gen2 `dfs` URI or container name. The storage account must have hierarchical
+namespace enabled, and the identity needs the `Storage Blob Data Contributor` role on the
+container.
+
+Because ADLS Gen2 shares `StorageInfo.Type.HDFS` and `celeborn.storage.hdfs.dir` with HDFS, a
+cluster cannot run HDFS and ADLS Gen2 as separate tiers at the same time. If
+`celeborn.storage.hdfs.dir` is already set in `celeborn` to a different URI, the chart fails to
+render rather than silently replacing it. Switching an existing cluster from HDFS (or another
+`celeborn.storage.hdfs.dir`) to ADLS Gen2 requires an idle cluster with no in-flight shuffles
+referencing old HDFS locations, matching client configuration (see below), and removing or
+updating the existing `celeborn.storage.hdfs.dir` in `celeborn` before enabling `adls`.
+
+Two authentication types are supported, and neither puts a secret in the ConfigMap:
+
+- `managedIdentity` uses hadoop-azure's `MsiTokenProvider`, which gets tokens from the instance
+  metadata endpoint, so the identity must be assigned to the nodes the pods run on. On the
+  bundled Hadoop 3.3.6, `MsiTokenProvider` requires both `adls.auth.managedIdentity.tenantId` and
+  `adls.auth.managedIdentity.clientId` (even when using a system-assigned identity, where
+  `clientId` is that identity's client/application ID), rendered as account-scoped
+  `fs.azure.account.oauth2.msi.tenant.<host>` and `fs.azure.account.oauth2.client.id.<host>`.
+  Kubernetes workload identity needs hadoop-azure's `WorkloadIdentityTokenProvider`, which is not
+  in the Hadoop version Celeborn ships.
+- `credentialProvider` sets `fs.azure.account.auth.type.<host>=SharedKey` and ensures
+  `adls.auth.credentialProvider.path` is present in `hadoop.security.credential.provider.path`
+  (preserving any preexisting ordered comma-separated provider chain and appending only missing
+  entries without duplicates). Store the account key in a Hadoop credential store
+  (`hadoop credential create fs.azure.account.key.<host> -provider <path>`), and mount it into
+  masters and workers with `master.volumes`/`master.volumeMounts` and
+  `worker.volumes`/`worker.volumeMounts`.
+
+The chart refuses `celeborn.hadoop.fs.azure.account.key` and
+`celeborn.hadoop.fs.azure.account.key.*` in `celeborn` while `adls` is enabled, because the
+default redaction rules do not mask them.
+
+Spark jobs read shuffle files from ADLS directly, and executors only initialize the HDFS/ABFS
+`FileSystem` when `spark.celeborn.storage.hdfs.dir` is configured. Configure the Spark application
+with `hadoop-azure` on the classpath, `spark.celeborn.storage.availableTypes` including `HDFS`,
+`spark.celeborn.storage.hdfs.dir` set to the same `abfss://` URI as `adls.dir`, and matching
+`spark.celeborn.hadoop.fs.azure.*` authentication settings. When using `credentialProvider`, also
+set `spark.celeborn.hadoop.hadoop.security.credential.provider.path` and make the credential store
+available at that path in the Spark executors (for example by mounting the store via the executor
+pod template or a Kubernetes Secret volume). See the ADLS Gen2 example under
+[Spark Configuration](../../README.md#spark-configuration) in the main README for the full client
+properties. Each append to ADLS is a network round trip, so raise
+`celeborn.worker.flusher.hdfs.threads` and `celeborn.worker.flusher.hdfs.buffer.size` in
+`celeborn` well above their defaults; see the [main README](../../README.md) for details.
 
 ## Documentation
 
