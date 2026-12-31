@@ -103,7 +103,9 @@ class RelocatedFileReadSuite extends MemorySparkTestBase {
     assert(fileInfos.forall(_.isInstanceOf[MemoryFileInfo]))
     workerInfos.keys.head.storageManager.saveAllMemoryStorageFileInfosToDB()
     assert(fileInfos.forall {
-      case info: DiskFileInfo => movedTo.contains(info.getStorageType)
+      // Only a file on DFS is out of reach for a client that cannot follow it.
+      case info: DiskFileInfo =>
+        movedTo.contains(info.getStorageType) && info.isRelocated == info.isDFS
       case _ => false
     })
 

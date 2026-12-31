@@ -264,7 +264,14 @@ class FetchHandler(
       // The sorter returns a file info that is always labelled HDD, so take the type from the
       // original one.
       val dfsStorageType = fileInfo match {
-        case info: DiskFileInfo if info.isDFS => Some(info.getStorageType)
+        case info: DiskFileInfo if info.isDFS =>
+          if (info.isRelocated && !followRelocation) {
+            // This client goes by the storage type recorded at commit. It would get no chunks and
+            // take the partition for an empty one.
+            throw new IOException(s"The file moved to ${info.getStorageType} after it was " +
+              "committed, and this client cannot follow it. Upgrade the Celeborn client.")
+          }
+          Some(info.getStorageType)
         case _ => None
       }
       val streamId = chunkStreamManager.nextStreamId()

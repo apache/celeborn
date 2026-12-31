@@ -541,6 +541,48 @@ public class FetchHandlerSuiteJ {
   }
 
   @Test
+  public void testRelocatedFileIsRefusedWithoutFollowRelocation() throws IOException {
+    for (StorageInfo.Type type : DFS_ROOTS.keySet()) {
+      DiskFileInfo info = prepareDfsFile(type);
+      info.setRelocated(true);
+      FetchHandler handler = mockFetchHandler(info);
+      EmbeddedChannel channel = new EmbeddedChannel();
+      TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+      try {
+        for (boolean batch : new boolean[] {false, true}) {
+          for (int endIndex : new int[] {30, Integer.MAX_VALUE}) {
+            IOException e =
+                assertThrows(
+                    IOException.class,
+                    () -> openStream(client, handler, 0, endIndex, batch, false, false));
+            assertTrue(e.getMessage(), e.getMessage().contains("moved to " + type));
+            assertTrue(e.getMessage(), e.getMessage().contains("Upgrade the Celeborn client"));
+          }
+        }
+        handler.receive(
+            client,
+            new RpcRequest(
+                dummyRequestId,
+                new NioManagedBuffer(
+                    new OpenStream(shuffleKey, fileName, 0, Integer.MAX_VALUE).toByteBuffer())),
+            createRpcResponseCallback(channel));
+        assertTrue(channel.readOutbound() instanceof RpcFailure);
+        // A refused client leaves no stream behind that would keep the file.
+        assertTrue(info.isStreamsEmpty());
+        assertEquals(0, handler.chunkStreamManager().getStreamsCount());
+
+        PbStreamHandler followed =
+            openStream(client, handler, 0, Integer.MAX_VALUE, false, false, true);
+        assertEquals(info.getFilePath(), followed.getFullPath());
+      } finally {
+        handler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+        channel.finishAndReleaseAll();
+        info.deleteAllFiles(dfs);
+      }
+    }
+  }
+
+  @Test
   public void testDfsReplyIsUnchangedWithoutFollowRelocation() throws IOException {
     for (StorageInfo.Type type : DFS_ROOTS.keySet()) {
       for (boolean batch : new boolean[] {false, true}) {
@@ -674,15 +716,21 @@ public class FetchHandlerSuiteJ {
         client,
         new RpcRequest(dummyRequestId, new NioManagedBuffer(request.toByteBuffer())),
         createRpcResponseCallback(client.getChannel()));
-    RpcResponse result = ((EmbeddedChannel) client.getChannel()).readOutbound();
-    TransportMessage response = TransportMessage.fromByteBuffer(result.body().nioByteBuffer());
+    Object result = ((EmbeddedChannel) client.getChannel()).readOutbound();
+    if (result instanceof RpcFailure) {
+      throw new IOException(((RpcFailure) result).errorString);
+    }
+    TransportMessage response =
+        TransportMessage.fromByteBuffer(((RpcResponse) result).body().nioByteBuffer());
     if (!batch) {
       return response.getParsedPayload();
     }
     PbOpenStreamListResponse list = response.getParsedPayload();
     assertEquals(1, list.getStreamHandlerOptCount());
     PbStreamHandlerOpt handlerOpt = list.getStreamHandlerOpt(0);
-    assertEquals(handlerOpt.getErrorMsg(), StatusCode.SUCCESS.getValue(), handlerOpt.getStatus());
+    if (handlerOpt.getStatus() != StatusCode.SUCCESS.getValue()) {
+      throw new IOException(handlerOpt.getErrorMsg());
+    }
     return handlerOpt.getStreamHandler();
   }
 

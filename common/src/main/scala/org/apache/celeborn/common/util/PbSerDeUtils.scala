@@ -131,13 +131,15 @@ object PbSerDeUtils {
     } else {
       storageType = StorageInfo.typesMap.get(pbFileInfo.getStorageType)
     }
-    new DiskFileInfo(
+    val fileInfo = new DiskFileInfo(
       userIdentifier,
       pbFileInfo.getPartitionSplitEnabled,
       meta,
       pbFileInfo.getFilePath,
       storageType,
       pbFileInfo.getBytesFlushed)
+    fileInfo.setRelocated(pbFileInfo.getRelocated)
+    fileInfo
   }
 
   private def fromPbSegmentIndexList(
@@ -160,6 +162,7 @@ object PbSerDeUtils {
       .setBytesFlushed(fileInfo.getFileLength)
       .setPartitionSplitEnabled(fileInfo.isPartitionSplitEnabled)
       .setStorageType(fileInfo.getStorageType.getValue)
+      .setRelocated(fileInfo.isRelocated)
     if (fileInfo.getFileMeta.isInstanceOf[MapFileMeta]) {
       val mapFileMeta = fileInfo.getFileMeta.asInstanceOf[MapFileMeta]
       builder.setPartitionType(PartitionType.MAP.getValue)

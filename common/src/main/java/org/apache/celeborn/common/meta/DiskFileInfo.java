@@ -41,6 +41,8 @@ public class DiskFileInfo extends FileInfo {
   private final StorageInfo.Type storageType;
   // Set before publishing a local reservation or a validated recovery entry. Never read from disk.
   private transient java.nio.file.Path localStorageRoot;
+  // Whether the file moved to DFS after it was committed, so clients recorded another storage type.
+  private volatile boolean relocated = false;
 
   public java.nio.file.Path getLocalStorageRoot() {
     return localStorageRoot;
@@ -176,6 +178,14 @@ public class DiskFileInfo extends FileInfo {
     return storageType == StorageInfo.Type.HDFS
         || storageType == StorageInfo.Type.S3
         || storageType == StorageInfo.Type.OSS;
+  }
+
+  public boolean isRelocated() {
+    return relocated;
+  }
+
+  public void setRelocated(boolean relocated) {
+    this.relocated = relocated;
   }
 
   public StorageInfo.Type getStorageType() {
