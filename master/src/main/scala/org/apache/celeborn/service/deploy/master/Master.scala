@@ -202,6 +202,8 @@ private[celeborn] class Master(
   private var checkForUnavailableWorkerTimeOutTask: ScheduledFuture[_] = _
   private var checkForDFSRemnantDirsTimeOutTask: ScheduledFuture[_] = _
   private val nonEagerHandler = ThreadUtils.newDaemonCachedThreadPool("master-noneager-handler", 64)
+  // Separate, so that requests do not wait behind deletes when DFS does not respond.
+  private val dfsCleaner = ThreadUtils.newDaemonCachedThreadPool("master-dfs-cleaner", 64)
 
   // Config constants
   private val workerHeartbeatTimeoutMs = conf.workerHeartbeatTimeout
@@ -1332,11 +1334,16 @@ private[celeborn] class Master(
         statusSystem.handleAppLost(appId, requestId)
         quotaManager.handleAppLost(appId)
         logInfo(s"Removed application $appId")
-        if (validStorageId && remoteStorageDirs.isDefined) {
-          checkAndCleanExpiredAppDirsOnDFS(appId)
-        }
+        // The application waits for this reply before it exits, so do not make it wait for DFS too.
+        // If the cleanup fails, the periodic check for expired directories deletes the rest.
         if (context != null) {
           context.reply(ApplicationLostResponse(StatusCode.SUCCESS))
+        }
+        if (validStorageId && remoteStorageDirs.isDefined) {
+          dfsCleaner.submit(new Runnable {
+            override def run(): Unit =
+              Utils.tryLogNonFatalError(checkAndCleanExpiredAppDirsOnDFS(appId))
+          })
         }
       }
     })
