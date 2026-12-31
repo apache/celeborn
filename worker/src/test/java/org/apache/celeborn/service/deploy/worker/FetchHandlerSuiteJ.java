@@ -62,6 +62,7 @@ import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.client.TransportResponseHandler;
 import org.apache.celeborn.common.network.protocol.ChunkFetchFailure;
+import org.apache.celeborn.common.network.protocol.ChunkFetchRequest;
 import org.apache.celeborn.common.network.protocol.ChunkFetchSuccess;
 import org.apache.celeborn.common.network.protocol.Message;
 import org.apache.celeborn.common.network.protocol.OpenStream;
@@ -69,6 +70,7 @@ import org.apache.celeborn.common.network.protocol.OpenStreamWithCredit;
 import org.apache.celeborn.common.network.protocol.RpcFailure;
 import org.apache.celeborn.common.network.protocol.RpcRequest;
 import org.apache.celeborn.common.network.protocol.RpcResponse;
+import org.apache.celeborn.common.network.protocol.StreamChunkSlice;
 import org.apache.celeborn.common.network.protocol.StreamHandle;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.network.server.TransportRequestHandler;
@@ -210,6 +212,44 @@ public class FetchHandlerSuiteJ {
 
       fetchChunkAndCheck(client, channel, fetchHandler, streamHandler);
     } finally {
+      cleanup(fileInfo);
+    }
+  }
+
+  @Test
+  public void testFetchChunkOfStreamWithoutBuffersFails() throws IOException {
+    FileInfo fileInfo = prepare(1);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+    FetchHandler fetchHandler = mockFetchHandler(fileInfo);
+    try {
+      ByteBuffer openStream =
+          new TransportMessage(
+                  MessageType.OPEN_STREAM,
+                  PbOpenStream.newBuilder()
+                      .setShuffleKey(shuffleKey)
+                      .setFileName(fileName)
+                      .setEndIndex(Integer.MAX_VALUE)
+                      .setReadLocalShuffle(true)
+                      .build()
+                      .toByteArray())
+              .toByteBuffer();
+      fetchHandler.receive(
+          client,
+          new RpcRequest(dummyRequestId, new NioManagedBuffer(openStream)),
+          createRpcResponseCallback(channel));
+      RpcResponse opened = channel.readOutbound();
+      PbStreamHandler streamHandler =
+          TransportMessage.fromByteBuffer(opened.body().nioByteBuffer()).getParsedPayload();
+
+      StreamChunkSlice chunk = new StreamChunkSlice(streamHandler.getStreamId(), 0);
+      fetchHandler.receive(client, new ChunkFetchRequest(chunk));
+      ChunkFetchFailure failure = channel.readOutbound();
+      assertEquals(chunk, failure.streamChunkSlice);
+      assertTrue(failure.errorString, failure.errorString.contains("no chunks"));
+    } finally {
+      fetchHandler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      channel.finishAndReleaseAll();
       cleanup(fileInfo);
     }
   }

@@ -568,6 +568,14 @@ class FetchHandler(
       client.getChannel.writeAndFlush(new ChunkFetchFailure(streamChunkSlice, message))
       return
     }
+    if (streamState.buffers == null) {
+      // Without a reply the client would wait until its fetch times out.
+      val message = s"Stream ${streamChunkSlice.streamId} was opened for a client that reads " +
+        s"${streamState.fileName} from local disk or DFS, so the worker has no chunks for it."
+      logError(message)
+      client.getChannel.writeAndFlush(new ChunkFetchFailure(streamChunkSlice, message))
+      return
+    }
     val storageMetrics = streamState.buffers match {
       case _: FileChunkBuffers => (
           WorkerSource.FETCH_LOCAL_CHUNK_TIME,
