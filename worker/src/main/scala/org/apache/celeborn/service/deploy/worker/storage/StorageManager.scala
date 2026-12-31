@@ -601,18 +601,25 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       conf.s3MultiplePartUploadMaxBackoff)
   }
 
+  // Shuffles whose directory was created on S3.
+  private val s3ShuffleDirectories = ConcurrentHashMap.newKeySet[String]()
+
   /**
    * Ensure that the directory for the Shuffle exists.
-   * This method is not synchronized because from the protocol it is not expected
-   * to have more than one reserveSlots running for a given shuffleId.
-   * Also running the method concurrently should not make any harm, the worst case
-   * is that we send a little bit more requests to S3
+   * Call this only for a file that goes to S3. The request can take very long if S3 does not
+   * respond, and shuffles on other storage must not wait for it.
+   * It sends one request for each shuffle, and not for each location. It is not synchronized, as
+   * the worst case is that we send a little bit more requests to S3.
    */
   def ensureS3DirectoryForShuffleKey(appId: String, shuffleId: Int): Unit = {
     Utils.validateApplicationId(appId)
 
     ensureS3MultipartUploaderSharedState()
 
+    val shuffleKey = Utils.makeShuffleKey(appId, shuffleId)
+    if (s3ShuffleDirectories.contains(shuffleKey)) {
+      return
+    }
     val shuffleDir =
       new Path(new Path(s3Dir, conf.workerWorkingDir), s"$appId/$shuffleId")
     logDebug(s"Creating S3 directory at $shuffleDir");
@@ -620,6 +627,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       StorageManager.hadoopFs.get(StorageInfo.Type.S3),
       shuffleDir,
       hdfsPermission)
+    s3ShuffleDirectories.add(shuffleKey)
   }
 
   @throws[IOException]
@@ -1001,6 +1009,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
     } {
       logInfo(s"Cleanup expired shuffle $shuffleKey.")
+      s3ShuffleDirectories.remove(shuffleKey)
       retryDiscardedFiles(_.shuffleKey == shuffleKey)
       val removedFileInfos = detachDiskFiles(shuffleKey)
       if (removedFileInfos != null) {
@@ -1639,7 +1648,7 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       } else if (storageType == Type.S3 && location.getStorageInfo.S3Available()) {
         val shuffleDir =
           new Path(new Path(s3Dir, conf.workerWorkingDir), s"$appId/$shuffleId")
-        // directory has been prepared by ensureS3DirectoryForShuffleKey
+        ensureS3DirectoryForShuffleKey(appId, shuffleId)
         val s3FilePath = new Path(shuffleDir, fileName).toString
         val s3FileInfo = new DiskFileInfo(
           userIdentifier,

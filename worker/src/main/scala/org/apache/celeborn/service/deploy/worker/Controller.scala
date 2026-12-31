@@ -349,10 +349,6 @@ private[deploy] class Controller(
       return
     }
 
-    // do this once, and not for each location
-    if (conf.hasS3Storage)
-      storageManager.ensureS3DirectoryForShuffleKey(applicationId, shuffleId)
-
     val newPrimaryLocs = requestPrimaryLocs.asScala.filter { loc =>
       partitionLocationInfo.getPrimaryLocation(shuffleKey, loc.getUniqueId) == null
     }.asJava
