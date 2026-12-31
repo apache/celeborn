@@ -807,6 +807,7 @@ message PbOpenStream {
   int32 endIndex = 4;
   int32 initialCredit = 5;
   bool readLocalShuffle = 6;
+  bool followRelocation = 7;
 }
 
 message PbStreamHandler {
@@ -814,6 +815,7 @@ message PbStreamHandler {
   int32 numChunks = 2;
   repeated int64 chunkOffsets = 3;
   string fullPath = 4;
+  int32 storageType = 5;
 }
 
 message PbOpenStreamList {
@@ -823,6 +825,7 @@ message PbOpenStreamList {
   repeated int32 endIndex = 4;
   repeated int32 initialCredit = 5;
   repeated bool readLocalShuffle = 6;
+  bool followRelocation = 7;
 }
 
 message PbStreamHandlerOpt {
