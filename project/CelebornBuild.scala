@@ -536,6 +536,7 @@ object Utils {
     case Some("spark-4.0") => Some(Spark40)
     case Some("spark-4.1") => Some(Spark41)
     case Some("spark-4.2") => Some(Spark42)
+    case Some("spark-4.3") => Some(Spark43)
     case _ => None
   }
 
@@ -1079,6 +1080,26 @@ object Spark42 extends SparkClientProjects {
   val sparkProjectScalaVersion = "2.13.18"
 
   val sparkVersion = "4.2.0"
+  val zstdJniVersion = "1.5.7-7"
+  val scalaBinaryVersion = "2.13"
+
+  override val lz4JavaGroup = "at.yawk.lz4"
+  override val servletSourceDir: String = "scala-spark4"
+  override val sparkColumnarShuffleVersion: String = "4"
+  override val paranamerVersionOverride: Option[String] = Some("2.8.3")
+}
+
+object Spark43 extends SparkClientProjects {
+
+  val sparkClientProjectPath = "client-spark/spark-3"
+  val sparkClientProjectName = "celeborn-client-spark-4"
+  val sparkClientShadedProjectPath = "client-spark/spark-4-shaded"
+  val sparkClientShadedProjectName = "celeborn-client-spark-4-shaded"
+
+  val lz4JavaVersion = "1.11.0"
+  val sparkProjectScalaVersion = "2.13.18"
+
+  val sparkVersion = "4.3.0"
   val zstdJniVersion = "1.5.7-7"
   val scalaBinaryVersion = "2.13"
 

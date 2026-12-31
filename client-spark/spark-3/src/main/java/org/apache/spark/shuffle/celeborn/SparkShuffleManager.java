@@ -59,7 +59,7 @@ import org.apache.celeborn.spark.FailedShuffleCleaner;
  * generate and track usage of spark shuffle id (appShuffleID) and Celeborn shuffle id (shuffle id).
  * Spark shuffle Reader/Write gets shuffleId from LifecycleManager with GetShuffleId RPC
  */
-public class SparkShuffleManager implements ShuffleManager {
+public class SparkShuffleManager implements BlockingShuffleManager {
 
   private static final Logger logger = LoggerFactory.getLogger(SparkShuffleManager.class);
 
