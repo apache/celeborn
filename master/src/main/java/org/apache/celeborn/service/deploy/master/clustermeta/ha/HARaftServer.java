@@ -50,6 +50,7 @@ import org.apache.ratis.protocol.exceptions.RaftException;
 import org.apache.ratis.rpc.CallId;
 import org.apache.ratis.rpc.RpcType;
 import org.apache.ratis.rpc.SupportedRpcType;
+import org.apache.ratis.server.DivisionInfo;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.storage.RaftStorage.StartupOption;
@@ -64,6 +65,7 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.network.ssl.SSLFactory;
+import org.apache.celeborn.common.protocol.PbMetaRequest;
 import org.apache.celeborn.common.rpc.RpcAddress;
 import org.apache.celeborn.common.util.ThreadUtils;
 import org.apache.celeborn.common.util.Utils;
@@ -242,7 +244,14 @@ public class HARaftServer {
 
   public ResourceResponse submitRequest(ResourceProtos.ResourceRequest request)
       throws CelebornRuntimeException {
-    String requestId = request.getRequestId();
+    return submitRequest(request.getRequestId(), HAHelper.convertRequestToByteString(request));
+  }
+
+  public ResourceResponse submitMetaRequest(PbMetaRequest request) {
+    return submitRequest(request.getRequestId(), HAHelper.convertRequestToByteString(request));
+  }
+
+  private ResourceResponse submitRequest(String requestId, ByteString data) {
     Tuple2<String, Long> decoded = MasterClient.decodeRequestId(requestId);
     if (decoded == null) {
       throw new CelebornRuntimeException(
@@ -257,7 +266,7 @@ public class HARaftServer {
             .setGroupId(RAFT_GROUP_ID)
             .setCallId(callId)
             .setType(RaftClientRequest.writeRequestType())
-            .setMessage(Message.valueOf(HAHelper.convertRequestToByteString(request)))
+            .setMessage(Message.valueOf(data))
             .build();
 
     RaftClientReply raftClientReply;
@@ -854,6 +863,24 @@ public class HARaftServer {
 
   public RaftGroupId getGroupId() {
     return raftGroup.getGroupId();
+  }
+
+  public long getReadyLeaderTerm() throws IOException {
+    if (server.getLifeCycleState() != LifeCycle.State.RUNNING) {
+      return -1L;
+    }
+    RaftServer.Division division = server.getDivision(raftGroup.getGroupId());
+    DivisionInfo info = division.getInfo();
+    long term = info.getCurrentTerm();
+    if (term <= 0 || !info.isLeader() || !info.isLeaderReady()) {
+      return -1L;
+    }
+    // A new leader can commit its first entry while older writes are still queued locally.
+    long committed = division.getRaftLog().getLastCommittedIndex();
+    if (masterStateMachine.getLastFullyAppliedIndex() < committed) {
+      return -1L;
+    }
+    return info.isLeader() && info.isLeaderReady() && term == info.getCurrentTerm() ? term : -1L;
   }
 
   public long getLastCommittedIndex() throws IOException {

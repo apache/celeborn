@@ -25,6 +25,7 @@ import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
+import org.apache.celeborn.common.protocol.PbScaleState;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 
 public interface IMetadataHandler {
@@ -134,6 +135,14 @@ public interface IMetadataHandler {
       int workerEventTypeValue, List<WorkerInfo> workerInfoList, String requestId);
 
   void handleUpdatePartitionSize();
+
+  /**
+   * Replaces one group's state and increments its revision. Returns false on a stale term, revision
+   * or conflicting pending operation. Single Master ignores the term. In HA, callers must wait
+   * until all Masters support this log command before issuing the first update.
+   */
+  boolean handleCompareAndSetScaleState(
+      String scaleGroup, long leaderTerm, long expectedRevision, PbScaleState next);
 
   void handleApplicationMeta(ApplicationMeta applicationMeta);
 

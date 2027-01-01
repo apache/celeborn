@@ -23,6 +23,7 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.ratis.server.protocol.TermIndex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -101,11 +102,13 @@ public class MetaHandler {
     return responseBuilder.build();
   }
 
-  public org.apache.celeborn.common.protocol.PbMetaRequestResponse handleWriteRequest(
-      PbMetaRequest request) {
+  public PbMetaRequestResponse handleWriteRequest(PbMetaRequest request) {
+    return handleWriteRequest(request, TermIndex.INITIAL_VALUE);
+  }
+
+  public PbMetaRequestResponse handleWriteRequest(PbMetaRequest request, TermIndex entry) {
     PbMetaRequestType metaRequestType = request.getMetaRequestType();
-    org.apache.celeborn.common.protocol.PbMetaRequestResponse.Builder responseBuilder =
-        getMasterMetaResponseBuilder(request);
+    PbMetaRequestResponse.Builder responseBuilder = getMasterMetaResponseBuilder(request);
     try {
       String shuffleKey;
       String appId;
@@ -296,6 +299,24 @@ public class MetaHandler {
           List<WorkerInfo> decommissionWorkers =
               decommissionList.stream().map(MetaUtil::pbInfoToInfo).collect(Collectors.toList());
           metaSystem.updateMetaByReportWorkerDecommission(decommissionWorkers);
+          break;
+
+        case CompareAndSetScaleState:
+          try {
+            if (!metaSystem.applyScaleState(
+                request.getCompareAndSetScaleStateRequest(), entry.getTerm())) {
+              return responseBuilder
+                  .setSuccess(false)
+                  .setStatus(PbMetaRequestStatus.STALE_SCALE_STATE)
+                  .build();
+            }
+          } catch (IllegalArgumentException e) {
+            return responseBuilder
+                .setSuccess(false)
+                .setStatus(PbMetaRequestStatus.INVALID_SCALE_STATE)
+                .setMessage(e.getMessage() == null ? "Invalid scale state" : e.getMessage())
+                .build();
+          }
           break;
 
         default:

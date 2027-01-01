@@ -29,6 +29,7 @@ import java.util.Collection;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -88,6 +89,8 @@ public class StateMachine extends BaseStateMachine {
   private final ExecutorService executorService;
 
   private final ConcurrentSkipListSet<Long> pendingWriteIndices = new ConcurrentSkipListSet<>();
+  private final ReentrantLock stateLock = new ReentrantLock();
+  private volatile TermIndex lastCompletedWrite = TermIndex.INITIAL_VALUE;
 
   private RaftServer mServer;
 
@@ -121,6 +124,9 @@ public class StateMachine extends BaseStateMachine {
   public void reinitialize() throws IOException {
     LOG.info("Reinitializing state machine.");
     getLifeCycle().compareAndTransition(PAUSED, STARTING);
+    // The Ratis updater submits writes in order and calls reinitialize before resuming them.
+    // Finish all writes already queued on our executor before installing a newer snapshot.
+    CompletableFuture.runAsync(() -> {}, executorService).join();
     storage.loadLatestSnapshot();
     loadSnapshot(storage.getLatestSnapshot());
     getLifeCycle().compareAndTransition(STARTING, RUNNING);
@@ -136,22 +142,26 @@ public class StateMachine extends BaseStateMachine {
     if (snapshot == null) {
       return;
     }
-    if (snapshot.getTermIndex().compareTo(getLastAppliedTermIndex()) <= 0) {
-      LOG.info("obsolete snapshot provided: {}", snapshot.getTermIndex());
-      return;
-    }
-    LOG.info("Loading Snapshot {}.", snapshot);
-    final File snapshotFile = snapshot.getFile().getPath().toFile();
-    if (!snapshotFile.exists()) {
-      throw new FileNotFoundException(
-          String.format("The snapshot file %s does not exist", snapshotFile.getPath()));
-    }
+    stateLock.lock();
     try {
-      setLastAppliedTermIndex(snapshot.getTermIndex());
+      if (snapshot.getTermIndex().compareTo(latestTermIndex()) <= 0) {
+        LOG.info("obsolete snapshot provided: {}", snapshot.getTermIndex());
+        return;
+      }
+      LOG.info("Loading Snapshot {}.", snapshot);
+      final File snapshotFile = snapshot.getFile().getPath().toFile();
+      if (!snapshotFile.exists()) {
+        throw new FileNotFoundException(
+            String.format("The snapshot file %s does not exist", snapshotFile.getPath()));
+      }
       install(snapshotFile);
+      setLastAppliedTermIndex(snapshot.getTermIndex());
+      lastCompletedWrite = TermIndex.INITIAL_VALUE;
     } catch (IOException rethrow) {
       LOG.error("Failed to load snapshot {}", snapshot);
       throw rethrow;
+    } finally {
+      stateLock.unlock();
     }
   }
 
@@ -184,9 +194,9 @@ public class StateMachine extends BaseStateMachine {
     try {
       PbMetaRequest request =
           HAHelper.convertByteStringToRequest(trx.getStateMachineLogEntry().getLogData());
-      trxLogIndex = trx.getLogEntry().getIndex();
-      final long index = trxLogIndex;
-      pendingWriteIndices.add(index);
+      TermIndex entry = TermIndex.valueOf(trx.getLogEntry());
+      trxLogIndex = entry.getIndex();
+      pendingWriteIndices.add(trxLogIndex);
       // In the current approach we have one single global thread executor.
       // with single thread. Right now this is being done for correctness, as
       // applyTransaction will be run on multiple Master we want to execute the
@@ -197,10 +207,15 @@ public class StateMachine extends BaseStateMachine {
       CompletableFuture<PbMetaRequestResponse> future =
           CompletableFuture.supplyAsync(
               () -> {
+                stateLock.lock();
                 try {
-                  return runCommand(request, index);
+                  PbMetaRequestResponse response = runCommand(request, entry);
+                  // Even a rejected CAS must not be replayed against a later state.
+                  lastCompletedWrite = entry;
+                  return response;
                 } finally {
-                  pendingWriteIndices.remove(index);
+                  pendingWriteIndices.remove(entry.getIndex());
+                  stateLock.unlock();
                 }
               },
               executorService);
@@ -226,8 +241,15 @@ public class StateMachine extends BaseStateMachine {
     }
   }
 
+  // Ratis notifies the base state machine only for metadata and configuration entries.
+  private TermIndex latestTermIndex() {
+    TermIndex notified = getLastAppliedTermIndex();
+    TermIndex completed = lastCompletedWrite;
+    return completed.getIndex() > notified.getIndex() ? completed : notified;
+  }
+
   public long getLastFullyAppliedIndex() {
-    long applied = getLastAppliedTermIndex().getIndex();
+    long applied = latestTermIndex().getIndex();
     Long oldestPending = pendingWriteIndices.ceiling(Long.MIN_VALUE);
     return oldestPending == null ? applied : Math.min(applied, oldestPending - 1);
   }
@@ -240,10 +262,14 @@ public class StateMachine extends BaseStateMachine {
    */
   @VisibleForTesting
   protected PbMetaRequestResponse runCommand(PbMetaRequest request, long trxLogIndex) {
+    return runCommand(request, TermIndex.valueOf(-1L, trxLogIndex));
+  }
+
+  private PbMetaRequestResponse runCommand(PbMetaRequest request, TermIndex entry) {
     try {
-      return metaHandler.handleWriteRequest(request);
+      return metaHandler.handleWriteRequest(request, entry);
     } catch (Throwable e) {
-      String errorMessage = "Request " + request + "failed with exception";
+      String errorMessage = "Request " + request + " at " + entry + " failed";
       ExitUtils.terminate(1, errorMessage, e, LOG);
     }
     return null;
@@ -286,15 +312,27 @@ public class StateMachine extends BaseStateMachine {
           mServer.getLifeCycleState());
       return RaftLog.INVALID_LOG_INDEX;
     }
-    TermIndex lastTermIndex = getLastAppliedTermIndex();
-    LOG.debug("Current Snapshot Index {}.", lastTermIndex);
-    File tempFile;
+    // Capture the index and contents together, without waiting for a blocked apply.
+    if (!stateLock.tryLock()) {
+      return RaftLog.INVALID_LOG_INDEX;
+    }
+    final TermIndex lastTermIndex;
+    final File tempFile;
     try {
+      lastTermIndex = latestTermIndex();
+      // A metadata entry can advance the applied index past writes queued on our executor.
+      if (pendingWriteIndices.floor(lastTermIndex.getIndex()) != null) {
+        LOG.warn("Skip snapshot at {} while earlier writes are still pending.", lastTermIndex);
+        return RaftLog.INVALID_LOG_INDEX;
+      }
+      LOG.debug("Current Snapshot Index {}.", lastTermIndex);
       tempFile = HAHelper.createTempSnapshotFile(storage);
       metaHandler.writeToSnapShot(tempFile);
     } catch (IOException e) {
       LOG.warn("Failed to create temp snapshot file.", e);
       return RaftLog.INVALID_LOG_INDEX;
+    } finally {
+      stateLock.unlock();
     }
     LOG.info("Taking a snapshot to file {}.", tempFile);
     final File snapshotFile =

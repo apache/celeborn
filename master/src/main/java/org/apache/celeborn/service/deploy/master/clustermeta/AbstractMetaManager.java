@@ -49,6 +49,8 @@ import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.metrics.WorkerStats;
 import org.apache.celeborn.common.network.CelebornRackResolver;
+import org.apache.celeborn.common.protocol.PbPendingScaleOperation;
+import org.apache.celeborn.common.protocol.PbScaleState;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
 import org.apache.celeborn.common.quota.ResourceConsumption;
@@ -58,6 +60,7 @@ import org.apache.celeborn.common.util.PbSerDeUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.common.util.WorkerStatusUtils;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
+import org.apache.celeborn.service.deploy.master.scale.ScaleStateSerDe;
 
 /**
  * Note: Do not update the worker collections directly from outside the metadata manager, especially
@@ -110,6 +113,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public final ConcurrentHashMap<String, ApplicationMeta> applicationMetas =
       JavaUtils.newConcurrentHashMap();
 
+  private final Map<String, PbScaleState> scaleStates = new HashMap<>();
   private final ApplicationMetricsSource applicationMetricsSource;
 
   protected AbstractMetaManager(ApplicationMetricsSource applicationMetricsSource) {
@@ -118,6 +122,38 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
 
   public ApplicationMetricsSource applicationMetricsSource() {
     return applicationMetricsSource;
+  }
+
+  /** Returns the local state, or the default instance at revision zero for an absent group. */
+  public PbScaleState getScaleState(String scaleGroup) {
+    synchronized (scaleStates) {
+      return scaleStates.getOrDefault(
+          Objects.requireNonNull(scaleGroup), PbScaleState.getDefaultInstance());
+    }
+  }
+
+  protected final boolean compareAndSetScaleState(
+      String scaleGroup, long expectedRevision, PbScaleState next) {
+    synchronized (scaleStates) {
+      PbScaleState current = getScaleState(scaleGroup);
+      if (current.getRevision() != expectedRevision || expectedRevision == Long.MAX_VALUE) {
+        return false;
+      }
+      PbScaleState updated = next.toBuilder().setRevision(expectedRevision + 1).build();
+      ScaleStateSerDe.validate(scaleGroup, updated);
+      if (current.hasPendingOperation() && updated.hasPendingOperation()) {
+        PbPendingScaleOperation pending = current.getPendingOperation();
+        PbPendingScaleOperation candidate = updated.getPendingOperation();
+        if (!ScaleStateSerDe.sameOperation(pending, candidate)
+            || pending.getApprovedAtMs() != candidate.getApprovedAtMs()
+            || (pending.hasPlatformOperationId()
+                && !pending.getPlatformOperationId().equals(candidate.getPlatformOperationId()))) {
+          return false;
+        }
+      }
+      scaleStates.put(scaleGroup, updated);
+      return true;
+    }
   }
 
   public void updateApplicationInfo(
@@ -473,7 +509,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
    * @throws IOException
    */
   public void writeMetaInfoToFile(File file) throws IOException, RuntimeException {
-    byte[] snapshotBytes =
+    PbSnapshotMetaInfo.Builder snapshot =
         PbSerDeUtils.toPbSnapshotMetaInfo(
                 estimatedPartitionSize,
                 registeredAppAndShuffles,
@@ -495,8 +531,11 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 applicationMetas,
                 applicationInfos,
                 decommissionWorkers)
-            .toByteArray();
-    Files.write(file.toPath(), snapshotBytes);
+            .toBuilder();
+    synchronized (scaleStates) {
+      snapshot.putAllScaleStates(scaleStates);
+    }
+    Files.write(file.toPath(), snapshot.build().toByteArray());
   }
 
   /**
@@ -508,6 +547,8 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public void restoreMetaFromFile(File file) throws IOException {
     try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(file))) {
       PbSnapshotMetaInfo snapshotMetaInfo = PbSnapshotMetaInfo.parseFrom(in);
+      Map<String, PbScaleState> restoredStates = snapshotMetaInfo.getScaleStatesMap();
+      restoredStates.forEach(ScaleStateSerDe::validate);
       cleanUpState();
 
       estimatedPartitionSize = snapshotMetaInfo.getEstimatedPartitionSize();
@@ -609,6 +650,10 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
           workersMap.values().stream()
               .filter(worker -> isWorkerAvailable(worker))
               .collect(Collectors.toSet()));
+      synchronized (scaleStates) {
+        scaleStates.clear();
+        scaleStates.putAll(restoredStates);
+      }
     } catch (Exception e) {
       throw new IOException(e);
     }

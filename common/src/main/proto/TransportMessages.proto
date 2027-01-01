@@ -798,6 +798,7 @@ message PbSnapshotMetaInfo {
   int64 applicationTotalCount = 20;
   map<string, int64> applicationFallbackCounts = 21;
   map<string, PbApplicationInfo> applicationInfos = 22;
+  map<string, PbScaleState> scaleStates = 25;
 }
 
 message PbOpenStream {
@@ -1056,6 +1057,7 @@ enum PbMetaRequestType {
   ReviseLostShuffles = 29;
   RegisterApplicationInfo = 30;
   BatchHeartbeat = 31;
+  CompareAndSetScaleState = 34;
 }
 
 message PbMetaRequest {
@@ -1078,7 +1080,65 @@ message PbMetaRequest {
   PbMetaBatchUnregisterShuffles batchUnregisterShuffleRequest = 25;
   PbRegisterApplicationInfo registerApplicationInfoRequest = 26;
   PbBatchHeartbeatRequest batchHeartbeatRequest = 27;
+  PbCompareAndSetScaleStateRequest compareAndSetScaleStateRequest = 30;
   PbReviseLostShuffles reviseLostShufflesRequest = 102;
+}
+
+message PbOrdinalSpec {
+  int32 replicas = 1;
+  repeated int32 reservedOrdinals = 2;
+  int32 startOrdinal = 3;
+}
+
+message PbMemberSpec {
+  repeated string memberIds = 1;
+}
+
+message PbWorkloadSpec {
+  oneof spec {
+    PbOrdinalSpec ordinal = 1;
+    PbMemberSpec member = 2;
+  }
+}
+
+message PbScaleWorkload {
+  string scaleGroup = 1;
+  string workloadUid = 2;
+  optional string workloadVersion = 3;
+}
+
+message PbScaleOperation {
+  string requestId = 1;
+  PbScaleWorkload workload = 2;
+  PbWorkloadSpec sourceSpec = 3;
+  PbWorkloadSpec targetSpec = 4;
+  map<string, string> memberByRemovedInstanceId = 5;
+}
+
+message PbPendingScaleOperation {
+  PbScaleOperation operation = 1;
+  optional string platformOperationId = 2;
+  int64 approvedAtMs = 3;
+}
+
+message PbScaleMember {
+  string memberId = 1;
+  string instanceId = 2;
+}
+
+message PbScaleState {
+  int64 revision = 1;
+  string workloadUid = 2;
+  repeated PbScaleMember confirmedMembers = 3;
+  PbPendingScaleOperation pendingOperation = 4;
+  optional int64 waitSinceMs = 5;
+}
+
+message PbCompareAndSetScaleStateRequest {
+  string scaleGroup = 1;
+  int64 leaderTerm = 2;
+  int64 expectedRevision = 3;
+  PbScaleState state = 4;
 }
 
 message PbMetaRequestSlotsRequest {
@@ -1122,6 +1182,8 @@ enum PbMetaRequestStatus {
   OK = 1;
   INTERNAL_ERROR= 2;
   ALREADY_EXISTS = 3;
+  STALE_SCALE_STATE = 5;
+  INVALID_SCALE_STATE = 6;
 }
 
 message PbMetaRequestResponse {
