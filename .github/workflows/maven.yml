@@ -62,13 +62,20 @@ jobs:
         cache: maven
         check-latest: false
     - name: Cache Maven distribution
-      uses: actions/cache@v4
+      id: maven-dist-cache
+      uses: actions/cache/restore@v4
       with:
         path: build/apache-maven-*
         key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
         restore-keys: maven-distribution-${{ runner.os }}-
     - name: Test Service with Maven
       run: build/mvn -Pgoogle-mirror test
+    - name: Save Maven distribution
+      if: github.event_name != 'pull_request' && steps.maven-dist-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: build/apache-maven-*
+        key: ${{ steps.maven-dist-cache.outputs.cache-primary-key }}
     - name: Upload test log
       if: failure()
       uses: actions/upload-artifact@v4
@@ -131,7 +138,8 @@ jobs:
         cache: maven
         check-latest: false
     - name: Cache Maven distribution
-      uses: actions/cache@v4
+      id: maven-dist-cache
+      uses: actions/cache/restore@v4
       with:
         path: build/apache-maven-*
         key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
@@ -145,6 +153,12 @@ jobs:
         TEST_MODULES="client-spark/common,client-spark/spark-${SPARK_MAJOR_VERSION},client-spark/spark-${SPARK_MAJOR_VERSION}-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
         build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
         build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
+    - name: Save Maven distribution
+      if: github.event_name != 'pull_request' && steps.maven-dist-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: build/apache-maven-*
+        key: ${{ steps.maven-dist-cache.outputs.cache-primary-key }}
     - name: Upload test log
       if: failure()
       uses: actions/upload-artifact@v4
@@ -178,7 +192,8 @@ jobs:
           cache: maven
           check-latest: false
       - name: Cache Maven distribution
-        uses: actions/cache@v4
+        id: maven-dist-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/apache-maven-*
           key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
@@ -192,6 +207,12 @@ jobs:
           TEST_MODULES="client-spark/common,client-spark/spark-3,client-spark/spark-3-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
+      - name: Save Maven distribution
+        if: github.event_name != 'pull_request' && steps.maven-dist-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/apache-maven-*
+          key: ${{ steps.maven-dist-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -224,7 +245,8 @@ jobs:
           cache: maven
           check-latest: false
       - name: Cache Maven distribution
-        uses: actions/cache@v4
+        id: maven-dist-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/apache-maven-*
           key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
@@ -235,6 +257,12 @@ jobs:
           TEST_MODULES="client-flink/common,client-flink/flink-${{ matrix.flink }},client-flink/flink-${{ matrix.flink }}-shaded,tests/flink-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES test
+      - name: Save Maven distribution
+        if: github.event_name != 'pull_request' && steps.maven-dist-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/apache-maven-*
+          key: ${{ steps.maven-dist-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -269,7 +297,8 @@ jobs:
           cache: maven
           check-latest: false
       - name: Cache Maven distribution
-        uses: actions/cache@v4
+        id: maven-dist-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/apache-maven-*
           key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
@@ -280,6 +309,12 @@ jobs:
           TEST_MODULES="client-flink/common,client-flink/flink-${{ matrix.flink }},client-flink/flink-${{ matrix.flink }}-shaded,tests/flink-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES test
+      - name: Save Maven distribution
+        if: github.event_name != 'pull_request' && steps.maven-dist-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/apache-maven-*
+          key: ${{ steps.maven-dist-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -308,7 +343,8 @@ jobs:
           cache: maven
           check-latest: false
       - name: Cache Maven distribution
-        uses: actions/cache@v4
+        id: maven-dist-cache
+        uses: actions/cache/restore@v4
         with:
           path: build/apache-maven-*
           key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
@@ -319,6 +355,12 @@ jobs:
           TEST_MODULES="client-mr/mr,client-mr/mr-shaded,tests/mr-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES test
+      - name: Save Maven distribution
+        if: github.event_name != 'pull_request' && steps.maven-dist-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/apache-maven-*
+          key: ${{ steps.maven-dist-cache.outputs.cache-primary-key }}
       - name: Upload test log
         if: failure()
         uses: actions/upload-artifact@v4
