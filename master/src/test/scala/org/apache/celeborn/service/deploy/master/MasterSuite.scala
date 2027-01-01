@@ -27,7 +27,7 @@ import scala.collection.JavaConverters._
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.{mock, timeout, verify, verifyNoMoreInteractions, when}
+import org.mockito.Mockito.{mock, never, timeout, verify, verifyNoMoreInteractions, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
@@ -167,6 +167,67 @@ class MasterSuite extends AnyFunSuite
         true)
     } finally {
       responding.countDown()
+      handler.shutdownNow()
+      cleaner.shutdownNow()
+    }
+  }
+
+  test("a queued DFS cleanup keeps the directory of an application that is registered again") {
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
+      .set(CelebornConf.HDFS_DIR.key, "hdfs://test/warehouse")
+    val appDir = new Path(new Path("hdfs://test/warehouse", conf.workerWorkingDir), "app-1")
+    val fs = mock(classOf[FileSystem])
+    when(fs.exists(any[Path]())).thenReturn(true)
+    val handler = ThreadUtils.newDaemonFixedThreadPool(1, "master-suite-handler")
+    val cleaner = ThreadUtils.newDaemonFixedThreadPool(1, "master-suite-cleaner")
+    val cleanerHeld = new CountDownLatch(1)
+    try {
+      val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
+      val statusSystem =
+        new SingleMasterMetaManager(null, conf, null, mock(classOf[ApplicationMetricsSource]))
+      when(master.conf).thenReturn(conf)
+      when(master.statusSystem).thenReturn(statusSystem)
+      setField(master, "nonEagerHandler", handler)
+      setField(master, "dfsCleaner", cleaner)
+      setField(
+        master,
+        "quotaManager",
+        mock(classOf[org.apache.celeborn.service.deploy.master.quota.QuotaManager]))
+      setField(master, "workersAssignedToApp", new ConcurrentHashMap[String, Object]())
+      setField(master, "remoteStorageDirs", conf.remoteStorageDirs)
+      setField(master, "hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+      def register(shuffleId: Int): Unit =
+        statusSystem.handleRequestSlots(
+          s"app-1-$shuffleId",
+          "host",
+          new util.HashMap[String, util.Map[String, Integer]](),
+          s"request-$shuffleId")
+      def end(): Unit = {
+        val context = mock(classOf[RpcCallContext])
+        master.handleApplicationLost(context, "app-1", "request")
+        verify(context, timeout(10000)).reply(ApplicationLostResponse(StatusCode.SUCCESS))
+      }
+      def awaitCleaner(): Unit = {
+        // The reply is sent before the cleanup is queued, so wait for both threads.
+        handler.submit(new Runnable { override def run(): Unit = () }).get()
+        cleaner.submit(new Runnable { override def run(): Unit = () }).get()
+      }
+
+      register(1)
+      cleaner.submit(new Runnable { override def run(): Unit = cleanerHeld.await() })
+      end()
+      register(2)
+      cleanerHeld.countDown()
+      awaitCleaner()
+      verify(fs, never()).delete(any[Path](), any[Boolean]())
+
+      // The directory is deleted when the application ends for good.
+      end()
+      awaitCleaner()
+      verify(fs).delete(appDir, true)
+    } finally {
+      cleanerHeld.countDown()
       handler.shutdownNow()
       cleaner.shutdownNow()
     }

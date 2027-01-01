@@ -1374,9 +1374,15 @@ private[celeborn] class Master(
     val dfsWorkPath = new Path(dfsDir, conf.workerWorkingDir)
     hadoopFs.asScala.map(_._2).filter(_.exists(dfsWorkPath)).foreach { fs =>
       if (expiredDir.nonEmpty) {
-        val dirToDelete = new Path(dfsWorkPath, expiredDir)
-        // delete specific app dir on application lost
-        CelebornHadoopUtils.deleteDFSPathOrLogError(fs, dirToDelete, true)
+        // The cleanup may have waited for DFS. Check as late as possible that the application did not
+        // register again since, as its new shuffles use the same directory.
+        if (isMasterActive == 1 && !statusSystem.appHeartbeatTime.containsKey(expiredDir)) {
+          // delete specific app dir on application lost
+          CelebornHadoopUtils.deleteDFSPathOrLogError(fs, new Path(dfsWorkPath, expiredDir), true)
+        } else {
+          logInfo(s"Skip deleting the DFS directory of application $expiredDir, because it is " +
+            "registered again or this master is not the leader.")
+        }
       } else {
         val iter = fs.listStatusIterator(dfsWorkPath)
         while (iter.hasNext && isMasterActive == 1) {
