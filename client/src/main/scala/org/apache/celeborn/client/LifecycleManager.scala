@@ -23,7 +23,7 @@ import java.security.SecureRandom
 import java.util
 import java.util.{function, List => JList}
 import java.util.concurrent._
-import java.util.concurrent.atomic.{AtomicInteger, LongAdder}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, LongAdder}
 import java.util.function.{BiConsumer, BiFunction, Consumer}
 
 import scala.collection.JavaConverters._
@@ -39,7 +39,7 @@ import com.google.common.annotations.VisibleForTesting
 import com.google.common.cache.{Cache, CacheBuilder}
 
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
-import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, WorkerStatusListener}
+import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, StageRerunListener, WorkerStatusListener}
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.CelebornConf.ACTIVE_STORAGE_TYPES
@@ -159,6 +159,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   @VisibleForTesting
   def workerSnapshots(shuffleId: Int): util.Map[String, ShufflePartitionLocationInfo] =
     shuffleAllocatedWorkers.get(shuffleId)
+  private val fetchFailureCount = new AtomicLong(0L)
+  private val stageRerunCount = new AtomicLong(0L)
 
   @VisibleForTesting
   def getUnregisterShuffleTime(): ConcurrentHashMap[Int, Long] =
@@ -1334,9 +1336,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         case Some((appShuffleIdentifier, (shuffleId, true))) =>
           if (invokeReportTaskShuffleFetchFailurePreCheck(taskId)) {
             logInfo(s"handle fetch failure for appShuffleId $appShuffleId shuffleId $shuffleId")
-            incClientCounter(CelebornClientSource.SHUFFLE_FETCH_FAILURE_COUNT)
+            recordFetchFailure()
             ret = invokeAppShuffleTrackerCallback(appShuffleId)
-            if (ret) incClientCounter(CelebornClientSource.STAGE_RERUN_COUNT)
+            if (ret) recordStageRerun()
+            reportStageRerunStats()
             shuffleIds.put(appShuffleIdentifier, (shuffleId, false))
             reportShuffleMapping(
               appShuffleId,
@@ -1376,7 +1379,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       shuffleIds.get(appShuffleIdentifier) match {
         case Some((shuffleId, true)) =>
           ret = invokeAppShuffleTrackerCallback(appShuffleId)
-          if (ret) incClientCounter(CelebornClientSource.STAGE_RERUN_COUNT)
+          if (ret) {
+            recordStageRerun()
+            reportStageRerunStats()
+          }
           unregisterShuffle(shuffleId)
           shuffleIds.put(appShuffleIdentifier, (shuffleId, false))
         case Some((shuffleId, false)) =>
@@ -2564,6 +2570,32 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   @volatile private var partitionReviveListener: Option[PartitionReviveListener] = None
   def registerPartitionReviveListener(listener: PartitionReviveListener): Unit = {
     partitionReviveListener = Some(listener)
+  }
+
+  @volatile private var stageRerunListener: Option[StageRerunListener] = None
+
+  def registerStageRerunListener(listener: StageRerunListener): Unit = {
+    stageRerunListener = Some(listener)
+  }
+
+  private def recordFetchFailure(): Unit = {
+    incClientCounter(CelebornClientSource.SHUFFLE_FETCH_FAILURE_COUNT)
+    fetchFailureCount.incrementAndGet()
+  }
+
+  private def recordStageRerun(): Unit = {
+    incClientCounter(CelebornClientSource.STAGE_RERUN_COUNT)
+    stageRerunCount.incrementAndGet()
+  }
+
+  private def reportStageRerunStats(): Unit = {
+    stageRerunListener.foreach { listener =>
+      try {
+        listener.onStageRerunStatsChanged(fetchFailureCount.get(), stageRerunCount.get())
+      } catch {
+        case NonFatal(e) => logWarning("Failed to report stage rerun stats.", e)
+      }
+    }
   }
 
   // Initialize at the end of LifecycleManager construction.

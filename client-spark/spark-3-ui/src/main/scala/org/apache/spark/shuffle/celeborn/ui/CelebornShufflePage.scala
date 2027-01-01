@@ -85,6 +85,7 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
           causes.getOrElse(HardSplit, 0),
           (causes - SoftSplit - HardSplit).toSeq.sortBy { case (cause, n) => (-n, cause) })
       }.sortBy(row => (-row.total, row.worker))
+    val stageRerunStats = store.stageRerunStats()
 
     val writeBytes = taskInfo.shuffleWriteBytes
     val readBytes = taskInfo.shuffleReadBytes
@@ -111,6 +112,12 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
         s"Soft Split: ${reviveRows.map(_.softSplits.toLong).sum} | " +
           s"Hard Split: ${reviveRows.map(_.hardSplits.toLong).sum} | " +
           s"Push Failure: ${reviveRows.map(_.pushFailures.toLong).sum}"
+      }
+    def stageRerunSummary: String =
+      stageRerunStats match {
+        case None => "N/A"
+        case Some(stats) =>
+          s"Fetch Failures: ${stats.fetchFailures} | Stage Reruns: ${stats.stageReruns}"
       }
     // 0 when not reported, e.g. by old clients.
     def compressionRatio: String =
@@ -156,6 +163,10 @@ private[celeborn] class CelebornShufflePage(parent: CelebornUITab)
           <li>
             <strong>Revived Partitions: </strong>
             {reviveSummary}
+          </li>
+          <li>
+            <strong>Fetch Failures / Stage Reruns: </strong>
+            {stageRerunSummary}
           </li>
         </ul>
       </div>
