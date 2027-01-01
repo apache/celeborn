@@ -392,6 +392,7 @@ if [ "$SBT_ENABLED" == "true" ]; then
     sbt_build_client -Pflink-2.1
     sbt_build_client -Pflink-2.2
     sbt_build_client -Pflink-2.3
+    sbt_build_client -Pflink-2.4
     export JAVA_HOME=$JAVA8_HOME
     sbt_build_client -Pmr
 #    sbt_build_client -Ptez
@@ -435,6 +436,7 @@ else
     build_flink_client -Pflink-2.1
     build_flink_client -Pflink-2.2
     build_flink_client -Pflink-2.3
+    build_flink_client -Pflink-2.4
     export JAVA_HOME=$JAVA8_HOME
     build_mr_client -Pmr
     build_tez_client -Ptez
