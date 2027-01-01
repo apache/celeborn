@@ -60,6 +60,10 @@ license: |
   while handling change-partition requests and throttled by
   `celeborn.client.shuffle.dynamicResource.updateTime` (30s by default).
 
+- Since 1.0.0, `celeborn.client.fetch.dfsReadChunkSize` only applies when a client reads from older
+  Workers. Newer Workers return the chunks of a DFS file when a stream is opened, and their
+  `celeborn.shuffle.chunk.size` sets the chunk size. Both are `8m` by default.
+
 # Upgrading from 0.6 to 0.7
 
 - Since 0.7.0, Celeborn removed `ReleaseSlots`.
