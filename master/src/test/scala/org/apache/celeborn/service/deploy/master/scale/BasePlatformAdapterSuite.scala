@@ -255,6 +255,8 @@ class BasePlatformAdapterSuite extends AnyFunSuite {
       observed(status.copy(operation = expansion.copy(sourceSpec = OrdinalSpec(3, Set(1, 3, 8))))),
       observed(status.copy(operation = expansion.copy(targetSpec = OrdinalSpec(4, Set(1, 8))))),
       observed(status.copy(additionsByMemberId = Map("4" -> Succeeded))),
+      observed(status.copy(additionsByMemberId = Map(" " -> Pending))),
+      observed(status.copy(removalsByInstanceId = Map("" -> Failed))),
       observed(status.copy(removalsByInstanceId = Map("pod-2" -> Failed))),
       observed(status).copy(workload = workload.copy(workloadUid = "other")),
       observed(status).copy(workload = workload.copy(scaleGroup = "other"))).foreach { snapshot =>
@@ -333,6 +335,11 @@ class BasePlatformAdapterSuite extends AnyFunSuite {
   }
 
   test("storage rejects replacement and unexpected removal mappings in either direction") {
+    val replaceOnShrink = expansion.copy(
+      targetSpec = OrdinalSpec(2, Set(0, 1)),
+      memberByRemovedInstanceId = Map("pod-0" -> "0"))
+    assert(replaceOnShrink.validationError.nonEmpty)
+    assert(plan(replaceOnShrink, 2).isLeft)
     val members = MemberSpec(Set("a", "b", "c"))
     val grow = expansion.copy(
       sourceSpec = members,
@@ -436,5 +443,8 @@ class BasePlatformAdapterSuite extends AnyFunSuite {
       assert(plan(removal, 1, snapshot, protectedInstances = Set("c2")).isLeft)
     }
     assert(plan(removal, 1, nodes, protectedMembers = Set("node-c")).isLeft)
+    val withEmptyNode = removal.copy(sourceSpec = MemberSpec(Set("node-a", "node-b", "node-c")))
+    assert(withEmptyNode.validationError.nonEmpty)
+    assert(plan(withEmptyNode, 1, nodes.copy(spec = withEmptyNode.sourceSpec)).isLeft)
   }
 }
