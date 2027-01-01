@@ -116,9 +116,22 @@ spec:
         - containerPort: {{ get .Values.celeborn "celeborn.master.http.port" | default 9098 }}
           name: metrics
           protocol: TCP
-        {{- with .Values.master.env }}
         env:
+        {{- with .Values.master.env }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- /* start-master.sh runs in the foreground under tini only with this set; without it the
+        script daemonizes, the container exits 0 and the pod crash-loops. Set here rather than
+        only in `master.env`, which is a list that an override replaces wholesale. */}}
+        {{- $noDaemonize := true }}
+        {{- range .Values.master.env }}
+        {{- if eq .name "CELEBORN_NO_DAEMONIZE" }}
+        {{- $noDaemonize = false }}
+        {{- end }}
+        {{- end }}
+        {{- if $noDaemonize }}
+        - name: CELEBORN_NO_DAEMONIZE
+          value: "true"
         {{- end }}
         {{- with .Values.master.envFrom }}
         envFrom:
