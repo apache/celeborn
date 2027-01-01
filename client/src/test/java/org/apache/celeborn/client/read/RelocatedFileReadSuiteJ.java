@@ -88,6 +88,7 @@ public class RelocatedFileReadSuiteJ {
     hadoopFs().set(null, all);
 
     when(clientFactory.createClient(anyString(), anyInt())).thenReturn(client);
+    when(clientFactory.getActiveClient(anyString(), anyInt())).thenReturn(client);
     when(client.isActive()).thenReturn(true);
     when(client.sendRpcSync(any(ByteBuffer.class), anyLong()))
         .thenAnswer(

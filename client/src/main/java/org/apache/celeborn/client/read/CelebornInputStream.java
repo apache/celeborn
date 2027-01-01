@@ -583,24 +583,27 @@ public abstract class CelebornInputStream extends InputStream {
       return TransportMessage.fromByteBuffer(response).getParsedPayload();
     }
 
-    private void closeStream(PartitionLocation location, PbStreamHandler streamHandler)
-        throws IOException {
+    /**
+     * Closes the stream if the worker is still connected. Connecting again to a worker that is down
+     * would delay the next try by all connection retries.
+     */
+    private void closeStream(PartitionLocation location, PbStreamHandler streamHandler) {
+      TransportClient client =
+          clientFactory.getActiveClient(location.getHost(), location.getFetchPort());
+      if (client == null) {
+        return;
+      }
+      TransportMessage bufferStreamEnd =
+          new TransportMessage(
+              MessageType.BUFFER_STREAM_END,
+              PbBufferStreamEnd.newBuilder()
+                  .setStreamType(StreamType.ChunkStream)
+                  .setStreamId(streamHandler.getStreamId())
+                  .build()
+                  .toByteArray());
       try {
-        TransportClient client =
-            clientFactory.createClient(location.getHost(), location.getFetchPort());
-        TransportMessage bufferStreamEnd =
-            new TransportMessage(
-                MessageType.BUFFER_STREAM_END,
-                PbBufferStreamEnd.newBuilder()
-                    .setStreamType(StreamType.ChunkStream)
-                    .setStreamId(streamHandler.getStreamId())
-                    .build()
-                    .toByteArray());
         client.sendRpc(bufferStreamEnd.toByteBuffer());
-      } catch (InterruptedException | IOException | RuntimeException e) {
-        if (isInterruption(e)) {
-          throw interruptedIOException(e);
-        }
+      } catch (RuntimeException e) {
         logger.warn(
             "Close {} stream {} failed",
             location.hostAndFetchPort(),
