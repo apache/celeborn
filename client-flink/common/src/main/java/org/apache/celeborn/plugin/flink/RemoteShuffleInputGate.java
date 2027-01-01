@@ -168,6 +168,8 @@ public class RemoteShuffleInputGate extends IndexedInputGate {
     return CelebornFlinkShim.createFakeChannel(inputGateDelegation, channelIndex);
   }
 
+  // Implements the abstract method added in Flink 2.4; no @Override to stay compatible with Flink
+  // 1.18-2.3.
   public InputChannel getChannel(InputChannelInfo channelInfo) {
     return getChannel(channelInfo.getInputChannelIdx());
   }
