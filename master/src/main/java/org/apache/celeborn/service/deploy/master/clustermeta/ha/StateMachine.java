@@ -121,6 +121,8 @@ public class StateMachine extends BaseStateMachine {
   public void reinitialize() throws IOException {
     LOG.info("Reinitializing state machine.");
     getLifeCycle().compareAndTransition(PAUSED, STARTING);
+    // Ratis stops submitting entries during reload. Drain the FIFO before replacing the state.
+    CompletableFuture.runAsync(() -> {}, executorService).join();
     storage.loadLatestSnapshot();
     loadSnapshot(storage.getLatestSnapshot());
     getLifeCycle().compareAndTransition(STARTING, RUNNING);
@@ -147,8 +149,8 @@ public class StateMachine extends BaseStateMachine {
           String.format("The snapshot file %s does not exist", snapshotFile.getPath()));
     }
     try {
-      setLastAppliedTermIndex(snapshot.getTermIndex());
       install(snapshotFile);
+      setLastAppliedTermIndex(snapshot.getTermIndex());
     } catch (IOException rethrow) {
       LOG.error("Failed to load snapshot {}", snapshot);
       throw rethrow;
@@ -184,9 +186,12 @@ public class StateMachine extends BaseStateMachine {
     try {
       PbMetaRequest request =
           HAHelper.convertByteStringToRequest(trx.getStateMachineLogEntry().getLogData());
-      trxLogIndex = trx.getLogEntry().getIndex();
-      final long index = trxLogIndex;
-      pendingWriteIndices.add(index);
+      TermIndex entry = TermIndex.valueOf(trx.getLogEntry());
+      trxLogIndex = entry.getIndex();
+      // A snapshot must see this pending write or finish capturing the state before we start it.
+      synchronized (this) {
+        pendingWriteIndices.add(trxLogIndex);
+      }
       // In the current approach we have one single global thread executor.
       // with single thread. Right now this is being done for correctness, as
       // applyTransaction will be run on multiple Master we want to execute the
@@ -198,9 +203,11 @@ public class StateMachine extends BaseStateMachine {
           CompletableFuture.supplyAsync(
               () -> {
                 try {
-                  return runCommand(request, index);
+                  PbMetaRequestResponse response = runCommand(request, entry.getIndex());
+                  updateLastAppliedTermIndex(entry);
+                  return response;
                 } finally {
-                  pendingWriteIndices.remove(index);
+                  pendingWriteIndices.remove(entry.getIndex());
                 }
               },
               executorService);
@@ -224,6 +231,14 @@ public class StateMachine extends BaseStateMachine {
       }
       return completeExceptionally(e);
     }
+  }
+
+  @Override
+  protected synchronized boolean updateLastAppliedTermIndex(TermIndex entry) {
+    // Ratis notifies us only for configuration and metadata entries. A notification may
+    // overtake an asynchronous write, so serialize both paths and never move backwards.
+    return entry.getIndex() >= getLastAppliedTermIndex().getIndex()
+        && super.updateLastAppliedTermIndex(entry);
   }
 
   public long getLastFullyAppliedIndex() {
@@ -286,15 +301,22 @@ public class StateMachine extends BaseStateMachine {
           mServer.getLifeCycleState());
       return RaftLog.INVALID_LOG_INDEX;
     }
-    TermIndex lastTermIndex = getLastAppliedTermIndex();
-    LOG.debug("Current Snapshot Index {}.", lastTermIndex);
-    File tempFile;
-    try {
-      tempFile = HAHelper.createTempSnapshotFile(storage);
-      metaHandler.writeToSnapShot(tempFile);
-    } catch (IOException e) {
-      LOG.warn("Failed to create temp snapshot file.", e);
-      return RaftLog.INVALID_LOG_INDEX;
+    final TermIndex lastTermIndex;
+    final File tempFile;
+    synchronized (this) {
+      // The Ratis updater waits for prior writes, but direct callers may race with apply.
+      if (!pendingWriteIndices.isEmpty()) {
+        return RaftLog.INVALID_LOG_INDEX;
+      }
+      lastTermIndex = getLastAppliedTermIndex();
+      LOG.debug("Current Snapshot Index {}.", lastTermIndex);
+      try {
+        tempFile = HAHelper.createTempSnapshotFile(storage);
+        metaHandler.writeToSnapShot(tempFile);
+      } catch (IOException e) {
+        LOG.warn("Failed to create temp snapshot file.", e);
+        return RaftLog.INVALID_LOG_INDEX;
+      }
     }
     LOG.info("Taking a snapshot to file {}.", tempFile);
     final File snapshotFile =

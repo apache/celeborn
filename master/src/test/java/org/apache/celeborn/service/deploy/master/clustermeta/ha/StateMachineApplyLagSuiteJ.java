@@ -19,11 +19,13 @@ package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,14 +33,24 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.apache.ratis.proto.RaftProtos;
+import org.apache.ratis.protocol.Message;
+import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.server.raftlog.RaftLog;
+import org.apache.ratis.statemachine.SnapshotInfo;
+import org.apache.ratis.statemachine.impl.SimpleStateMachineStorage;
+import org.apache.ratis.util.LifeCycle;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.protocol.PbMetaAppHeartbeatRequest;
 import org.apache.celeborn.common.protocol.PbMetaRequest;
 import org.apache.celeborn.common.protocol.PbMetaRequestResponse;
+import org.apache.celeborn.common.protocol.PbMetaRequestType;
+import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.util.JavaUtils;
 
 public class StateMachineApplyLagSuiteJ {
@@ -172,6 +184,108 @@ public class StateMachineApplyLagSuiteJ {
 
     waitUntil("apply lag to return to 0", () -> applyLag() == 0);
     Assert.assertEquals(NUM_WRITES, metaSystem.workersMap.size());
+  }
+
+  @Test(timeout = 120_000)
+  public void testSnapshotIncludesWritesAfterLastMetadataEntry() throws Exception {
+    waitForSettledLog();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    TermIndex previous = machine.getLastAppliedTermIndex();
+    long term = previous.getTerm() + 1;
+    long first = previous.getIndex() + 1;
+
+    // A batch can end with state machine entries, without a trailing metadata notification.
+    applyHeartbeat(term, first).get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    applyHeartbeat(term, first + 1).get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    Assert.assertEquals(first + 1, machine.takeSnapshot());
+    SnapshotInfo snapshot = machine.getLatestSnapshot();
+    Assert.assertEquals(TermIndex.valueOf(term, first + 1), snapshot.getTermIndex());
+    Assert.assertEquals(snapshot.getTermIndex(), machine.getLastAppliedTermIndex());
+    PbSnapshotMetaInfo contents =
+        PbSnapshotMetaInfo.parseFrom(Files.readAllBytes(snapshot.getFiles().get(0).getPath()));
+    Assert.assertEquals(20L, contents.getPartitionTotalWritten());
+  }
+
+  @Test(timeout = 120_000)
+  public void testMetadataOvertakesPendingWrite() throws Exception {
+    waitForSettledLog();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    TermIndex previous = machine.getLastAppliedTermIndex();
+    long first = previous.getIndex() + 1;
+    handler.blockNextWrite.set(true);
+    CompletableFuture<Message> write = applyHeartbeat(previous.getTerm(), first);
+    Assert.assertTrue(handler.blocked.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+    machine.notifyTermIndexUpdated(previous.getTerm() + 1, first + 1);
+    Assert.assertEquals(previous.getIndex(), machine.getLastFullyAppliedIndex());
+    Assert.assertEquals(RaftLog.INVALID_LOG_INDEX, machine.takeSnapshot());
+    handler.release.countDown();
+    write.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    Assert.assertEquals(first + 1, machine.takeSnapshot());
+    Assert.assertEquals(
+        TermIndex.valueOf(previous.getTerm() + 1, first + 1),
+        machine.getLatestSnapshot().getTermIndex());
+    Assert.assertEquals(10L, metaSystem.partitionTotalWritten.sum());
+  }
+
+  @Test(timeout = 120_000)
+  public void testSnapshotInstallDrainsEarlierWrites() throws Exception {
+    waitForSettledLog();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    TermIndex previous = machine.getLastAppliedTermIndex();
+    long first = previous.getIndex() + 1;
+    long term = previous.getTerm();
+    handler.blockNextWrite.set(true);
+    CompletableFuture<Message> blocked = applyHeartbeat(term, first);
+    Assert.assertTrue(handler.blocked.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+    CompletableFuture<Message> queued = applyHeartbeat(term, first + 1);
+
+    // Both heartbeats are included in the snapshot, followed by AppLost.
+    SimpleStateMachineStorage storage =
+        (SimpleStateMachineStorage) machine.getStateMachineStorage();
+    File file = storage.getSnapshotFile(term, first + 2);
+    Files.write(
+        file.toPath(),
+        PbSnapshotMetaInfo.newBuilder().setPartitionTotalWritten(20L).build().toByteArray());
+    machine.pause();
+    Future<?> reload =
+        submitters.submit(
+            () -> {
+              machine.reinitialize();
+              return null;
+            });
+    waitUntil(
+        "snapshot installation to start",
+        () -> reload.isDone() || machine.getLifeCycleState() == LifeCycle.State.STARTING);
+    handler.release.countDown();
+    reload.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    blocked.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    queued.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    Assert.assertEquals(first + 2, machine.getLastFullyAppliedIndex());
+    Assert.assertEquals(20L, metaSystem.partitionTotalWritten.sum());
+    Assert.assertFalse(metaSystem.appHeartbeatTime.containsKey("app"));
+  }
+
+  private CompletableFuture<Message> applyHeartbeat(long term, long index) throws Exception {
+    PbMetaRequest request =
+        PbMetaRequest.newBuilder()
+            .setMetaRequestType(PbMetaRequestType.AppHeartbeat)
+            .setAppHeartbeatRequest(
+                PbMetaAppHeartbeatRequest.newBuilder()
+                    .setAppId("app")
+                    .setTime(index)
+                    .setTotalWritten(10L))
+            .build();
+    RaftProtos.LogEntryProto entry =
+        RaftProtos.LogEntryProto.newBuilder()
+            .setTerm(term)
+            .setIndex(index)
+            .setStateMachineLogEntry(
+                RaftProtos.StateMachineLogEntryProto.newBuilder()
+                    .setLogData(HAHelper.convertRequestToByteString(request)))
+            .build();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    return machine.applyTransaction(
+        machine.startTransaction(entry, RaftProtos.RaftPeerRole.FOLLOWER));
   }
 
   private void registerWorker(String host) {
