@@ -76,9 +76,10 @@ public class FsConfigServiceImpl extends BaseConfigServiceImpl implements Config
             }
           }
         }
-        tenantConfigAtomicReference.set(tenantConfigs);
-        tenantUserConfigAtomicReference.set(tenantUserConfigs);
       }
+      // Publish the maps only when they are complete, as other threads can read them at any time.
+      tenantConfigAtomicReference.set(tenantConfigs);
+      tenantUserConfigAtomicReference.set(tenantUserConfigs);
     } catch (IOException e) {
       throw new RuntimeException(e);
     }
