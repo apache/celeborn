@@ -354,7 +354,7 @@ public class DecommissionReorderingSuiteJ {
       meta.handleRegisterWorker(
           HOST, 1, 2, 3, 4, 5, "rack1", disks(), new HashMap<>(), REGISTRATION_ID, msg.requestId);
       applied.add(msg.id);
-      return meta.getRegistrationGeneration(W);
+      return meta.getRegistrationGeneration(W, REGISTRATION_ID);
     }
 
     @Override
@@ -579,7 +579,7 @@ public class DecommissionReorderingSuiteJ {
       } finally {
         currentMsg = null;
       }
-      return oldLeader() ? 0 : leaderMeta().getRegistrationGeneration(W);
+      return oldLeader() ? 0 : leaderMeta().getRegistrationGeneration(W, REGISTRATION_ID);
     }
 
     @Override

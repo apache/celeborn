@@ -1003,7 +1003,7 @@ private[celeborn] class Master(
       context.reply(RegisterWorkerResponse(
         true,
         "",
-        statusSystem.getRegistrationGeneration(workerToRegister)))
+        statusSystem.getRegistrationGeneration(workerToRegister, registrationId)))
       return
     }
 
@@ -1034,7 +1034,7 @@ private[celeborn] class Master(
     context.reply(RegisterWorkerResponse(
       true,
       message,
-      statusSystem.getRegistrationGeneration(workerToRegister)))
+      statusSystem.getRegistrationGeneration(workerToRegister, registrationId)))
   }
 
   @VisibleForTesting

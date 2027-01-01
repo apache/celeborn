@@ -493,11 +493,20 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     }
   }
 
-  /** The generation a registering worker starts its echo from. */
-  public long getRegistrationGeneration(WorkerInfo workerInfo) {
-    return workerDecommissionFences
-        .getOrDefault(workerInfo, WorkerDecommissionFence.NONE)
-        .getFence();
+  /**
+   * The generation a registering worker starts its echo from, or 0 if another process has
+   * registered on the same ports since, so the replaced process never reports with its fence.
+   */
+  public long getRegistrationGeneration(WorkerInfo workerInfo, String registrationId) {
+    synchronized (workersMap) {
+      WorkerInfo current = workersMap.get(workerInfo.toUniqueId());
+      if (current == null || !registrationId.equals(current.registrationId())) {
+        return 0L;
+      }
+      return workerDecommissionFences
+          .getOrDefault(workerInfo, WorkerDecommissionFence.NONE)
+          .getFence();
+    }
   }
 
   /**
