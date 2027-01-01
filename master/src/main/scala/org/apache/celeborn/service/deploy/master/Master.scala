@@ -446,6 +446,9 @@ private[celeborn] class Master(
     messagesHelper.close()
 
     metricsSystem.stop()
+    // Stop the cleanup before closing the file systems that it uses. The periodic check for expired
+    // directories deletes what is left.
+    dfsCleaner.shutdownNow()
     if (hadoopFs != null) {
       hadoopFs.asScala.foreach {
         case (storageType, fs) =>

@@ -31,7 +31,9 @@ import org.mockito.Mockito.{mock, timeout, verify, verifyNoMoreInteractions, whe
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
+import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
@@ -167,6 +169,54 @@ class MasterSuite extends AnyFunSuite
       responding.countDown()
       handler.shutdownNow()
       cleaner.shutdownNow()
+    }
+  }
+
+  test("the DFS cleanup stops before the file systems are closed") {
+    withRetryOnPortBindException { () =>
+      val conf = new CelebornConf()
+        .set(CelebornConf.HA_ENABLED.key, "false")
+        .set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR.key, getTmpDir())
+        .set(CelebornConf.MASTER_HTTP_HOST.key, "127.0.0.1")
+        .set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
+      val args = Array("-h", "localhost", "-p", selectRandomPort().toString)
+      val master = new Master(conf, new MasterArguments(args, conf))
+      try {
+        val field = classOf[Master].getDeclaredFields.find(_.getName.endsWith("dfsCleaner")).get
+        field.setAccessible(true)
+        val cleaner = field.get(master).asInstanceOf[java.util.concurrent.ExecutorService]
+        val started = new CountDownLatch(1)
+        val interrupted = new CountDownLatch(1)
+        cleaner.submit(new Runnable {
+          override def run(): Unit = {
+            started.countDown()
+            try Thread.sleep(60000)
+            catch { case _: InterruptedException => interrupted.countDown() }
+          }
+        })
+        started.await()
+        val closedAfterCleaner =
+          new java.util.concurrent.atomic.AtomicReference[java.lang.Boolean]()
+        val fs = mock(classOf[FileSystem])
+        when(fs.close()).thenAnswer(new Answer[Unit] {
+          override def answer(invocation: InvocationOnMock): Unit =
+            closedAfterCleaner.set(cleaner.isShutdown)
+        })
+        setField(master, "hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+        // onStart runs on the dispatcher, and onStop skips the cleanup before it.
+        val threadsStarted =
+          classOf[Master].getDeclaredFields.find(_.getName.endsWith("threadsStarted")).get
+        threadsStarted.setAccessible(true)
+        Eventually.eventually(Eventually.timeout(Span(30, Seconds))) {
+          assert(threadsStarted.getBoolean(master))
+        }
+        master.onStop()
+        assert(closedAfterCleaner.get() == java.lang.Boolean.TRUE)
+        assert(interrupted.await(10, java.util.concurrent.TimeUnit.SECONDS))
+      } finally {
+        master.stop(CelebornExitKind.EXIT_IMMEDIATELY)
+        master.rpcEnv.shutdown()
+      }
     }
   }
 
