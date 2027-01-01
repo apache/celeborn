@@ -59,6 +59,9 @@ public class CelebornTierMasterAgentSuiteJ {
     int startPort = Utils$.MODULE$.selectRandomInt(1024, 65535);
     configuration.setString("celeborn.master.port", String.valueOf(startPort));
     configuration.setString("celeborn.master.endpoints", "localhost:" + startPort);
+    // No master is listening, so fail fast instead of exhausting the default retries (~3 min).
+    configuration.setString(CelebornConf.MASTER_CLIENT_MAX_RETRIES().key(), "1");
+    configuration.setString("celeborn.rpc_app.io.maxRetries", "1");
     masterAgent = createMasterAgent(configuration);
   }
 

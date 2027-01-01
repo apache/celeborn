@@ -29,6 +29,11 @@ import org.apache.celeborn.common.internal.Logging
 
 @RunWith(classOf[JUnit4])
 class SparkShuffleManagerSuite extends Logging {
+  // No master is listening, so fail fast instead of exhausting the default retries (~3 min).
+  private val failFastConfs = Seq(
+    s"spark.${CelebornConf.MASTER_CLIENT_MAX_RETRIES.key}" -> "1",
+    "spark.celeborn.rpc_app.io.maxRetries" -> "1")
+
   @junit.Test
   def testFallBack(): Unit = {
     val conf = new SparkConf().setIfMissing("spark.master", "local")
@@ -40,6 +45,7 @@ class SparkShuffleManagerSuite extends Logging {
       .set("spark.shuffle.service.enabled", "false")
       .set("spark.shuffle.useOldFetchProtocol", "true")
       .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
+      .setAll(failFastConfs)
       .setAppName("test")
     val sc = new SparkContext(conf)
     // scalastyle:off println
@@ -60,6 +66,7 @@ class SparkShuffleManagerSuite extends Logging {
       .set("spark.shuffle.service.enabled", "false")
       .set("spark.shuffle.useOldFetchProtocol", "true")
       .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
+      .setAll(failFastConfs)
       .setAppName("test")
     val sc = new SparkContext(conf)
     // scalastyle:off println
@@ -84,6 +91,7 @@ class SparkShuffleManagerSuite extends Logging {
       .set(
         s"spark.${CelebornConf.CLIENT_PUSH_DYNAMIC_WRITE_MODE_PARTITION_NUM_THRESHOLD.key}",
         "15")
+      .setAll(failFastConfs)
       .setAppName("test")
     val sc = new SparkContext(conf)
     // scalastyle:off println

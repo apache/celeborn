@@ -205,6 +205,11 @@ class WordCountTest extends AnyFunSuite with Logging with MiniClusterFeature
     conf.set(
       "mapreduce.celeborn.master.endpoints",
       s"errorhost:${master.conf.get(CelebornConf.MASTER_PORT)}")
+    // The master is unreachable, so fail fast instead of exhausting the default retries (~3 min per
+    // RPC) in each of the default 4 map attempts.
+    conf.set(MRJobConfig.MAP_MAX_ATTEMPTS, "1")
+    conf.set(s"mapreduce.${CelebornConf.MASTER_CLIENT_MAX_RETRIES.key}", "1")
+    conf.set("mapreduce.celeborn.rpc_app.io.maxRetries", "1")
     conf.set(
       MRJobConfig.MAP_OUTPUT_COLLECTOR_CLASS_ATTR,
       "org.apache.hadoop.mapred.CelebornMapOutputCollector")
