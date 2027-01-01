@@ -193,8 +193,8 @@ abstract class HttpService extends Service with Logging {
    *
    * The default is a shallow check that only reports that the HTTP service is available, which is
    * what the master needs: a follower master is a healthy replica, and gating on Ratis quorum or
-   * leadership would leave every master unhealthy during a cold start. The worker overrides this
-   * with a check of its registration and state.
+   * leadership would leave every master unhealthy during a cold start. The master only adds a check
+   * for a stalled HA leader. The worker overrides this with a check of its registration and state.
    */
   def healthCheck(): HandleResponse = (true, "")
 

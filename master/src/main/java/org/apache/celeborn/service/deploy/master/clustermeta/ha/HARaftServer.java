@@ -24,10 +24,15 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 import javax.annotation.Nullable;
 import javax.net.ssl.KeyManager;
@@ -106,8 +111,63 @@ public class HARaftServer {
   private final CelebornConf conf;
   private final AtomicBoolean stopped = new AtomicBoolean(false);
   private final AtomicBoolean unexpectedCloseHandled = new AtomicBoolean(false);
-  private long workerTimeoutDeadline;
-  private long appTimeoutDeadline;
+  private volatile long workerTimeoutDeadline;
+  private volatile long appTimeoutDeadline;
+
+  public enum StepDownReason {
+    LOG_FAILED("log_failed"),
+    PROGRESS_STALL("progress_stall"),
+    GRACEFUL_SHUTDOWN("graceful_shutdown");
+
+    private final String label;
+
+    StepDownReason(String label) {
+      this.label = label;
+    }
+
+    public String label() {
+      return label;
+    }
+  }
+
+  @VisibleForTesting
+  @FunctionalInterface
+  public interface ClientRequestSubmitter {
+    CompletableFuture<RaftClientReply> submit(RaftClientRequest request) throws IOException;
+  }
+
+  // Guard insertion order and empty-queue transitions with the same lock as progress checks.
+  private long submitSeq;
+  private final Map<Long, Long> pendingSubmits = new LinkedHashMap<>();
+  private final AtomicLong submitTimeoutCount = new AtomicLong(0);
+  private final EnumMap<StepDownReason, AtomicLong> stepDownCounts =
+      new EnumMap<>(StepDownReason.class);
+
+  private final long submitTimeoutMs;
+  private final boolean leaderProgressCheckEnabled;
+  private final long stallThresholdMs;
+  private final long stepDownCooldownMs;
+  private final int stepDownMaxPerWindow;
+  private final long stepDownRateWindowMs;
+
+  private final Object leaderProgressLock = new Object();
+  private long lastObservedAppliedIndex = -1L;
+  private long pendingSinceWithoutApplyProgressMs = -1L;
+  private long lastProgressStepDownMs = -1L;
+  private long lastFailedStepDownMs = -1L;
+  private static final long STEP_DOWN_RETRY_MS = 5_000L;
+  private static final long STALL_LOG_INTERVAL_MS = 60_000L;
+  // Only accessed by the role checker.
+  private long lastStallLogMs = -1L;
+  private final Deque<Long> progressStepDownTimestamps = new ArrayDeque<>();
+  private volatile boolean leaderStalled = false;
+  private volatile String leaderStallReason = "";
+
+  private volatile LongSupplier monotonicTimeMsSupplier =
+      () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+  private volatile LongSupplier appliedIndexSupplier;
+  private volatile ClientRequestSubmitter clientRequestSubmitter;
+  private volatile BooleanSupplier stepDownExecutor;
 
   private Runnable unexpectedCloseHandler =
       () -> {
@@ -143,6 +203,17 @@ public class HARaftServer {
     this.raftGroup = RaftGroup.valueOf(RAFT_GROUP_ID, raftPeers);
     this.masterStateMachine = getStateMachine();
     this.conf = conf;
+    // Read eagerly so that an invalid value fails startup instead of the first submission.
+    this.submitTimeoutMs = conf.haMasterRatisRequestSubmitTimeoutMs();
+    this.leaderProgressCheckEnabled = conf.haMasterRatisLeaderProgressCheckEnabled();
+    this.stallThresholdMs = conf.haMasterRatisLeaderProgressStallThresholdMs();
+    this.stepDownCooldownMs = conf.haMasterRatisLeaderStepDownCooldownMs();
+    this.stepDownMaxPerWindow = conf.haMasterRatisLeaderStepDownMaxPerWindow();
+    this.stepDownRateWindowMs = conf.haMasterRatisLeaderStepDownRateWindowMs();
+    this.appliedIndexSupplier = () -> masterStateMachine.getLastAppliedTermIndex().getIndex();
+    for (StepDownReason reason : StepDownReason.values()) {
+      this.stepDownCounts.put(reason, new AtomicLong(0));
+    }
 
     final RpcType rpc = SupportedRpcType.valueOfIgnoreCase(conf.haMasterRatisRpcType());
     RaftProperties serverProperties = newRaftProperties(conf, rpc);
@@ -169,16 +240,12 @@ public class HARaftServer {
         RAFT_GROUP_ID,
         raftPeersStr.substring(2));
 
+    this.clientRequestSubmitter = this.server::submitClientRequestAsync;
+    this.stepDownExecutor = this::executeStepDown;
+
     // Run a scheduler to check and update the server role on the leader periodically
     this.scheduledRoleChecker.scheduleWithFixedDelay(
-        () -> {
-          checkRaftServerState();
-          // Run this check only on the leader OM
-          if (cachedPeerRole.isPresent()
-              && cachedPeerRole.get() == RaftProtos.RaftPeerRole.LEADER) {
-            updateServerRole();
-          }
-        },
+        this::checkRoleAndProgress,
         roleCheckIntervalMs,
         roleCheckIntervalMs,
         TimeUnit.MILLISECONDS);
@@ -240,7 +307,29 @@ public class HARaftServer {
         metaHandler, conf, localRaftPeerId, localNode, configuredNodes, raftPeers);
   }
 
+  @VisibleForTesting
+  void checkRoleAndProgress() {
+    // An uncaught exception would cancel the periodic check.
+    try {
+      checkRaftServerState();
+      // Pending submissions mean this node was the leader. Keep checking them even if a failed role
+      // lookup cleared the cached role.
+      if (checkCachedPeerRoleIsLeader() || getPendingSubmitCount() > 0) {
+        updateServerRole();
+        checkLeaderProgress();
+      }
+    } catch (Throwable t) {
+      LOG.error("Failed to check Raft role and leader progress on {}.", server.getId(), t);
+    }
+  }
+
   public ResourceResponse submitRequest(ResourceProtos.ResourceRequest request)
+      throws CelebornRuntimeException {
+    return submitRequest(request, submitTimeoutMs);
+  }
+
+  /** @param timeoutMs maximum time to wait for the Ratis reply, 0 to wait indefinitely */
+  ResourceResponse submitRequest(ResourceProtos.ResourceRequest request, long timeoutMs)
       throws CelebornRuntimeException {
     String requestId = request.getRequestId();
     Tuple2<String, Long> decoded = MasterClient.decodeRequestId(requestId);
@@ -260,9 +349,48 @@ public class HARaftServer {
             .setMessage(Message.valueOf(HAHelper.convertRequestToByteString(request)))
             .build();
 
+    final long seq;
+    synchronized (leaderProgressLock) {
+      seq = ++submitSeq;
+      pendingSubmits.put(seq, monotonicTimeMsSupplier.getAsLong());
+    }
+
+    CompletableFuture<RaftClientReply> future;
+    try {
+      future = clientRequestSubmitter.submit(raftClientRequest);
+    } catch (Throwable ex) {
+      removePendingSubmit(seq);
+      throw new CelebornRuntimeException(ex.getMessage(), ex);
+    }
+    if (future == null) {
+      removePendingSubmit(seq);
+      throw new CelebornRuntimeException(
+          "Ratis submitClientRequestAsync returned null future for request " + requestId);
+    }
+    future = future.whenComplete((reply, err) -> removePendingSubmit(seq));
+
     RaftClientReply raftClientReply;
     try {
-      raftClientReply = server.submitClientRequestAsync(raftClientRequest).get();
+      if (timeoutMs > 0) {
+        raftClientReply = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+      } else {
+        raftClientReply = future.get();
+      }
+    } catch (TimeoutException ex) {
+      submitTimeoutCount.incrementAndGet();
+      LOG.warn(
+          "Timed out after {} ms waiting for Raft submitRequest {} (cmdType={}, "
+              + "pendingSubmits={}, oldestPendingSubmitAgeMs={}).",
+          timeoutMs,
+          requestId,
+          request.getCmdType(),
+          getPendingSubmitCount(),
+          getOldestPendingSubmitAgeMs());
+      throw new CelebornRuntimeException(
+          "Timed out after " + timeoutMs + " ms waiting for Raft submitRequest " + requestId, ex);
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new CelebornRuntimeException(ex.getMessage(), ex);
     } catch (Exception ex) {
       throw new CelebornRuntimeException(ex.getMessage(), ex);
     }
@@ -310,7 +438,7 @@ public class HARaftServer {
             "This node {} is the Raft leader. Transferring leadership before shutdown.",
             server.getId());
         long startTime = System.currentTimeMillis();
-        boolean success = stepDown();
+        boolean success = stepDown(StepDownReason.GRACEFUL_SHUTDOWN);
         long elapsed = System.currentTimeMillis() - startTime;
         if (success) {
           LOG.info("Successfully transferred leadership from {} in {}ms.", server.getId(), elapsed);
@@ -760,9 +888,11 @@ public class HARaftServer {
       boolean leaderChanged = false;
       if (RaftProtos.RaftPeerRole.LEADER == currentRole && !checkCachedPeerRoleIsLeader()) {
         leaderChanged = true;
+        resetLeaderProgressState();
         setDeadlineTime(conf.workerHeartbeatTimeout(), conf.appHeartbeatTimeoutMs());
       } else if (RaftProtos.RaftPeerRole.LEADER != currentRole && checkCachedPeerRoleIsLeader()) {
         leaderChanged = true;
+        resetLeaderProgressState();
         setDeadlineTime(Integer.MAX_VALUE, Integer.MAX_VALUE); // for revoke
       }
 
@@ -809,7 +939,152 @@ public class HARaftServer {
     return this.internalRpcEndpoint;
   }
 
-  boolean stepDown() {
+  private void removePendingSubmit(long seq) {
+    synchronized (leaderProgressLock) {
+      pendingSubmits.remove(seq);
+      if (pendingSubmits.isEmpty()) {
+        resetLeaderProgressState();
+      }
+    }
+  }
+
+  private void resetLeaderProgressState() {
+    synchronized (leaderProgressLock) {
+      lastObservedAppliedIndex = -1L;
+      pendingSinceWithoutApplyProgressMs = -1L;
+      clearLeaderStall();
+    }
+  }
+
+  // Extend the deadlines before clearing the flag, so expiry never resumes on stale heartbeats.
+  private void clearLeaderStall() {
+    synchronized (leaderProgressLock) {
+      if (leaderStalled) {
+        setDeadlineTime(conf.workerHeartbeatTimeout(), conf.appHeartbeatTimeoutMs());
+      }
+      leaderStalled = false;
+      leaderStallReason = "";
+    }
+  }
+
+  @VisibleForTesting
+  public void checkLeaderProgress() {
+    if (stopped.get() || unexpectedCloseHandled.get()) {
+      return;
+    }
+    // Read the role before taking leaderProgressLock: setServerRole takes the locks in that order.
+    final boolean isActiveLeader =
+        checkCachedPeerRoleIsLeader() && server.getLifeCycleState() == LifeCycle.State.RUNNING;
+    if (!isActiveLeader) {
+      resetLeaderProgressState();
+    }
+
+    final String stallReason;
+    final String suppressedBy;
+    final boolean logStall;
+    synchronized (leaderProgressLock) {
+      final long nowMs = monotonicTimeMsSupplier.getAsLong();
+      stallReason = isActiveLeader ? detectLeaderStall(nowMs) : null;
+      suppressedBy = stallReason == null ? null : stepDownSuppressedBy(nowMs);
+      logStall =
+          stallReason != null
+              && (lastStallLogMs < 0L || nowMs - lastStallLogMs >= STALL_LOG_INTERVAL_MS);
+      if (logStall) {
+        lastStallLogMs = nowMs;
+      }
+    }
+
+    // The role checker runs serially. Do not hold the progress lock across Ratis calls or logging,
+    // and step down before logging, since the log file may be on the stalled disk.
+    if (stallReason == null) {
+      if (lastStallLogMs >= 0L) {
+        lastStallLogMs = -1L;
+        LOG.info("Raft leader progress stall on {} is over.", server.getId());
+      }
+    } else if (suppressedBy != null) {
+      if (logStall) {
+        LOG.warn("{}; not stepping down: {}.", stallReason, suppressedBy);
+      }
+    } else {
+      boolean steppedDown = stepDown(StepDownReason.PROGRESS_STALL);
+      synchronized (leaderProgressLock) {
+        long completedMs = monotonicTimeMsSupplier.getAsLong();
+        if (steppedDown) {
+          lastProgressStepDownMs = completedMs;
+          progressStepDownTimestamps.addLast(completedMs);
+        } else {
+          lastFailedStepDownMs = completedMs;
+        }
+      }
+      if (steppedDown) {
+        lastStallLogMs = -1L;
+        updateServerRole();
+      }
+      LOG.warn("{}; leader step-down {}.", stallReason, steppedDown ? "succeeded" : "failed");
+    }
+  }
+
+  /** Returns why the leader is stalled, or null if it is not. Requires leaderProgressLock. */
+  private String detectLeaderStall(long nowMs) {
+    if (pendingSubmits.isEmpty()) {
+      return null;
+    }
+    final long oldestPendingAgeMs = getOldestPendingSubmitAgeMs(nowMs);
+    final long appliedIndex = appliedIndexSupplier.getAsLong();
+    if (appliedIndex != lastObservedAppliedIndex || pendingSinceWithoutApplyProgressMs < 0L) {
+      lastObservedAppliedIndex = appliedIndex;
+      pendingSinceWithoutApplyProgressMs = nowMs;
+    }
+    final long noApplyProgressMs = Math.max(0L, nowMs - pendingSinceWithoutApplyProgressMs);
+    if (oldestPendingAgeMs < stallThresholdMs && noApplyProgressMs < stallThresholdMs) {
+      clearLeaderStall();
+      return null;
+    }
+    leaderStallReason =
+        String.format(
+            "Raft leader %s progress stalled: pendingSubmits=%d, "
+                + "oldestPendingSubmitAgeMs=%d, noApplyProgressMs=%d, appliedIndex=%d "
+                + "(thresholdMs=%d)",
+            server.getId(),
+            pendingSubmits.size(),
+            oldestPendingAgeMs,
+            noApplyProgressMs,
+            appliedIndex,
+            stallThresholdMs);
+    leaderStalled = true;
+    return leaderStallReason;
+  }
+
+  /** Returns what prevents a step-down now, or null if allowed. Requires leaderProgressLock. */
+  private String stepDownSuppressedBy(long nowMs) {
+    if (!leaderProgressCheckEnabled) {
+      return "automatic step-down is disabled";
+    }
+    if (lastFailedStepDownMs >= 0L && nowMs - lastFailedStepDownMs < STEP_DOWN_RETRY_MS) {
+      return "backing off after a failed step-down";
+    }
+    if (lastProgressStepDownMs >= 0L && nowMs - lastProgressStepDownMs < stepDownCooldownMs) {
+      return "cooldown of " + stepDownCooldownMs + " ms has not elapsed";
+    }
+    while (!progressStepDownTimestamps.isEmpty()
+        && nowMs - progressStepDownTimestamps.peekFirst() >= stepDownRateWindowMs) {
+      progressStepDownTimestamps.pollFirst();
+    }
+    if (progressStepDownTimestamps.size() >= stepDownMaxPerWindow) {
+      return stepDownMaxPerWindow + " step-downs reached within " + stepDownRateWindowMs + " ms";
+    }
+    return null;
+  }
+
+  boolean stepDown(StepDownReason reason) {
+    boolean success = stepDownExecutor.getAsBoolean();
+    if (success) {
+      stepDownCounts.get(reason).incrementAndGet();
+    }
+    return success;
+  }
+
+  private boolean executeStepDown() {
     long timeoutMs = conf.haMasterGracefulShutdownTimeoutMs();
     try {
       TransferLeadershipRequest request =
@@ -831,17 +1106,82 @@ public class HARaftServer {
     return false;
   }
 
+  public int getPendingSubmitCount() {
+    synchronized (leaderProgressLock) {
+      return pendingSubmits.size();
+    }
+  }
+
+  public long getOldestPendingSubmitAgeMs() {
+    synchronized (leaderProgressLock) {
+      return getOldestPendingSubmitAgeMs(monotonicTimeMsSupplier.getAsLong());
+    }
+  }
+
+  private long getOldestPendingSubmitAgeMs(long nowMs) {
+    if (pendingSubmits.isEmpty()) {
+      return 0L;
+    }
+    return Math.max(0L, nowMs - pendingSubmits.values().iterator().next());
+  }
+
+  public long getSubmitTimeoutCount() {
+    return submitTimeoutCount.get();
+  }
+
+  public long getStepDownCount(StepDownReason reason) {
+    return stepDownCounts.get(reason).get();
+  }
+
+  public boolean isLeaderStalled() {
+    return leaderStalled;
+  }
+
+  public boolean isLeaderProgressCheckEnabled() {
+    return leaderProgressCheckEnabled;
+  }
+
+  public long getSubmitTimeoutMs() {
+    return submitTimeoutMs;
+  }
+
+  public String getLeaderStallReason() {
+    return leaderStallReason;
+  }
+
+  @VisibleForTesting
+  public void setMonotonicTimeMsSupplier(LongSupplier supplier) {
+    this.monotonicTimeMsSupplier = supplier;
+  }
+
+  @VisibleForTesting
+  void setAppliedIndexSupplier(LongSupplier supplier) {
+    this.appliedIndexSupplier = supplier;
+  }
+
+  @VisibleForTesting
+  public void setClientRequestSubmitter(ClientRequestSubmitter submitter) {
+    this.clientRequestSubmitter = submitter;
+  }
+
+  @VisibleForTesting
+  public void setStepDownExecutor(BooleanSupplier executor) {
+    this.stepDownExecutor = executor;
+  }
+
   public void setDeadlineTime(long increaseWorkerTime, long increaseAppTime) {
     this.workerTimeoutDeadline = System.currentTimeMillis() + increaseWorkerTime;
     this.appTimeoutDeadline = System.currentTimeMillis() + increaseAppTime;
   }
 
+  // Heartbeats are not applied while the leader is stalled, so nothing may expire until it
+  // recovers.
   public long getWorkerTimeoutDeadline() {
-    return workerTimeoutDeadline;
+    return leaderStalled ? Long.MAX_VALUE : workerTimeoutDeadline;
   }
 
   public long getAppTimeoutDeadline() {
-    return appTimeoutDeadline;
+    return leaderStalled ? Long.MAX_VALUE : appTimeoutDeadline;
   }
 
   public ClientId getClientId() {

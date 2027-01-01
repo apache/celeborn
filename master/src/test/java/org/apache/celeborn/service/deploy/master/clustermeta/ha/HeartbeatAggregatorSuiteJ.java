@@ -19,10 +19,18 @@ package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.junit.After;
 import org.junit.Assert;
@@ -325,7 +333,7 @@ public class HeartbeatAggregatorSuiteJ {
     conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), "1h");
     HARaftServer notLeader = Mockito.mock(HARaftServer.class);
     Mockito.when(notLeader.isLeader()).thenReturn(false);
-    Mockito.when(notLeader.submitRequest(Mockito.any()))
+    Mockito.when(notLeader.submitRequest(Mockito.any(), Mockito.anyLong()))
         .thenThrow(new CelebornRuntimeException("not leader"));
     HAMasterMetaManager manager = new HAMasterMetaManager(null, conf, null, metricsSource);
     manager.setRatisServer(notLeader);
@@ -353,6 +361,46 @@ public class HeartbeatAggregatorSuiteJ {
               Mockito.eq("app-terminal"), Mockito.any(), Mockito.any(), Mockito.any());
     } finally {
       manager.getHeartbeatAggregator().stop();
+    }
+  }
+
+  @Test
+  public void testLifecycleRequestsQueuedBehindStalledSubmissionShareOneTimeout() throws Exception {
+    long timeoutMs = 500L;
+    int callers = 5;
+    CelebornConf conf = new CelebornConf();
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_INTERVAL().key(), "1h");
+    HARaftServer stalled = Mockito.mock(HARaftServer.class);
+    Mockito.when(stalled.getSubmitTimeoutMs()).thenReturn(timeoutMs);
+    Mockito.when(stalled.submitRequest(Mockito.any(), Mockito.anyLong()))
+        .thenAnswer(
+            invocation -> {
+              Thread.sleep(invocation.<Long>getArgument(1));
+              throw new CelebornRuntimeException("stalled", new TimeoutException("stalled"));
+            });
+    HeartbeatAggregator aggregator = new HeartbeatAggregator(stalled, conf);
+    ExecutorService executor = Executors.newFixedThreadPool(callers);
+    try {
+      long startNs = System.nanoTime();
+      List<Future<?>> results = new ArrayList<>();
+      for (int i = 0; i < callers; i++) {
+        String appId = "app-" + i;
+        results.add(
+            executor.submit(
+                () ->
+                    aggregator.submitAppLifecycle(
+                        appId, ResourceProtos.ResourceRequest.getDefaultInstance())));
+      }
+      for (Future<?> result : results) {
+        ExecutionException e = Assert.assertThrows(ExecutionException.class, result::get);
+        Assert.assertTrue(e.toString(), HAHelper.isSubmitTimeout(e.getCause()));
+      }
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+      // One after another they would take callers * timeoutMs.
+      Assert.assertTrue("Took " + elapsedMs + " ms", elapsedMs < (callers - 1) * timeoutMs);
+    } finally {
+      executor.shutdownNow();
+      aggregator.stop();
     }
   }
 

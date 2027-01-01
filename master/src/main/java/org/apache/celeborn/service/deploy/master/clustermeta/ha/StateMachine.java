@@ -325,7 +325,7 @@ public class StateMachine extends BaseStateMachine {
   public void notifyLogFailed(Throwable cause, RaftProtos.LogEntryProto failedEntry) {
     LOG.warn("Log failed {}", cause.getMessage());
     if (masterRatisServer != null && masterRatisServer.isLeader()) {
-      masterRatisServer.stepDown();
+      masterRatisServer.stepDown(HARaftServer.StepDownReason.LOG_FAILED);
     }
   }
 

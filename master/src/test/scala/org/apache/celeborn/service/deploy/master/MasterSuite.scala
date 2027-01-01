@@ -19,29 +19,32 @@ package org.apache.celeborn.service.deploy.master
 
 import java.nio.file.Files
 import java.util
-import java.util.concurrent.{CompletableFuture, Future}
+import java.util.concurrent.{CompletableFuture, Future, TimeoutException}
 
 import scala.collection.JavaConverters._
 
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, verify, verifyNoMoreInteractions, when}
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.{doThrow, mock, never, verify, verifyNoMoreInteractions, when, withSettings, CALLS_REAL_METHODS}
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.exception.{CelebornIOException, CelebornRuntimeException}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
 import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRegisterWorker, PbRequestWorkers, PbRequestWorkersResponse}
 import org.apache.celeborn.common.protocol.StorageInfo
-import org.apache.celeborn.common.protocol.message.ControlMessages.{RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{ApplicationLost, RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
 import org.apache.celeborn.common.rpc.netty.{NettyRpcEnv, RemoteNettyRpcCallContext}
 import org.apache.celeborn.common.util.{CelebornExitKind, PbSerDeUtils, ThreadUtils}
 import org.apache.celeborn.service.deploy.master.clustermeta.SingleMasterMetaManager
+import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAMasterMetaManager, HARaftServer}
 
 class MasterSuite extends AnyFunSuite
   with BeforeAndAfterAll
@@ -563,6 +566,150 @@ class MasterSuite extends AnyFunSuite
       assert(authDisabledShuffles.contains(3))
     } finally {
       master.rpcEnv.shutdown()
+    }
+  }
+
+  test("application loss and lost shuffle revision report submit timeouts as retryable") {
+    val conf = new CelebornConf()
+    conf.set(CelebornConf.HA_ENABLED.key, "false")
+    conf.set(CelebornConf.MASTER_HTTP_HOST.key, "127.0.0.1")
+    conf.set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
+    val args = Array("-h", "localhost", "-p", selectRandomPort().toString)
+    val realMaster = new Master(conf, new MasterArguments(args, conf))
+    try {
+      val statusSystem = mock(classOf[HAMasterMetaManager])
+      val ratisServer = mock(classOf[HARaftServer])
+      when(statusSystem.getRatisServer).thenReturn(ratisServer)
+      when(ratisServer.isLeader).thenReturn(true)
+      val timeout =
+        new CelebornRuntimeException("submit timed out", new TimeoutException("submit timed out"))
+      doThrow(timeout).when(statusSystem).handleAppLost(any(), any())
+      doThrow(timeout).when(statusSystem).handleReviseLostShuffles(any(), any(), any())
+      val master = mock(
+        classOf[Master],
+        withSettings().spiedInstance(realMaster).defaultAnswer(CALLS_REAL_METHODS))
+      when(master.statusSystem).thenReturn(statusSystem)
+
+      Seq[Any](
+        ApplicationLost("app-1", "lost-request"),
+        ReviseLostShuffles("app-1", util.Arrays.asList[Integer](1), "revise-request"))
+        .foreach { message =>
+          val context = mock(classOf[RpcCallContext])
+          master.receiveAndReply(context).apply(message)
+          val failure = ArgumentCaptor.forClass(classOf[Throwable])
+          verify(context, org.mockito.Mockito.timeout(10000)).sendFailure(failure.capture())
+          assert(failure.getValue.isInstanceOf[CelebornIOException])
+          verify(context, never()).reply(any())
+        }
+    } finally {
+      realMaster.rpcEnv.shutdown()
+    }
+  }
+
+  test("HA master healthCheck reports unhealthy when leader progress is stalled") {
+    val conf = new CelebornConf()
+    val randomMasterPort = selectRandomPort()
+    val randomHttpPort = selectRandomPort()
+    val randomRatisPort = selectRandomPort()
+    val ratisDir = Files.createTempDirectory("celeborn-master-healthz-test").toFile
+    ratisDir.deleteOnExit()
+
+    conf.set(CelebornConf.HA_ENABLED.key, "true")
+    conf.set(CelebornConf.HA_MASTER_NODE_ID.key, "1")
+    conf.set("celeborn.master.ha.node.1.host", "127.0.0.1")
+    conf.set("celeborn.master.ha.node.1.port", randomMasterPort.toString)
+    conf.set("celeborn.master.ha.node.1.ratis.port", randomRatisPort.toString)
+    conf.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR.key, ratisDir.getAbsolutePath)
+    conf.set(CelebornConf.HA_MASTER_RATIS_REQUEST_SUBMIT_TIMEOUT.key, "50ms")
+    conf.set(CelebornConf.MASTER_HA_HEARTBEAT_BATCH_ENABLED.key, "false")
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_STALL_THRESHOLD.key, "1000ms")
+    conf.set(CelebornConf.HA_MASTER_RATIS_LEADER_PROGRESS_CHECK_ENABLED.key, "true")
+    conf.set(CelebornConf.HA_MASTER_RATIS_ROLE_CHECK_INTERVAL.key, "60s")
+    conf.set(CelebornConf.MASTER_HTTP_HOST.key, "127.0.0.1")
+    conf.set(CelebornConf.MASTER_HTTP_PORT.key, randomHttpPort.toString)
+
+    val args = Array("-h", "127.0.0.1", "-p", randomMasterPort.toString)
+    val masterArgs = new MasterArguments(args, conf)
+    val master = new Master(conf, masterArgs)
+
+    try {
+      val haMeta = master.statusSystem.asInstanceOf[
+        org.apache.celeborn.service.deploy.master.clustermeta.ha.HAMasterMetaManager]
+      val ratisServer = haMeta.getRatisServer
+      val follower = mock(classOf[HARaftServer])
+      haMeta.setRatisServer(follower)
+      try {
+        assert(master.healthCheck() == (true, ""))
+        verify(follower, never()).isLeader
+        verify(follower, never()).getGroupInfo
+
+        // A stall alone must not fail the probe while automatic step-down is disabled.
+        when(follower.isLeader).thenReturn(true)
+        when(follower.isLeaderStalled).thenReturn(true)
+        assert(master.healthCheck() == (true, ""))
+      } finally {
+        haMeta.setRatisServer(ratisServer)
+      }
+      val deadline = System.currentTimeMillis() + 30000L
+      while (!ratisServer.isLeader && System.currentTimeMillis() < deadline) {
+        Thread.sleep(100L)
+      }
+      assert(ratisServer.isLeader)
+      assert(master.healthCheck() == (true, ""))
+
+      val clock = new java.util.concurrent.atomic.AtomicLong(10000L)
+      ratisServer.setMonotonicTimeMsSupplier(new java.util.function.LongSupplier {
+        override def getAsLong: Long = clock.get()
+      })
+      ratisServer.setStepDownExecutor(new java.util.function.BooleanSupplier {
+        override def getAsBoolean: Boolean = false
+      })
+      val stalledFuture = new java.util.concurrent.CompletableFuture[
+        org.apache.ratis.protocol.RaftClientReply]()
+      ratisServer.setClientRequestSubmitter(
+        new org.apache.celeborn.service.deploy.master.clustermeta.ha.HARaftServer.ClientRequestSubmitter {
+          override def submit(
+              request: org.apache.ratis.protocol.RaftClientRequest)
+              : java.util.concurrent.CompletableFuture[org.apache.ratis.protocol.RaftClientReply] =
+            stalledFuture
+        })
+
+      intercept[org.apache.celeborn.common.exception.CelebornRuntimeException] {
+        ratisServer.submitRequest(
+          org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.ResourceRequest
+            .newBuilder()
+            .setCmdType(
+              org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.Type.UnRegisterShuffle)
+            .setRequestId(org.apache.celeborn.common.client.MasterClient.genRequestId())
+            .setUnregisterShuffleRequest(
+              org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos.UnregisterShuffleRequest
+                .newBuilder()
+                .setShuffleKey("app-healthz")
+                .build())
+            .build())
+      }
+
+      clock.addAndGet(2000L)
+      ratisServer.checkLeaderProgress()
+
+      val (healthy, reason) = master.healthCheck()
+      assert(!healthy)
+      assert(reason.contains("progress stalled"))
+
+      val metrics = master.masterSource.getMetrics
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_PENDING_SUBMIT_COUNT}_Value"))
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_OLDEST_PENDING_SUBMIT_AGE_MS}_Value"))
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_SUBMIT_TIMEOUT_COUNT}_Value"))
+      assert(metrics.contains(s"metrics_${MasterSource.RATIS_LEADER_STEP_DOWN_COUNT}_Value"))
+      assert(metrics.contains("""reason="progress_stall""""))
+      assert(metrics.contains("""reason="log_failed""""))
+      assert(metrics.contains("""reason="graceful_shutdown""""))
+
+      stalledFuture.completeExceptionally(new java.io.IOException("cleanup"))
+      ratisServer.checkLeaderProgress()
+      assert(master.healthCheck() == (true, ""))
+    } finally {
+      master.stop(CelebornExitKind.EXIT_IMMEDIATELY)
     }
   }
 }
