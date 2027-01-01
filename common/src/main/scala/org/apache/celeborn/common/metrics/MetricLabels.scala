@@ -25,6 +25,11 @@ private[metrics] trait MetricLabels {
 
 object MetricLabels {
   def labelString(labels: Map[String, String]): String = {
-    labels.map { case (k, v) => s"""$k="$v"""" }.toArray.sorted.mkString("{", ",", "}")
+    labels.map { case (k, v) => s"""$k="${escape(v)}"""" }.toArray.sorted.mkString("{", ",", "}")
+  }
+
+  // Prometheus label values escape backslash, double quote and line feed
+  private def escape(value: String): String = {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
   }
 }

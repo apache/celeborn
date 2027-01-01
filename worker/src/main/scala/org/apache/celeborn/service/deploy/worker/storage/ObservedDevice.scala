@@ -17,13 +17,11 @@
 
 package org.apache.celeborn.service.deploy.worker.storage
 
-import java.io.File
 import java.util
 import java.util.{List => JList, Set => JSet}
 import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList}
 
 import scala.collection.JavaConverters._
-import scala.io.Source
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.internal.Logging
@@ -42,18 +40,13 @@ class ObservedDevice(val deviceInfo: DeviceInfo, conf: CelebornConf, workerSourc
   val observers: JSet[DeviceObserver] = ConcurrentHashMap.newKeySet[DeviceObserver]()
 
   val sysBlockDir: String = conf.workerDiskMonitorSysBlockDir
-  val statFile = new File(s"$sysBlockDir/${deviceInfo.name}/stat")
-  val inFlightFile = new File(s"$sysBlockDir/${deviceInfo.name}/inflight")
 
   val nonCriticalErrors: ConcurrentHashMap[DiskStatus, JList[Long]] =
     JavaUtils.newConcurrentHashMap[DiskStatus, JList[Long]]()
   val notifyErrorThreshold: Int = conf.workerDiskMonitorNotifyErrorThreshold
   val notifyErrorExpireTimeout: Long = conf.workerDiskMonitorNotifyErrorExpireTimeout
 
-  var lastReadComplete: Long = -1
-  var lastWriteComplete: Long = -1
-  var lastReadInFlight: Long = -1
-  var lastWriteInFlight: Long = -1
+  private var previousSample: Option[DeviceInfo.IoCounters] = None
 
   def addObserver(observer: DeviceObserver): Unit = {
     observers.add(observer)
@@ -84,8 +77,14 @@ class ObservedDevice(val deviceInfo: DeviceInfo, conf: CelebornConf, workerSourc
         diskStatus,
         (_: DiskStatus) => {
           val list = new CopyOnWriteArrayList[Long]()
-          workerSource.addGauge(s"Device_${deviceInfo.name}_${diskStatus.toMetric}_Count") { () =>
-            list.size()
+          // Preserve existing block device series. Synthetic names can contain
+          // paths that collide after Prometheus metric name normalization.
+          val metric = s"${diskStatus.toMetric}_Count"
+          if (deviceInfo.blockDeviceResolved) {
+            workerSource.addGauge(s"Device_${deviceInfo.name}_$metric")(() => list.size())
+          } else {
+            workerSource.addGauge(s"Device_$metric", Map("device" -> deviceInfo.name))(() =>
+              list.size())
           }
           list
         }).add(System.currentTimeMillis())
@@ -120,62 +119,20 @@ class ObservedDevice(val deviceInfo: DeviceInfo, conf: CelebornConf, workerSourc
    * @return true if device is hang
    */
   def ioHang(): Boolean = {
-    if (!deviceInfo.deviceStatAvailable) {
-      false
-    } else {
-      var statsSource: Source = null
-      var inflightSource: Source = null
-
-      try {
-        statsSource = Source.fromFile(statFile)
-        inflightSource = Source.fromFile(inFlightFile)
-        val stats = statsSource.getLines().next().trim.split("[ \t]+", -1)
-        val inflight = inflightSource.getLines().next().trim.split("[ \t]+", -1)
-        val readComplete = stats(0).toLong
-        val writeComplete = stats(4).toLong
-        val readInflight = inflight(0).toLong
-        val writeInflight = inflight(1).toLong
-
-        if (lastReadComplete == -1) {
-          lastReadComplete = readComplete
-          lastWriteComplete = writeComplete
-          lastReadInFlight = readInflight
-          lastWriteInFlight = writeInflight
-          false
-        } else {
-          val isReadHang = lastReadComplete == readComplete &&
-            readInflight >= lastReadInFlight && lastReadInFlight > 0
-          val isWriteHang = lastWriteComplete == writeComplete &&
-            writeInflight >= lastWriteInFlight && lastWriteInFlight > 0
-
-          if (isReadHang || isWriteHang) {
-            logInfo(s"Result of DeviceInfo.checkIoHang, DeviceName: ${deviceInfo.name}" +
-              s"($readComplete,$writeComplete,$readInflight,$writeInflight)\t" +
-              s"($lastReadComplete,$lastWriteComplete,$lastReadInFlight,$lastWriteInFlight)\t" +
-              s"Observer cnt: ${observers.size()}")
-            logError(s"IO Hang! ReadHang: $isReadHang, WriteHang: $isWriteHang")
-          }
-
-          lastReadComplete = readComplete
-          lastWriteComplete = writeComplete
-          lastReadInFlight = readInflight
-          lastWriteInFlight = writeInflight
-
-          isReadHang || isWriteHang
+    val previous = previousSample
+    // A failed read breaks the sequence. Recovery must prime a new baseline.
+    previousSample = deviceInfo.sampleCounters(sysBlockDir)
+    (previous, previousSample) match {
+      case (Some(last), Some(now)) =>
+        val readHang = last.readComplete == now.readComplete &&
+          now.readInflight >= last.readInflight && last.readInflight > 0
+        val writeHang = last.writeComplete == now.writeComplete &&
+          now.writeInflight >= last.writeInflight && last.writeInflight > 0
+        if (readHang || writeHang) {
+          logError(s"IO Hang on ${deviceInfo.name}: $last -> $now")
         }
-      } catch {
-        case e: Exception =>
-          logWarning(s"Encounter Exception when check IO hang for device ${deviceInfo.name}", e)
-          // we should only return true if we have direct evidence that the device is hang
-          false
-      } finally {
-        if (statsSource != null) {
-          statsSource.close()
-        }
-        if (inflightSource != null) {
-          inflightSource.close()
-        }
-      }
+        readHang || writeHang
+      case _ => false
     }
   }
 

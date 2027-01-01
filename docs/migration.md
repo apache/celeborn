@@ -60,6 +60,18 @@ license: |
   while handling change-partition requests and throttled by
   `celeborn.client.shuffle.dynamicResource.updateTime` (30s by default).
 
+- Since 1.0.0, the worker disk monitor identifies disks by device number instead of by the name of
+  the mount source.
+  - Metrics of LVM and other device-mapper volumes use the kernel name. For example,
+    `Device_vg0-lv0_ReadOrWriteFailure_Count` becomes `Device_dm-0_ReadOrWriteFailure_Count`, and the
+    `device` label of the device capacity metrics changes in the same way.
+  - Mounts that match no block device, such as tmpfs, overlay, NFS and btrfs, report errors as
+    `Device_<error>_Count` with a `device` label such as `tmpfs@0:52`.
+  - The numbers in `dm-0` and `tmpfs@0:52` can change after a reboot or remount. For stable alerts,
+    use the `DiskStatus` metric with its `mountpoint` label.
+  - btrfs mounts no longer get IO hang detection, because their device number does not identify a
+    block device. Read/write and disk usage checks still apply.
+
 # Upgrading from 0.6 to 0.7
 
 - Since 0.7.0, Celeborn removed `ReleaseSlots`.

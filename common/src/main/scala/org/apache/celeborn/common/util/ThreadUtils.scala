@@ -131,7 +131,8 @@ object ThreadUtils {
   def namedThreadFactory(threadNamePrefix: String, daemon: Boolean): ThreadFactory = {
     new ThreadFactoryBuilder()
       .setDaemon(daemon)
-      .setNameFormat(s"$threadNamePrefix-%d")
+      // escape % so names derived from mount points stay literal
+      .setNameFormat(s"${threadNamePrefix.replace("%", "%%")}-%d")
       .setUncaughtExceptionHandler(new ThreadExceptionHandler(threadNamePrefix))
       .build()
   }
@@ -142,7 +143,7 @@ object ThreadUtils {
   def namedSingleThreadFactory(threadName: String): ThreadFactory = {
     new ThreadFactoryBuilder()
       .setDaemon(true)
-      .setNameFormat(threadName)
+      .setNameFormat(threadName.replace("%", "%%"))
       .setUncaughtExceptionHandler(new ThreadExceptionHandler(threadName))
       .build()
   }
