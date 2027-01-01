@@ -35,7 +35,7 @@ import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
 import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRegisterWorker, PbRequestWorkers, PbRequestWorkersResponse}
 import org.apache.celeborn.common.protocol.StorageInfo
-import org.apache.celeborn.common.protocol.message.ControlMessages.{RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{ApplicationLostResponse, RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
@@ -122,6 +122,69 @@ class MasterSuite extends AnyFunSuite
           org.mockito.ArgumentMatchers.anyString())
       }
     } finally executor.shutdownNow()
+  }
+
+  test("application lost replies before its directories are deleted") {
+    val storageDir = "hdfs://test/warehouse"
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
+      .set(CelebornConf.HDFS_DIR.key, storageDir)
+    val workingDir = new Path(storageDir, conf.workerWorkingDir)
+    val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
+    when(master.conf).thenReturn(conf)
+    val statusSystem =
+      new SingleMasterMetaManager(null, conf, null, mock(classOf[ApplicationMetricsSource]))
+    when(master.statusSystem).thenReturn(statusSystem)
+    val executor = new java.util.concurrent.ThreadPoolExecutor(
+      1,
+      1,
+      0L,
+      java.util.concurrent.TimeUnit.MILLISECONDS,
+      new java.util.concurrent.LinkedBlockingQueue[Runnable]())
+    def field(name: String, value: AnyRef): Unit = {
+      val f = classOf[Master].getDeclaredFields.find(x =>
+        x.getName == name ||
+          x.getName.endsWith("$$" + name)).get
+      f.setAccessible(true)
+      f.set(master, value)
+    }
+    field("nonEagerHandler", executor)
+    field(
+      "quotaManager",
+      mock(classOf[org.apache.celeborn.service.deploy.master.quota.QuotaManager]))
+    field("workersAssignedToApp", new java.util.concurrent.ConcurrentHashMap[String, Object]())
+    field("remoteStorageDirs", conf.remoteStorageDirs)
+    val fs = mock(classOf[FileSystem])
+    field("hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+    when(fs.exists(workingDir)).thenReturn(true)
+    val deleting = new java.util.concurrent.CountDownLatch(1)
+    val finishDelete = new java.util.concurrent.CountDownLatch(1)
+    when(fs.delete(new Path(workingDir, "app-1"), true)).thenAnswer { _ =>
+      deleting.countDown()
+      assert(finishDelete.await(10, java.util.concurrent.TimeUnit.SECONDS))
+      true
+    }
+    when(fs.delete(new Path(workingDir, "app-2"), true))
+      .thenThrow(new java.io.IOException("throttled"))
+    try {
+      val slow = mock(classOf[RpcCallContext])
+      statusSystem.appHeartbeatTime.put("app-1", 0L)
+      master.handleApplicationLost(slow, "app-1", "request-1")
+      assert(deleting.await(10, java.util.concurrent.TimeUnit.SECONDS))
+      verify(slow).reply(ApplicationLostResponse(StatusCode.SUCCESS))
+      assert(!statusSystem.appHeartbeatTime.containsKey("app-1"))
+      finishDelete.countDown()
+
+      // A failed delete does not fail the request, and leaves the directory to the periodic check.
+      val failing = mock(classOf[RpcCallContext])
+      master.handleApplicationLost(failing, "app-2", "request-2")
+      verify(failing, org.mockito.Mockito.timeout(10000))
+        .reply(ApplicationLostResponse(StatusCode.SUCCESS))
+      verify(fs, org.mockito.Mockito.timeout(10000)).delete(new Path(workingDir, "app-2"), true)
+    } finally {
+      finishDelete.countDown()
+      executor.shutdownNow()
+    }
   }
 
   // Builds a remote call context whose connection is authenticated as `clientId`;
