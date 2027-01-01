@@ -1866,6 +1866,8 @@ public class DecommissionReorderingSuiteJ {
   @AfterClass
   public static void writeReport() throws Exception {
     File out = new File("target/decommission-reordering-report.txt");
+    // An IDE may run the suite from a directory that has no target yet.
+    out.getParentFile().mkdirs();
     try (PrintWriter pw =
         new PrintWriter(
             new OutputStreamWriter(new FileOutputStream(out), StandardCharsets.UTF_8))) {
