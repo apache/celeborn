@@ -21,9 +21,10 @@ import java.util.{HashSet => JHashSet, Set => JSet}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 import org.apache.celeborn.client.LifecycleManager.ShuffleFailedWorkers
-import org.apache.celeborn.client.listener.{WorkersStatus, WorkerStatusListener}
+import org.apache.celeborn.client.listener.{ExcludedWorkersListener, WorkersStatus, WorkerStatusListener}
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.WorkerInfo
@@ -58,6 +59,27 @@ class WorkerStatusTracker(
 
   def registerWorkerStatusListener(workerStatusListener: WorkerStatusListener): Unit = {
     workerStatusListeners.add(workerStatusListener)
+  }
+
+  @volatile private var excludedWorkersListener: Option[ExcludedWorkersListener] = None
+  private var reportedExcludedWorkers = (0, 0)
+
+  def registerExcludedWorkersListener(listener: ExcludedWorkersListener): Unit = {
+    excludedWorkersListener = Some(listener)
+  }
+
+  private def reportExcludedWorkers(): Unit = excludedWorkersListener.foreach { listener =>
+    synchronized {
+      val counts = (excludedWorkers.size, shuttingWorkers.size)
+      if (counts != reportedExcludedWorkers) {
+        reportedExcludedWorkers = counts
+        try {
+          listener.onExcludedWorkersChanged(counts._1, counts._2)
+        } catch {
+          case NonFatal(e) => logWarning("Failed to report excluded workers.", e)
+        }
+      }
+    }
   }
 
   def getNeedCheckedWorkers(): Set[WorkerInfo] = {
@@ -152,11 +174,13 @@ class WorkerStatusTracker(
           excludedWorkers.put(worker, (statusCode, excludedWorkers.get(worker)._2))
         case _ => // Not cover
       }
+      reportExcludedWorkers()
     }
   }
 
   def removeFromExcludedWorkers(workers: JHashSet[WorkerInfo]): Unit = {
     excludedWorkers.keySet.removeAll(workers)
+    reportExcludedWorkers()
   }
 
   def handleHeartbeatResponse(res: HeartbeatFromApplicationResponse): Unit = {
@@ -225,6 +249,7 @@ class WorkerStatusTracker(
         logWarning(
           s"Worker status changed from application heartbeat response.$currentFailedWorkers")
       }
+      reportExcludedWorkers()
     }
   }
 

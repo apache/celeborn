@@ -17,14 +17,18 @@
 
 package org.apache.spark.shuffle.celeborn
 
+import java.util.Date
+
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.spark.{SparkConf, Success, TaskEndReason, TaskKilled, TaskState}
 import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.internal.config.Status.{ASYNC_TRACKING_ENABLED, MAX_RETAINED_STAGES}
 import org.apache.spark.scheduler.{JobSucceeded, SparkListenerEnvironmentUpdate, SparkListenerEvent, SparkListenerJobEnd, SparkListenerTaskEnd, TaskInfo, TaskLocality}
-import org.apache.spark.status.ElementTrackingStore
+import org.apache.spark.shuffle.celeborn.ui.ExcludedWorkersTimeline
+import org.apache.spark.status.{ApplicationInfoWrapper, ElementTrackingStore}
 import org.apache.spark.status.KVUtils.KVStoreScalaSerializer
+import org.apache.spark.status.api.v1.{ApplicationAttemptInfo, ApplicationInfo}
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.InMemoryStore
 import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
@@ -655,5 +659,133 @@ class CelebornListenerSuite {
     assertEquals(None, statusStore.workerRevives())
     store.write(serializer.deserialize(serializer.serialize(empty), classOf[WorkerRevivesUIData]))
     assertEquals(Some(empty), statusStore.workerRevives())
+  }
+
+  @Test
+  def excludedWorkersPersistedInOrder(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1001L, 2, 0))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1002L, 2, 1))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1003L, 0, 0))
+
+    assertEquals(
+      Seq(
+        ExcludedWorkersUIData(1L, 1001L, 2, 0),
+        ExcludedWorkersUIData(2L, 1002L, 2, 1),
+        ExcludedWorkersUIData(3L, 1003L, 0, 0)),
+      new CelebornStatusStore(store).excludedWorkerChanges())
+  }
+
+  @Test
+  def excludedWorkersTrimmedToRetainedLimit(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
+
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1001L, 2, 0))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1002L, 2, 1))
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1003L, 0, 0))
+
+    assertEquals(
+      Seq(
+        ExcludedWorkersUIData(2L, 1002L, 2, 1),
+        ExcludedWorkersUIData(3L, 1003L, 0, 0)),
+      new CelebornStatusStore(store).excludedWorkerChanges())
+  }
+
+  @Test
+  def excludedWorkersTimelineKeepsFullRangeWithoutInventingTrimmedCounts(): Unit = {
+    val store = new InMemoryStore()
+    store.write(new ApplicationInfoWrapper(new ApplicationInfo(
+      "app",
+      "app",
+      None,
+      None,
+      None,
+      None,
+      Seq(new ApplicationAttemptInfo(
+        None,
+        new Date(1000L),
+        new Date(2000L),
+        new Date(2000L),
+        1000L,
+        "user",
+        true,
+        "3.5.0")))))
+    // Same retained events as excludedWorkersTrimmedToRetainedLimit after eviction.
+    store.write(ExcludedWorkersUIData(2L, 1002L, 2, 1))
+    store.write(ExcludedWorkersUIData(3L, 1003L, 0, 0))
+
+    val html =
+      ExcludedWorkersTimeline.render(new CelebornStatusStore(store), now = 2000L).mkString
+    val json = """drawCelebornExcludedWorkers\((\{.*\})\);""".r
+      .findFirstMatchIn(html).get.group(1)
+    val root = new ObjectMapper().registerModule(DefaultScalaModule).readTree(json)
+
+    // Full application window is kept so shuffle bars still align.
+    assertEquals(1000L, root.get("start").asLong)
+    assertEquals(2000L, root.get("end").asLong)
+    val changes = root.get("changes")
+    assertEquals(2, changes.size)
+    assertEquals(2L, changes.get(0).get("sequence").asLong)
+    assertEquals(1002L, changes.get(0).get("time").asLong)
+    assertEquals(2, changes.get(0).get("excluded").asInt)
+    assertEquals(1, changes.get(0).get("shutting").asInt)
+    assertEquals(3L, changes.get(1).get("sequence").asLong)
+    // Chart must treat the first retained sequence > 1 as unknown earlier history.
+    assertTrue(html.contains("data.changes[0].sequence > 1"))
+  }
+
+  @Test
+  def excludedWorkersGatedOnPluginOptIn(): Unit = {
+    val store = new InMemoryStore()
+    val listener = new CelebornListener(store, new SparkConf(), requirePluginOptIn = true)
+    listener.onOtherEvent(CelebornExcludedWorkersEvent(1L, 1, 0))
+    assertTrue(new CelebornStatusStore(store).excludedWorkerChanges().isEmpty)
+  }
+
+  @Test
+  def timelineEventsJsonRoundTripAndOlderEventLogs(): Unit = {
+    val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
+    def roundTrip(event: SparkListenerEvent): SparkListenerEvent =
+      mapper.readValue(mapper.writeValueAsString(event), classOf[SparkListenerEvent])
+
+    val excluded = CelebornExcludedWorkersEvent(5L, 1, 2)
+    assertEquals(excluded, roundTrip(excluded))
+    val assignment =
+      CelebornShuffleAssignmentEvent(3, 1, Map("w1" -> 2), Some(1700000000000L))
+    assertEquals(assignment, roundTrip(assignment))
+    val commit = CelebornShuffleCommitEvent(3, 10L, dataLost = false, time = Some(1700000000001L))
+    assertEquals(commit, roundTrip(commit))
+
+    val legacyAssignment = mapper.readValue(
+      s"""{"Event":"${classOf[CelebornShuffleAssignmentEvent].getName}",""" +
+        """"shuffleId":3,"appShuffleId":1,"workerSlots":{"w1":2}}""",
+      classOf[SparkListenerEvent])
+    assertEquals(CelebornShuffleAssignmentEvent(3, 1, Map("w1" -> 2)), legacyAssignment)
+    val legacyCommit = mapper.readValue(
+      s"""{"Event":"${classOf[CelebornShuffleCommitEvent].getName}",""" +
+        """"shuffleId":3,"commitFilesTimeMs":10,"dataLost":false}""",
+      classOf[SparkListenerEvent])
+    assertEquals(CelebornShuffleCommitEvent(3, 10L, dataLost = false), legacyCommit)
+  }
+
+  @Test
+  def timelineDataKVStoreRoundTrip(): Unit = {
+    val serializer = new KVStoreScalaSerializer()
+    val excluded = ExcludedWorkersUIData(2L, 5L, 1, 1)
+    val assignment = ShuffleAssignmentUIData(5, 1, 2, 4, 1, 3, Some(1700000000000L))
+    val commit = ShuffleCommitUIData(5, 10L, dataLost = true, committedTime = Some(1700000000001L))
+
+    assertEquals(
+      excluded,
+      serializer.deserialize(serializer.serialize(excluded), classOf[ExcludedWorkersUIData]))
+    assertEquals(
+      assignment,
+      serializer.deserialize(serializer.serialize(assignment), classOf[ShuffleAssignmentUIData]))
+    assertEquals(
+      commit,
+      serializer.deserialize(serializer.serialize(commit), classOf[ShuffleCommitUIData]))
   }
 }
