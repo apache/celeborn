@@ -1647,6 +1647,15 @@ public class DecommissionReorderingSuiteJ {
             DRAIN_TO_IDLE,
             new String[] {"flush", "catchup", "admin LEGACY_RECOM", "hb", "deliver h3", "hb"},
             new String[] {"deliver h4", "flush", "apply 1", "catchup"}));
+    // The worker processed a stamped Recommission, then the admin issues DecommissionThenIdle and,
+    // with generations turned off, an unstamped Recommission. The stamped one stays pending, so the
+    // Normal heartbeat still takes the worker off the list.
+    s.put(
+        "unstamped-recommission-keeps-pending",
+        concat(
+            DRAIN_TO_IDLE,
+            new String[] {"flush", "admin RECOM", "hb", "deliver h3", "flush", "admin DTI"},
+            new String[] {"generation false", "admin RECOM", "hb", "deliver h4", "flush"}));
     // A follower installs a snapshot with fences, becomes leader, and a late report lands.
     s.put(
         "snapshot-restore-keeps-fence",

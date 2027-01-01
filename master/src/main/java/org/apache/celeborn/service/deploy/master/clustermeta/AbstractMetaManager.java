@@ -727,8 +727,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
                 workerInfo, new WorkerEventInfo(eventType.getNumber(), eventTime, generation));
             availableWorkers.remove(workerInfo);
             // A later event leaves the generation alone: the worker may have processed the
-            // Recommission already, and only its Normal heartbeat can take it off the list.
-            if (eventType == ResourceProtos.WorkerEventType.Recommission) {
+            // Recommission already, and only its Normal heartbeat can take it off the list. So
+            // does an unstamped Recommission, which would otherwise drop a stamped one.
+            if (eventType == ResourceProtos.WorkerEventType.Recommission && generation > 0) {
               workerDecommissionFences.compute(
                   workerInfo,
                   (k, v) ->
