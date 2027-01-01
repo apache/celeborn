@@ -44,6 +44,9 @@ spec:
       labels:
         {{- include "celeborn.master.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/tag: {{ .Values.image.tag | quote }}
+        {{- with include "celeborn.customLabels" (dict "common" .Values.commonLabels "pod" .Values.master.podLabels) }}
+        {{- . | nindent 8 }}
+        {{- end }}
       annotations:
         celeborn.apache.org/conf-hash: {{ include "celeborn.configChecksum" . }}
         {{- with .Values.master.annotations }}
