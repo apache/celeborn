@@ -929,10 +929,6 @@ public class DecommissionReorderingSuiteJ {
       }
     }
 
-    private List<Msg> reports() {
-      return Arrays.asList(dtiReport, restReport, regReport);
-    }
-
     List<String> enabled() {
       List<String> acts = new ArrayList<>();
       if (adminCount < limits.maxAdmin) {
@@ -957,7 +953,7 @@ public class DecommissionReorderingSuiteJ {
           acts.add("retry " + m.label);
         }
       }
-      for (Msg m : reports()) {
+      for (Msg m : Arrays.asList(hbCall, dtiReport, restReport, regReport)) {
         if (outstanding(m) && m.sent > 0) {
           acts.add("giveup " + m.label);
         }
@@ -1021,13 +1017,16 @@ public class DecommissionReorderingSuiteJ {
           break;
         case "giveup":
           {
-            // The report call fails on the worker side, the copy in flight still lands later.
+            // The call fails on the worker side, the copy in flight still lands later. A heartbeat
+            // that times out frees the heartbeat thread for the next one.
             Msg m = byLabel.get(p[1]);
-            if (!outstanding(m) || m.kind != Kind.REPORT) {
-              throw new IllegalStateException(p[1] + " is not an outstanding report");
+            if (!outstanding(m) || (m.kind != Kind.REPORT && m != hbCall)) {
+              throw new IllegalStateException(p[1] + " is not an outstanding report or heartbeat");
             }
             m.done = true;
-            if (m == dtiReport) {
+            if (m == hbCall) {
+              hbCall = null;
+            } else if (m == dtiReport) {
               dtiReport = null;
             } else if (m == restReport) {
               restReport = null;
@@ -1757,6 +1756,63 @@ public class DecommissionReorderingSuiteJ {
           config.name + " " + name + " should fail under main's rules",
           runScenario(config, name, cases.get(name)).isEmpty());
     }
+  }
+
+  @Test
+  public void staleNormalAfterDrainKeepsMembership() {
+    // The worker processed the Recommission and drained again. Its Normal heartbeat from between
+    // times out, then lands after a heartbeat that showed the new drain, before the new report.
+    String[] localDrain =
+        concat(
+            DRAIN_TO_IDLE,
+            new String[] {"flush", "admin RECOM", "hb", "deliver h3", "flush", "hb", "giveup h4"},
+            new String[] {"rest", "hb", "deliver h5", "flush", "deliver h4", "flush", "catchup"});
+    StringBuilder sb = new StringBuilder();
+    for (Config c : G) {
+      sb.append(staleNormalViolations(c, "local-drain", localDrain));
+    }
+    // The aggregator keeps only the newest heartbeat, so the drain heartbeat can replace the
+    // Normal one that carried DecommissionThenIdle.
+    String[] adminDrain =
+        concat(
+            DRAIN_TO_IDLE,
+            new String[] {"flush", "admin RECOM", "hb", "deliver h3", "flush", "hb", "retry h4"},
+            new String[] {"deliver h4", "admin DTI", "hb", "deliver h5", "giveup r2", "hb"},
+            new String[] {"deliver h6", "flush", "deliver h4", "flush", "catchup"});
+    sb.append(staleNormalViolations(G_HA_BATCH, "admin-drain", adminDrain));
+    Assert.assertEquals("", sb.toString());
+  }
+
+  /** Runs the steps, checks every replica still lists the draining worker, then the tail. */
+  static String staleNormalViolations(Config config, String name, String[] actions) {
+    Limits limits = new Limits();
+    limits.maxAdmin = Integer.MAX_VALUE;
+    limits.maxHb = Integer.MAX_VALUE;
+    limits.maxSends = Integer.MAX_VALUE;
+    Run run = config.newRun(limits);
+    StringBuilder sb = new StringBuilder();
+    try {
+      for (String a : actions) {
+        if ((a.equals("flush") && !config.batching)
+            || (a.equals("catchup") && config.replicas == 1)) {
+          continue;
+        }
+        run.step(a);
+      }
+      for (int r = 0; r < config.replicas; r++) {
+        if (!run.master.member(r)) {
+          sb.append(config.name).append(' ').append(name).append(": replica ").append(r);
+          sb.append(" dropped the draining worker\n");
+        }
+      }
+      run.tail();
+    } finally {
+      run.close();
+    }
+    for (String v : run.violations) {
+      sb.append(config.name).append(' ').append(name).append(": ").append(v).append('\n');
+    }
+    return sb.toString();
   }
 
   @Test

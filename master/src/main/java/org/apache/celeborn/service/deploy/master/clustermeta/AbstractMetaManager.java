@@ -800,6 +800,12 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       decommissionWorkers.remove(worker);
       shutdownWorkers.remove(worker);
       workerDecommissionFences.put(worker, fence.acknowledgeRecommission());
+    } else if (fence != null
+        && fence.recommissionPending()
+        && leftNormalAfter(fence, state, echo)) {
+      // A Normal heartbeat from before this one must not take the draining worker off the list.
+      // The fence stays, so a report from the drain before the Recommission still lands.
+      workerDecommissionFences.put(worker, fence.withRecommissionGeneration(fence.getFence()));
     }
     if (workerEventInfo == null) {
       return;
@@ -817,6 +823,17 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
         completeIfFinal(worker, workerEventInfo, workerStatus);
       }
     }
+  }
+
+  /**
+   * Whether a non-Normal heartbeat shows the worker is past the pending Recommission: it exits
+   * after processing it, or it processed a later event. A draining worker at the Recommission's own
+   * generation may not have applied it yet.
+   */
+  private static boolean leftNormalAfter(
+      WorkerDecommissionFence fence, PbWorkerStatus.State state, long echo) {
+    long recommission = fence.getRecommissionGeneration();
+    return EXIT_STATES.contains(state) ? echo >= recommission : echo > recommission;
   }
 
   private void completeIfFinal(
