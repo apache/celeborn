@@ -41,10 +41,11 @@ trait SparkTestBase extends AnyFunSuite
   val Spark3OrNewer = SPARK_VERSION >= "3.0"
   println(s"Spark version is $SPARK_VERSION, Spark3OrNewer: $Spark3OrNewer")
 
-  private val s3TestsRequired = SPARK_VERSION.startsWith("4.2") &&
+  private val isSpark42 = SPARK_VERSION.startsWith("4.2")
+  private val s3TestsRequired = isSpark42 &&
     java.lang.Boolean.getBoolean("celeborn.s3.tests.enabled")
 
-  lazy val isS3LibraryAvailable =
+  lazy val isS3LibraryAvailable = isSpark42 &&
     isClassPresent("org.apache.hadoop.fs.s3a.S3AFileSystem", required = s3TestsRequired)
 
   // The previously pinned official image (minio/minio:RELEASE.2023-09-04T19-57-37Z) was removed
