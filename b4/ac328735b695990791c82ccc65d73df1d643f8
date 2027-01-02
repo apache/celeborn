@@ -1,0 +1,24 @@
+client/src/main/java/org/apache/celeborn/client/ReviveManager.java
+  s_06d4e5eddf16f1::t_2a8e0fdcb5eb12 52
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  s_06d4e5eddf16f1::t_2a8e0fdcb5eb12 37-38,43,98,358-382
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "b4ac328735b695990791c82ccc65d73df1d643f8",
+  "prompts": {},
+  "sessions": {
+    "s_06d4e5eddf16f1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9ae2cf20-d56b-47ec-824b-b4c9a8ac7959",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "trace_turns": {
+    "t_2a8e0fdcb5eb12": 83
+  }
+}
