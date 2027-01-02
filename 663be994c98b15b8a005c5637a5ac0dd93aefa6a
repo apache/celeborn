@@ -1,0 +1,45 @@
+client/src/main/java/org/apache/celeborn/client/read/WorkerPartitionReader.java
+  h_c2741d62aa4e6d 27,107,112,114-115,117-122,327-331
+common/src/main/java/org/apache/celeborn/common/util/ExceptionUtils.java
+  h_c2741d62aa4e6d 83-86
+client/src/test/java/org/apache/celeborn/client/read/PartitionReaderErrorHandlingSuiteJ.java
+  h_c2741d62aa4e6d 20-21,23,28,30,32,45,52-53,56-58,71-72,75-77,81-82,139-341
+common/src/main/java/org/apache/celeborn/common/network/client/RpcResponseCallback.java
+  h_c2741d62aa4e6d 24,35-41
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/client/FlinkShuffleClientImpl.java
+  h_c2741d62aa4e6d 27,398-410,420-424,429-437,440-441
+common/src/main/java/org/apache/celeborn/common/write/InFlightRequestTracker.java
+  h_c2741d62aa4e6d 108-110
+client/src/main/java/org/apache/celeborn/client/ShuffleClientImpl.java
+  h_c2741d62aa4e6d 28,1190-1200,1236,1287,1298,1303,1307,1313-1323,1378-1380,1582,1601-1606,1783-1793,1848-1850
+common/src/main/java/org/apache/celeborn/common/network/client/TransportClient.java
+  h_c2741d62aa4e6d 305-310,315-322
+common/src/main/java/org/apache/celeborn/common/network/client/TransportResponseHandler.java
+  h_c2741d62aa4e6d 285-326,392-394,420-428,431-434
+worker/src/main/scala/org/apache/celeborn/service/deploy/worker/PushDataHandler.scala
+  h_c2741d62aa4e6d 351-356,363-365,368-369,373,763-768,775-777,780-781,785,919-923,926-935,939-948
+common/src/main/java/org/apache/celeborn/common/write/PushState.java
+  h_c2741d62aa4e6d 30,79-87
+common/src/test/java/org/apache/celeborn/common/network/TransportResponseHandlerSuiteJ.java
+  h_c2741d62aa4e6d 20,22-23,27,30-37,48,52,323-552
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  h_c2741d62aa4e6d 25,33,40,42-44,50,57,61,71,75-77,84,91-92,140-147,521,1125-1434
+common/src/main/java/org/apache/celeborn/common/network/client/ChunkReceivedCallback.java
+  h_c2741d62aa4e6d 45-48
+client-flink/common/src/test/java/org/apache/celeborn/plugin/flink/FlinkShuffleClientImplSuiteJ.java
+  h_c2741d62aa4e6d 25,27-35,40-41,47-48,52-53,55,57-60,89-95,162-330
+worker/src/test/scala/org/apache/celeborn/service/deploy/worker/PushDataHandlerSuite.scala
+  h_c2741d62aa4e6d 25,37-39,41-42,471-553,570-572,583-602,604-607,611-620,622-628
+  h_c2741d62aa4e6d 554-569,573-582,603,608-610,621
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "663be994c98b15b8a005c5637a5ac0dd93aefa6a",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  }
+}

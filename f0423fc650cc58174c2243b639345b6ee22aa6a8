@@ -1,0 +1,52 @@
+common/src/main/java/org/apache/celeborn/common/util/ExceptionUtils.java
+  h_c2741d62aa4e6d 83-86
+common/src/main/java/org/apache/celeborn/common/network/client/RpcResponseCallback.java
+  h_c2741d62aa4e6d 24,35-41
+worker/src/main/scala/org/apache/celeborn/service/deploy/worker/PushDataHandler.scala
+  h_c2741d62aa4e6d 363-365,368-369,373,775-777,780-781,785
+  h_c2741d62aa4e6d 351-356,763-768,919-921,924-933,937-946
+common/src/main/java/org/apache/celeborn/common/network/client/TransportClient.java
+  h_c2741d62aa4e6d 305-310,315-318,320-322
+  h_c2741d62aa4e6d 319
+client/src/main/java/org/apache/celeborn/client/ShuffleClientImpl.java
+  h_c2741d62aa4e6d 28,1190-1193,1197-1205,1241,1292,1303,1308,1312,1318-1328,1383-1385,1587,1609-1616,1793-1803,1858-1860
+  h_c2741d62aa4e6d 1194-1196,1606-1608
+client/src/test/java/org/apache/celeborn/client/read/PartitionReaderErrorHandlingSuiteJ.java
+  h_c2741d62aa4e6d 20,23,28,30,32,45,52-53,56-58,71-72,75-77,81-82,139-265,267-269,271-341
+  h_c2741d62aa4e6d 21,266,270
+worker/src/test/scala/org/apache/celeborn/service/deploy/worker/PushDataHandlerSuite.scala
+  h_c2741d62aa4e6d 471-552,653-657
+  h_c2741d62aa4e6d 25,37-39,41-42,553-652
+common/src/main/java/org/apache/celeborn/common/network/client/ChunkReceivedCallback.java
+  h_c2741d62aa4e6d 45-48
+client-flink/common/src/test/java/org/apache/celeborn/plugin/flink/FlinkShuffleClientImplSuiteJ.java
+  h_c2741d62aa4e6d 25,27,34-35,40,47,51-52,54,56-59,154-251,255-256,335-336
+  h_c2741d62aa4e6d 28-33,46,252-254,257-334
+client/src/main/java/org/apache/celeborn/client/read/WorkerPartitionReader.java
+  h_c2741d62aa4e6d 27,107,112,114-115,117-122,327-331
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  h_c2741d62aa4e6d 25,33,49,56,69,73-74,81,88-89,1113-1228,1232-1234,1311-1344
+  h_c2741d62aa4e6d 41-43,1229-1231,1235-1310
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/client/FlinkShuffleClientImpl.java
+  h_c2741d62aa4e6d 27,398-410,423-430,435-443,447
+  h_c2741d62aa4e6d 420-422,446
+common/src/main/java/org/apache/celeborn/common/network/client/TransportResponseHandler.java
+  h_c2741d62aa4e6d 285-315,322-323,389-391,424,429-431
+  h_c2741d62aa4e6d 316-321,417-423,425,428
+common/src/test/java/org/apache/celeborn/common/network/TransportResponseHandlerSuiteJ.java
+  h_c2741d62aa4e6d 20,22-23,27,30,35,37,48,52,323-535,596-598
+  h_c2741d62aa4e6d 31-34,36,536-595
+common/src/main/java/org/apache/celeborn/common/write/InFlightRequestTracker.java
+  h_c2741d62aa4e6d 108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "f0423fc650cc58174c2243b639345b6ee22aa6a8",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  }
+}
