@@ -17,14 +17,14 @@
 
 package org.apache.celeborn.service.deploy.worker.storage.storagePolicy
 
-import java.io.IOException
+import java.io.{File, IOException}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Function
 
 import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, Path}
 import org.apache.hadoop.fs.permission.FsPermission
-import org.mockito.{MockedConstruction, Mockito}
+import org.mockito.{ArgumentMatchers, MockedConstruction, Mockito}
 import org.mockito.ArgumentMatchers._
 
 import org.apache.celeborn.CelebornFunSuite
@@ -343,6 +343,68 @@ class StoragePolicyMemoryFallbackSuite extends CelebornFunSuite {
     withStorage(new Fixture(backends = Set.empty)) { f =>
       intercept[CelebornIOException](f.create())
       assert(f.files.isEmpty)
+    }
+  }
+
+  // Revived and split locations carry the client's storage hint (HDD by default), which
+  // the worker's creation policy may not include.
+  test("location type outside the creation policy starts at the first backend") {
+    withStorage(new Fixture(
+      allowedTypes = StorageInfo.LOCAL_DISK_MASK | StorageInfo.HDFS_MASK | StorageInfo.S3_MASK,
+      locationType = Type.HDD,
+      createOrder = "HDFS,S3",
+      backends = Set(Type.HDFS, Type.S3))) { f =>
+      f.assertRemoteWriter(f.create(), Type.HDFS)
+    }
+  }
+
+  test("HDD location on an SSD-only local policy creates the file on SSD") {
+    withStorage(new Fixture(
+      allowedTypes = StorageInfo.LOCAL_DISK_MASK,
+      locationType = Type.HDD,
+      createOrder = "SSD",
+      backends = Set.empty)) { f =>
+      Mockito.when(f.manager.localOrDfsStorageAvailable).thenReturn(true)
+      val diskFileInfo = Mockito.mock(classOf[DiskFileInfo])
+      Mockito.when(diskFileInfo.getStorageType).thenReturn(Type.SSD)
+      val created: AnyRef =
+        (Mockito.mock(classOf[LocalFlusher]), diskFileInfo, new File("/tmp/celeborn-ssd"))
+      Mockito.doReturn(created, Seq.empty: _*).when(f.manager).createDiskFile(
+        any[PartitionLocation](),
+        anyString(),
+        anyInt(),
+        anyString(),
+        any[UserIdentifier](),
+        any[PartitionType](),
+        anyBoolean(),
+        any[Type]())
+      val localWriters = Mockito.mockConstruction(classOf[LocalTierWriter])
+      try {
+        assert(f.create().isInstanceOf[LocalTierWriter])
+        assert(localWriters.constructed().size == 1)
+        Mockito.verify(f.manager).createDiskFile(
+          any[PartitionLocation](),
+          anyString(),
+          anyInt(),
+          anyString(),
+          any[UserIdentifier](),
+          any[PartitionType](),
+          anyBoolean(),
+          ArgumentMatchers.eq(Type.SSD))
+      } finally {
+        localWriters.close()
+      }
+    }
+  }
+
+  test("location type outside the creation policy is not used as the backend") {
+    withStorage(new Fixture(
+      allowedTypes = StorageInfo.OSS_MASK | StorageInfo.S3_MASK,
+      locationType = Type.OSS,
+      createOrder = "S3",
+      backends = Set(Type.OSS, Type.S3))) { f =>
+      f.assertRemoteWriter(f.create(), Type.S3)
+      Mockito.verifyNoInteractions(f.fileSystems.get(Type.OSS))
     }
   }
 }
