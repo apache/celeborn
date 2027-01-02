@@ -19,11 +19,13 @@ package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,14 +33,26 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.apache.ratis.proto.RaftProtos;
+import org.apache.ratis.protocol.Message;
+import org.apache.ratis.server.protocol.TermIndex;
+import org.apache.ratis.server.raftlog.RaftLog;
+import org.apache.ratis.statemachine.SnapshotInfo;
+import org.apache.ratis.statemachine.impl.SimpleStateMachineStorage;
+import org.apache.ratis.util.LifeCycle;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.protocol.PbCompareAndSetScaleStateRequest;
 import org.apache.celeborn.common.protocol.PbMetaRequest;
 import org.apache.celeborn.common.protocol.PbMetaRequestResponse;
+import org.apache.celeborn.common.protocol.PbMetaRequestStatus;
+import org.apache.celeborn.common.protocol.PbMetaRequestType;
+import org.apache.celeborn.common.protocol.PbScaleState;
+import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.util.JavaUtils;
 
 public class StateMachineApplyLagSuiteJ {
@@ -62,7 +76,7 @@ public class StateMachineApplyLagSuiteJ {
     }
 
     @Override
-    public PbMetaRequestResponse handleWriteRequest(PbMetaRequest request) {
+    public PbMetaRequestResponse handleWriteRequest(PbMetaRequest request, TermIndex entry) {
       if (blockNextWrite.compareAndSet(true, false)) {
         blocked.countDown();
         try {
@@ -71,7 +85,7 @@ public class StateMachineApplyLagSuiteJ {
           Thread.currentThread().interrupt();
         }
       }
-      return super.handleWriteRequest(request);
+      return super.handleWriteRequest(request, entry);
     }
   }
 
@@ -143,6 +157,13 @@ public class StateMachineApplyLagSuiteJ {
         "writes and a following metadata entry to commit",
         () -> ratisServer.getLastCommittedIndex() >= committedTarget);
 
+    StateMachine stateMachine = ratisServer.getMasterStateMachine();
+    waitUntil(
+        "the metadata entry to advance the applied index past the blocked write",
+        () -> stateMachine.getLastAppliedTermIndex().getIndex() >= committedTarget);
+    Assert.assertEquals(RaftLog.INVALID_LOG_INDEX, stateMachine.takeSnapshot());
+    Assert.assertEquals(-1L, ratisServer.getReadyLeaderTerm());
+
     // Ratis applies a committed metadata entry within milliseconds. Watch for a while to make
     // sure that never moves the applied index past the write that is still blocked.
     long deadline = System.currentTimeMillis() + 1_000;
@@ -171,7 +192,105 @@ public class StateMachineApplyLagSuiteJ {
     }
 
     waitUntil("apply lag to return to 0", () -> applyLag() == 0);
+    Assert.assertTrue(ratisServer.getReadyLeaderTerm() > 0);
     Assert.assertEquals(NUM_WRITES, metaSystem.workersMap.size());
+    Assert.assertTrue(stateMachine.takeSnapshot() >= committedTarget);
+  }
+
+  @Test(timeout = 120_000)
+  public void testSnapshotCoversCompletedWritesAfterLastMetadataNotification() throws Exception {
+    waitForSettledLog();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    TermIndex notified = machine.getLastAppliedTermIndex();
+    long term = notified.getTerm() + 1;
+    long first = notified.getIndex() + 1;
+
+    // Apply two follower entries without a subsequent metadata notification. Replaying the
+    // first CAS against the state produced by the second would incorrectly advance revision 1.
+    Assert.assertEquals(
+        PbMetaRequestStatus.STALE_SCALE_STATE, status(applyScaleCas(term, first, 1L)));
+    Assert.assertEquals(first, machine.getLastFullyAppliedIndex());
+    Assert.assertEquals(PbMetaRequestStatus.OK, status(applyScaleCas(term, first + 1, 0L)));
+    Assert.assertEquals(notified, machine.getLastAppliedTermIndex());
+    Assert.assertEquals(first + 1, machine.takeSnapshot());
+
+    SnapshotInfo snapshot = machine.getLatestSnapshot();
+    Assert.assertEquals(TermIndex.valueOf(term, first + 1), snapshot.getTermIndex());
+    PbSnapshotMetaInfo contents =
+        PbSnapshotMetaInfo.parseFrom(Files.readAllBytes(snapshot.getFiles().get(0).getPath()));
+    PbScaleState saved = contents.getScaleStatesOrThrow("");
+    Assert.assertEquals(1L, saved.getRevision());
+    Assert.assertEquals(first + 1, saved.getWaitSinceMs());
+  }
+
+  @Test(timeout = 120_000)
+  public void testSnapshotInstallDrainsEarlierQueuedWrites() throws Exception {
+    waitForSettledLog();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    TermIndex notified = machine.getLastAppliedTermIndex();
+    long term = notified.getTerm() + 1;
+    long first = notified.getIndex() + 1;
+
+    // Both entries must be rejected at revision zero. Neither may use the incoming revision.
+    handler.blockNextWrite.set(true);
+    CompletableFuture<Message> blocked = applyScaleCas(term, first, 1L);
+    Assert.assertTrue(handler.blocked.await(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+    CompletableFuture<Message> queued = applyScaleCas(term, first + 1, 1L);
+    PbScaleState incoming =
+        ScaleStateProtocolSuiteJ.pendingState("").toBuilder().setRevision(1).build();
+    SimpleStateMachineStorage storage =
+        (SimpleStateMachineStorage) machine.getStateMachineStorage();
+    File file = storage.getSnapshotFile(term, first + 2);
+    Files.write(
+        file.toPath(),
+        PbSnapshotMetaInfo.newBuilder().putScaleStates("", incoming).build().toByteArray());
+
+    machine.pause();
+    Future<?> reload =
+        submitters.submit(
+            () -> {
+              machine.reinitialize();
+              return null;
+            });
+    waitUntil(
+        "snapshot installation to start",
+        () -> machine.getLifeCycleState() == LifeCycle.State.STARTING);
+    handler.release.countDown();
+    reload.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    Assert.assertEquals(PbMetaRequestStatus.STALE_SCALE_STATE, status(blocked));
+    Assert.assertEquals(PbMetaRequestStatus.STALE_SCALE_STATE, status(queued));
+    Assert.assertEquals(incoming, metaSystem.getScaleState(""));
+    Assert.assertEquals(first + 2, machine.getLastFullyAppliedIndex());
+  }
+
+  private CompletableFuture<Message> applyScaleCas(long term, long index, long expectedRevision)
+      throws Exception {
+    PbMetaRequest request =
+        PbMetaRequest.newBuilder()
+            .setMetaRequestType(PbMetaRequestType.CompareAndSetScaleState)
+            .setCompareAndSetScaleStateRequest(
+                PbCompareAndSetScaleStateRequest.newBuilder()
+                    .setLeaderTerm(term)
+                    .setExpectedRevision(expectedRevision)
+                    .setState(
+                        PbScaleState.newBuilder().setWorkloadUid("nodes").setWaitSinceMs(index)))
+            .build();
+    RaftProtos.LogEntryProto entry =
+        RaftProtos.LogEntryProto.newBuilder()
+            .setTerm(term)
+            .setIndex(index)
+            .setStateMachineLogEntry(
+                RaftProtos.StateMachineLogEntryProto.newBuilder()
+                    .setLogData(HAHelper.convertRequestToByteString(request)))
+            .build();
+    StateMachine machine = ratisServer.getMasterStateMachine();
+    return machine.applyTransaction(
+        machine.startTransaction(entry, RaftProtos.RaftPeerRole.FOLLOWER));
+  }
+
+  private PbMetaRequestStatus status(CompletableFuture<Message> write) throws Exception {
+    Message response = write.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    return PbMetaRequestResponse.parseFrom(response.getContent().toByteArray()).getStatus();
   }
 
   private void registerWorker(String host) {

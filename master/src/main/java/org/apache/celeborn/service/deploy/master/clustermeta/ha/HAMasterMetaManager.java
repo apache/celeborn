@@ -33,6 +33,10 @@ import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.network.CelebornRackResolver;
+import org.apache.celeborn.common.protocol.PbCompareAndSetScaleStateRequest;
+import org.apache.celeborn.common.protocol.PbMetaRequest;
+import org.apache.celeborn.common.protocol.PbMetaRequestType;
+import org.apache.celeborn.common.protocol.PbScaleState;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
@@ -607,6 +611,41 @@ public class HAMasterMetaManager extends AbstractMetaManager {
       LOG.error("Handle update partition size failed!", e);
       throw e;
     }
+  }
+
+  @Override
+  public boolean handleCompareAndSetScaleState(
+      String scaleGroup, long leaderTerm, long expectedRevision, PbScaleState next) {
+    ResourceProtos.ResourceResponse response =
+        ratisServer.submitMetaRequest(
+            PbMetaRequest.newBuilder()
+                .setMetaRequestType(PbMetaRequestType.CompareAndSetScaleState)
+                .setRequestId(MasterClient.genRequestId())
+                .setCompareAndSetScaleStateRequest(
+                    PbCompareAndSetScaleStateRequest.newBuilder()
+                        .setScaleGroup(scaleGroup)
+                        .setLeaderTerm(leaderTerm)
+                        .setExpectedRevision(expectedRevision)
+                        .setState(next))
+                .build());
+    if (response.getStatus() == ResourceProtos.Status.STALE_SCALE_STATE) {
+      return false;
+    }
+    if (response.getStatus() == ResourceProtos.Status.INVALID_SCALE_STATE) {
+      throw new IllegalArgumentException(response.getMessage());
+    }
+    if (!response.getSuccess()) {
+      throw new CelebornRuntimeException(response.getMessage());
+    }
+    return true;
+  }
+
+  boolean applyScaleState(PbCompareAndSetScaleStateRequest update, long entryTerm) {
+    // Replay must use the committed entry's term even after a later election.
+    return entryTerm > 0
+        && update.getLeaderTerm() == entryTerm
+        && compareAndSetScaleState(
+            update.getScaleGroup(), update.getExpectedRevision(), update.getState());
   }
 
   @Override

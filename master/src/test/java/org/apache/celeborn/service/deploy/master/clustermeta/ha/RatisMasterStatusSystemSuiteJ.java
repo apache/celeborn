@@ -63,6 +63,7 @@ import org.apache.celeborn.common.network.sasl.registration.RegistrationClientBo
 import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo;
 import org.apache.celeborn.common.network.sasl.registration.RegistrationServerBootstrap;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.protocol.PbScaleState;
 import org.apache.celeborn.common.protocol.WorkerEventType;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcAddress;
@@ -342,6 +343,44 @@ public class RatisMasterStatusSystemSuiteJ {
         raftServer.stop();
       }
     }
+  }
+
+  @Test
+  public void testScaleStateSurvivesLeaderChangeAndFencesStaleWrites() throws Exception {
+    String group = "scale-" + UUID.randomUUID();
+    HAMasterMetaManager leader = pickLeaderStatusSystem();
+    assertNotNull(leader);
+    long oldTerm = leader.getRatisServer().getReadyLeaderTerm();
+    assertTrue(oldTerm > 0);
+    PbScaleState pending = ScaleStateProtocolSuiteJ.pendingState(group);
+    assertTrue(leader.handleCompareAndSetScaleState(group, oldTerm, 0L, pending));
+    PbScaleState saved = pending.toBuilder().setRevision(1L).build();
+    HAMasterMetaManager[] systems = {STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3};
+    waitFor(
+        () -> Arrays.stream(systems).allMatch(s -> saved.equals(s.getScaleState(group))),
+        "the pending scale operation on every master");
+
+    HAMasterMetaManager next = leader == STATUSSYSTEM1 ? STATUSSYSTEM2 : STATUSSYSTEM1;
+    transferLeadership(leader.getRatisServer(), next.getRatisServer());
+    long newTerm = next.getRatisServer().getReadyLeaderTerm();
+    assertTrue(newTerm > oldTerm);
+    assertEquals(-1L, leader.getRatisServer().getReadyLeaderTerm());
+    assertEquals(saved, next.getScaleState(group));
+    PbScaleState completed =
+        saved
+            .toBuilder()
+            .removeConfirmedMembers(1)
+            .clearPendingOperation()
+            .clearWaitSinceMs()
+            .build();
+    assertFalse(next.handleCompareAndSetScaleState(group, oldTerm, 1L, completed));
+    assertFalse(next.handleCompareAndSetScaleState(group, newTerm, 0L, completed));
+    assertEquals(saved, next.getScaleState(group));
+    assertTrue(next.handleCompareAndSetScaleState(group, newTerm, 1L, completed));
+    PbScaleState confirmed = completed.toBuilder().setRevision(2L).build();
+    waitFor(
+        () -> Arrays.stream(systems).allMatch(s -> confirmed.equals(s.getScaleState(group))),
+        "the confirmed membership and cleared pending operation on every master");
   }
 
   @Test
