@@ -1350,17 +1350,25 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       }
     })
     flushOnMemoryPressure(hdfsWriters)
-    flushOnMemoryPressure(s3Writers)
-    flushOnMemoryPressure(ossWriters)
+    flushOnMemoryPressure(s3Writers, sealUnflushable = true)
+    flushOnMemoryPressure(ossWriters, sealUnflushable = true)
   }
 
-  private def flushOnMemoryPressure(writers: ConcurrentHashMap[String, PartitionDataWriter])
-      : Unit = {
+  // S3 and OSS writers being closed by sealInBackground.
+  private val sealingWriters = ConcurrentHashMap.newKeySet[PartitionDataWriter]()
+  private lazy val sealPool = ThreadUtils.newDaemonCachedThreadPool("worker-dfs-sealer", 8)
+
+  private def flushOnMemoryPressure(
+      writers: ConcurrentHashMap[String, PartitionDataWriter],
+      sealUnflushable: Boolean = false): Unit = {
     writers.forEach(new BiConsumer[String, PartitionDataWriter] {
       override def accept(file: String, writer: PartitionDataWriter): Unit = {
         if (writer.getException == null) {
           try {
             writer.flushOnMemoryPressure()
+            if (sealUnflushable && writer.holdsUnflushablePart && pushesPaused()) {
+              sealInBackground(writer)
+            }
           } catch {
             case t: Throwable =>
               logError(
@@ -1373,6 +1381,37 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
         }
       }
     })
+  }
+
+  @VisibleForTesting
+  private[storage] var pushesPaused: () => Boolean =
+    () => MemoryManager.instance.servingState != MemoryManager.ServingState.NONE_PAUSED
+
+  // A buffer below the minimum part size stays in memory until the file is closed. With pushes
+  // paused no push can fill it, so close the file off the trim thread to release the memory.
+  private def sealInBackground(writer: PartitionDataWriter): Unit = {
+    if (sealingWriters.add(writer)) {
+      try {
+        sealPool.submit(new Runnable {
+          override def run(): Unit = {
+            try {
+              if (writer.sealIfUnflushable()) {
+                logInfo(s"Closed $writer under memory pressure, its buffer is below the " +
+                  "minimum part size. Its pushes get HARD_SPLIT from now on.")
+              }
+            } catch {
+              case t: Throwable => logError(s"Failed to close $writer under memory pressure.", t)
+            } finally {
+              sealingWriters.remove(writer)
+            }
+          }
+        })
+      } catch {
+        case e: RejectedExecutionException =>
+          sealingWriters.remove(writer)
+          logWarning(s"Cannot close $writer under memory pressure.", e)
+      }
+    }
   }
 
   override def onPause(moduleName: String): Unit = {}
