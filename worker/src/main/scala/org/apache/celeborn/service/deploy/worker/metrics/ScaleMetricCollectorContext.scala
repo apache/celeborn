@@ -38,11 +38,10 @@ final class ScaleMetricCollectorContext private[worker] (
     val disks = storageManager.localDisksSnapshot()
     val usableBytes = disks.filter(_.isHealthy).map(_.actualUsableSpace.toDouble).sum
     val effectiveCapacityBytes = disks.map { disk =>
-      val reserveSize = DiskUtils.getActualReserveSize(
-        disk.totalSpace,
+      DiskUtils.getEffectiveCapacity(
+        disk,
         storageManager.diskReserveSize,
-        storageManager.diskReserveRatio)
-      math.min(disk.configuredUsableSpace, math.max(disk.totalSpace - reserveSize, 0L)).toDouble
+        storageManager.diskReserveRatio).toDouble
     }.sum
     DiskUsage(usableBytes, effectiveCapacityBytes)
   }

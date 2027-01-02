@@ -16,13 +16,19 @@ limitations under the License.
 */ -}}
 
 {{- if .Values.worker.autoscaling.enabled }}
-{{- if not (or .Values.worker.autoscaling.diskUsage.enabled .Values.worker.autoscaling.memoryUsage.enabled .Values.worker.autoscaling.triggers) }}
-{{- fail "worker.autoscaling.enabled is true but no trigger is: enable worker.autoscaling.diskUsage or memoryUsage, or set worker.autoscaling.triggers" }}
+{{- $autoscaling := .Values.worker.autoscaling }}
+{{- if not (or ($autoscaling.diskUsage | default dict).enabled ($autoscaling.memoryUsage | default dict).enabled ($autoscaling.activeSlots | default dict).enabled $autoscaling.triggers) }}
+{{- fail "worker.autoscaling.enabled is true but no trigger is: enable worker.autoscaling.diskUsage, memoryUsage or activeSlots, or set worker.autoscaling.triggers" }}
 {{- end }}
 {{- /* The built-in triggers read metrics from the workers themselves, so at zero replicas nothing can wake the statefulset. */}}
 {{- $min := .Values.worker.autoscaling.minReplicaCount }}
 {{- if and (not (kindIs "invalid" $min)) (eq (toString $min) "0") (not .Values.worker.autoscaling.triggers) }}
 {{- fail "worker.autoscaling.minReplicaCount: 0 needs a trigger in worker.autoscaling.triggers that does not depend on the workers' own metrics: the built-in ones go silent once the last worker is gone, and the statefulset could never scale back up" }}
+{{- end }}
+{{- /* KEDA and the master's scale manager would both write the worker statefulsets' replicas. See README.md. */}}
+{{- $scaleManager := get (.Values.celeborn | default dict) "celeborn.scale.manager.class" }}
+{{- with ternary "" ($scaleManager | toString | trim) (kindIs "invalid" $scaleManager) }}
+{{- fail (printf "worker.autoscaling.enabled cannot be combined with celeborn.scale.manager.class (%s): both would set the worker statefulsets' replicas. Use one of them" .) }}
 {{- end }}
 {{- /* One ScaledObject per worker statefulset, so each zone scales on its own load. */}}
 {{- $zones := list dict }}
@@ -51,11 +57,11 @@ spec:
   maxReplicaCount: {{ .Values.worker.autoscaling.maxReplicaCount }}
   pollingInterval: {{ .Values.worker.autoscaling.pollingInterval }}
   cooldownPeriod: {{ .Values.worker.autoscaling.cooldownPeriod }}
-  {{- with .Values.worker.autoscaling.behavior }}
+  {{- with include "celeborn.worker.autoscaling.behavior" . | trim }}
   advanced:
     horizontalPodAutoscalerConfig:
       behavior:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
   {{- end }}
   triggers:
     {{- with include "celeborn.worker.autoscaling.defaultTriggers" . | trim }}

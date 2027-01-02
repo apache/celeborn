@@ -59,4 +59,17 @@ object DiskUtils {
       .map(ratio => BigDecimal(physicalTotalSpace * ratio).longValue.max(diskReserveSize))
       .getOrElse(diskReserveSize)
   }
+
+  /**
+   * The space Celeborn can use on a disk once it is empty: its configured capacity, bounded by the
+   * filesystem's size less the reserve. This is the capacity that `actualUsableSpace` counts down
+   * from, so the two give the disk's usage ratio.
+   */
+  def getEffectiveCapacity(
+      diskInfo: DiskInfo,
+      diskReserveSize: Long,
+      diskReserveRatio: Option[Double]): Long = {
+    val reserveSize = getActualReserveSize(diskInfo.totalSpace, diskReserveSize, diskReserveRatio)
+    math.min(diskInfo.configuredUsableSpace, math.max(diskInfo.totalSpace - reserveSize, 0L))
+  }
 }
