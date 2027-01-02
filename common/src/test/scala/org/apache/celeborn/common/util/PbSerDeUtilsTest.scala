@@ -315,6 +315,22 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
     assert(restoredFileInfo.getFileMeta.isInstanceOf[ReduceFileMeta])
   }
 
+  test("fromAndToPbFileInfo keeps whether the file was relocated") {
+    Seq(true, false).foreach { relocated =>
+      val fileInfo = new DiskFileInfo(
+        userIdentifier1,
+        true,
+        new ReduceFileMeta(chunkOffsets1),
+        "hdfs://localhost/app/1/0-0-0",
+        StorageInfo.Type.HDFS,
+        3000L)
+      fileInfo.setRelocated(relocated)
+      val restored = PbSerDeUtils.fromPbFileInfo(PbSerDeUtils.toPbFileInfo(fileInfo))
+      assert(restored.isRelocated == relocated)
+      assert(restored.getStorageType == StorageInfo.Type.HDFS)
+    }
+  }
+
   test("fromAndToPbFileInfoMap") {
     val pbFileInfoMap = PbSerDeUtils.toPbFileInfoMap(fileInfoMap)
     val restoredFileInfoMap = PbSerDeUtils.fromPbFileInfoMap(pbFileInfoMap, cache, mountPoints)

@@ -272,6 +272,11 @@ public class PartitionDataWriter implements DeviceObserver {
       throw new CelebornIOException("No evict policy for " + this);
     }
     boolean committed = currentTierWriter.committed();
+    FileInfo newFileInfo = newTierWriter.fileInfo();
+    if (committed && newFileInfo instanceof DiskFileInfo && ((DiskFileInfo) newFileInfo).isDFS()) {
+      // Clients can open the new file as soon as the memory tier is evicted.
+      ((DiskFileInfo) newFileInfo).setRelocated(true);
+    }
     currentTierWriter.evict(newTierWriter);
     installTier(newTierWriter);
     if (committed) {

@@ -258,6 +258,7 @@ class CelebornShuffleReader[K, C](
             }).foreach { client =>
             val pbOpenStreamList = PbOpenStreamList.newBuilder()
             pbOpenStreamList.setShuffleKey(shuffleKey)
+            pbOpenStreamList.setFollowRelocation(true)
             workerRequestMap.put(
               hostPort,
               (client, new JArrayList[PartitionLocation], pbOpenStreamList))
@@ -270,7 +271,8 @@ class CelebornShuffleReader[K, C](
               .addStartIndex(startMapIndex)
               .addEndIndex(endMapIndex)
             pbOpenStreamListBuilder.addReadLocalShuffle(
-              localFetchEnabled && location.getHost.equals(localHostAddress))
+              localFetchEnabled &&
+                CelebornInputStream.canReadLocalShuffle(location, localHostAddress))
           case _ =>
             logDebug(s"Empty client for host ${hostPort}")
         }
@@ -352,12 +354,14 @@ class CelebornShuffleReader[K, C](
         val locArr = locationsByHostPort(hostPort)
         val pbOpenStreamList = PbOpenStreamList.newBuilder()
         pbOpenStreamList.setShuffleKey(shuffleKey)
+        pbOpenStreamList.setFollowRelocation(true)
         locArr.asScala.foreach { location =>
           pbOpenStreamList.addFileName(location.getFileName)
             .addStartIndex(startMapIndex)
             .addEndIndex(endMapIndex)
           pbOpenStreamList.addReadLocalShuffle(
-            localFetchEnabled && location.getHost.equals(localHostAddress))
+            localFetchEnabled &&
+              CelebornInputStream.canReadLocalShuffle(location, localHostAddress))
         }
         workerRequestMap.put(hostPort, (client, locArr, pbOpenStreamList))
       }

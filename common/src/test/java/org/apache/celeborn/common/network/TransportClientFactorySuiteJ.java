@@ -196,6 +196,24 @@ public class TransportClientFactorySuiteJ {
   }
 
   @Test
+  public void activeClientIsReturnedWithoutConnecting() throws IOException, InterruptedException {
+    TransportClientFactory factory = context.createClientFactory();
+    assertNull(factory.getActiveClient(getLocalHost(), server1.getPort()));
+
+    TransportClient client = factory.createClient(getLocalHost(), server1.getPort());
+    assertSame(client, factory.getActiveClient(getLocalHost(), server1.getPort()));
+    assertNull(factory.getActiveClient(getLocalHost(), server2.getPort()));
+
+    client.close();
+    long start = System.currentTimeMillis();
+    while (client.isActive() && (System.currentTimeMillis() - start) < 3000) {
+      Thread.sleep(10);
+    }
+    assertNull(factory.getActiveClient(getLocalHost(), server1.getPort()));
+    factory.close();
+  }
+
+  @Test
   public void replaceClientAfterPushTimeout() throws Exception {
     AtomicBoolean respond = new AtomicBoolean(false);
     BaseMessageHandler handler =

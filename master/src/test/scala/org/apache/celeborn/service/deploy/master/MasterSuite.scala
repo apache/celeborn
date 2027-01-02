@@ -17,17 +17,23 @@
 
 package org.apache.celeborn.service.deploy.master
 
+import java.io.IOException
 import java.nio.file.Files
 import java.util
-import java.util.concurrent.{CompletableFuture, Future}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, Future}
 
 import scala.collection.JavaConverters._
 
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, verify, verifyNoMoreInteractions, when}
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.{mock, never, timeout, verify, verifyNoMoreInteractions, when}
+import org.mockito.invocation.InvocationOnMock
+import org.mockito.stubbing.Answer
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
+import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
@@ -35,7 +41,7 @@ import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo}
 import org.apache.celeborn.common.network.client.{RpcResponseCallback, TransportClient}
 import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, PbCheckForWorkerTimeout, PbRegisterWorker, PbRequestWorkers, PbRequestWorkersResponse}
 import org.apache.celeborn.common.protocol.StorageInfo
-import org.apache.celeborn.common.protocol.message.ControlMessages.{RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{ApplicationLostResponse, RequestSlots, RequestSlotsResponse, ReviseLostShuffles}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
@@ -83,14 +89,9 @@ class MasterSuite extends AnyFunSuite
         CompletableFuture.completedFuture(null)
       }
     }
-    def field(name: String, value: AnyRef): Unit = {
-      val f = classOf[Master].getDeclaredFields.find(x =>
-        x.getName == name ||
-          x.getName.endsWith("$$" + name)).get
-      f.setAccessible(true)
-      f.set(master, value)
-    }
+    def field(name: String, value: AnyRef): Unit = setField(master, name, value)
     field("nonEagerHandler", executor)
+    field("dfsCleaner", executor)
     field("quotaManager", quota)
     field("workersAssignedToApp", new java.util.concurrent.ConcurrentHashMap[String, Object]())
     field("remoteStorageDirs", conf.remoteStorageDirs)
@@ -103,14 +104,14 @@ class MasterSuite extends AnyFunSuite
         appId,
         new java.util.HashSet[Integer](java.util.Arrays.asList(Int.box(1))))
     }
-    val timeout = classOf[Master].getDeclaredMethods
+    val timeoutApps = classOf[Master].getDeclaredMethods
       .find(_.getName.endsWith("timeoutDeadApplications")).get
-    timeout.setAccessible(true)
+    timeoutApps.setAccessible(true)
     try {
-      timeout.invoke(master)
+      timeoutApps.invoke(master)
       assert(statusSystem.appHeartbeatTime.isEmpty)
       assert(statusSystem.registeredAppAndShuffles.isEmpty)
-      timeout.invoke(master)
+      timeoutApps.invoke(master)
       verify(fs).exists(workingDir)
       verify(fs).delete(new Path(workingDir, validId), true)
       verifyNoMoreInteractions(fs)
@@ -122,6 +123,169 @@ class MasterSuite extends AnyFunSuite
           org.mockito.ArgumentMatchers.anyString())
       }
     } finally executor.shutdownNow()
+  }
+
+  test("an application that ends does not wait for DFS") {
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
+      .set(CelebornConf.HDFS_DIR.key, "hdfs://test/warehouse")
+    val responding = new CountDownLatch(1)
+    val hanging = mock(classOf[FileSystem])
+    when(hanging.exists(any[Path]())).thenAnswer(new Answer[Boolean] {
+      override def answer(invocation: InvocationOnMock): Boolean = {
+        responding.await()
+        true
+      }
+    })
+    val failing = mock(classOf[FileSystem])
+    when(failing.exists(any[Path]())).thenThrow(new IOException("Connection refused"))
+    val handler = ThreadUtils.newDaemonFixedThreadPool(1, "master-suite-handler")
+    val cleaner = ThreadUtils.newDaemonFixedThreadPool(2, "master-suite-cleaner")
+    try {
+      Seq(hanging, failing).foreach { fs =>
+        val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
+        when(master.conf).thenReturn(conf)
+        when(master.statusSystem).thenReturn(
+          new SingleMasterMetaManager(null, conf, null, mock(classOf[ApplicationMetricsSource])))
+        setField(master, "nonEagerHandler", handler)
+        setField(master, "dfsCleaner", cleaner)
+        setField(
+          master,
+          "quotaManager",
+          mock(classOf[org.apache.celeborn.service.deploy.master.quota.QuotaManager]))
+        setField(master, "workersAssignedToApp", new ConcurrentHashMap[String, Object]())
+        setField(master, "remoteStorageDirs", conf.remoteStorageDirs)
+        setField(master, "hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+        val context = mock(classOf[RpcCallContext])
+        master.handleApplicationLost(context, "app-1", "request")
+        verify(context, timeout(10000)).reply(ApplicationLostResponse(StatusCode.SUCCESS))
+      }
+      // The cleanup still happens.
+      responding.countDown()
+      verify(hanging, timeout(10000)).delete(
+        new Path(new Path("hdfs://test/warehouse", conf.workerWorkingDir), "app-1"),
+        true)
+    } finally {
+      responding.countDown()
+      handler.shutdownNow()
+      cleaner.shutdownNow()
+    }
+  }
+
+  test("a queued DFS cleanup keeps the directory of an application that is registered again") {
+    val conf = new CelebornConf(false)
+      .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDFS")
+      .set(CelebornConf.HDFS_DIR.key, "hdfs://test/warehouse")
+    val appDir = new Path(new Path("hdfs://test/warehouse", conf.workerWorkingDir), "app-1")
+    val fs = mock(classOf[FileSystem])
+    when(fs.exists(any[Path]())).thenReturn(true)
+    val handler = ThreadUtils.newDaemonFixedThreadPool(1, "master-suite-handler")
+    val cleaner = ThreadUtils.newDaemonFixedThreadPool(1, "master-suite-cleaner")
+    val cleanerHeld = new CountDownLatch(1)
+    try {
+      val master = mock(classOf[Master], org.mockito.Mockito.CALLS_REAL_METHODS)
+      val statusSystem =
+        new SingleMasterMetaManager(null, conf, null, mock(classOf[ApplicationMetricsSource]))
+      when(master.conf).thenReturn(conf)
+      when(master.statusSystem).thenReturn(statusSystem)
+      setField(master, "nonEagerHandler", handler)
+      setField(master, "dfsCleaner", cleaner)
+      setField(
+        master,
+        "quotaManager",
+        mock(classOf[org.apache.celeborn.service.deploy.master.quota.QuotaManager]))
+      setField(master, "workersAssignedToApp", new ConcurrentHashMap[String, Object]())
+      setField(master, "remoteStorageDirs", conf.remoteStorageDirs)
+      setField(master, "hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+      def register(shuffleId: Int): Unit =
+        statusSystem.handleRequestSlots(
+          s"app-1-$shuffleId",
+          "host",
+          new util.HashMap[String, util.Map[String, Integer]](),
+          s"request-$shuffleId")
+      def end(): Unit = {
+        val context = mock(classOf[RpcCallContext])
+        master.handleApplicationLost(context, "app-1", "request")
+        verify(context, timeout(10000)).reply(ApplicationLostResponse(StatusCode.SUCCESS))
+      }
+      def awaitCleaner(): Unit = {
+        // The reply is sent before the cleanup is queued, so wait for both threads.
+        handler.submit(new Runnable { override def run(): Unit = () }).get()
+        cleaner.submit(new Runnable { override def run(): Unit = () }).get()
+      }
+
+      register(1)
+      cleaner.submit(new Runnable { override def run(): Unit = cleanerHeld.await() })
+      end()
+      register(2)
+      cleanerHeld.countDown()
+      awaitCleaner()
+      verify(fs, never()).delete(any[Path](), any[Boolean]())
+
+      // The directory is deleted when the application ends for good.
+      end()
+      awaitCleaner()
+      verify(fs).delete(appDir, true)
+    } finally {
+      cleanerHeld.countDown()
+      handler.shutdownNow()
+      cleaner.shutdownNow()
+    }
+  }
+
+  test("the DFS cleanup stops before the file systems are closed") {
+    withRetryOnPortBindException { () =>
+      val conf = new CelebornConf()
+        .set(CelebornConf.HA_ENABLED.key, "false")
+        .set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR.key, getTmpDir())
+        .set(CelebornConf.MASTER_HTTP_HOST.key, "127.0.0.1")
+        .set(CelebornConf.MASTER_HTTP_PORT.key, selectRandomPort().toString)
+      val args = Array("-h", "localhost", "-p", selectRandomPort().toString)
+      val master = new Master(conf, new MasterArguments(args, conf))
+      try {
+        val field = classOf[Master].getDeclaredFields.find(_.getName.endsWith("dfsCleaner")).get
+        field.setAccessible(true)
+        val cleaner = field.get(master).asInstanceOf[java.util.concurrent.ExecutorService]
+        val started = new CountDownLatch(1)
+        val interrupted = new CountDownLatch(1)
+        cleaner.submit(new Runnable {
+          override def run(): Unit = {
+            started.countDown()
+            try Thread.sleep(60000)
+            catch { case _: InterruptedException => interrupted.countDown() }
+          }
+        })
+        started.await()
+        val closedAfterCleaner =
+          new java.util.concurrent.atomic.AtomicReference[java.lang.Boolean]()
+        val fs = mock(classOf[FileSystem])
+        when(fs.close()).thenAnswer(new Answer[Unit] {
+          override def answer(invocation: InvocationOnMock): Unit =
+            closedAfterCleaner.set(cleaner.isShutdown)
+        })
+        setField(master, "hadoopFs", util.Collections.singletonMap(StorageInfo.Type.HDFS, fs))
+        // onStart runs on the dispatcher, and onStop skips the cleanup before it.
+        val threadsStarted =
+          classOf[Master].getDeclaredFields.find(_.getName.endsWith("threadsStarted")).get
+        threadsStarted.setAccessible(true)
+        Eventually.eventually(Eventually.timeout(Span(30, Seconds))) {
+          assert(threadsStarted.getBoolean(master))
+        }
+        master.onStop()
+        assert(closedAfterCleaner.get() == java.lang.Boolean.TRUE)
+        assert(interrupted.await(10, java.util.concurrent.TimeUnit.SECONDS))
+      } finally {
+        master.stop(CelebornExitKind.EXIT_IMMEDIATELY)
+        master.rpcEnv.shutdown()
+      }
+    }
+  }
+
+  private def setField(master: Master, name: String, value: AnyRef): Unit = {
+    val field = classOf[Master].getDeclaredFields.find(x =>
+      x.getName == name || x.getName.endsWith("$$" + name)).get
+    field.setAccessible(true)
+    field.set(master, value)
   }
 
   // Builds a remote call context whose connection is authenticated as `clientId`;

@@ -202,6 +202,8 @@ private[celeborn] class Master(
   private var checkForUnavailableWorkerTimeOutTask: ScheduledFuture[_] = _
   private var checkForDFSRemnantDirsTimeOutTask: ScheduledFuture[_] = _
   private val nonEagerHandler = ThreadUtils.newDaemonCachedThreadPool("master-noneager-handler", 64)
+  // Separate, so that requests do not wait behind deletes when DFS does not respond.
+  private val dfsCleaner = ThreadUtils.newDaemonCachedThreadPool("master-dfs-cleaner", 64)
 
   // Config constants
   private val workerHeartbeatTimeoutMs = conf.workerHeartbeatTimeout
@@ -444,6 +446,9 @@ private[celeborn] class Master(
     messagesHelper.close()
 
     metricsSystem.stop()
+    // Stop the cleanup before closing the file systems that it uses. The periodic check for expired
+    // directories deletes what is left.
+    dfsCleaner.shutdownNow()
     if (hadoopFs != null) {
       hadoopFs.asScala.foreach {
         case (storageType, fs) =>
@@ -1332,11 +1337,16 @@ private[celeborn] class Master(
         statusSystem.handleAppLost(appId, requestId)
         quotaManager.handleAppLost(appId)
         logInfo(s"Removed application $appId")
-        if (validStorageId && remoteStorageDirs.isDefined) {
-          checkAndCleanExpiredAppDirsOnDFS(appId)
-        }
+        // The application waits for this reply before it exits, so do not make it wait for DFS too.
+        // If the cleanup fails, the periodic check for expired directories deletes the rest.
         if (context != null) {
           context.reply(ApplicationLostResponse(StatusCode.SUCCESS))
+        }
+        if (validStorageId && remoteStorageDirs.isDefined) {
+          dfsCleaner.submit(new Runnable {
+            override def run(): Unit =
+              Utils.tryLogNonFatalError(checkAndCleanExpiredAppDirsOnDFS(appId))
+          })
         }
       }
     })
@@ -1364,9 +1374,15 @@ private[celeborn] class Master(
     val dfsWorkPath = new Path(dfsDir, conf.workerWorkingDir)
     hadoopFs.asScala.map(_._2).filter(_.exists(dfsWorkPath)).foreach { fs =>
       if (expiredDir.nonEmpty) {
-        val dirToDelete = new Path(dfsWorkPath, expiredDir)
-        // delete specific app dir on application lost
-        CelebornHadoopUtils.deleteDFSPathOrLogError(fs, dirToDelete, true)
+        // The cleanup may have waited for DFS. Check as late as possible that the application did not
+        // register again since, as its new shuffles use the same directory.
+        if (isMasterActive == 1 && !statusSystem.appHeartbeatTime.containsKey(expiredDir)) {
+          // delete specific app dir on application lost
+          CelebornHadoopUtils.deleteDFSPathOrLogError(fs, new Path(dfsWorkPath, expiredDir), true)
+        } else {
+          logInfo(s"Skip deleting the DFS directory of application $expiredDir, because it is " +
+            "registered again or this master is not the leader.")
+        }
       } else {
         val iter = fs.listStatusIterator(dfsWorkPath)
         while (iter.hasNext && isMasterActive == 1) {

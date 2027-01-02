@@ -270,6 +270,23 @@ public class TransportClientFactory implements Closeable {
   }
 
   /**
+   * Returns a pooled {@link TransportClient} that is connected to the given remote host / port, or
+   * null if there is none. Unlike {@link #createClient(String, int)}, this never connects.
+   */
+  public TransportClient getActiveClient(String remoteHost, int remotePort) {
+    ClientPool clientPool =
+        connectionPool.get(InetSocketAddress.createUnresolved(remoteHost, remotePort));
+    if (clientPool != null) {
+      for (TransportClient client : clientPool.clients) {
+        if (client != null && client.isActive()) {
+          return client;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
    * Create a completely new {@link TransportClient} to the given remote host / port. This
    * connection is not pooled.
    *

@@ -33,7 +33,7 @@ import scala.concurrent.duration._
 import io.netty.buffer.{CompositeByteBuf, Unpooled, UnpooledByteBufAllocator}
 import io.netty.util.HashedWheelTimer
 import org.apache.commons.io.FileUtils
-import org.apache.hadoop.fs.FileSystem
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.mockito.{ArgumentCaptor, Mockito, MockitoSugar}
 import org.mockito.ArgumentMatchersSugar.any
 import org.mockito.invocation.InvocationOnMock
@@ -261,7 +261,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("an unavailable local directory keeps its checkpoint until read or expiry") {
-    val root = Files.createTempDirectory("unavailable-shuffle-recovery")
+    val root = Files.createTempDirectory("unavailable-shuffle-recovery").toRealPath()
     val conf = new CelebornConf()
       .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
       .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
@@ -314,7 +314,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("a working directory that cannot be listed does not prevent recovery on other disks") {
-    val root = Files.createTempDirectory("unreadable-working-directory")
+    val root = Files.createTempDirectory("unreadable-working-directory").toRealPath()
     val good = root.resolve("good")
     val bad = root.resolve("bad")
     val conf = new CelebornConf()
@@ -346,7 +346,7 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
   }
 
   test("a reused REDUCE file name cannot reuse sorted data or indexes across a restart") {
-    val root = Files.createTempDirectory("reused-reduce-file")
+    val root = Files.createTempDirectory("reused-reduce-file").toRealPath()
     val conf = new CelebornConf()
       .set(WORKER_STORAGE_DIRS, Seq(root.resolve("data").toString))
       .set(WORKER_STORAGE_EXPIRE_DIR_TIMEOUT, Long.MaxValue)
@@ -2994,6 +2994,97 @@ class StorageManagerSuite extends CelebornFunSuite with MockitoHelper {
           pool.shutdown()
           assert(pool.awaitTermination(20, TimeUnit.SECONDS))
         }
+      }
+    }
+  }
+
+  /** Runs the test with S3 as an extra storage, backed by a mock file system. */
+  private def withS3(manager: StorageManager)(run: FileSystem => Unit): Unit = {
+    val previous = StorageManager.hadoopFs
+    val fs = mock[FileSystem]
+    def set(name: String, value: AnyRef): Unit = {
+      val field = classOf[StorageManager].getDeclaredField(name)
+      field.setAccessible(true)
+      field.set(manager, value)
+    }
+    set("s3Dir", "s3://bucket/shuffle")
+    set("s3Flusher", Some(mock[S3Flusher]))
+    manager.s3MultipartUploadHandlerSharedState = mock[AutoCloseable]
+    StorageManager.hadoopFs = Map[StorageInfo.Type, FileSystem](StorageInfo.Type.S3 -> fs).asJava
+    try run(fs)
+    finally StorageManager.hadoopFs = previous
+  }
+
+  test("reserving local slots does not wait for S3") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, conf) =>
+      val responding = new CountDownLatch(1)
+      val s3Conf = conf.clone
+        .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, "HDD,S3")
+        .set(CelebornConf.S3_DIR.key, "s3://bucket/shuffle")
+      val controller = newSlotController(manager, s3Conf)
+      controller.deferredPartitionOperationPool =
+        ThreadUtils.newDaemonFixedThreadPool(1, "test-reserve")
+      withS3(manager) { fs =>
+        when(fs.mkdirs(any[Path])).thenAnswer((_: InvocationOnMock) => {
+          responding.await()
+          true
+        })
+        // The second slot may go to S3, but the master placed it on a local disk.
+        val locations = (0 to 1).map(localSlotLocation)
+        locations(1).getStorageInfo.availableStorageTypes |= StorageInfo.S3_MASK
+        val context = mock[RpcCallContext]
+        try {
+          controller.receiveAndReply(context)(reserveSlots("app", 1, locations: _*))
+          Mockito.verify(context, Mockito.timeout(10000)).reply(
+            ReserveSlotsResponse(StatusCode.SUCCESS))
+          Mockito.verifyNoInteractions(fs)
+        } finally {
+          responding.countDown()
+          controller.deferredPartitionOperationPool.shutdown()
+          assert(controller.deferredPartitionOperationPool.awaitTermination(10, TimeUnit.SECONDS))
+        }
+      }
+    }
+  }
+
+  test("the directory of a shuffle is created on S3 once") {
+    withDiskFile(gracefulShutdown = false, initializeMemoryManager = true) { (manager, _, _) =>
+      withS3(manager) { fs =>
+        def create(id: Int, shuffleId: Int): Unit = {
+          val location = localSlotLocation(id)
+          location.setStorageInfo(
+            new StorageInfo("", StorageInfo.Type.S3, StorageInfo.S3_MASK))
+          val (_, info, _) = manager.createDiskFile(
+            location,
+            "app",
+            shuffleId,
+            s"$id-0-0",
+            UserIdentifier("tenant", "user"),
+            PartitionType.REDUCE,
+            partitionSplitEnabled = false)
+          assert(info.isS3)
+        }
+        def directory(shuffleId: Int): Path =
+          new Path(s"s3://bucket/shuffle/${new CelebornConf().workerWorkingDir}/app/$shuffleId")
+        def verifyCreated(shuffleId: Int, times: Int): Unit =
+          Mockito.verify(fs, Mockito.times(times)).mkdirs(directory(shuffleId))
+
+        // A failure is not remembered.
+        Mockito.when(fs.mkdirs(directory(1)))
+          .thenThrow(new IOException("S3 is down"))
+          .thenReturn(true)
+        intercept[IOException](create(0, 1))
+        create(0, 1)
+        create(1, 1)
+        verifyCreated(1, 2)
+        create(0, 2)
+        verifyCreated(2, 1)
+
+        // The cleanup deletes the directory.
+        manager.cleanupExpiredShuffleKey(new util.HashSet(Seq("app-1").asJava))
+        create(2, 1)
+        verifyCreated(1, 3)
+        verifyCreated(2, 1)
       }
     }
   }

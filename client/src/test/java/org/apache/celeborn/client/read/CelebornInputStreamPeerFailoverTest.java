@@ -22,12 +22,11 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.atLeast;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -84,74 +83,38 @@ public class CelebornInputStreamPeerFailoverTest {
     fetchExcludedWorkers = new ConcurrentHashMap<>();
   }
 
-  /**
-   * Tests that peer failover succeeds when stream cleanup throws RuntimeException.
-   *
-   * <p>Before the fix, a RuntimeException during cleanup (e.g. SASL wrapping IOException) would
-   * escape the {@code catch (InterruptedException | IOException)} guard and bypass peer failover.
-   * The fix adds {@code RuntimeException} to the catch so cleanup failures never block retry.
-   */
+  /** Tests that a failure to close the stream does not prevent the failover to the peer. */
   @Test
   public void testPeerFailoverWithRuntimeExceptionDuringCleanup() throws Exception {
-    AtomicInteger attemptCount = new AtomicInteger(0);
+    TransportClient primaryClient = mock(TransportClient.class);
+    doThrow(new RuntimeException("close failed"))
+        .when(primaryClient)
+        .sendRpc(any(ByteBuffer.class));
+    TransportClient replicaClient = mockReplicaClient();
+    when(clientFactory.getActiveClient(eq(PRIMARY_HOST), anyInt())).thenReturn(primaryClient);
+    when(clientFactory.createClient(eq(PRIMARY_HOST), anyInt()))
+        .thenThrow(new IOException("Worker Not Registered!"));
+    when(clientFactory.createClient(eq(REPLICA_HOST), anyInt())).thenReturn(replicaClient);
 
-    when(clientFactory.createClient(anyString(), anyInt()))
-        .thenAnswer(
-            invocation -> {
-              String host = invocation.getArgument(0);
-              int attempt = attemptCount.incrementAndGet();
-              if (PRIMARY_HOST.equals(host)) {
-                if (attempt == 1) {
-                  // First attempt: reader creation on primary fails
-                  throw new IOException("Worker Not Registered!");
-                } else if (attempt == 2) {
-                  // Second attempt: cleanup throws RuntimeException (simulates SASL wrapping)
-                  throw new RuntimeException(new IOException("SASL handshake failed"));
-                }
-              } else if (REPLICA_HOST.equals(host)) {
-                return mockReplicaClient();
-              }
-              throw new IOException("Unexpected host: " + host);
-            });
-
-    try {
-      createInputStream(PRIMARY_HOST, REPLICA_HOST);
-      verify(clientFactory, atLeast(2)).createClient(anyString(), anyInt());
-    } catch (CelebornIOException e) {
-      fail(
-          "Peer failover should succeed despite RuntimeException during cleanup: "
-              + e.getMessage());
-    }
+    createInputStream(PRIMARY_HOST, REPLICA_HOST);
+    verify(primaryClient).sendRpc(any(ByteBuffer.class));
+    verify(replicaClient).sendRpcSync(any(ByteBuffer.class), anyLong());
   }
 
-  /** Tests that peer failover also works correctly when cleanup throws a plain IOException. */
+  /**
+   * Tests that closing the stream of a worker that is down does not connect to it again, which
+   * would delay the failover by all connection retries.
+   */
   @Test
-  public void testPeerFailoverWithIOExceptionDuringCleanup() throws Exception {
-    AtomicInteger attemptCount = new AtomicInteger(0);
+  public void testPeerFailoverDoesNotConnectAgainDuringCleanup() throws Exception {
+    TransportClient replicaClient = mockReplicaClient();
+    when(clientFactory.createClient(eq(PRIMARY_HOST), anyInt()))
+        .thenThrow(new IOException("Worker Not Registered!"));
+    when(clientFactory.createClient(eq(REPLICA_HOST), anyInt())).thenReturn(replicaClient);
 
-    when(clientFactory.createClient(anyString(), anyInt()))
-        .thenAnswer(
-            invocation -> {
-              String host = invocation.getArgument(0);
-              int attempt = attemptCount.incrementAndGet();
-              if (PRIMARY_HOST.equals(host)) {
-                if (attempt == 1) {
-                  throw new IOException("Worker Not Registered!");
-                } else if (attempt == 2) {
-                  throw new IOException("Connection timeout");
-                }
-              } else if (REPLICA_HOST.equals(host)) {
-                return mockReplicaClient();
-              }
-              throw new IOException("Unexpected host: " + host);
-            });
-
-    try {
-      createInputStream(PRIMARY_HOST, REPLICA_HOST);
-      verify(clientFactory, atLeast(2)).createClient(anyString(), anyInt());
-    } catch (CelebornIOException e) {
-      fail("Peer failover should succeed despite IOException during cleanup: " + e.getMessage());
-    }
+    createInputStream(PRIMARY_HOST, REPLICA_HOST);
+    verify(clientFactory, times(1)).createClient(eq(PRIMARY_HOST), anyInt());
+    verify(replicaClient).sendRpcSync(any(ByteBuffer.class), anyLong());
   }
 
   @Test
@@ -168,40 +131,6 @@ public class CelebornInputStreamPeerFailoverTest {
       assertTrue(Thread.currentThread().isInterrupted());
       verify(clientFactory, times(1)).createClient(anyString(), anyInt());
       verify(shuffleClient, never()).excludeFailedFetchLocation(anyString(), any());
-    } finally {
-      Thread.interrupted();
-    }
-  }
-
-  @Test
-  public void testInterruptedCleanupDoesNotFailOver() throws Exception {
-    AtomicInteger primaryAttempts = new AtomicInteger();
-    AtomicInteger replicaAttempts = new AtomicInteger();
-    InterruptedException interruptedException = new InterruptedException("cancelled");
-    IOException cleanupException = new IOException("cleanup interrupted", interruptedException);
-
-    when(clientFactory.createClient(anyString(), anyInt()))
-        .thenAnswer(
-            invocation -> {
-              String host = invocation.getArgument(0);
-              if (PRIMARY_HOST.equals(host)) {
-                if (primaryAttempts.incrementAndGet() == 1) {
-                  throw new IOException("Worker Not Registered!");
-                }
-                throw cleanupException;
-              }
-              replicaAttempts.incrementAndGet();
-              return mockReplicaClient();
-            });
-
-    try {
-      IOException thrown =
-          assertThrows(IOException.class, () -> createInputStream(PRIMARY_HOST, REPLICA_HOST));
-
-      assertSame(cleanupException, thrown);
-      assertTrue(Thread.currentThread().isInterrupted());
-      assertEquals(2, primaryAttempts.get());
-      assertEquals(0, replicaAttempts.get());
     } finally {
       Thread.interrupted();
     }
@@ -252,7 +181,7 @@ public class CelebornInputStreamPeerFailoverTest {
   }
 
   /** Tests that all retries are exhausted and an exception is thrown when there is no peer. */
-  @Test(expected = CelebornIOException.class)
+  @Test
   public void testFailureWithoutPeer() throws Exception {
     when(clientFactory.createClient(anyString(), anyInt()))
         .thenThrow(new IOException("Worker Not Registered!"));
@@ -263,28 +192,33 @@ public class CelebornInputStreamPeerFailoverTest {
     ArrayList<PbStreamHandler> streamHandlers = new ArrayList<>();
     streamHandlers.add(PbStreamHandler.newBuilder().setStreamId(789L).setNumChunks(1).build());
 
-    CelebornInputStream.create(
-        conf,
-        clientFactory,
-        SHUFFLE_KEY,
-        locations,
-        streamHandlers,
-        new int[] {0},
-        new HashMap<>(),
-        new HashMap<>(),
-        0,
-        1L,
-        0,
-        100,
-        fetchExcludedWorkers,
-        shuffleClient,
-        1,
-        1,
-        0,
-        null,
-        new TestMetricsCallback(),
-        false,
-        Optional.<CryptoHandler>empty());
+    assertThrows(
+        CelebornIOException.class,
+        () ->
+            CelebornInputStream.create(
+                conf,
+                clientFactory,
+                SHUFFLE_KEY,
+                locations,
+                streamHandlers,
+                new int[] {0},
+                new HashMap<>(),
+                new HashMap<>(),
+                0,
+                1L,
+                0,
+                100,
+                fetchExcludedWorkers,
+                shuffleClient,
+                1,
+                1,
+                0,
+                null,
+                new TestMetricsCallback(),
+                false,
+                Optional.<CryptoHandler>empty()));
+    // One for each try, and none to close the stream that was opened before.
+    verify(clientFactory, times(4)).createClient(anyString(), anyInt());
   }
 
   @Test

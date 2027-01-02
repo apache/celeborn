@@ -24,24 +24,36 @@ import static org.mockito.Mockito.*;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import com.google.common.base.Throwables;
+import io.netty.buffer.CompositeByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.embedded.EmbeddedChannel;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataInputStream;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -53,6 +65,8 @@ import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.DiskFileInfo;
 import org.apache.celeborn.common.meta.FileInfo;
+import org.apache.celeborn.common.meta.MemoryFileInfo;
+import org.apache.celeborn.common.meta.ReduceFileMeta;
 import org.apache.celeborn.common.network.TransportContext;
 import org.apache.celeborn.common.network.buffer.ManagedBuffer;
 import org.apache.celeborn.common.network.buffer.NioManagedBuffer;
@@ -62,6 +76,7 @@ import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.client.TransportResponseHandler;
 import org.apache.celeborn.common.network.protocol.ChunkFetchFailure;
+import org.apache.celeborn.common.network.protocol.ChunkFetchRequest;
 import org.apache.celeborn.common.network.protocol.ChunkFetchSuccess;
 import org.apache.celeborn.common.network.protocol.Message;
 import org.apache.celeborn.common.network.protocol.OpenStream;
@@ -69,6 +84,7 @@ import org.apache.celeborn.common.network.protocol.OpenStreamWithCredit;
 import org.apache.celeborn.common.network.protocol.RpcFailure;
 import org.apache.celeborn.common.network.protocol.RpcRequest;
 import org.apache.celeborn.common.network.protocol.RpcResponse;
+import org.apache.celeborn.common.network.protocol.StreamChunkSlice;
 import org.apache.celeborn.common.network.protocol.StreamHandle;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.network.server.TransportRequestHandler;
@@ -79,10 +95,15 @@ import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PbBufferStreamEnd;
 import org.apache.celeborn.common.protocol.PbChunkFetchRequest;
 import org.apache.celeborn.common.protocol.PbOpenStream;
+import org.apache.celeborn.common.protocol.PbOpenStreamList;
+import org.apache.celeborn.common.protocol.PbOpenStreamListResponse;
 import org.apache.celeborn.common.protocol.PbStreamChunkSlice;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
+import org.apache.celeborn.common.protocol.PbStreamHandlerOpt;
+import org.apache.celeborn.common.protocol.StorageInfo;
 import org.apache.celeborn.common.protocol.StreamType;
 import org.apache.celeborn.common.protocol.TransportModuleConstants;
+import org.apache.celeborn.common.protocol.message.StatusCode;
 import org.apache.celeborn.common.unsafe.Platform;
 import org.apache.celeborn.common.util.CelebornExitKind;
 import org.apache.celeborn.common.util.JavaUtils;
@@ -103,6 +124,24 @@ public class FetchHandlerSuiteJ {
       new UserIdentifier("mock-tenantId", "mock-name");
   private static final int MAX_MAP_ID = 50;
   private static final int DATA_SIZE_PER_BATCH = 256 * 1024 - 16; // 256k - 16byte
+
+  private static final Map<StorageInfo.Type, String> DFS_ROOTS =
+      new EnumMap<>(StorageInfo.Type.class);
+
+  static {
+    DFS_ROOTS.put(StorageInfo.Type.HDFS, "hdfs://localhost");
+    DFS_ROOTS.put(StorageInfo.Type.S3, "s3a://bucket");
+    DFS_ROOTS.put(StorageInfo.Type.OSS, "oss://bucket");
+  }
+
+  /** Stands in for every DFS type, and keeps a file on local disk at the path of its URI. */
+  private static class LocalDfs extends RawLocalFileSystem {
+    @Override
+    protected void checkPath(org.apache.hadoop.fs.Path path) {}
+  }
+
+  private static final FileSystem dfs = new LocalDfs();
+  private static Map<StorageInfo.Type, FileSystem> hadoopFsBefore;
 
   public FileInfo prepare(int batchCountPerMap) throws IOException {
     byte[] batchHeader = new byte[16];
@@ -168,12 +207,17 @@ public class FetchHandlerSuiteJ {
   }
 
   @BeforeClass
-  public static void beforeAll() {
+  public static void beforeAll() throws IOException {
     MemoryManager.initialize(conf);
+    dfs.initialize(URI.create("file:///"), new Configuration());
+    hadoopFsBefore = StorageManager.hadoopFs();
+    StorageManager.hadoopFs_$eq(
+        DFS_ROOTS.keySet().stream().collect(Collectors.toMap(type -> type, type -> dfs)));
   }
 
   @AfterClass
   public static void afterAll() {
+    StorageManager.hadoopFs_$eq(hadoopFsBefore);
     MemoryManager.reset();
   }
 
@@ -210,6 +254,44 @@ public class FetchHandlerSuiteJ {
 
       fetchChunkAndCheck(client, channel, fetchHandler, streamHandler);
     } finally {
+      cleanup(fileInfo);
+    }
+  }
+
+  @Test
+  public void testFetchChunkOfStreamWithoutBuffersFails() throws IOException {
+    FileInfo fileInfo = prepare(1);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+    FetchHandler fetchHandler = mockFetchHandler(fileInfo);
+    try {
+      ByteBuffer openStream =
+          new TransportMessage(
+                  MessageType.OPEN_STREAM,
+                  PbOpenStream.newBuilder()
+                      .setShuffleKey(shuffleKey)
+                      .setFileName(fileName)
+                      .setEndIndex(Integer.MAX_VALUE)
+                      .setReadLocalShuffle(true)
+                      .build()
+                      .toByteArray())
+              .toByteBuffer();
+      fetchHandler.receive(
+          client,
+          new RpcRequest(dummyRequestId, new NioManagedBuffer(openStream)),
+          createRpcResponseCallback(channel));
+      RpcResponse opened = channel.readOutbound();
+      PbStreamHandler streamHandler =
+          TransportMessage.fromByteBuffer(opened.body().nioByteBuffer()).getParsedPayload();
+
+      StreamChunkSlice chunk = new StreamChunkSlice(streamHandler.getStreamId(), 0);
+      fetchHandler.receive(client, new ChunkFetchRequest(chunk));
+      ChunkFetchFailure failure = channel.readOutbound();
+      assertEquals(chunk, failure.streamChunkSlice);
+      assertTrue(failure.errorString, failure.errorString.contains("no chunks"));
+    } finally {
+      fetchHandler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      channel.finishAndReleaseAll();
       cleanup(fileInfo);
     }
   }
@@ -395,6 +477,294 @@ public class FetchHandlerSuiteJ {
     } finally {
       cleanup(fileInfo);
     }
+  }
+
+  @Test
+  public void testFollowRelocationReturnsLocationOfDfsFile() throws Exception {
+    for (StorageInfo.Type type : DFS_ROOTS.keySet()) {
+      for (boolean batch : new boolean[] {false, true}) {
+        for (boolean readLocalShuffle : new boolean[] {false, true}) {
+          checkFollowRelocation(type, batch, readLocalShuffle);
+        }
+      }
+    }
+  }
+
+  private void checkFollowRelocation(StorageInfo.Type type, boolean batch, boolean readLocalShuffle)
+      throws Exception {
+    DiskFileInfo info = prepareDfsFile(type);
+    List<Long> offsets = new ArrayList<>(info.getReduceFileMeta().getChunkOffsets());
+    FetchHandler handler = mockFetchHandler(info);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+    try {
+      PbStreamHandler full =
+          openStream(client, handler, 0, Integer.MAX_VALUE, batch, readLocalShuffle, true);
+      assertEquals(type.getValue(), full.getStorageType());
+      assertEquals(info.getFilePath(), full.getFullPath());
+      assertEquals(offsets, full.getChunkOffsetsList());
+      assertEquals(offsets.size() - 1, full.getNumChunks());
+      List<Integer> mapIds = readMapIdsFromDfs(full);
+      Collections.sort(mapIds);
+      assertEquals(sortedMapIds(0, MAX_MAP_ID), mapIds);
+
+      // The stream keeps the original file until the client ends it.
+      assertFalse(info.isStreamsEmpty());
+      bufferStreamEnd(client, handler, full.getStreamId());
+      assertTrue(info.isStreamsEmpty());
+
+      PbStreamHandler range = openStream(client, handler, 5, 30, batch, readLocalShuffle, true);
+      assertEquals(type.getValue(), range.getStorageType());
+      assertEquals(info.getSortedPath(), range.getFullPath());
+      assertEquals(2, range.getNumChunks());
+      assertEquals(sortedMapIds(5, 30), readMapIdsFromDfs(range));
+      bufferStreamEnd(client, handler, range.getStreamId());
+
+      // Sorting deletes the original file, so a full read has to use the sorted one.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (dfs.exists(info.getDfsPath()) && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertFalse(dfs.exists(info.getDfsPath()));
+      PbStreamHandler sorted =
+          openStream(client, handler, 0, Integer.MAX_VALUE, batch, readLocalShuffle, true);
+      assertEquals(type.getValue(), sorted.getStorageType());
+      assertEquals(info.getSortedPath(), sorted.getFullPath());
+      assertEquals(sortedMapIds(0, MAX_MAP_ID), readMapIdsFromDfs(sorted));
+      bufferStreamEnd(client, handler, sorted.getStreamId());
+      assertEquals(0, handler.chunkStreamManager().getStreamsCount());
+    } finally {
+      handler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      channel.finishAndReleaseAll();
+      info.deleteAllFiles(dfs);
+    }
+  }
+
+  @Test
+  public void testRelocatedFileIsRefusedWithoutFollowRelocation() throws IOException {
+    for (StorageInfo.Type type : DFS_ROOTS.keySet()) {
+      DiskFileInfo info = prepareDfsFile(type);
+      info.setRelocated(true);
+      FetchHandler handler = mockFetchHandler(info);
+      EmbeddedChannel channel = new EmbeddedChannel();
+      TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+      try {
+        for (boolean batch : new boolean[] {false, true}) {
+          for (int endIndex : new int[] {30, Integer.MAX_VALUE}) {
+            IOException e =
+                assertThrows(
+                    IOException.class,
+                    () -> openStream(client, handler, 0, endIndex, batch, false, false));
+            assertTrue(e.getMessage(), e.getMessage().contains("moved to " + type));
+            assertTrue(e.getMessage(), e.getMessage().contains("Upgrade the Celeborn client"));
+          }
+        }
+        handler.receive(
+            client,
+            new RpcRequest(
+                dummyRequestId,
+                new NioManagedBuffer(
+                    new OpenStream(shuffleKey, fileName, 0, Integer.MAX_VALUE).toByteBuffer())),
+            createRpcResponseCallback(channel));
+        assertTrue(channel.readOutbound() instanceof RpcFailure);
+        // A refused client leaves no stream behind that would keep the file.
+        assertTrue(info.isStreamsEmpty());
+        assertEquals(0, handler.chunkStreamManager().getStreamsCount());
+
+        PbStreamHandler followed =
+            openStream(client, handler, 0, Integer.MAX_VALUE, false, false, true);
+        assertEquals(info.getFilePath(), followed.getFullPath());
+      } finally {
+        handler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+        channel.finishAndReleaseAll();
+        info.deleteAllFiles(dfs);
+      }
+    }
+  }
+
+  @Test
+  public void testDfsReplyIsUnchangedWithoutFollowRelocation() throws IOException {
+    for (StorageInfo.Type type : DFS_ROOTS.keySet()) {
+      for (boolean batch : new boolean[] {false, true}) {
+        DiskFileInfo info = prepareDfsFile(type);
+        FetchHandler handler = mockFetchHandler(info);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+        try {
+          PbStreamHandler full =
+              openStream(client, handler, 0, Integer.MAX_VALUE, batch, false, false);
+          assertEquals(streamHandlerWithoutLocation(full, 0), full);
+
+          PbStreamHandler local =
+              openStream(client, handler, 0, Integer.MAX_VALUE, batch, true, false);
+          assertEquals(
+              streamHandlerWithoutLocation(local, 4)
+                  .toBuilder()
+                  .addAllChunkOffsets(info.getReduceFileMeta().getChunkOffsets())
+                  .setFullPath(info.getFilePath())
+                  .build(),
+              local);
+
+          handler.receive(
+              client,
+              new RpcRequest(
+                  dummyRequestId,
+                  new NioManagedBuffer(
+                      new OpenStream(shuffleKey, fileName, 0, Integer.MAX_VALUE).toByteBuffer())),
+              createRpcResponseCallback(channel));
+          RpcResponse legacy = channel.readOutbound();
+          assertEquals(0, ((StreamHandle) Message.decode(legacy.body().nioByteBuffer())).numChunks);
+
+          PbStreamHandler range = openStream(client, handler, 5, 30, batch, false, false);
+          assertEquals(streamHandlerWithoutLocation(range, 2), range);
+        } finally {
+          handler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+          channel.finishAndReleaseAll();
+          info.deleteAllFiles(dfs);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testFollowRelocationDoesNotRedirectLocalAndMemoryFiles() throws IOException {
+    FileInfo diskFileInfo = prepare(2);
+    int length = 1024;
+    CompositeByteBuf buffer = Unpooled.compositeBuffer();
+    buffer.addComponent(true, Unpooled.wrappedBuffer(new byte[length]));
+    MemoryFileInfo memoryFileInfo =
+        new MemoryFileInfo(
+            userIdentifier,
+            true,
+            new ReduceFileMeta(
+                new ArrayList<>(Arrays.asList(0L, (long) length)), conf.shuffleChunkSize()),
+            buffer);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    TransportClient client = new TransportClient(channel, mock(TransportResponseHandler.class));
+    FetchHandler diskHandler = mockFetchHandler(diskFileInfo);
+    FetchHandler memoryHandler = mockFetchHandler(memoryFileInfo);
+    try {
+      for (boolean batch : new boolean[] {false, true}) {
+        PbStreamHandler disk =
+            openStream(client, diskHandler, 0, Integer.MAX_VALUE, batch, false, true);
+        assertEquals(streamHandlerWithoutLocation(disk, 3), disk);
+        fetchChunkAndCheck(client, channel, diskHandler, disk);
+
+        PbStreamHandler memory =
+            openStream(client, memoryHandler, 0, Integer.MAX_VALUE, batch, false, true);
+        assertEquals(streamHandlerWithoutLocation(memory, 1), memory);
+      }
+      PbStreamHandler range = openStream(client, diskHandler, 5, 30, false, false, true);
+      assertEquals(streamHandlerWithoutLocation(range, 2), range);
+    } finally {
+      diskHandler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      memoryHandler.partitionsSorter().close(CelebornExitKind.WORKER_DECOMMISSION());
+      channel.finishAndReleaseAll();
+      buffer.release();
+      cleanup(diskFileInfo);
+    }
+  }
+
+  private DiskFileInfo prepareDfsFile(StorageInfo.Type type) throws IOException {
+    // total write size: 2 * 50 * 256k = 25m
+    DiskFileInfo info = (DiskFileInfo) prepare(2);
+    // Closing a writer adds the end of the last chunk, which prepare leaves out.
+    info.getReduceFileMeta().addChunkOffset(info.getFileLength());
+    return new DiskFileInfo(
+        userIdentifier,
+        true,
+        info.getReduceFileMeta(),
+        DFS_ROOTS.get(type) + info.getFilePath(),
+        type,
+        info.getFileLength());
+  }
+
+  private PbStreamHandler openStream(
+      TransportClient client,
+      FetchHandler fetchHandler,
+      int startIndex,
+      int endIndex,
+      boolean batch,
+      boolean readLocalShuffle,
+      boolean followRelocation)
+      throws IOException {
+    TransportMessage request =
+        batch
+            ? new TransportMessage(
+                MessageType.BATCH_OPEN_STREAM,
+                PbOpenStreamList.newBuilder()
+                    .setShuffleKey(shuffleKey)
+                    .addFileName(fileName)
+                    .addStartIndex(startIndex)
+                    .addEndIndex(endIndex)
+                    .addReadLocalShuffle(readLocalShuffle)
+                    .setFollowRelocation(followRelocation)
+                    .build()
+                    .toByteArray())
+            : new TransportMessage(
+                MessageType.OPEN_STREAM,
+                PbOpenStream.newBuilder()
+                    .setShuffleKey(shuffleKey)
+                    .setFileName(fileName)
+                    .setStartIndex(startIndex)
+                    .setEndIndex(endIndex)
+                    .setReadLocalShuffle(readLocalShuffle)
+                    .setFollowRelocation(followRelocation)
+                    .build()
+                    .toByteArray());
+    fetchHandler.receive(
+        client,
+        new RpcRequest(dummyRequestId, new NioManagedBuffer(request.toByteBuffer())),
+        createRpcResponseCallback(client.getChannel()));
+    Object result = ((EmbeddedChannel) client.getChannel()).readOutbound();
+    if (result instanceof RpcFailure) {
+      throw new IOException(((RpcFailure) result).errorString);
+    }
+    TransportMessage response =
+        TransportMessage.fromByteBuffer(((RpcResponse) result).body().nioByteBuffer());
+    if (!batch) {
+      return response.getParsedPayload();
+    }
+    PbOpenStreamListResponse list = response.getParsedPayload();
+    assertEquals(1, list.getStreamHandlerOptCount());
+    PbStreamHandlerOpt handlerOpt = list.getStreamHandlerOpt(0);
+    if (handlerOpt.getStatus() != StatusCode.SUCCESS.getValue()) {
+      throw new IOException(handlerOpt.getErrorMsg());
+    }
+    return handlerOpt.getStreamHandler();
+  }
+
+  private PbStreamHandler streamHandlerWithoutLocation(PbStreamHandler handler, int numChunks) {
+    return PbStreamHandler.newBuilder()
+        .setStreamId(handler.getStreamId())
+        .setNumChunks(numChunks)
+        .build();
+  }
+
+  private List<Integer> sortedMapIds(int startIndex, int endIndex) {
+    return IntStream.range(startIndex, endIndex)
+        .flatMap(mapId -> IntStream.of(mapId, mapId))
+        .boxed()
+        .collect(Collectors.toList());
+  }
+
+  /** Reads every chunk from the returned location, and returns the map id of each batch. */
+  private List<Integer> readMapIdsFromDfs(PbStreamHandler handler) throws IOException {
+    List<Integer> mapIds = new ArrayList<>();
+    try (FSDataInputStream in = dfs.open(new org.apache.hadoop.fs.Path(handler.getFullPath()))) {
+      for (int i = 0; i < handler.getNumChunks(); i++) {
+        long start = handler.getChunkOffsets(i);
+        byte[] chunk = new byte[(int) (handler.getChunkOffsets(i + 1) - start)];
+        in.readFully(start, chunk);
+        int position = 0;
+        while (position < chunk.length) {
+          mapIds.add(Platform.getInt(chunk, Platform.BYTE_ARRAY_OFFSET + position));
+          position += 16 + Platform.getInt(chunk, Platform.BYTE_ARRAY_OFFSET + position + 12);
+        }
+        assertEquals(chunk.length, position);
+      }
+    }
+    return mapIds;
   }
 
   @Test

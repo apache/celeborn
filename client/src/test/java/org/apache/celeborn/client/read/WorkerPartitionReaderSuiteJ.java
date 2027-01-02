@@ -82,8 +82,6 @@ public class WorkerPartitionReaderSuiteJ {
             factory,
             0,
             1,
-            0,
-            1,
             mock(MetricsCallback.class),
             -1,
             -1,
