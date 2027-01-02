@@ -42,6 +42,7 @@ import org.apache.celeborn.common.util.{JavaUtils, Utils}
 import org.apache.celeborn.server.common.service.config.{ConfigService, DynamicConfigServiceFactory, FsConfigServiceImpl}
 import org.apache.celeborn.service.deploy.master.MasterSource
 import org.apache.celeborn.service.deploy.master.clustermeta.{AbstractMetaManager, SingleMasterMetaManager}
+import org.apache.celeborn.service.deploy.master.tags.TagsManager
 
 class QuotaManagerSuite extends CelebornFunSuite
   with BeforeAndAfterAll
@@ -98,7 +99,8 @@ class QuotaManagerSuite extends CelebornFunSuite
       new MasterSource(conf),
       resourceConsumptionSource,
       conf,
-      configService)
+      configService,
+      new TagsManager(Option(configService)))
   }
 
   override def afterAll(): Unit = {
@@ -531,7 +533,8 @@ class QuotaManagerSuite extends CelebornFunSuite
       new MasterSource(conf1),
       resourceConsumptionSource,
       conf1,
-      new FsConfigServiceImpl(conf1))
+      new FsConfigServiceImpl(conf1),
+      new TagsManager(None))
 
     val user = UserIdentifier("tenant_01", "Jerry")
     val user1 = UserIdentifier("tenant_01", "John")
@@ -652,7 +655,8 @@ class QuotaManagerSuite extends CelebornFunSuite
       new MasterSource(conf1),
       resourceConsumptionSource,
       conf1,
-      new FsConfigServiceImpl(conf1))
+      new FsConfigServiceImpl(conf1),
+      new TagsManager(None))
 
     val user1 = UserIdentifier("tenant_01", "Jerry")
     val user2 = UserIdentifier("tenant_01", "John")
@@ -1422,7 +1426,8 @@ class QuotaManagerSuite extends CelebornFunSuite
       new MasterSource(isolatedConf),
       new ResourceConsumptionSource(isolatedConf, Role.MASTER),
       isolatedConf,
-      configService) {
+      configService,
+      new TagsManager(Option(configService))) {
       override def getUserStorageQuota(user: UserIdentifier): StorageQuota = {
         val quota = super.getUserStorageQuota(user)
         afterQuotaRead("user")

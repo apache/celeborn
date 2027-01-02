@@ -249,6 +249,55 @@ public abstract class DynamicConfig {
         ConfigType.BOOLEAN);
   }
 
+  public boolean tagQuotaEnabled() {
+    return getValue(
+        CelebornConf.TAG_QUOTA_ENABLED().key(),
+        CelebornConf.TAG_QUOTA_ENABLED(),
+        Boolean.TYPE,
+        ConfigType.BOOLEAN);
+  }
+
+  public double getTagDiskUtilizationThreshold(String tag) {
+    String defaultKey = CelebornConf.QUOTA_TAG_DISK_UTILIZATION_THRESHOLD().key();
+    // getValue may return null on a non-SystemConfig DynamicConfig without a parent.
+    Double defaultThreshold =
+        getValue(
+            defaultKey,
+            CelebornConf.QUOTA_TAG_DISK_UTILIZATION_THRESHOLD(),
+            Double.TYPE,
+            ConfigType.STRING);
+    double staticThreshold = staticTagDiskUtilizationThreshold();
+    if (defaultThreshold == null) {
+      defaultThreshold = staticThreshold;
+    } else {
+      // Out-of-range dynamic defaults (e.g. 80) must fall back to CelebornConf, not 1.0 —
+      // same as an unparseable value which already resolves through CelebornConf via getValue.
+      defaultThreshold = validThresholdOrElse(defaultKey, defaultThreshold, staticThreshold);
+    }
+    String tagKey = "celeborn.quota.tag." + tag + ".diskUtilizationThreshold";
+    Double tagThreshold =
+        getWithDefaultValue(tagKey, defaultThreshold, Double.TYPE, ConfigType.STRING);
+    return validThresholdOrElse(
+        tagKey, tagThreshold != null ? tagThreshold : defaultThreshold, defaultThreshold);
+  }
+
+  /**
+   * Static CelebornConf threshold used when a dynamic default is missing or out of range. {@link
+   * SystemConfig} overrides this to return the configured CelebornConf value.
+   */
+  protected double staticTagDiskUtilizationThreshold() {
+    return Double.parseDouble(
+        CelebornConf.QUOTA_TAG_DISK_UTILIZATION_THRESHOLD().defaultValueString());
+  }
+
+  private double validThresholdOrElse(String configKey, double threshold, double fallback) {
+    if (threshold > 0 && threshold <= 1) {
+      return threshold;
+    }
+    LOG.warn("Config {} should be in (0, 1] but is {}, use {}", configKey, threshold, fallback);
+    return fallback;
+  }
+
   public Map<String, String> getConfigs() {
     return configs;
   }

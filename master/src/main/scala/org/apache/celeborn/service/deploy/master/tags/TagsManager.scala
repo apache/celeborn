@@ -18,7 +18,7 @@
 package org.apache.celeborn.service.deploy.master.tags
 
 import java.util
-import java.util.{Collections, Set => JSet}
+import java.util.{Collections, Map => JMap, Set => JSet}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Predicate
 import java.util.stream.Collectors
@@ -44,11 +44,15 @@ class TagsManager(configService: Option[ConfigService]) extends Logging {
     configService match {
       case Some(cs) =>
         // TODO: Make configStore.getTags return ConcurrentMap
-        JavaUtils.newConcurrentHashMap(cs.getSystemConfigFromCache.getTags)
+        Option(cs.getSystemConfigFromCache.getTags)
+          .map(JavaUtils.newConcurrentHashMap[String, JSet[String]](_))
+          .getOrElse(JavaUtils.newConcurrentHashMap[String, JSet[String]]())
       case _ =>
         defaultTagStore
     }
   }
+
+  def getWorkerIdsByTag: JMap[String, JSet[String]] = Collections.unmodifiableMap(getTagStore)
 
   def getTaggedWorkers(
       userIdentifier: UserIdentifier,

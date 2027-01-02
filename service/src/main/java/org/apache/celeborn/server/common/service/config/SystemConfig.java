@@ -38,6 +38,11 @@ public class SystemConfig extends DynamicConfig {
   }
 
   @Override
+  protected double staticTagDiskUtilizationThreshold() {
+    return celebornConf.quotaTagDiskUtilizationThreshold();
+  }
+
+  @Override
   public <T, V> T getValue(
       String configKey, ConfigEntry<V> configEntry, Class<T> finalType, ConfigType configType) {
     String configValue = configs.get(configKey);
