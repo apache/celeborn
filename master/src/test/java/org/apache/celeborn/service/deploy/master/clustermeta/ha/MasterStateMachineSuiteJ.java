@@ -17,6 +17,8 @@
 
 package org.apache.celeborn.service.deploy.master.clustermeta.ha;
 
+import static org.apache.ratis.util.JavaUtils.attemptUntilTrue;
+
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -27,12 +29,16 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.statemachine.SnapshotInfo;
+import org.apache.ratis.util.TimeDuration;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -361,7 +367,8 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
     conf1.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir1.getAbsolutePath());
     conf1.set(CelebornConf.HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_THRESHOLD().key(), "100");
     conf1.set(CelebornConf.HA_MASTER_RATIS_LOG_PURGE_GAP().key(), "200");
-    conf1.set(CelebornConf.HA_MASTER_RATIS_LOG_SEGMENT_SIZE_MAX().key(), "13490");
+    // Small segments let Ratis purge the paused follower's next entry at either snapshot index.
+    conf1.set(CelebornConf.HA_MASTER_RATIS_LOG_SEGMENT_SIZE_MAX().key(), "1024");
 
     File tmpDir2 = File.createTempFile("celeborn-ratis" + 2, "for-test-only");
     tmpDir2.delete();
@@ -369,7 +376,7 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
     conf2.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir2.getAbsolutePath());
     conf2.set(CelebornConf.HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_THRESHOLD().key(), "100");
     conf2.set(CelebornConf.HA_MASTER_RATIS_LOG_PURGE_GAP().key(), "200");
-    conf2.set(CelebornConf.HA_MASTER_RATIS_LOG_SEGMENT_SIZE_MAX().key(), "13490");
+    conf2.set(CelebornConf.HA_MASTER_RATIS_LOG_SEGMENT_SIZE_MAX().key(), "1024");
 
     File tmpDir3 = File.createTempFile("celeborn-ratis" + 3, "for-test-only");
     tmpDir3.delete();
@@ -377,7 +384,7 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
     conf3.set(CelebornConf.HA_MASTER_RATIS_STORAGE_DIR().key(), tmpDir3.getAbsolutePath());
     conf3.set(CelebornConf.HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_THRESHOLD().key(), "100");
     conf3.set(CelebornConf.HA_MASTER_RATIS_LOG_PURGE_GAP().key(), "200");
-    conf3.set(CelebornConf.HA_MASTER_RATIS_LOG_SEGMENT_SIZE_MAX().key(), "13490");
+    conf3.set(CelebornConf.HA_MASTER_RATIS_LOG_SEGMENT_SIZE_MAX().key(), "1024");
 
     RpcEnv mockRpcEnv = Mockito.mock(RpcEnv.class);
     HAMasterMetaManager masterStatusSystem1 = new HAMasterMetaManager(mockRpcEnv, conf1);
@@ -456,175 +463,98 @@ public class MasterStateMachineSuiteJ extends RatisBaseSuiteJ {
   }
 
   @Test
-  public void testInstallSnapshot()
-      throws IOException, InterruptedException, InvocationTargetException, NoSuchMethodException,
-          IllegalAccessException, ClassNotFoundException {
-    /**
-     * We will first write 180 logs, then pause follower2, and then write 20 logs. At this time, the
-     * leader will trigger a snapshot, at this time purge condition is reached, purge closed
-     * segments. When follower2 resumes, install snapshot from leader will be triggered.
-     */
+  public void testInstallSnapshot() throws Exception {
     List<HAMasterMetaManager> raftServers = startRaftServers();
-    HAMasterMetaManager leaderStatusSystem = raftServers.get(0);
-    HAMasterMetaManager followerStatusSystem1 = raftServers.get(1);
-    HAMasterMetaManager followerStatusSystem2 = raftServers.get(2);
-    Map<String, DiskInfo> disks1 = new HashMap<>();
-    Map<UserIdentifier, ResourceConsumption> userResourceConsumption1 = new HashMap<>();
+    try {
+      HAMasterMetaManager leader = raftServers.get(0);
+      HAMasterMetaManager follower2 = raftServers.get(2);
+      HARaftServer leaderServer = leader.getRatisServer();
+      StateMachine leaderState = leaderServer.getMasterStateMachine();
+      StateMachine follower1State = raftServers.get(1).getRatisServer().getMasterStateMachine();
+      StateMachine follower2State = follower2.getRatisServer().getMasterStateMachine();
 
-    // per register produces 2 logs
-    for (int i = 0; i < 50; i++) {
-      leaderStatusSystem.handleRegisterWorker(
+      // Each registration appends a write followed by a Ratis metadata entry.
+      registerWorkers(leader, 1000, 50);
+      for (HAMasterMetaManager master : raftServers) {
+        awaitSnapshot(master.getRatisServer().getMasterStateMachine(), 100);
+      }
+      SnapshotInfo initialSnapshot = follower2State.getLatestSnapshot();
+
+      registerWorkers(leader, 1100, 40);
+      for (HAMasterMetaManager master : raftServers) {
+        awaitAppliedIndex(master.getRatisServer().getMasterStateMachine(), 180);
+      }
+      pauseRaftServer(follower2.getRatisServer().getServer());
+      long nextIndex = follower2State.getLastFullyAppliedIndex() + 1;
+
+      registerWorkers(leader, 1180, 10);
+      awaitSnapshot(leaderState, 200);
+      awaitSnapshot(follower1State, 200);
+      awaitAppliedIndex(leaderState, 200);
+      awaitAppliedIndex(follower1State, 200);
+
+      // Without a gap, follower 2 could replay the log and take its own snapshot.
+      RaftLog leaderLog =
+          leaderServer.getServer().getDivision(leaderServer.getGroupId()).getRaftLog();
+      waitFor(() -> leaderLog.getStartIndex() > nextIndex, "leader to purge log " + nextIndex);
+      Assert.assertEquals(180, follower2State.getLastFullyAppliedIndex());
+      Assert.assertEquals(
+          initialSnapshot.getTermIndex(), follower2State.getLatestSnapshot().getTermIndex());
+
+      resumeRaftServer(follower2.getRatisServer().getServer());
+      awaitAppliedIndex(follower2State, 200);
+      Assert.assertEquals(
+          leaderState.getLatestSnapshot().getTermIndex(),
+          follower2State.getLatestSnapshot().getTermIndex());
+      Assert.assertEquals(100, follower2.workersMap.size());
+      Assert.assertEquals(leader.workersMap.keySet(), follower2.workersMap.keySet());
+    } finally {
+      stopRaftServers(raftServers);
+    }
+  }
+
+  private void registerWorkers(HAMasterMetaManager leader, int firstPort, int count) {
+    for (int port = firstPort; port < firstPort + count; port++) {
+      leader.handleRegisterWorker(
           "host1",
-          1000 + i,
-          2000 + i,
-          3000 + i,
-          4000 + i,
-          5000 + i,
+          port,
+          port + 1000,
+          port + 2000,
+          port + 3000,
+          port + 4000,
           "networkLocation1",
-          disks1,
-          userResourceConsumption1,
-          "registration-" + (1000 + i),
+          Collections.emptyMap(),
+          Collections.emptyMap(),
+          "registration-" + port,
           getNewReqeustId());
     }
-    // wait for taking snapshot
-    Thread.sleep(2000);
-    Assert.assertEquals(
-        100,
-        leaderStatusSystem.getRatisServer().getMasterStateMachine().getLatestSnapshot().getIndex());
+  }
 
-    Assert.assertEquals(
-        100,
-        followerStatusSystem1
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLatestSnapshot()
-            .getIndex());
+  private static void awaitSnapshot(StateMachine machine, long metadataIndex)
+      throws InterruptedException {
+    // The write can trigger the snapshot before the following metadata notification arrives.
+    long writeIndex = metadataIndex - 1;
+    waitFor(
+        () -> {
+          SnapshotInfo snapshot = machine.getLatestSnapshot();
+          return snapshot != null && snapshot.getIndex() >= writeIndex;
+        },
+        "snapshot at " + writeIndex + " or " + metadataIndex);
+    long index = machine.getLatestSnapshot().getIndex();
+    Assert.assertTrue(
+        "Unexpected snapshot index " + index, index == writeIndex || index == metadataIndex);
+  }
 
-    Assert.assertEquals(
-        100,
-        followerStatusSystem2
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLatestSnapshot()
-            .getIndex());
+  private static void awaitAppliedIndex(StateMachine machine, long index)
+      throws InterruptedException {
+    waitFor(() -> machine.getLastFullyAppliedIndex() >= index, "apply through index " + index);
+    Assert.assertEquals(index, machine.getLastAppliedTermIndex().getIndex());
+  }
 
-    for (int i = 0; i < 40; i++) {
-      leaderStatusSystem.handleRegisterWorker(
-          "host1",
-          1100 + i,
-          2100 + i,
-          3100 + i,
-          4100 + i,
-          5100 + i,
-          "networkLocation1",
-          disks1,
-          userResourceConsumption1,
-          "registration-" + (1100 + i),
-          getNewReqeustId());
-    }
-    // wait for sync
-    Thread.sleep(2000);
-
-    Assert.assertEquals(
-        180,
-        leaderStatusSystem
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-
-    Assert.assertEquals(
-        180,
-        followerStatusSystem1
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-
-    Assert.assertEquals(
-        180,
-        followerStatusSystem2
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-
-    pauseRaftServer(followerStatusSystem2.getRatisServer().getServer());
-    Thread.sleep(200);
-    for (int i = 0; i < 10; i++) {
-      leaderStatusSystem.handleRegisterWorker(
-          "host1",
-          1180 + i,
-          2180 + i,
-          3180 + i,
-          4180 + i,
-          5180 + i,
-          "networkLocation1",
-          disks1,
-          userResourceConsumption1,
-          "registration-" + (1180 + i),
-          getNewReqeustId());
-    }
-    Thread.sleep(2000);
-    Assert.assertEquals(
-        200,
-        leaderStatusSystem.getRatisServer().getMasterStateMachine().getLatestSnapshot().getIndex());
-    Assert.assertEquals(
-        200,
-        leaderStatusSystem
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-
-    Assert.assertEquals(
-        200,
-        followerStatusSystem1
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLatestSnapshot()
-            .getIndex());
-    Assert.assertEquals(
-        200,
-        followerStatusSystem1
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-
-    Assert.assertEquals(
-        100,
-        followerStatusSystem2
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLatestSnapshot()
-            .getIndex());
-    Assert.assertEquals(
-        180,
-        followerStatusSystem2
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-
-    resumeRaftServer(followerStatusSystem2.getRatisServer().getServer());
-    // install snapshot from leader
-    Thread.sleep(5000);
-    Assert.assertEquals(
-        200,
-        followerStatusSystem2
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLatestSnapshot()
-            .getIndex());
-    Assert.assertEquals(
-        200,
-        followerStatusSystem2
-            .getRatisServer()
-            .getMasterStateMachine()
-            .getLastAppliedTermIndex()
-            .getIndex());
-    stopRaftServers(raftServers);
+  private static void waitFor(BooleanSupplier condition, String description)
+      throws InterruptedException {
+    attemptUntilTrue(
+        condition, 300, TimeDuration.valueOf(100, TimeUnit.MILLISECONDS), description, null);
   }
 
   @Test
