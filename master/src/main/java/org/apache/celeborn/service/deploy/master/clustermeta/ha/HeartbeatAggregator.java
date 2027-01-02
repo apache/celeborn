@@ -152,7 +152,8 @@ public class HeartbeatAggregator {
     }
   }
 
-  private void flush() {
+  // Package-private for tests that flush deterministically.
+  void flush() {
     submissionLock.lock();
     try {
       List<ResourceProtos.WorkerHeartbeatRequest> drainedWorkers;

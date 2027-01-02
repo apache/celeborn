@@ -74,7 +74,7 @@ public class StateMachineApplyLagSuiteJ {
     }
 
     @Override
-    public PbMetaRequestResponse handleWriteRequest(PbMetaRequest request) {
+    public PbMetaRequestResponse handleWriteRequest(PbMetaRequest request, long logIndex) {
       if (blockNextWrite.compareAndSet(true, false)) {
         blocked.countDown();
         try {
@@ -83,7 +83,7 @@ public class StateMachineApplyLagSuiteJ {
           Thread.currentThread().interrupt();
         }
       }
-      return super.handleWriteRequest(request);
+      return super.handleWriteRequest(request, logIndex);
     }
   }
 

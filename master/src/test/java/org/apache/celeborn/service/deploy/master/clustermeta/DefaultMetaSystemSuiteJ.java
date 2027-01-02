@@ -185,6 +185,31 @@ public class DefaultMetaSystemSuiteJ {
   }
 
   @Test
+  public void testRegistrationGenerationOfReplacedRegistration() {
+    WorkerInfo worker = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    for (String registrationId : new String[] {REGISTRATION_ID1, REGISTRATION_ID2}) {
+      statusSystem.handleRegisterWorker(
+          HOSTNAME1,
+          RPCPORT1,
+          PUSHPORT1,
+          FETCHPORT1,
+          REPLICATEPORT1,
+          INTERNALPORT1,
+          NETWORK_LOCATION1,
+          disks1,
+          userResourceConsumption1,
+          registrationId,
+          getNewReqeustId());
+    }
+    // A second process on the same ports registered before the first one read its generation.
+    Assert.assertEquals(0L, statusSystem.getRegistrationGeneration(worker, REGISTRATION_ID1));
+    Assert.assertEquals(
+        statusSystem.workerDecommissionFences.get(worker).getFence(),
+        statusSystem.getRegistrationGeneration(worker, REGISTRATION_ID2));
+    Assert.assertTrue(statusSystem.getRegistrationGeneration(worker, REGISTRATION_ID2) > 0);
+  }
+
+  @Test
   public void testHandleWorkerExclude() {
     WorkerInfo workerInfo1 =
         new WorkerInfo(
