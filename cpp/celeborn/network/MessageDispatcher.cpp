@@ -148,10 +148,14 @@ MessageDispatcher::ConnectionState::registerRequest(long requestId) {
     holder.requestTime = std::chrono::system_clock::now();
     holder.msgPromise.setInterruptHandler(
         [requestId,
-         weakState = weak_from_this()](const folly::exception_wrapper&) {
+         weakState = weak_from_this()](const folly::exception_wrapper& cause) {
           LOG(WARNING) << "rpc request interrupted, requestId: " << requestId;
           if (auto state = weakState.lock()) {
-            state->registries_.lock()->requests.erase(requestId);
+            // Complete outside the registry lock. Erasing a pending promise
+            // would report BrokenPromise before within() can report a timeout.
+            if (auto request = state->takeRequest(requestId)) {
+              request->msgPromise.setException(cause);
+            }
           }
         });
     return holder.msgPromise.getFuture();

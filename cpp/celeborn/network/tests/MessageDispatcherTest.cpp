@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <folly/futures/ManualTimekeeper.h>
 #include <gtest/gtest.h>
 
 #include "celeborn/network/FrameDecoder.h"
@@ -199,6 +200,50 @@ TEST(MessageDispatcherTest, sendRpcRequestAndReceiveFailure) {
   EXPECT_NE(
       takeExceptionMessage(std::move(future)).find(errorMsg),
       std::string::npos);
+}
+
+// Drive both push deadlines without sleeping or initializing Folly's global
+// timekeeper. Use the real dispatcher so the interrupt path runs as well.
+TEST(MessageDispatcherTest, pushDeadlinesUseInjectedTimekeeper) {
+  struct Callback final : RpcResponseCallback {
+    void onSuccess(std::unique_ptr<memory::ReadOnlyByteBuffer>) override {
+      FAIL() << "No push was acknowledged";
+    }
+    void onFailure(std::unique_ptr<std::exception> error) override {
+      // ShuffleClient uses this message to classify client-side timeouts.
+      EXPECT_NE(
+          std::string(error->what()).find("Timed out"), std::string::npos);
+      ++failures;
+    }
+    int failures{0};
+  };
+
+  std::unique_ptr<Message> sentMsg;
+  auto pipeline = createMockedPipeline(MockHandler(sentMsg));
+  auto dispatcher = std::make_unique<MessageDispatcher>();
+  dispatcher->setPipeline(pipeline.get());
+  auto clock = std::make_shared<folly::ManualTimekeeper>();
+  TransportClient client(nullptr, std::move(dispatcher), Timeout(1000), clock);
+  auto direct = std::make_shared<Callback>();
+  auto merged = std::make_shared<Callback>();
+
+  client.pushDataAsync(
+      PushData(1, 0, "shuffle", "0-0", toReadOnlyByteBuffer("a")),
+      Timeout(10),
+      direct);
+  client.pushMergedDataAsync(
+      PushMergedData(
+          2, 0, "shuffle", {"0-0", "1-0"}, {0, 1}, toReadOnlyByteBuffer("bc")),
+      Timeout(20),
+      merged);
+
+  ASSERT_EQ(clock->numScheduled(), 2);
+  clock->advance(Timeout(10));
+  EXPECT_EQ(direct->failures, 1);
+  EXPECT_EQ(merged->failures, 0);
+  clock->advance(Timeout(10));
+  EXPECT_EQ(direct->failures, 1);
+  EXPECT_EQ(merged->failures, 1);
 }
 
 TEST(MessageDispatcherTest, sendPushDataAndReceiveSuccess) {
