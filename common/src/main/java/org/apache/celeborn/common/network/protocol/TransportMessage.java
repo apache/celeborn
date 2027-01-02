@@ -97,6 +97,10 @@ public class TransportMessage implements Serializable {
         return (T) PbReportShuffleFetchFailure.parseFrom(payload);
       case REPORT_SHUFFLE_FETCH_FAILURE_RESPONSE_VALUE:
         return (T) PbReportShuffleFetchFailureResponse.parseFrom(payload);
+      case CHECK_LOST_SHUFFLES_VALUE:
+        return (T) PbCheckLostShuffles.parseFrom(payload);
+      case CHECK_LOST_SHUFFLES_RESPONSE_VALUE:
+        return (T) PbCheckLostShufflesResponse.parseFrom(payload);
       case REPORT_BARRIER_STAGE_ATTEMPT_FAILURE_VALUE:
         return (T) PbReportBarrierStageAttemptFailure.parseFrom(payload);
       case REPORT_BARRIER_STAGE_ATTEMPT_FAILURE_RESPONSE_VALUE:

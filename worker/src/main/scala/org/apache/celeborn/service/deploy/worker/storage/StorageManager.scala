@@ -893,6 +893,30 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
     removed
   }
 
+  /**
+   * Returns the shuffles, among the given ones of the application, which have at least one local
+   * disk file on a disk the device monitor has marked as failed (CRITICAL_ERROR or
+   * READ_OR_WRITE_FAILURE). No file is touched here, this fully relies on the device monitor:
+   * a flush failure marks the disk right away and the periodic read-write check marks it within
+   * celeborn.worker.monitor.disk.check.interval.
+   */
+  def checkLostShuffles(applicationId: String, shuffleIds: Seq[Int]): Seq[Int] = {
+    val failedMountPoints = localDisksSnapshot().filter { diskInfo =>
+      diskInfo.status == DiskStatus.CRITICAL_ERROR ||
+      diskInfo.status == DiskStatus.READ_OR_WRITE_FAILURE
+    }.map(_.mountPoint).toSet
+    if (failedMountPoints.isEmpty) {
+      return Seq.empty
+    }
+    shuffleIds.filter { shuffleId =>
+      val files = diskFileInfos.get(Utils.makeShuffleKey(applicationId, shuffleId))
+      files != null && files.values().asScala.exists { fileInfo =>
+        !fileInfo.isDFS &&
+        failedMountPoints.contains(DeviceInfo.getMountPoint(fileInfo.getFilePath, mountPoints))
+      }
+    }
+  }
+
   def getFetchTimeMetric(file: File): TimeWindow = {
     if (diskInfos != null) {
       val diskInfo = diskInfos.get(DeviceInfo.getMountPoint(file.getAbsolutePath, diskInfos))
