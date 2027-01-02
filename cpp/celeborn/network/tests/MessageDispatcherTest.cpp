@@ -700,6 +700,32 @@ TEST(MessageDispatcherTest, failedWriteWithoutResponseRetiresConnection) {
   EXPECT_TRUE(failedRetriably(std::move(inFlight)));
 }
 
+TEST(MessageDispatcherTest, oneWayWriteReportsItsOutcomeAfterClientRelease) {
+  for (bool failWrite : {false, true}) {
+    SCOPED_TRACE(failWrite);
+    std::vector<bool> outcomes;
+    std::unique_ptr<Message> sentMsg;
+    folly::Promise<folly::Unit> writePromise;
+    auto pipeline = createMockedPipeline(MockHandler(sentMsg, writePromise));
+    {
+      auto dispatcher = std::make_unique<MessageDispatcher>();
+      dispatcher->setPipeline(pipeline.get());
+      TransportClient client(nullptr, std::move(dispatcher), Timeout(1000));
+      RpcRequest request(6004, toReadOnlyByteBuffer("test-request-body"));
+      client.sendRpcRequestWithoutResponse(
+          request, [&](bool written) { outcomes.push_back(written); });
+      ASSERT_NE(sentMsg, nullptr);
+      EXPECT_TRUE(outcomes.empty());
+    }
+    if (failWrite) {
+      writePromise.setException(std::runtime_error("delayed socket failure"));
+    } else {
+      writePromise.setValue(folly::unit);
+    }
+    EXPECT_EQ(outcomes, std::vector<bool>{!failWrite});
+  }
+}
+
 // A handler that rejects the message by throwing must not propagate out of a
 // send that expects no response either: ~WorkerPartitionReader sends
 // BufferStreamEnd this way, and an exception escaping a destructor aborts the
@@ -715,9 +741,15 @@ TEST(MessageDispatcherTest, throwingWriteWithoutResponseIsReported) {
   auto dispatcher = std::make_unique<MessageDispatcher>();
   dispatcher->setPipeline(mockPipeline.get());
 
-  EXPECT_NO_THROW(
-      dispatcher->sendRpcRequestWithoutResponse(std::make_unique<RpcRequest>(
-          /*requestId=*/7007, toReadOnlyByteBuffer("test-request-body"))));
+  int failures = 0;
+  EXPECT_NO_THROW(dispatcher->sendRpcRequestWithoutResponse(
+      std::make_unique<RpcRequest>(
+          /*requestId=*/7007, toReadOnlyByteBuffer("test-request-body")),
+      [&](bool written) {
+        EXPECT_FALSE(written);
+        ++failures;
+      }));
+  EXPECT_EQ(failures, 1);
 
   // The message was rejected, not the connection.
   EXPECT_TRUE(dispatcher->isAvailable());
@@ -754,9 +786,16 @@ TEST(MessageDispatcherTest, sendWithoutResponseAfterCloseIsSkipped) {
   dispatcher->close();
   ASSERT_FALSE(dispatcher->isAvailable());
 
-  dispatcher->sendRpcRequestWithoutResponse(std::make_unique<RpcRequest>(
-      /*requestId=*/6003, toReadOnlyByteBuffer("test-request-body")));
+  int failures = 0;
+  dispatcher->sendRpcRequestWithoutResponse(
+      std::make_unique<RpcRequest>(
+          /*requestId=*/6003, toReadOnlyByteBuffer("test-request-body")),
+      [&](bool written) {
+        EXPECT_FALSE(written);
+        ++failures;
+      });
 
+  EXPECT_EQ(failures, 1);
   EXPECT_EQ(sentMsg, nullptr);
 }
 

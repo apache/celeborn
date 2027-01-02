@@ -36,6 +36,9 @@ std::string getAppName();
  */
 std::string getHostName();
 
+// Local host identity used for Celeborn's advertised-host comparisons.
+std::string getCelebornLocalHostName();
+
 /**
  * Process identifier.
  */

@@ -16,11 +16,14 @@
 add_executable(
         celeborn_client_test
         WorkerPartitionReaderTest.cpp
+        LocalPartitionReaderTest.cpp
         PushDataCallbackTest.cpp
         PushMergedDataCallbackTest.cpp
         ShuffleClientImplTest.cpp
         CelebornInputStreamTest.cpp
         CelebornInputStreamRetryTest.cpp
+        CelebornInputStreamLocalReadTest.cpp
+        StreamCleanupTest.cpp
         PushStateTest.cpp
         PushStrategyTest.cpp
         ReviveManagerTest.cpp

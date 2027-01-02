@@ -1,0 +1,93 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <fstream>
+#include <memory>
+#include <optional>
+
+#include "celeborn/client/reader/PartitionReader.h"
+#include "celeborn/utils/CelebornUtils.h"
+
+namespace celeborn {
+namespace conf {
+class CelebornConf;
+} // namespace conf
+
+namespace protocol {
+struct StreamHandler;
+} // namespace protocol
+
+namespace client {
+class LocalPartitionReader : public PartitionReader {
+ public:
+  enum class OpenStatus {
+    Opened,
+    ConnectionInactive, // OpenStream was never submitted.
+    WorkerDisabled, // A previous file open failed on this worker.
+    LocalReadFailed, // This file or its chunk offsets could not be used.
+  };
+
+  struct OpenResult {
+    OpenStatus status;
+    std::shared_ptr<LocalPartitionReader> reader;
+  };
+
+  static OpenResult tryCreate(
+      const std::shared_ptr<const conf::CelebornConf>& conf,
+      const std::string& shuffleKey,
+      const protocol::PartitionLocation& location,
+      int32_t startMapIndex,
+      int32_t endMapIndex,
+      std::shared_ptr<network::TransportClient> client,
+      utils::ConcurrentHashSet<std::string>* workersWithLocalOpenFailures =
+          nullptr);
+
+  ~LocalPartitionReader() override;
+
+  std::optional<int64_t> takeStreamIdForClose() override;
+
+  std::shared_ptr<network::TransportClient> getClientForNetworkFallback()
+      const override {
+    return client_;
+  }
+
+  bool hasNext() override;
+
+  std::unique_ptr<memory::ReadOnlyByteBuffer> next() override;
+
+  const protocol::PartitionLocation& getLocation() const override;
+
+ private:
+  LocalPartitionReader(
+      const protocol::PartitionLocation& location,
+      std::shared_ptr<network::TransportClient> client);
+
+  // Returns false if opening the file fails. Invalid stream metadata and
+  // positioning errors throw so they only affect the current partition.
+  bool tryOpenFile();
+
+  protocol::PartitionLocation location_;
+  std::shared_ptr<network::TransportClient> client_;
+  std::unique_ptr<protocol::StreamHandler> streamHandler_;
+  std::ifstream file_;
+  size_t nextChunk_{0};
+};
+
+} // namespace client
+} // namespace celeborn
