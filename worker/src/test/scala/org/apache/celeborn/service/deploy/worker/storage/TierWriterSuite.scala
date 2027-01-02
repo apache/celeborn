@@ -42,9 +42,9 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.{AlreadyClosedException, CelebornIOException}
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo, DiskInfo, DiskStatus, MemoryFileInfo, ReduceFileMeta}
+import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo, DiskInfo, DiskStatus, MapFileMeta, MemoryFileInfo, ReduceFileMeta}
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbPushDataHandShake, PbRegionFinish, PbRegionStart, StorageInfo}
 import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.server.common.service.mpu.MultipartUploadHandler
 import org.apache.celeborn.service.deploy.worker.WorkerSource
@@ -252,16 +252,23 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
 
   private def prepareLocalTierWriter(
       rangeFilter: Boolean,
-      celebornConf: CelebornConf = new CelebornConf()): LocalTierWriter = {
+      celebornConf: CelebornConf = new CelebornConf(),
+      partitionType: PartitionType = PartitionType.REDUCE,
+      finalFlushError: IOException = null): LocalTierWriter = {
     celebornConf.set("celeborn.worker.memoryFileStorage.maxFileSize", "80k")
     celebornConf.set("celeborn.client.shuffle.rangeReadFilter.enabled", rangeFilter.toString)
-    val reduceFileMeta = new ReduceFileMeta(celebornConf.shuffleChunkSize)
+    val fileMeta =
+      if (partitionType == PartitionType.MAP) {
+        new MapFileMeta()
+      } else {
+        new ReduceFileMeta(celebornConf.shuffleChunkSize)
+      }
     val userIdentifier = UserIdentifier("`aa`.`bb`")
     val root = Files.createTempDirectory("celeborn-tier")
     val diskFileInfo = new LocalFileReservation(
       userIdentifier,
       false,
-      reduceFileMeta,
+      fileMeta,
       root.resolve("data").toString,
       new DiskInfo("/", Long.MaxValue, 0L, 0L, 0L, StorageInfo.Type.HDD),
       root.toFile,
@@ -287,11 +294,12 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       "app1-1",
       1,
       userIdentifier,
-      PartitionType.REDUCE,
+      partitionType,
       false,
       false)
     writerContext.setWorkingDir(diskFileInfo.getFile.getParentFile)
     writerContext.setDeviceMonitor(DeviceMonitor.EmptyMonitor())
+    writerContext.setPartitionDataWriter(Mockito.mock(classOf[PartitionDataWriter]))
 
     val flusher = new LocalFlusher(
       source,
@@ -307,9 +315,15 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
 
     MemoryManager.initialize(celebornConf, storageManager, null)
 
+    val metaHandler =
+      if (partitionType == PartitionType.MAP) {
+        new MapPartitionMetaHandler(diskFileInfo, flushNotifier)
+      } else {
+        new ReducePartitionMetaHandler(celebornConf.shuffleRangeReadFilterEnabled, diskFileInfo)
+      }
     new LocalTierWriter(
       celebornConf,
-      new ReducePartitionMetaHandler(celebornConf.shuffleRangeReadFilterEnabled, diskFileInfo),
+      metaHandler,
       numPendingWriters,
       flushNotifier,
       flusher,
@@ -317,7 +331,41 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterAll with BeforeAndA
       diskFileInfo,
       StorageInfo.Type.HDD,
       writerContext,
-      storageManager)
+      storageManager) {
+      override def finalFlush(): Unit = {
+        if (finalFlushError != null) throw finalFlushError
+        super.finalFlush()
+      }
+    }
+  }
+
+  test("local map tier writer closes index channel when final flush fails") {
+    val flushError = new IOException("final flush failed")
+    val writer = prepareLocalTierWriter(
+      false,
+      partitionType = PartitionType.MAP,
+      finalFlushError = flushError)
+    val handler = writer.metaHandler.asInstanceOf[MapPartitionMetaHandler]
+    handler.handleEvent(
+      PbPushDataHandShake.newBuilder().setNumPartitions(1).setBufferSize(16).build())
+    handler.handleEvent(
+      PbRegionStart.newBuilder().setCurrentRegionIndex(0).setIsBroadcast(false).build())
+    handler.beforeWrite(WriterUtils.generateFlinkFormatData(UnpooledByteBufAllocator.DEFAULT, 0))
+    handler.handleEvent(PbRegionFinish.newBuilder().build())
+    val indexChannel = handler.indexChannel
+    assert(indexChannel.isOpen)
+
+    try {
+      assert(intercept[IOException](writer.close()) eq flushError)
+      assert(writer.closed)
+      assert(!writer.committed)
+      assert(!indexChannel.isOpen)
+      writer.destroy(new IOException("destroy after close failure"))
+      assert(!indexChannel.isOpen)
+    } finally {
+      writer.destroy(new IOException("test cleanup"))
+      if (indexChannel.isOpen) indexChannel.close()
+    }
   }
 
   test("test memory tier evict to local tier writer") {

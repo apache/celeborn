@@ -33,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.exception.AlreadyClosedException;
 import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.meta.*;
 import org.apache.celeborn.common.metrics.source.AbstractSource;
@@ -55,6 +56,10 @@ public class PartitionDataWriter implements DeviceObserver {
   private final long memoryFileStorageMaxFileSize;
   private final AtomicInteger numPendingWrites = new AtomicInteger(0);
   private final Object closeLock = new Object();
+  // Serializes events with the closing flag so a running regionFinish cannot interleave with the
+  // final index flush/close. Unlike closeLock, close() holds this only to stop admission, so a
+  // late event is rejected without queueing behind final close I/O on the Netty event loop.
+  private final Object eventLock = new Object();
   private volatile boolean closing = false;
   // Latches on the first hard split of this file so the hard split cause is logged once per
   // split file instead of once per push. Dies with the writer, so it needs no cleanup.
@@ -330,7 +335,12 @@ public class PartitionDataWriter implements DeviceObserver {
 
   public long close() {
     synchronized (closeLock) {
-      stopWriteAdmission();
+      synchronized (eventLock) {
+        // Publish closing under eventLock: an event either finished before this check or observes
+        // closing and rejects, so it never waits for the final close I/O below while holding the
+        // event loop.
+        stopWriteAdmission();
+      }
       synchronized (this) {
         if (isClosed()) {
           // Preserve the already-closed failure without waiting on outstanding writes again.
@@ -500,8 +510,24 @@ public class PartitionDataWriter implements DeviceObserver {
     return userCongestionControlContext;
   }
 
-  public void handleEvents(GeneratedMessageV3 message) {
-    currentTierWriter.metaHandler().handleEvent(message);
+  private void checkEventAdmission() throws AlreadyClosedException {
+    if (closing || isClosed()) {
+      throw new AlreadyClosedException(
+          "PartitionDataWriter is closing or already closed! File name:" + getFilePath());
+    }
+  }
+
+  public void handleEvents(GeneratedMessageV3 message) throws IOException {
+    // Reject late events quickly without waiting for final close to release eventLock.
+    checkEventAdmission();
+    synchronized (eventLock) {
+      // Serialize events with the closing flag so the final index flush/close cannot interleave
+      // with a running regionFinish. Holding eventLock (not this monitor) keeps destroy/cleanFile
+      // on the writer monitor unblocked while regionFinish writes, matching
+      // LocalFileReservation's deferred close.
+      checkEventAdmission();
+      currentTierWriter.metaHandler().handleEvent(message);
+    }
   }
 
   public PartitionMetaHandler getMetaHandler() {

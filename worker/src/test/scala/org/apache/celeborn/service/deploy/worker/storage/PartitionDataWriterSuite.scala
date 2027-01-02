@@ -40,7 +40,7 @@ import org.apache.celeborn.common.meta.{MemoryFileInfo, ReduceFileMeta, WorkerPa
 import org.apache.celeborn.common.network.buffer.NettyManagedBuffer
 import org.apache.celeborn.common.network.client.RpcResponseCallback
 import org.apache.celeborn.common.network.protocol.PushData
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbRegionFinish, StorageInfo}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.service.deploy.worker.{PushDataHandler, Worker, WorkerSource, WorkingPartition}
 
@@ -298,6 +298,78 @@ class PartitionDataWriterSuite extends AnyFunSuite {
       tier.finishCloseStreams.countDown()
       assert(close.get(2, TimeUnit.SECONDS) == 0)
     } finally {
+      tier.finishCloseStreams.countDown()
+      executor.shutdownNow()
+      assert(executor.awaitTermination(2, TimeUnit.SECONDS))
+      writer.destroy(new IOException("test cleanup"))
+    }
+  }
+
+  test("late events are rejected without waiting for final close") {
+    val (writer, tier) = prepareWriter()
+    val executor = Executors.newFixedThreadPool(2)
+    tier.blockCloseStreams = true
+    try {
+      val close = executor.submit(new Callable[Long] {
+        override def call(): Long = writer.close()
+      })
+      assert(tier.closeStreamsStarted.await(2, TimeUnit.SECONDS))
+      assert(tier.finalCloseHoldsWriter)
+      val event = executor.submit(new Callable[Unit] {
+        override def call(): Unit = {
+          writer.handleEvents(PbRegionFinish.newBuilder().build())
+        }
+      })
+      val error = intercept[ExecutionException](event.get(2, TimeUnit.SECONDS))
+      assert(error.getCause.isInstanceOf[AlreadyClosedException])
+      assert(!close.isDone)
+      tier.finishCloseStreams.countDown()
+      assert(close.get(2, TimeUnit.SECONDS) == 0)
+    } finally {
+      tier.finishCloseStreams.countDown()
+      executor.shutdownNow()
+      assert(executor.awaitTermination(2, TimeUnit.SECONDS))
+      writer.destroy(new IOException("test cleanup"))
+    }
+  }
+
+  test("an event admitted before close is rejected without waiting for final close") {
+    val eventThread = new AtomicReference[Thread]()
+    val firstCheckPassed = new CountDownLatch(1)
+    val continueEvent = new CountDownLatch(1)
+    val (writer, tier) = prepareWriter(() => {
+      if ((Thread.currentThread() eq eventThread.get()) && firstCheckPassed.getCount > 0) {
+        firstCheckPassed.countDown()
+        assert(continueEvent.await(10, TimeUnit.SECONDS))
+      }
+    })
+    val executor = Executors.newFixedThreadPool(2)
+    tier.blockCloseStreams = true
+    try {
+      val event = executor.submit(new Callable[Unit] {
+        override def call(): Unit = {
+          eventThread.set(Thread.currentThread())
+          writer.handleEvents(PbRegionFinish.newBuilder().build())
+        }
+      })
+      // The event read the writer as open and is about to re-check under eventLock.
+      assert(firstCheckPassed.await(2, TimeUnit.SECONDS))
+      val close = executor.submit(new Callable[Long] {
+        override def call(): Long = writer.close()
+      })
+      // Close is paused inside the final index write while still holding closeLock.
+      assert(tier.closeStreamsStarted.await(2, TimeUnit.SECONDS))
+      assert(tier.finalCloseHoldsWriter)
+      continueEvent.countDown()
+      // The admitted event rejects on its re-check instead of queueing behind the final close,
+      // so a channel sharing its event loop is not stalled by the final close I/O.
+      val error = intercept[ExecutionException](event.get(2, TimeUnit.SECONDS))
+      assert(error.getCause.isInstanceOf[AlreadyClosedException])
+      assert(!close.isDone)
+      tier.finishCloseStreams.countDown()
+      assert(close.get(2, TimeUnit.SECONDS) == 0)
+    } finally {
+      continueEvent.countDown()
       tier.finishCloseStreams.countDown()
       executor.shutdownNow()
       assert(executor.awaitTermination(2, TimeUnit.SECONDS))
