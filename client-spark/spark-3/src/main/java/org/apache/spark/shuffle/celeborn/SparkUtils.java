@@ -38,11 +38,13 @@ import scala.Tuple2;
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.spark.BarrierTaskContext;
 import org.apache.spark.MapOutputTrackerMaster;
+import org.apache.spark.ShuffleDependency;
 import org.apache.spark.SparkConf;
 import org.apache.spark.SparkContext;
 import org.apache.spark.SparkContext$;
 import org.apache.spark.SparkEnv;
 import org.apache.spark.SparkEnv$;
+import org.apache.spark.SparkVersionUtil;
 import org.apache.spark.TaskContext;
 import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.io.CompressionCodec;
@@ -343,6 +345,21 @@ public class SparkUtils {
     }
     throw new UnsupportedOperationException(
         "unexpected! neither methods unregisterAllMapAndMergeOutput/unregisterAllMapOutput are found in MapOutputTrackerMaster");
+  }
+
+  // Added in SPARK-34826. Before SPARK-52923 (Spark 4.2), ShuffleDependency initializes
+  // shuffleMergeAllowed after registerShuffle(), so only apply it from Spark 4.2.
+  private static final DynMethods.UnboundMethod SET_SHUFFLE_MERGE_ALLOWED_METHOD =
+      DynMethods.builder("setShuffleMergeAllowed")
+          .impl(ShuffleDependency.class, Boolean.TYPE)
+          .orNoop()
+          .build();
+
+  public static void setShuffleMergeAllowed(
+      ShuffleDependency<?, ?, ?> dependency, boolean shuffleMergeAllowed) {
+    if (SparkVersionUtil.isGreaterThan(4, 1)) {
+      SET_SHUFFLE_MERGE_ALLOWED_METHOD.bind(dependency).invoke(shuffleMergeAllowed);
+    }
   }
 
   // Adds a task failure listener which notifies lifecyclemanager when any
