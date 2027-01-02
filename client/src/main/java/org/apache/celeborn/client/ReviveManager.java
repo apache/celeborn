@@ -67,6 +67,15 @@ class ReviveManager {
 
               Map<Integer, PartitionLocation> partitionMap =
                   shuffleClient.reducePartitionMap.get(shuffleId);
+              if (partitionMap == null) {
+                // Shuffle cleanup can remove the locations while requests are still queued.
+                for (ReviveRequest req : requests) {
+                  if (req.reviveStatus == StatusCode.REVIVE_INITIALIZED.getValue()) {
+                    req.reviveStatus = StatusCode.REVIVE_FAILED.getValue();
+                  }
+                }
+                continue;
+              }
               // Insert request that is not MapperEnded and with the max epoch
               // into requestsToSend
               Iterator<ReviveRequest> iter = requests.iterator();
@@ -100,7 +109,9 @@ class ReviveManager {
                     if (shuffleClient.mapperEnded(shuffleId, req.mapId)) {
                       req.reviveStatus = StatusCode.SUCCESS.getValue();
                     } else {
-                      req.reviveStatus = results.get(req.partitionId);
+                      req.reviveStatus =
+                          results.getOrDefault(
+                              req.partitionId, (int) StatusCode.REVIVE_FAILED.getValue());
                     }
                   }
                 }

@@ -2328,8 +2328,8 @@ public class ShuffleClientImpl extends ShuffleClient {
   }
 
   boolean mapperEnded(int shuffleId, int mapId) {
-    return (mapperEndMap.containsKey(shuffleId) && mapperEndMap.get(shuffleId).contains(mapId))
-        || isStageEnded(shuffleId);
+    Set<Integer> endedMaps = mapperEndMap.get(shuffleId);
+    return (endedMaps != null && endedMaps.contains(mapId)) || isStageEnded(shuffleId);
   }
 
   protected boolean isStageEnded(int shuffleId) {
