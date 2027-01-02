@@ -34,10 +34,13 @@ import java.lang.reflect.Field;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -92,6 +95,7 @@ import org.apache.celeborn.common.protocol.message.StatusCode;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
 import org.apache.celeborn.common.rpc.RpcTimeoutException;
 import org.apache.celeborn.common.util.Utils;
+import org.apache.celeborn.common.write.DataBatches.DataBatch;
 import org.apache.celeborn.common.write.InFlightRequestTracker;
 import org.apache.celeborn.common.write.PushRequestInfo;
 import org.apache.celeborn.common.write.PushState;
@@ -349,6 +353,33 @@ public class ShuffleClientSuiteJ {
     scheduledRetry.get().run();
 
     verify(client, times(2)).pushMergedData(any(), anyLong(), any());
+  }
+
+  @Test
+  public void testReviveBatchDoesNotResendPreviousRequest() throws Exception {
+    CelebornConf conf =
+        new CelebornConf().set(CelebornConf.CLIENT_PUSH_REVIVE_BATCHSIZE().key(), "1");
+    ArrayList<DataBatch> batches = new ArrayList<>();
+    batches.add(new DataBatch(primaryLocation, 0, TEST_BUF1));
+    CompletableFuture<Set<Integer>> secondBatchMapIds = new CompletableFuture<>();
+    shuffleClient =
+        new ShuffleClientImpl(TEST_APPLICATION_ID, conf, new UserIdentifier("mock", "mock")) {
+          @Override
+          Map<Integer, Integer> reviveBatch(
+              int shuffleId, Set<Integer> mapIds, Collection<ReviveRequest> requests) {
+            if (mapIds.contains(1)) {
+              secondBatchMapIds.complete(mapIds);
+            } else {
+              // Queue the second request while the first batch is still running.
+              addAndGetReviveRequests(shuffleId, 1, 0, batches, StatusCode.HARD_SPLIT);
+            }
+            return Collections.singletonMap(
+                primaryLocation.getId(), (int) StatusCode.REVIVE_FAILED.getValue());
+          }
+        };
+    shuffleClient.reducePartitionMap.put(TEST_SHUFFLE_ID, new ConcurrentHashMap<>());
+    shuffleClient.addAndGetReviveRequests(TEST_SHUFFLE_ID, 0, 0, batches, StatusCode.HARD_SPLIT);
+    assertEquals(Collections.singleton(1), secondBatchMapIds.get(10, TimeUnit.SECONDS));
   }
 
   private CelebornConf retryIntegrationTestConf() {
