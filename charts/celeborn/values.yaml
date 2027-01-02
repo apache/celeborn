@@ -683,6 +683,17 @@ worker:
   #       limits:
   #         storage: 100Gi
 
+# S3 storage tier. Needs an image built with `-Paws`. Credentials come from the pods' AWS
+# identity, granted through `serviceAccount` (EKS Pod Identity, or IRSA via its annotations).
+# Jobs opt in with `spark.celeborn.storage.availableTypes`. See README.md.
+s3:
+  # -- Whether to enable the S3 storage tier on masters and workers.
+  enabled: false
+  # -- S3 directory for shuffle data, e.g. `s3a://my-bucket/celeborn`. The bucket name may not contain dots.
+  dir: ""
+  # -- AWS region of the bucket, e.g. `us-east-1`.
+  region: ""
+
 # ADLS Gen2 storage tier, through the Hadoop ABFS connector (the HDFS storage type). Needs an image
 # built with `-Pazure` (official releases starting with 1.0.0, or a custom build; the chart's default
 # `0.7.0` image predates `-Pazure` packaging). See README.md.

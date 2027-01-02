@@ -218,3 +218,22 @@ an account key in the configuration.
 {{- $_ := set $conf "celeborn.storage.hdfs.dir" $dir }}
 {{- end }}
 {{- end }}
+
+{{/*
+Add the S3 settings to the Celeborn configuration dict "conf" when "s3.enabled" is true.
+*/}}
+{{- define "celeborn.s3.conf" -}}
+{{- $conf := .conf }}
+{{- $s3 := .s3 | default dict }}
+{{- if $s3.enabled }}
+{{- $dir := required "s3.dir is required when s3.enabled is true" $s3.dir }}
+{{- /* Celeborn's own check (Utils.S3_REGEX); a non-matching dir silently disables S3. */}}
+{{- if not (regexMatch "^s3a?://[a-z0-9][a-z0-9-]{1,61}[a-z0-9](/.*)?$" $dir) }}
+{{- fail (printf "s3.dir %q must look like s3a://<bucket>/<path>, with no dots in the bucket name" $dir) }}
+{{- end }}
+{{- $region := required "s3.region is required when s3.enabled is true" $s3.region }}
+{{- $_ := include "celeborn.storage.addAvailableType" (dict "conf" $conf "type" "S3") }}
+{{- $_ := set $conf "celeborn.storage.s3.dir" $dir }}
+{{- $_ := set $conf "celeborn.storage.s3.endpoint.region" $region }}
+{{- end }}
+{{- end }}

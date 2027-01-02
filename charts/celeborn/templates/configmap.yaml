@@ -41,6 +41,7 @@ data:
 
     {{- $conf := deepCopy (.Values.celeborn | default dict) }}
     {{- $_ := include "celeborn.adls.conf" (dict "conf" $conf "adls" .Values.adls) }}
+    {{- $_ := include "celeborn.s3.conf" (dict "conf" $conf "s3" .Values.s3) }}
     {{- range $key, $val := $conf }}
     {{ $key }}={{ $val }}
     {{- end }}
