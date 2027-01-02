@@ -202,6 +202,7 @@ jobs:
           - '4.0'
           - '4.1'
           - '4.2'
+          - '4.3'
         java:
           - 17
         scala-binary:
@@ -214,6 +215,8 @@ jobs:
           - spark: '4.1'
             scala: '2.13.17'
           - spark: '4.2'
+            scala: '2.13.18'
+          - spark: '4.3'
             scala: '2.13.18'
     steps:
       - uses: actions/checkout@v5
