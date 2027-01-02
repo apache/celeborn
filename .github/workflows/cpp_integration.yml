@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-22.04
     container: jraaaay/celeborn-cpp-dev:0.4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: 'false'
           fetch-depth: 0
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-22.04
     container: jraaaay/celeborn-cpp-dev:0.4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: 'false'
           fetch-depth: 0
@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-22.04
     container: jraaaay/celeborn-cpp-dev:0.4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: 'false'
           fetch-depth: 0
@@ -84,7 +84,7 @@ jobs:
           echo $PATH
           echo "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >>"$GITHUB_PATH"
       - name: Setup JDK 8
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: zulu
           java-version: 8
