@@ -91,6 +91,29 @@ celeborn_ffi_status celeborn_ffi_push_data(
     int32_t num_partitions,
     char** err_out);
 
+// Buffer a batch for a merged push. The caller may reuse data on return.
+// Serialize merge and flush calls for the same map attempt. Call mapper_end
+// after all writes to flush remaining batches and wait for acknowledgements.
+celeborn_ffi_status celeborn_ffi_merge_data(
+    celeborn_ffi_handle* handle,
+    int32_t shuffle_id,
+    int32_t map_id,
+    int32_t attempt_id,
+    int32_t partition_id,
+    const uint8_t* data,
+    size_t data_len,
+    int32_t num_mappers,
+    int32_t num_partitions,
+    char** err_out);
+
+// Dispatch buffered batches without ending the map attempt or waiting for ACKs.
+celeborn_ffi_status celeborn_ffi_push_merged_data(
+    celeborn_ffi_handle* handle,
+    int32_t shuffle_id,
+    int32_t map_id,
+    int32_t attempt_id,
+    char** err_out);
+
 celeborn_ffi_status celeborn_ffi_mapper_end(
     celeborn_ffi_handle* handle,
     int32_t shuffle_id,

@@ -92,6 +92,27 @@ extern "C" {
         err_out: *mut *mut c_char,
     ) -> celeborn_ffi_status;
 
+    pub fn celeborn_ffi_merge_data(
+        handle: *mut celeborn_ffi_handle,
+        shuffle_id: i32,
+        map_id: i32,
+        attempt_id: i32,
+        partition_id: i32,
+        data: *const u8,
+        data_len: usize,
+        num_mappers: i32,
+        num_partitions: i32,
+        err_out: *mut *mut c_char,
+    ) -> celeborn_ffi_status;
+
+    pub fn celeborn_ffi_push_merged_data(
+        handle: *mut celeborn_ffi_handle,
+        shuffle_id: i32,
+        map_id: i32,
+        attempt_id: i32,
+        err_out: *mut *mut c_char,
+    ) -> celeborn_ffi_status;
+
     pub fn celeborn_ffi_mapper_end(
         handle: *mut celeborn_ffi_handle,
         shuffle_id: i32,

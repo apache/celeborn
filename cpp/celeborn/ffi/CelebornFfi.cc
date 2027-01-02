@@ -212,6 +212,48 @@ celeborn_ffi_status celeborn_ffi_push_data(
   });
 }
 
+celeborn_ffi_status celeborn_ffi_merge_data(
+    celeborn_ffi_handle* handle,
+    int32_t shuffle_id,
+    int32_t map_id,
+    int32_t attempt_id,
+    int32_t partition_id,
+    const uint8_t* data,
+    size_t data_len,
+    int32_t num_mappers,
+    int32_t num_partitions,
+    char** err_out) {
+  CELEBORN_FFI_REQUIRE_NON_NULL(handle, err_out);
+  if (data == nullptr && data_len > 0) {
+    set_error(err_out, "null pointer for argument 'data'");
+    return CELEBORN_FFI_ERROR;
+  }
+  return guarded(err_out, [&] {
+    as_impl(handle)->client->mergeData(
+        shuffle_id,
+        map_id,
+        attempt_id,
+        partition_id,
+        data,
+        0,
+        data_len,
+        num_mappers,
+        num_partitions);
+  });
+}
+
+celeborn_ffi_status celeborn_ffi_push_merged_data(
+    celeborn_ffi_handle* handle,
+    int32_t shuffle_id,
+    int32_t map_id,
+    int32_t attempt_id,
+    char** err_out) {
+  CELEBORN_FFI_REQUIRE_NON_NULL(handle, err_out);
+  return guarded(err_out, [&] {
+    as_impl(handle)->client->pushMergedData(shuffle_id, map_id, attempt_id);
+  });
+}
+
 celeborn_ffi_status celeborn_ffi_mapper_end(
     celeborn_ffi_handle* handle,
     int32_t shuffle_id,
