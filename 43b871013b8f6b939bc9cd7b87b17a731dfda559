@@ -1,0 +1,40 @@
+common/src/test/java/org/apache/celeborn/common/network/TransportResponseHandlerSuiteJ.java
+  h_c2741d62aa4e6d 20,22-23,27,30-31,33,44,48,319-534
+client/src/test/java/org/apache/celeborn/client/ShuffleClientSuiteJ.java
+  h_c2741d62aa4e6d 25,33,46,53,66,70-71,78,85-86,1110-1262
+client/src/main/java/org/apache/celeborn/client/read/WorkerPartitionReader.java
+  h_c2741d62aa4e6d 27,107-108,113,115-116,118-123,328-332
+common/src/main/java/org/apache/celeborn/common/network/client/TransportResponseHandler.java
+  h_c2741d62aa4e6d 285-317,383-385,423-425,433-435
+worker/src/test/scala/org/apache/celeborn/service/deploy/worker/PushDataHandlerSuite.scala
+  h_c2741d62aa4e6d 468-554
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/client/FlinkShuffleClientImpl.java
+  h_c2741d62aa4e6d 27,398-410,420-427,432-440,443-447
+common/src/main/java/org/apache/celeborn/common/network/client/ChunkReceivedCallback.java
+  h_c2741d62aa4e6d 45-48
+client/src/test/java/org/apache/celeborn/client/read/PartitionReaderErrorHandlingSuiteJ.java
+  h_c2741d62aa4e6d 20,22,27,29,31,44,51-52,55-57,70-71,74-76,80-81,138-338
+common/src/main/java/org/apache/celeborn/common/network/client/TransportClient.java
+  h_c2741d62aa4e6d 305-310,315-321
+client-flink/common/src/test/java/org/apache/celeborn/plugin/flink/FlinkShuffleClientImplSuiteJ.java
+  h_c2741d62aa4e6d 25,27-29,34,40,44-45,47,49-52,147-248
+client/src/main/java/org/apache/celeborn/client/ShuffleClientImpl.java
+  h_c2741d62aa4e6d 28,1190-1202,1238,1289,1300,1305,1309,1315-1325,1380-1382,1584,1603-1610,1787-1797,1852-1854
+worker/src/main/scala/org/apache/celeborn/service/deploy/worker/PushDataHandler.scala
+  h_c2741d62aa4e6d 357-359,362-363,367,763-765,768-769,773
+common/src/main/java/org/apache/celeborn/common/util/ExceptionUtils.java
+  h_c2741d62aa4e6d 83-86
+common/src/main/java/org/apache/celeborn/common/network/client/RpcResponseCallback.java
+  h_c2741d62aa4e6d 24,35-41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "43b871013b8f6b939bc9cd7b87b17a731dfda559",
+  "prompts": {},
+  "humans": {
+    "h_c2741d62aa4e6d": {
+      "author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  }
+}
