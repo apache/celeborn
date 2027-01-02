@@ -1,0 +1,23 @@
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/RemoteShuffleInputGate.java
+  s_101a8985aadbcf::t_a4296c229a3411 171-172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "d64ef8534925dd69f4cf9f8fb53f9b3c83c81071",
+  "prompts": {},
+  "sessions": {
+    "s_101a8985aadbcf": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "b2dc3a03-5f8d-40f8-a5b5-3dce8de91336",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "trace_turns": {
+    "t_3d654cc6ae2057": 1,
+    "t_a4296c229a3411": 1
+  }
+}

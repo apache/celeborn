@@ -1,0 +1,26 @@
+common/src/test/java/org/apache/celeborn/common/network/protocol/EncryptedMessageWithHeaderSuiteJ.java
+  s_2e3dc56e99275f::t_68997cb96e2acf 165-166
+  s_2e3dc56e99275f::t_079cf5b15cd557 25,32-33,35,152-164
+common/src/main/java/org/apache/celeborn/common/network/protocol/EncryptedMessageWithHeader.java
+  s_2e3dc56e99275f::t_08e2f5aa9a6eff 118,123-128
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "8a94b2325971db9bb8d14db5f9003b03cf8ed849",
+  "prompts": {},
+  "sessions": {
+    "s_2e3dc56e99275f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "730b5264-a95d-4958-8cee-b8afcacbbcab",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "trace_turns": {
+    "t_079cf5b15cd557": 20,
+    "t_08e2f5aa9a6eff": 20
+  }
+}
