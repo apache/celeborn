@@ -25,6 +25,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
+import org.testcontainers.utility.DockerImageName
 
 import org.apache.celeborn.client.ShuffleClient
 import org.apache.celeborn.common.CelebornConf
@@ -40,7 +41,20 @@ trait SparkTestBase extends AnyFunSuite
   val Spark3OrNewer = SPARK_VERSION >= "3.0"
   println(s"Spark version is $SPARK_VERSION, Spark3OrNewer: $Spark3OrNewer")
 
-  val isS3LibraryAvailable = isClassPresent("org.apache.hadoop.fs.s3a.S3AFileSystem")
+  private val isSpark42 = SPARK_VERSION.startsWith("4.2")
+  private val s3TestsRequired = isSpark42 &&
+    java.lang.Boolean.getBoolean("celeborn.s3.tests.enabled")
+
+  lazy val isS3LibraryAvailable = isSpark42 &&
+    isClassPresent("org.apache.hadoop.fs.s3a.S3AFileSystem", required = s3TestsRequired)
+
+  // The previously pinned official image (minio/minio:RELEASE.2023-09-04T19-57-37Z) was removed
+  // from Docker Hub. This substitute serves the same MinIO API and bundles the `mc` client the
+  // S3 suites exec in-container to create the test bucket. DockerImageName has no digest support,
+  // so the image is pinned by tag.
+  val minioImage: DockerImageName =
+    DockerImageName.parse("pgsty/minio:RELEASE.2026-08-04T00-00-00Z")
+      .asCompatibleSubstituteFor("minio/minio")
 
   private val sampleSeq: immutable.Seq[(Char, Int)] = (1 to 78)
     .map(Random.alphanumeric)
@@ -149,12 +163,19 @@ trait SparkTestBase extends AnyFunSuite
     outMap
   }
 
-  def isClassPresent(className: String): Boolean = {
+  def isClassPresent(className: String, required: Boolean = false): Boolean = {
     try {
       Class.forName(className)
       true
     } catch {
-      case _: ClassNotFoundException => false
+      case _: ClassNotFoundException if !required => false
+      case e: LinkageError if !required =>
+        // The class exists but its dependencies are incompatible with this
+        // Spark/Hadoop combination (for example, an older Hadoop runtime being
+        // loaded with a newer hadoop-aws). Treat it as unavailable instead of
+        // aborting the whole integration-test module when S3 is optional.
+        logWarning(s"Class $className failed to link: ${e.getMessage}")
+        false
     }
   }
 

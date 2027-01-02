@@ -1207,6 +1207,8 @@ trait SparkClientProjects {
   }
 
   def sparkIt: Project = {
+    val s3TestsEnabled =
+      sparkVersion.startsWith("4.2") && profiles.exists(_.startsWith("aws"))
     Project("celeborn-spark-it", file("tests/spark-it"))
       // ref: https://www.scala-sbt.org/1.x/docs/Multi-Project.html#Classpath+dependencies
       .dependsOn(CelebornCommon.common % "test->test;compile->compile")
@@ -1244,7 +1246,20 @@ trait SparkClientProjects {
             ExclusionRule("org.glassfish.jersey.media", "*")),
           Dependencies.javaxServletApi % "test",
           Dependencies.jakartaServletApi % "test"
-        ) ++ commonUnitTestDependencies
+        ) ++ commonUnitTestDependencies,
+        Test / javaOptions += s"-Dceleborn.s3.tests.enabled=$s3TestsEnabled",
+        // Only the Spark 4.2 CI job enables the AWS profile, and only there is the
+        // Hadoop client override needed: hadoop-aws pulls Hadoop 3.3.6 client jars
+        // that conflict with the newer Hadoop bundled with Spark 4.2. Applying it
+        // to older Spark versions, or without the AWS profile, mixes incompatible
+        // Hadoop client versions.
+        dependencyOverrides ++= {
+          if (s3TestsEnabled) {
+            Seq(Dependencies.hadoopClientApi, Dependencies.hadoopClientRuntime)
+          } else {
+            Seq.empty
+          }
+        }
       )
   }
 
