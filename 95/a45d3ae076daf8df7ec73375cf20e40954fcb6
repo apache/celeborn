@@ -1,0 +1,57 @@
+client-flink/flink-2.4/src/main/java/org/apache/celeborn/plugin/flink/CelebornFlinkShimV24.java
+  s_2f9ba4cf220bda::t_f69860c41e5f9d 64-116,160
+  s_2f9ba4cf220bda::t_ade937908d8147 61-63
+  s_2f9ba4cf220bda::t_aa19cbceedd653 117-119,157-159
+  s_2f9ba4cf220bda::t_1070f7a3a26ab7 161-163
+client-flink/flink-2.4/src/test/java/org/apache/celeborn/plugin/flink/ShuffleResourceTrackerSuiteJV24.java
+  s_2f9ba4cf220bda::t_f39805bf5876fd 20
+  s_2f9ba4cf220bda::t_64cc8d38e0dbcd 17-19
+client-flink/flink-2.4/src/test/java/org/apache/celeborn/plugin/flink/RemoteShuffleResultPartitionSuiteJV24.java
+  s_2f9ba4cf220bda::t_a536079d7accd0 20
+  s_2f9ba4cf220bda::t_67bd9a2ef332f6 17-19
+client-flink/flink-2.4/src/main/resources/META-INF/services/org.apache.celeborn.plugin.flink.CelebornFlinkShim
+  s_2f9ba4cf220bda::t_376886ca1b6897 16
+  s_2f9ba4cf220bda::t_f7a5d54192f127 13-15
+client-flink/flink-2.4/src/test/java/org/apache/celeborn/plugin/flink/tiered/CelebornTierMasterAgentSuiteJV24.java
+  s_2f9ba4cf220bda::t_4c8ad9bec2f581 20
+  s_2f9ba4cf220bda::t_b458755dd74c8a 17-19
+client-flink/flink-2.4/src/test/java/org/apache/celeborn/plugin/flink/RemoteShuffleMasterSuiteJV24.java
+  s_2f9ba4cf220bda::t_d0f4d99327acdc 20
+  s_2f9ba4cf220bda::t_2154430b309929 17-19
+client-flink/flink-2.4/src/test/java/org/apache/celeborn/plugin/flink/RemoteShuffleResultPartitionFactorySuiteJV24.java
+  s_2f9ba4cf220bda::t_41f5a4fc166b7f 21
+  s_2f9ba4cf220bda::t_e06c18c68a55e8 18-20
+  s_2f9ba4cf220bda::t_e22986cfc7fc88 22
+client-flink/flink-2.4/src/test/java/org/apache/celeborn/plugin/flink/RemoteShuffleServiceFactorySuiteJV24.java
+  s_2f9ba4cf220bda::t_86a9524264ea7a 20
+  s_2f9ba4cf220bda::t_4700ce2f0d22fd 17-19
+client-flink/common/src/main/java/org/apache/celeborn/plugin/flink/RemoteShuffleInputGate.java
+  s_2f9ba4cf220bda::t_00f8cf7b4622de 171-174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "95a45d3ae076daf8df7ec73375cf20e40954fcb6",
+  "prompts": {},
+  "sessions": {
+    "s_2f9ba4cf220bda": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f0b9edd6-66d7-4a40-a13f-31ee5b92f772",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    }
+  },
+  "trace_turns": {
+    "t_00f8cf7b4622de": 1,
+    "t_376886ca1b6897": 1,
+    "t_41f5a4fc166b7f": 1,
+    "t_4c8ad9bec2f581": 1,
+    "t_86a9524264ea7a": 1,
+    "t_a536079d7accd0": 1,
+    "t_d0f4d99327acdc": 1,
+    "t_f39805bf5876fd": 1,
+    "t_f69860c41e5f9d": 1
+  }
+}

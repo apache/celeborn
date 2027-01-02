@@ -1,0 +1,44 @@
+worker/src/test/java/org/apache/celeborn/service/deploy/worker/FetchHandlerSuiteJ.java
+  s_2e3dc56e99275f::t_6bb897eaa33286 503-507
+  s_2e3dc56e99275f::t_ad8b81e75547bf 20,29-30,37-39,55-56,58,61,74-75,397-502,508-575
+  s_06d4e5eddf16f1::t_b6c9f359b86838 576
+worker/src/main/scala/org/apache/celeborn/service/deploy/worker/FetchHandler.scala
+  s_2e3dc56e99275f::t_8508414afcbd64 613
+common/src/main/java/org/apache/celeborn/common/network/protocol/EncryptedMessageWithHeader.java
+  s_2e3dc56e99275f::t_08e2f5aa9a6eff 118,123-128
+common/src/test/java/org/apache/celeborn/common/network/protocol/EncryptedMessageWithHeaderSuiteJ.java
+  s_2e3dc56e99275f::t_079cf5b15cd557 25,32-33,35,152-164
+  s_2e3dc56e99275f::t_68997cb96e2acf 165-166
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "7c717b8a512f45d2c5e5e01bbd47af79dbcfc2e3",
+  "prompts": {},
+  "sessions": {
+    "s_06d4e5eddf16f1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9ae2cf20-d56b-47ec-824b-b4c9a8ac7959",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "Nicholas Jiang <nicholasjiang@apache.org>"
+    },
+    "s_2e3dc56e99275f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "730b5264-a95d-4958-8cee-b8afcacbbcab",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_079cf5b15cd557": 20,
+    "t_08e2f5aa9a6eff": 20,
+    "t_6bb897eaa33286": 27,
+    "t_8508414afcbd64": 27,
+    "t_ad8b81e75547bf": 27,
+    "t_cad0fa49314252": 27
+  }
+}
