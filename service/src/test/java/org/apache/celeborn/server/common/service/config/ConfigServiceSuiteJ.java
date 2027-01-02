@@ -18,6 +18,9 @@
 package org.apache.celeborn.server.common.service.config;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.text.DateFormat;
@@ -178,6 +181,42 @@ public class ConfigServiceSuiteJ {
 
     verifyConfigChanged(configService);
     verifyTagsChanged(configService);
+  }
+
+  @Test
+  public void testFsConfigFailedRefreshKeepsTenantConfigs() throws IOException {
+    CelebornConf celebornConf = new CelebornConf();
+    celebornConf.set(
+        CelebornConf.DYNAMIC_CONFIG_STORE_FS_PATH(),
+        getClass().getResource("/dynamicConfig.yaml").getFile());
+    configService = new FsConfigServiceImpl(celebornConf);
+    TenantConfig tenantConfig = configService.getRawTenantConfigFromCache("tenant_id1");
+    TenantConfig userConfig = configService.getRawTenantUserConfigFromCache("tenant_id1", "Jerry");
+    Assert.assertNotNull(tenantConfig);
+    Assert.assertNotNull(userConfig);
+
+    Path file = Files.createTempFile("celeborn-dynamic-config", ".yaml");
+    try {
+      // The refresh fails at the second record, after it has added the first one.
+      String records =
+          "- level: TENANT\n"
+              + "  tenantId: new_tenant\n"
+              + "  config:\n"
+              + "    celeborn.client.push.queue.capacity: 2048\n"
+              + "- level: TENANT\n"
+              + "  tenantId: tenant_id1\n"
+              + "  config: []\n";
+      Files.write(file, records.getBytes(StandardCharsets.UTF_8));
+      celebornConf.set(CelebornConf.DYNAMIC_CONFIG_STORE_FS_PATH(), file.toString());
+      Assert.assertThrows(ClassCastException.class, () -> configService.refreshCache());
+    } finally {
+      Files.delete(file);
+    }
+
+    Assert.assertSame(tenantConfig, configService.getRawTenantConfigFromCache("tenant_id1"));
+    Assert.assertSame(
+        userConfig, configService.getRawTenantUserConfigFromCache("tenant_id1", "Jerry"));
+    Assert.assertNull(configService.getRawTenantConfigFromCache("new_tenant"));
   }
 
   @After
