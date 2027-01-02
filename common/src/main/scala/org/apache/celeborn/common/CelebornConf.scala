@@ -1146,6 +1146,9 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def clientPushSlowStartInitialSleepTime: Long = get(CLIENT_PUSH_SLOW_START_INITIAL_SLEEP_TIME)
   def clientSlotAssignMaxWorkers: Int = get(CLIENT_SLOT_ASSIGN_MAX_WORKERS)
   def clientPushSlowStartMaxSleepMills: Long = get(CLIENT_PUSH_SLOW_START_MAX_SLEEP_TIME)
+  def clientPushSlowStartInitialMaxReqsInFlight: Int =
+    get(CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT).getOrElse(
+      clientPushMaxReqsInFlightPerWorker)
   def clientPushLimitInFlightTimeoutMs: Long =
     if (clientPushReplicateEnabled) {
       get(CLIENT_PUSH_LIMIT_IN_FLIGHT_TIMEOUT).getOrElse(
@@ -5231,6 +5234,19 @@ object CelebornConf extends Logging {
         "the max sleep time if the max in flight requests limit is 1 for a long time")
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("2s")
+
+  val CLIENT_PUSH_SLOW_START_INITIAL_MAX_REQS_IN_FLIGHT: OptionalConfigEntry[Int] =
+    buildConf("celeborn.client.push.slowStart.initialMaxReqsInFlight")
+      .categories("client")
+      .version("0.6.3")
+      .doc(s"Initial in-flight window of a worker when ${CLIENT_PUSH_LIMIT_STRATEGY.key} is set " +
+        "to SLOWSTART, before any response has been received. Set to 1 to ramp from 1 on every " +
+        "new push context; while the window is below 9 every push sleeps before sending, so " +
+        "ramping from 1 costs several seconds of waiting per worker for each push context. " +
+        s"Default value should be ${CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER.key}.")
+      .intConf
+      .checkValue(v => v >= 1, "Should be a positive integer.")
+      .createOptional
 
   val CLIENT_PUSH_DATA_TIMEOUT: ConfigEntry[Long] =
     buildConf("celeborn.client.push.timeout")
