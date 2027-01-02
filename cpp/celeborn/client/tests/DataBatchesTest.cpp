@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include "celeborn/client/writer/DataBatches.h"
+#include "celeborn/client/writer/PushState.h"
 
 using namespace celeborn;
 using namespace celeborn::client;
@@ -44,6 +45,29 @@ std::unique_ptr<memory::ReadOnlyByteBuffer> makeBody(int size) {
   return memory::ByteBuffer::toReadOnly(std::move(buf));
 }
 } // namespace
+
+TEST(DataBatchesTest, appendAcrossFlushIsDrainedExactlyOnce) {
+  conf::CelebornConf conf;
+  PushState state(conf);
+  state.addBatchData("worker", makeLocation(0), 1, makeBody(10));
+
+  // A writer resolves the destination before another writer drains it.
+  auto pending = state.getBatchesMap().get("worker").value();
+  auto first = state.takeDataBatches("worker");
+  ASSERT_NE(first, nullptr);
+  auto sent = first->requireBatches();
+  ASSERT_EQ(sent.size(), 1);
+  EXPECT_EQ(sent.front().batchId, 1);
+
+  pending->addDataBatch(makeLocation(1), 2, makeBody(20));
+  auto second = state.takeDataBatches("worker");
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second->getTotalSize(), 20);
+  auto tail = second->requireBatches();
+  ASSERT_EQ(tail.size(), 1);
+  EXPECT_EQ(tail.front().batchId, 2);
+  EXPECT_EQ(state.takeDataBatches("worker"), nullptr);
+}
 
 TEST(DataBatchesTest, addAndGetTotalSize) {
   DataBatches batches;

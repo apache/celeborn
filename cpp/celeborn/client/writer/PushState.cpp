@@ -267,11 +267,9 @@ bool PushState::addBatchData(
 
 std::shared_ptr<DataBatches> PushState::takeDataBatches(
     const std::string& addressPairKey) {
-  auto removed = batchesMap_.erase(addressPairKey);
-  if (removed.has_value()) {
-    return removed.value();
-  }
-  return nullptr;
+  // Never erase the buffer while another writer may hold it for an append.
+  auto buffer = batchesMap_.get(addressPairKey);
+  return buffer ? (*buffer)->drain() : nullptr;
 }
 
 utils::ConcurrentHashMap<std::string, std::shared_ptr<DataBatches>>&
