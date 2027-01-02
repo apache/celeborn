@@ -75,6 +75,8 @@ class WorkerSource(conf: CelebornConf) extends AbstractSource(conf, Role.WORKER)
   addCounter(OSS_FLUSH_SIZE)
   addCounter(S3_FLUSH_COUNT)
   addCounter(S3_FLUSH_SIZE)
+  addCounter(DFS_STAGED_PART_COUNT)
+  addCounter(DFS_STAGED_PART_SIZE)
 
   // dbBackendLabel normalizes the case, so we can pass the configured value as-is.
   private val configuredDbBackend = conf.workerGracefulShutdownRecoverDbBackend
@@ -235,6 +237,8 @@ object WorkerSource {
   val OSS_FLUSH_SIZE = "OssFlushSize"
   val S3_FLUSH_COUNT = "S3FlushCount"
   val S3_FLUSH_SIZE = "S3FlushSize"
+  val DFS_STAGED_PART_COUNT = "DfsStagedPartCount"
+  val DFS_STAGED_PART_SIZE = "DfsStagedPartSize"
 
   // slots
   val SLOTS_ALLOCATED = "SlotsAllocated"

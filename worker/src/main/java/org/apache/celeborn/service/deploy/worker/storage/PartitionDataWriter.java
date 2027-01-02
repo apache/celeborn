@@ -67,6 +67,8 @@ public class PartitionDataWriter implements DeviceObserver {
 
   private UserCongestionControlContext userCongestionControlContext = null;
   private volatile TierWriterBase currentTierWriter;
+  // Length committed by sealIfUnflushable, or -1. Guarded by closeLock.
+  private long sealedLength = -1;
 
   public PartitionDataWriter(
       StorageManager storageManager,
@@ -330,6 +332,10 @@ public class PartitionDataWriter implements DeviceObserver {
 
   public long close() {
     synchronized (closeLock) {
+      if (sealedLength >= 0) {
+        // The worker closed this file itself, so the commit reports what that close committed.
+        return sealedLength;
+      }
       stopWriteAdmission();
       synchronized (this) {
         if (isClosed()) {
@@ -383,9 +389,33 @@ public class PartitionDataWriter implements DeviceObserver {
     return writerString;
   }
 
-  public void flushOnMemoryPressure() throws IOException {
+  /** Whether this file holds data that memory pressure cannot flush, so only closing uploads it. */
+  public boolean holdsUnflushablePart() {
+    TierWriterBase tier = currentTierWriter;
+    return tier instanceof DfsTierWriter && ((DfsTierWriter) tier).holdsUnflushablePart();
+  }
+
+  /**
+   * Closes an S3 or OSS file whose buffer is below the minimum part size, which a multipart upload
+   * can only take as its last part. Under memory pressure with pushes paused, no push can fill it
+   * and nothing else releases its memory. Later pushes get HARD_SPLIT, as for any closed file, and
+   * the commit reports the length committed here.
+   *
+   * @return whether this call closed the file
+   */
+  public boolean sealIfUnflushable() {
+    synchronized (closeLock) {
+      if (sealedLength >= 0 || isClosed() || !holdsUnflushablePart()) {
+        return false;
+      }
+      sealedLength = close();
+      return true;
+    }
+  }
+
+  public synchronized void flushOnMemoryPressure() throws IOException {
     // this won't happen if this writer is in memory
-    flush();
+    currentTierWriter.flushOnMemoryPressure();
   }
 
   public long getSplitThreshold() {

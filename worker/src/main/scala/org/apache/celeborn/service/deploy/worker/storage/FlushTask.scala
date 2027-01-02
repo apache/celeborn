@@ -98,6 +98,46 @@ abstract private[worker] class DfsFlushTask(
     }
     stream.close()
   }
+
+  /**
+   * The bytes of one multipart part: the staged bytes, then the buffer. They go in one array,
+   * because the upload handlers size a part by the stream's available().
+   */
+  protected def partBytes(
+      copyBytes: Array[Byte],
+      staging: PartStagingFile,
+      stagedBytes: Int): (Array[Byte], Int) = {
+    val readableBytes = buffer.readableBytes()
+    if (stagedBytes == 0) {
+      (convertBufferToBytes(buffer, copyBytes, readableBytes), readableBytes)
+    } else {
+      val length = stagedBytes + readableBytes
+      val bytes =
+        if (copyBytes != null && copyBytes.length >= length) copyBytes else new Array[Byte](length)
+      staging.readInto(bytes, stagedBytes)
+      buffer.getBytes(buffer.readerIndex(), bytes, stagedBytes, readableBytes)
+      (bytes, length)
+    }
+  }
+}
+
+/**
+ * Appends a buffer of a multipart file to its staging file instead of uploading it, so that its
+ * memory is released without cutting a part below the store's minimum part size.
+ */
+private[worker] class StagePartTask(
+    buffer: CompositeByteBuf,
+    notifier: FlushNotifier,
+    keepBuffer: Boolean,
+    source: AbstractSource,
+    staging: PartStagingFile) extends FlushTask(buffer, notifier, keepBuffer, source) {
+  val size: Int = buffer.readableBytes()
+
+  override def flush(copyBytes: Array[Byte]): Unit = {
+    staging.append(buffer)
+    source.incCounter(WorkerSource.DFS_STAGED_PART_COUNT)
+    source.incCounter(WorkerSource.DFS_STAGED_PART_SIZE, size)
+  }
 }
 
 private[worker] class HdfsFlushTask(
@@ -142,17 +182,21 @@ private[worker] class S3FlushTask(
     source: AbstractSource,
     s3MultipartUploader: MultipartUploadHandler,
     partNumber: Int,
-    finalFlush: Boolean = false)
+    finalFlush: Boolean = false,
+    staging: PartStagingFile = null,
+    stagedBytes: Int = 0)
   extends DfsFlushTask(buffer, notifier, keepBuffer, source) {
 
   override def flush(copyBytes: Array[Byte]): Unit = {
-    val readableBytes = buffer.readableBytes()
-    val bytes = convertBufferToBytes(buffer, copyBytes, readableBytes)
-    val inputStream = new ByteArrayInputStream(bytes, 0, readableBytes)
+    val (bytes, length) = partBytes(copyBytes, staging, stagedBytes)
+    val inputStream = new ByteArrayInputStream(bytes, 0, length)
     flush(inputStream) {
       s3MultipartUploader.putPart(inputStream, partNumber, finalFlush)
       source.incCounter(WorkerSource.S3_FLUSH_COUNT)
-      source.incCounter(WorkerSource.S3_FLUSH_SIZE, readableBytes)
+      source.incCounter(WorkerSource.S3_FLUSH_SIZE, length)
+    }
+    if (stagedBytes > 0) {
+      staging.reset()
     }
   }
 }
@@ -164,17 +208,21 @@ private[worker] class OssFlushTask(
     source: AbstractSource,
     ossMultipartUploader: MultipartUploadHandler,
     partNumber: Int,
-    finalFlush: Boolean = false)
+    finalFlush: Boolean = false,
+    staging: PartStagingFile = null,
+    stagedBytes: Int = 0)
   extends DfsFlushTask(buffer, notifier, keepBuffer, source) {
 
   override def flush(copyBytes: Array[Byte]): Unit = {
-    val readableBytes = buffer.readableBytes()
-    val bytes = convertBufferToBytes(buffer, copyBytes, readableBytes)
-    val inputStream = new ByteArrayInputStream(bytes, 0, readableBytes)
+    val (bytes, length) = partBytes(copyBytes, staging, stagedBytes)
+    val inputStream = new ByteArrayInputStream(bytes, 0, length)
     flush(inputStream) {
       ossMultipartUploader.putPart(inputStream, partNumber, finalFlush)
       source.incCounter(WorkerSource.OSS_FLUSH_COUNT)
-      source.incCounter(WorkerSource.OSS_FLUSH_SIZE, readableBytes)
+      source.incCounter(WorkerSource.OSS_FLUSH_SIZE, length)
+    }
+    if (stagedBytes > 0) {
+      staging.reset()
     }
   }
 }
