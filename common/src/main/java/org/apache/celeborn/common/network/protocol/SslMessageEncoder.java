@@ -65,9 +65,9 @@ public final class SslMessageEncoder extends MessageToMessageEncoder<Message> {
       try {
         bodyLength = (int) in.body().size();
         body = in.body().convertToNettyForSsl();
-      } catch (Exception e) {
-        in.body().release();
-        if (in instanceof ResponseMessage) {
+      } catch (Throwable e) {
+        MessageEncoder.releaseOnEncodeFailure(in, null, null, e);
+        if (e instanceof Exception && in instanceof ResponseMessage) {
           ResponseMessage resp = (ResponseMessage) in;
           // Re-encode this message as a failure response.
           String error = e.getMessage() != null ? e.getMessage() : "null";
@@ -82,22 +82,19 @@ public final class SslMessageEncoder extends MessageToMessageEncoder<Message> {
       }
     }
 
-    Message.Type msgType = in.type();
-    // message size, message type size, body size, message encoded length
-    int headerLength = 4 + msgType.encodedLength() + 4 + in.encodedLength();
-    ByteBuf header = ctx.alloc().heapBuffer(headerLength);
-    header.writeInt(in.encodedLength());
-    msgType.encode(header);
-    header.writeInt(bodyLength);
-    in.encode(header);
-    assert header.writableBytes() == 0;
-
-    if (body != null) {
-      // We transfer ownership of the reference on in.body() to EncryptedMessageWithHeader.
-      // This reference will be freed when EncryptedMessageWithHeader.close() is called.
-      out.add(new EncryptedMessageWithHeader(in.body(), header, body, bodyLength));
-    } else {
-      out.add(header);
+    ByteBuf header = null;
+    try {
+      header = MessageEncoder.encodeHeader(ctx, in, bodyLength);
+      if (body != null) {
+        // We transfer ownership of the reference on in.body() to EncryptedMessageWithHeader.
+        // This reference will be freed when EncryptedMessageWithHeader.close() is called.
+        out.add(new EncryptedMessageWithHeader(in.body(), header, body, bodyLength));
+      } else {
+        out.add(header);
+      }
+    } catch (Throwable failure) {
+      MessageEncoder.releaseOnEncodeFailure(in, body, header, failure);
+      throw failure;
     }
   }
 }
