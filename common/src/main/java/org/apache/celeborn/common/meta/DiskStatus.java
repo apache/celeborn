@@ -17,6 +17,8 @@
 
 package org.apache.celeborn.common.meta;
 
+import java.util.Locale;
+
 public enum DiskStatus {
   HEALTHY(0),
   READ_OR_WRITE_FAILURE(1),
@@ -41,8 +43,8 @@ public enum DiskStatus {
     for (String fragment : fragments) {
       int len = fragment.length();
       if (len >= 1) {
-        metric.append(fragment.substring(0, 1).toUpperCase());
-        metric.append(fragment.substring(1, len).toLowerCase());
+        metric.append(fragment.substring(0, 1).toUpperCase(Locale.ROOT));
+        metric.append(fragment.substring(1, len).toLowerCase(Locale.ROOT));
       }
     }
     return metric.toString();
